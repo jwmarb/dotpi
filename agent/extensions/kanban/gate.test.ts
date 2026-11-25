@@ -10,10 +10,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import todo from "../todo.js";
 import kanban from "./index.js";
+import { FREE_TEXT_PARAMS, TOKEN_PARAMS } from "./lib.js";
 
 interface ToolStub {
 	name: string;
 	execute?: (id: string, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) => unknown;
+	/** pi's `prepareArguments` seam (`lib.ts`'s `prepareToolArgs`), when the tool declares one. */
+	prepareArguments?: (args: unknown) => unknown;
+	/** The TypeBox parameter schema the tool registered with. */
+	parameters?: unknown;
 }
 
 interface Registered {
@@ -59,6 +64,24 @@ describe("role gate", () => {
 		const t = stubApi();
 		todo(t.api);
 		expect(t.seen).toEqual({ tools: [], commands: [], events: [], toolObjs: [], handlers: {} });
+	});
+
+	test("the registered kanban tool carries the argument seam over its whole schema", () => {
+		delete process.env.PI_SUBAGENT_RUN_ID;
+		const k = stubApi();
+		kanban(k.api);
+		const def = k.seen.toolObjs.find((t) => t.name === "kanban")!;
+		// `lib.test.ts` can only reach `prepareToolArgs` itself. The one call site in the
+		// runtime is pi's `agent-loop.js`, so if pi renames or stops calling the hook the
+		// suite has to notice here — otherwise it stays green while models get pi's
+		// validation dump instead of this module's refusals.
+		expect(typeof def.prepareArguments).toBe("function");
+		// Quotes in the values, not in the JSON nesting: exactly what a model sends.
+		expect(def.prepareArguments!({ op: '"drop"', id: '"k3"' })).toEqual({ op: "drop", id: "k3" });
+		// The repair lists are the schema's, so a future string parameter cannot join one
+		// side of the table and silently escape repair.
+		const props = Object.keys((def.parameters as { properties: Record<string, unknown> }).properties).sort();
+		expect(props).toEqual([...TOKEN_PARAMS, ...FREE_TEXT_PARAMS, "op", "titles"].sort());
 	});
 
 	test("a spawned subagent gets todo and no kanban", () => {

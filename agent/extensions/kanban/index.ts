@@ -58,7 +58,7 @@ import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 
 import { agentDir } from "../lib/layout.js";
 import { BE_BUN_ENV, runningCompiled } from "../lib/runtime.js";
@@ -81,6 +81,7 @@ import {
 	nudgeFor,
 	opFromParams,
 	parseCommand,
+	prepareToolArgs,
 	reconstructFromEntries,
 	SETTLE_GUIDELINE,
 	paneCommand,
@@ -180,7 +181,7 @@ const KanbanParams = Type.Object({
 	titles: Type.Optional(
 		Type.Array(Type.String(), { description: "For add: one short imperative per card, e.g. ['parse the header', 'write the test']." }),
 	),
-	id: Type.Optional(Type.String({ description: "The card id, e.g. 'k3' (move/note/rename/link/unlink/drop)." })),
+	id: Type.Optional(Type.String({ description: "The card id, e.g. 'k3' (move/note/rename/link/unlink/drop). Pass the id bare (k3), never \"k3\"." })),
 	column: Type.Optional(
 		Type.String({ description: "For move (required) and add (optional, default backlog): backlog | in_progress | blocked | review | done." }),
 	),
@@ -542,7 +543,8 @@ export default function kanban(pi: ExtensionAPI) {
 		description:
 			"The orchestrator's kanban board, shown to the user in a side panel. Columns: backlog, in_progress, blocked, review, done. " +
 			"Ops: add (titles, column?), move (id, column, note?), note (id, note), rename (id, title), link/unlink (id, run_id), " +
-			"drop (id), clear_done, show. Cards are addressed by id, so you never resend the board.",
+			"drop (id), clear_done, show. Cards are addressed by id, so you never resend the board. " +
+			"Send ids, columns and run ids bare — `k3`, `done`, `sub-abcd` — never quoted.",
 		promptSnippet: "Plan and track multi-step work on the kanban board the user sees beside you (add/move/link/show).",
 		promptGuidelines: [
 			"For work of two or more non-trivial steps, call kanban op 'add' with one card per step before starting. Skip it for a single step or a trivial request.",
@@ -552,6 +554,14 @@ export default function kanban(pi: ExtensionAPI) {
 			"Do not restate the board in your replies — the user sees it in the side panel. Use op 'show' to re-read it (for example after context compaction). The user may edit it with /kanban; follow their changes.",
 		],
 		parameters: KanbanParams,
+		// Repairs quoted / upper-cased parameters before pi validates them against
+		// `KanbanParams`, so a model's `op: "\"drop\""` reaches `opFromParams`'s prose
+		// instead of pi's generic validation dump. The declared return shape is
+		// nominal, like pi's own `edit` shim (typed `(input: unknown) => EditToolInput`,
+		// casting what it cannot repair): `prepareToolArgs` fixes the strings it can
+		// read and hands the rest straight back for the schema to refuse.
+		prepareArguments: (args: unknown): Static<typeof KanbanParams> =>
+			prepareToolArgs(args) as Static<typeof KanbanParams>,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			current = ctx;
 			const p = params as KanbanParamsType;

@@ -32,6 +32,7 @@ import {
 	parseProjection,
 	parseSnapshot,
 	PLAIN_STYLE,
+	prepareToolArgs,
 	reconstructFromEntries,
 	renderBody,
 	renderFrame,
@@ -46,10 +47,13 @@ import {
 	stateDigest,
 	summarize,
 	TOOL_NAME,
+	type KanbanCommand,
 	type KanbanOp,
 	type KanbanState,
 	type RunInfos,
 	type SessionEntryLike,
+	unwrapFreeText,
+	unwrapQuotes,
 } from "./lib.js";
 import { EVIDENCE_TAIL_BYTES } from "../subagent-herdr/rundir.js";
 import { eofBoundary, memoDecision, readLadder, readRunInfo, readRunInfos, REGION_CHUNK_BYTES, scanRegion } from "./runs.js";
@@ -609,6 +613,198 @@ describe("parseCommand / opFromParams / parseColumn", () => {
 		expect(() => opFromParams({ op: "link", id: "k1" })).toThrow(/run_id/);
 		expect(() => opFromParams({ op: "add" })).toThrow(/titles/);
 		expect(opFromParams({ op: "move", id: "k1", column: "review" })).toEqual({ op: "move", id: "k1", column: "review" });
+	});
+
+	test("unwrapQuotes peels a wrapping quote pair, and only that", () => {
+		expect(unwrapQuotes('"k3"')).toBe("k3");
+		expect(unwrapQuotes("'k3'")).toBe("k3");
+		expect(unwrapQuotes("`k3`")).toBe("k3");
+		expect(unwrapQuotes("\u201ck3\u201d")).toBe("k3");
+		expect(unwrapQuotes('\\"k3\\"')).toBe("k3"); // the doubled escape
+		expect(unwrapQuotes("\"'k3'\"")).toBe("k3"); // two layers
+		expect(unwrapQuotes('  "k3"  ')).toBe("k3");
+		expect(unwrapQuotes("'k3")).toBe("'k3"); // one-sided, so not a pair
+		expect(unwrapQuotes('\\"k3"')).toBe('\\"k3"'); // the ends disagree about the escape form
+		expect(unwrapQuotes('"k3\\"')).toBe('"k3\\"');
+		expect(unwrapQuotes('""')).toBe('""'); // a bare pair is content: the two quote characters, not ""
+		expect(unwrapQuotes("''")).toBe("''"); // so `note: "''"` does not clear a note either
+		expect(unwrapQuotes("``")).toBe("``");
+		expect(unwrapQuotes('the "thing" name')).toBe('the "thing" name'); // interior quotes are content
+	});
+
+	test("QUOTE_UNWRAP_MAX bounds the peel instead of carving the value away", () => {
+		expect(unwrapQuotes('"""k3"""')).toBe("k3"); // three layers, all of them wrappers
+		// Four layers: the loop stops at the cap, so a pair is left over rather than
+		// the value being sliced down by a peel that trusted its own input.
+		expect(unwrapQuotes('""""k3""""')).toBe('"k3"');
+	});
+
+	test("unwrapFreeText peels only a wrapper it can vouch for", () => {
+		expect(unwrapFreeText('"ship it"')).toBe("ship it");
+		expect(unwrapFreeText('\\"tests green\\"')).toBe("tests green"); // the doubled escape
+		expect(unwrapFreeText('"yes" or "no"')).toBe('"yes" or "no"'); // the head quote is content
+		expect(unwrapFreeText('"a" and "b"')).toBe('"a" and "b"');
+		expect(unwrapFreeText('"it\'s"')).toBe('"it\'s"'); // a quote of another style inside
+		expect(unwrapFreeText("''")).toBe("''"); // a bare pair is content, as in unwrapQuotes
+		expect(unwrapFreeText('""')).toBe('""'); // so is a double-quote pair: the two characters, not ""
+		expect(unwrapFreeText("``")).toBe("``"); // and a backtick pair
+		expect(unwrapFreeText('  "ship it"  ')).toBe("ship it"); // trimmed like the token policy
+	});
+
+	test("opFromParams unwraps every string parameter", () => {
+		expect(opFromParams({ op: "drop", id: '"k16"' })).toEqual({ op: "drop", id: "k16" });
+		expect(opFromParams({ op: "drop", id: '\\"k16\\"' })).toEqual({ op: "drop", id: "k16" });
+		expect(opFromParams({ op: "move", id: "k2", column: '"done"' })).toEqual({ op: "move", id: "k2", column: "done" });
+		expect(opFromParams({ op: "move", id: "k2", column: "done", note: '"tests green"' })).toEqual({
+			op: "move",
+			id: "k2",
+			column: "done",
+			note: "tests green",
+		});
+		expect(opFromParams({ op: "add", titles: ['"write the docs"', "ship it"] })).toEqual({
+			op: "add",
+			titles: ["write the docs", "ship it"],
+		});
+		expect(opFromParams({ op: "link", id: "k1", run_id: '"sub-abcd"' })).toEqual({ op: "link", id: "k1", runId: "sub-abcd" });
+		expect(opFromParams({ op: "unlink", id: "k1", run_id: '"sub-abcd"' })).toEqual({
+			op: "unlink",
+			id: "k1",
+			runId: "sub-abcd",
+		});
+		// Free text is not cut open: the outer pair here is indistinguishable from
+		// content, so the value is returned as sent and keeps its quotes. This is the
+		// deliberate `unwrapFreeText` choice — a mangled title is what gets stored,
+		// drawn and persisted, a redundant pair of quotes is only ever cosmetic. (The
+		// aggressive peel that used to happen here was dropped on purpose.)
+		expect(opFromParams({ op: "rename", id: "k1", title: '"the "thing" name"' })).toEqual({
+			op: "rename",
+			id: "k1",
+			title: '"the "thing" name"',
+		});
+		// Presence semantics are untouched: an explicit empty note is still explicit.
+		expect(opFromParams({ op: "note", id: "k1", note: "" })).toEqual({ op: "note", id: "k1", note: "" });
+		expect(opFromParams({ op: "move", id: "k2", column: "blocked", note: "" })).toEqual({
+			op: "move",
+			id: "k2",
+			column: "blocked",
+			note: "",
+		});
+		expect(opFromParams({ op: "move", id: "k2", column: "blocked" })).toEqual({ op: "move", id: "k2", column: "blocked" });
+		// The load-bearing case, and the one the token path cannot pin: `note` is free text,
+		// so a bare pair is content and `note: '""'` must store the two quote characters
+		// rather than read as the `''` the tool description promises for clearing.
+		const quotedNote = applyOp(board(), opFromParams({ op: "note", id: "k1", note: '""' }));
+		expect(quotedNote.cards.find((c) => c.id === "k1")?.note).toBe('""');
+		// The `needs x` refusals fire on the unwrapped value.
+		expect(() => opFromParams({ op: "drop", id: "   " })).toThrow(/needs `id`/);
+		expect(() => opFromParams({ op: "move", id: "k1", column: '" "' })).toThrow(/needs `column`/);
+		expect(() => opFromParams({ op: "link", id: "k1", run_id: '" "' })).toThrow(/needs `run_id`/);
+		expect(() => opFromParams({ op: "rename", id: "k1", title: '" "' })).toThrow(/needs `title`/);
+		// A bare pair is content, so it is not "missing": the value reaches the op and is refused there.
+		expect(() => opFromParams({ op: "move", id: "k1", column: '""' })).toThrow(/Unknown column/);
+		// `add`'s optional column is a token field, so the aggressive peel applies.
+		expect(opFromParams({ op: "add", titles: ["t"], column: '"done"' })).toEqual({ op: "add", titles: ["t"], column: "done" });
+		// An explicitly-sent blank column refuses, like `move`'s does — it must not fall
+		// through to the backlog default. Both forms of "blank after repair" are pinned:
+		// `'" "'` is what a quoted space reaches this seam as, and `""` is what the shim
+		// hands pi once it has peeled and trimmed that same token.
+		expect(() => opFromParams({ op: "add", titles: ["t"], column: '" "' })).toThrow(/needs `column`/);
+		expect(() => opFromParams({ op: "add", titles: ["t"], column: "" })).toThrow(/needs `column`/);
+		// Absent is still absent, and still backlog.
+		expect(opFromParams({ op: "add", titles: ["t"] })).toEqual({ op: "add", titles: ["t"] });
+		// A control byte is stripped at the funnel, so it cannot ride into the refusal
+		// message a terminal draws — and the repaired id still refuses.
+		const withEsc = (() => {
+			try {
+				applyOp(board(), opFromParams({ op: "drop", id: '"k\u001b3"' }));
+				return undefined;
+			} catch (err) {
+				return err as Error;
+			}
+		})();
+		expect(withEsc?.message).toMatch(/^No card k 3/);
+		expect(withEsc?.message).not.toContain("\u001b");
+	});
+
+	test("an unknown /kanban verb echoes repaired, not raw", () => {
+		// The `/kanban` twin of the tool-path ESC assertion above: the unknown-verb refusal
+		// was the last message here to interpolate a raw token, and `index.ts` hands it to
+		// `ctx.ui.notify`, which draws it in the terminal.
+		const unknown = parseCommand("frobnicate\u001b[2J");
+		expect(unknown.kind).toBe("error");
+		const message = (unknown as Extract<KanbanCommand, { kind: "error" }>).message;
+		expect(message.startsWith("Unknown subcommand frobnicate [2J.")).toBe(true);
+		expect(message).not.toContain("\u001b");
+		// The peel happens before the control-byte strip, so a quoted verb is still a verb.
+		expect(parseCommand('"\u001bdrop" k2')).toEqual({ kind: "op", op: { op: "drop", id: "k2" } });
+	});
+
+	test("prepareToolArgs repairs the arguments pi is about to validate", () => {
+		expect(prepareToolArgs({ op: '"drop"', id: '"k3"' })).toEqual({ op: "drop", id: "k3" });
+		expect(prepareToolArgs({ op: "CLEAR-DONE" })).toEqual({ op: "clear_done" });
+		// Whitespace folds like it does in `parseColumn`, so a two-word op reaches this
+		// module's prose instead of pi's validation dump.
+		expect(prepareToolArgs({ op: "CLEAR DONE" })).toEqual({ op: "clear_done" });
+		expect(prepareToolArgs({ op: "ADD", titles: ['"one"', "two"] })).toEqual({ op: "add", titles: ["one", "two"] });
+		// Token fields get the aggressive peel, free text the conservative one.
+		expect(prepareToolArgs({ op: "rename", id: '"k3"', title: '"the "thing" name"' })).toEqual({
+			op: "rename",
+			id: "k3",
+			title: '"the "thing" name"',
+		});
+		// Inert on garbage it cannot read: same shapes back, and never a throw.
+		expect(prepareToolArgs(null)).toBeNull();
+		expect(prepareToolArgs("nope")).toBe("nope");
+		expect(prepareToolArgs([])).toEqual([]);
+		expect(prepareToolArgs({ op: 42, id: { k: 1 } })).toEqual({ op: 42, id: { k: 1 } });
+		// Unknown keys survive: the schema decides about them, not this shim.
+		expect(prepareToolArgs({ op: '"show"', extra: 1 })).toEqual({ op: "show", extra: 1 });
+		// The call pi keeps in the transcript is not mutated.
+		const sent = { op: '"drop"', id: '"k3"' };
+		prepareToolArgs(sent);
+		expect(sent).toEqual({ op: '"drop"', id: '"k3"' });
+	});
+
+	test("the shim's output is what opFromParams and applyOp consume", () => {
+		// Every other assertion here stops at one function's return value. This composes the
+		// whole tool path — `prepareArguments` → `opFromParams` → `applyOp` — so the two
+		// halves are proven to fit rather than each correct in isolation.
+		const prepared = prepareToolArgs({ op: '"drop"', id: '"k1"' }) as Parameters<typeof opFromParams>[0];
+		const after = applyOp(board(), opFromParams(prepared));
+		expect(after.cards.find((c) => c.id === "k1")).toBeUndefined();
+		expect(after.cards.map((c) => c.id)).toEqual(["k2", "k3"]);
+	});
+
+	test("/kanban arguments are unwrapped too", () => {
+		expect(parseCommand('drop "k2"')).toEqual({ kind: "op", op: { op: "drop", id: "k2" } });
+		expect(parseCommand('add "write the docs"')).toEqual({ kind: "op", op: { op: "add", titles: ["write the docs"] } });
+		expect(parseCommand('move "k2" "in-progress" "waiting on user"')).toEqual({
+			kind: "op",
+			op: { op: "move", id: "k2", column: "in_progress", note: "waiting on user" },
+		});
+		expect(parseCommand('note "k2" "waiting on the user"')).toEqual({
+			kind: "op",
+			op: { op: "note", id: "k2", note: "waiting on the user" },
+		});
+		expect(parseCommand('rename "k2" "wire the pane"')).toEqual({
+			kind: "op",
+			op: { op: "rename", id: "k2", title: "wire the pane" },
+		});
+		expect(parseCommand('link "k2" "sub-abcd"')).toEqual({ kind: "op", op: { op: "link", id: "k2", runId: "sub-abcd" } });
+		// The verb is unwrapped too, so a quoted subcommand does not die on the switch.
+		expect(parseCommand('"drop" k2')).toEqual({ kind: "op", op: { op: "drop", id: "k2" } });
+		expect(parseCommand('"clear-done"')).toEqual({ kind: "op", op: { op: "clear_done" } });
+	});
+
+	test("a mangled id still refuses, and the refusal names the shape", () => {
+		const state = board();
+		// A fully quoted id unwraps to a well-shaped one, so the plain refusal is the right one.
+		// Added in order, so the expected message can be pinned exactly: no shape hint
+		// may be appended to a well-formed id.
+		const ordered = run({ op: "add", titles: ["one", "two", "three"] });
+		expect(() => applyOp(ordered, opFromParams({ op: "drop", id: '"k16"' }))).toThrow(/^No card k16\. Existing ids: k1, k2, k3\.$/);
+		// A half-quoted id survives unwrapping, so the message says what a good id looks like.
+		expect(() => applyOp(state, opFromParams({ op: "drop", id: '\\"k16"' }))).toThrow(/No card .*ids look like k3/);
 	});
 });
 

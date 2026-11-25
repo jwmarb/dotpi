@@ -1,24 +1,24 @@
 # kanban — the orchestrator's board: single-writer state, settle guard, read-only side-pane viewer
 
-The inventory row is in the repo-root `AGENTS.md` (`:87`). This file covers what you need to change the module itself.
-Line refs were checked on 2026-11-10. The files change often, so grep for the exported name if a ref misses.
+The inventory row is in the repo-root `AGENTS.md` (`:50`). This file covers what you need to change the module itself.
+Line refs were checked on 2026-11-24. The files change often, so grep for the exported name if a ref misses.
 
 ## WHERE TO LOOK
 
 | Question | Answer |
 |---|---|
-| Op semantics, id minting, note rules | `lib.ts` `applyOp` (`:212`, pure: never mutates `prev`, throws `KanbanError` to refuse). `KanbanOp` (`:113`): add/move/note/rename/link/unlink/drop/clear_done — `show` is not an op, it short-circuits in `index.ts:561`. Column aliases (`todo`, `wip`, `doing`, …) are accepted for humans |
-| Caps | `lib.ts:100-111`: `MAX_CARDS` 200, `MAX_TITLE` 200 (enforced `:193`), `MAX_NOTE` 500 (`:199`), `MAX_RUNS_PER_CARD` 8, `MAX_ADD_PER_CALL` 20. The last reaches the prompt only through the refusal message at `:224`, which interpolates the constant, so raising the cap breaks no prose |
-| How state survives reload/rewind | `lib.ts` `reconstructFromEntries` (`:392`) replays the session branch: tool-result `details.state` plus `kanban-state` custom entries from `/kanban`. A malformed newest snapshot is skipped in favour of the previous one. `index.ts` `repair()` re-appends when the digest differs |
-| Settle guard | `lib.ts` `SETTLE_DISPOSITION` (`:587`, the one rule table) → `settleDisposition`/`actionableCards`/`settleSignature`/`nudgeFor` (`:686`). The nudge's move clauses come from `NUDGE_MOVE_TARGETS` (`:650`; a non-exempt target is a compile error), and the prompt sentence is `SETTLE_GUIDELINE` (`:613`), hand-written but tested against the table. Wired at `index.ts:759` (`agent_before_settle`; `agent_settled` at `:746` only repairs + refreshes the widget). It acts only when `outcome === "completed"` and dedupes by signature (columns **and** run statuses) |
+| Op semantics, id minting, note rules | `lib.ts` `applyOp` (`:299`, pure: never mutates `prev`, throws `KanbanError` to refuse). `KanbanOp` (`:113`): add/move/note/rename/link/unlink/drop/clear_done — `show` is not an op, it short-circuits in `index.ts:570`. Column aliases (`todo`, `wip`, `doing`, …) are accepted for humans |
+| Caps | `lib.ts:100-111`: `MAX_CARDS` 200, `MAX_TITLE` 200 (enforced `:280`), `MAX_NOTE` 500 (`:286`), `MAX_RUNS_PER_CARD` 8, `MAX_ADD_PER_CALL` 20. The last reaches the prompt only through the refusal message at `:311`, which interpolates the constant, so raising the cap breaks no prose |
+| How state survives reload/rewind | `lib.ts` `reconstructFromEntries` (`:479`) replays the session branch: tool-result `details.state` plus `kanban-state` custom entries from `/kanban`. A malformed newest snapshot is skipped in favour of the previous one. `index.ts` `repair()` re-appends when the digest differs |
+| Settle guard | `lib.ts` `SETTLE_DISPOSITION` (`:674`, the one rule table) → `settleDisposition`/`actionableCards`/`settleSignature`/`nudgeFor` (`:689`, `:709`, `:727`, `:773`). The nudge's move clauses come from `NUDGE_MOVE_TARGETS` (`:737`; a non-exempt target is a compile error), and the prompt sentence is `SETTLE_GUIDELINE` (`:700`), hand-written but tested against the table. Wired at `index.ts:769` (`agent_before_settle`; `agent_settled` at `:756` only repairs + refreshes the widget). It acts only when `outcome === "completed"` and dedupes by signature (columns **and** run statuses) |
 | Who owes an action | Read `SETTLE_DISPOSITION`; in prose: done/blocked are exempt. A card whose linked run is positively `running` is exempt. in_progress is always actionable. backlog/review are exempt only while something else is waiting |
-| Pane open/adopt/close, projection publish | `index.ts` (`publish`, `replaceSync`, `findBun`). The pane registry is process-global (`Symbol.for("pi.kanban.boards")`, `:144`); `/reload` adopts (`ensureBoard(ctx, "adopt")`, `:729`) |
+| Pane open/adopt/close, projection publish | `index.ts` (`publish`, `replaceSync`, `findBun`). The pane registry is process-global (`Symbol.for("pi.kanban.boards")`, `:144`); `/reload` adopts (`ensureBoard(ctx, "adopt")`, `:737`) |
 | No-pane fallback | `index.ts` uses a compact widget (no herdr, tiny pane, no bun, failed launch — checked after `LAUNCH_CHECK_MS` 1500, `:110`). `deactivateTool()` (`:403`) handles print/json sessions |
-| The viewer process | `board.ts`: shebang, plain bun, args from `lib.ts` `parseBoardArgs` (`:1317`, returns a usage `string`, exit 2) |
+| The viewer process | `board.ts`: shebang, plain bun, args from `lib.ts` `parseBoardArgs` (`:1490`, returns a usage `string`, exit 2) |
 | Linked-run badges + child `todo` counts | `runs.ts` is the only reader of `subagent-runs/<id>/meta.json` (through `../subagent-herdr/rundir.js`). `readRunTodos` opens the transcript once and `fstat`s it once; every decision uses that one fd and size. The pure steps are exported and tested directly: `memoDecision` (`:139`), `eofBoundary` (`:217`), `scanRegion` (`:278`), `readLadder` (`:377`, 32 KB → 512 KB → `EVIDENCE_TAIL_BYTES` 4 MB). It keeps a `size:mtimeMs` cache and an append-only `scannedTo` memo, and the counts come from `lib/todo.ts` `latestTodoCounts`. A `meta.json` whose status is not in `RUN_STATUSES` reads as `unknown`. The counts are advisory and never move a card |
-| Pane geometry | `lib.ts` `decideSplit` (`:1088`) |
-| `/kanban` parsing | `lib.ts` `parseCommand` (`:1206`) → `opFromParams` (`:1255`). Pane verbs: show/open/close/restart/help |
-| What the pane draws | `lib.ts` `renderFrame` (`:994`), `compactLines` (`:1027`, max 8 cards). `board.ts` restores the terminal in `restore()` (`:148`) on every exit |
+| Pane geometry | `lib.ts` `decideSplit` (`:1175`) |
+| `/kanban` + tool argument parsing | `lib.ts` `parseCommand` (`:1298`) → `opFromParams` (`:1366`), plus `prepareToolArgs` (`:1451`) on pi's `prepareArguments` seam (`index.ts:563`), which runs **before** pi validates `op` against the literal union — that ordering is why the shim exists at all, because an `op` it cannot fold dies in pi's generic dump instead of this module's prose. Its `op` rule is `unwrapQuotes` → trim → lowercase → every run of whitespace or `-` becomes `_` (the same fold `parseColumn` does for columns; no declared op literal contains a space, so nothing legitimate is lost). `gate.test.ts` pins that the registered tool definition still carries the hook — the runtime has one call site — and that the schema's properties are exactly the parameters the shim repairs. All three functions repair every string argument first: `unwrapQuotes` (`:209`) for `id`/`column`/`run_id` and for the `/kanban` verb (it is echoed into the `Unknown subcommand` refusal, which reaches `ctx.ui.notify`), `unwrapFreeText` (`:221`) for `title`/`titles`/`note`; `TOKEN_PARAMS` (`:1429`) and `FREE_TEXT_PARAMS` (`:1427`) are that table. Pane verbs: show/open/close/restart/help |
+| What the pane draws | `lib.ts` `renderFrame` (`:1081`), `compactLines` (`:1114`, max 8 cards). `board.ts` restores the terminal in `restore()` (`:148`) on every exit |
 | Cross-extension events | `changed-files.ts` ↔ `CHANGED_FILES_EVENT`, `kanban:pane` (live flag), `lib/todo.ts` `RUN_TODOS_EVENT` |
 
 ## CONVENTIONS
@@ -31,9 +31,25 @@ Line refs were checked on 2026-11-10. The files change often, so grep for the ex
 - **Orchestrator only.** The factory returns immediately when `PI_SUBAGENT_RUN_ID` is set, and `gate.test.ts`
   pins this. That gate is also what keeps `dynamic-prompt.ts`'s board section out of a child's prompt.
 - **No WIP limit.** Several cards may be `in_progress` (unlike `lib/todo.ts`).
-- **Refuse, don't repair.** `add` cannot target `blocked`. `move` to blocked requires a note. A blank note on
-  `move` keeps the existing note, and leaving `blocked` drops the blocker note. Cards are never auto-moved.
+- **Refuse, don't repair.** `add` cannot target `blocked`, and a blank `column` refuses on `add` as
+  well as on `move` rather than falling through to the backlog default. `move` to blocked requires a
+  note. A blank note on `move` keeps the existing note, and leaving `blocked` drops the blocker
+  note. Cards are never auto-moved.
   `nextId` only increases, so ids are never reused.
+- **One repair, at the parameter seam.** `prepareToolArgs` (pi's `prepareArguments`, so it runs before
+  pi validates `op`, which is a union of literals), `parseCommand` and `opFromParams` strip a quote
+  pair a model wrapped a bare value in (`id: "\"k16\""` is what a model that escapes its own JSON
+  sends). The two policies differ on purpose: `unwrapQuotes` peels aggressively and is safe for the
+  token fields `id`/`column`/`run_id` and for the two bare words `op` and the `/kanban` verb: each
+  has to match a pattern or a literal, so a legitimate quote inside one is impossible.
+  `unwrapFreeText` peels a layer only when no quote character occurs
+  inside it, because a title or note cut open at the head quote (`"yes" or "no"` → `yes" or "no`) is
+  what gets stored, drawn and persisted. A bare pair is content in both: `unwrapQuotes('""')` is the
+  two quote characters it was sent as, so `note: '""'` does **not** clear a note — the tool promises
+  `''` for that. Both trim. Token fields are additionally `cleanText`ed at this funnel, since they
+  are interpolated into refusals, and `findCard` names the id shape when a mangled id still arrives.
+  This is parameter normalisation, the one place input is repaired rather than refused — `applyOp`
+  still refuses every op whose semantics it cannot honour.
 - **`cleanText` strips C0/C1 control characters (including ESC and `U+009B`)** from titles, notes and agent
   names, because they are drawn into a raw terminal.
 - The run-id pattern `/^sub-[0-9a-f]{4}$/` (`lib.ts:91`) duplicates `subagent-herdr`'s and must stay strict,

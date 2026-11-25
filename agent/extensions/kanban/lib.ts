@@ -102,7 +102,7 @@ export const MAX_TITLE = 200;
 export const MAX_NOTE = 500;
 export const MAX_RUNS_PER_CARD = 8;
 /**
- * Cards per `add` call. Enforced at `:224`, whose `KanbanError` interpolates this constant, so
+ * Cards per `add` call. Enforced at `:311`, whose `KanbanError` interpolates this constant, so
  * the refusal the model gets is the only place the number is spelled out. `dynamic-prompt.ts`
  * names the cap in its prose without restating it, and deliberately does not import this module
  * (board facts reach it through `promptInputs`) — an architectural choice, not a missing
@@ -135,6 +135,91 @@ export function cleanText(raw: string): string {
 		.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
+}
+
+/** Opening quote characters mapped to their closing partner. */
+const QUOTE_PAIRS: readonly (readonly [string, string])[] = [
+	['"', '"'],
+	["'", "'"],
+	["`", "`"],
+	["\u201C", "\u201D"],
+	["\u2018", "\u2019"],
+];
+
+/**
+ * How many wrapping layers one `peelQuotes` call will peel — a bound per call, not per
+ * value. It is never reached for free text (the policy only signs for a quote-free
+ * interior, so a second layer cannot exist), while a tool-path token field is peeled
+ * twice, here and in `opFromParams`, so a four-layer `id` does resolve end to end.
+ */
+const QUOTE_UNWRAP_MAX = 3;
+
+/** Every quote character we recognise. Free text may mix styles, so the check below is not per pair. */
+const QUOTE_CHARS: readonly string[] = QUOTE_PAIRS.flatMap(([open, close]) => [open, close]);
+
+/** Decides whether the pair found at this layer wrapped the value or was part of it. */
+type PeelPolicy = (inner: string) => boolean;
+
+/**
+ * Peel up to `QUOTE_UNWRAP_MAX` layers of wrapping quotes, stopping at the first
+ * layer this policy will not sign for. Both ends must use the same escape form
+ * (`\"k3\"`, not `\"k3"`), and a pair with nothing between it is content, so `""`
+ * comes back as the two characters it was sent as.
+ */
+function peelQuotes(raw: string, policy: PeelPolicy): string {
+	let s = raw.trim();
+	for (let layer = 0; layer < QUOTE_UNWRAP_MAX; layer++) {
+		const escaped = s.startsWith("\\");
+		const head = escaped ? 2 : 1;
+		const open = s.slice(escaped ? 1 : 0, head);
+		const close = QUOTE_PAIRS.find(([o]) => o === open)?.[1];
+		if (!close) return s;
+		const tailEscaped = s.endsWith("\\" + close);
+		if (tailEscaped !== escaped) return s; // both ends must use the same escape form
+		if (!s.endsWith(close)) return s;
+		const tail = tailEscaped ? 2 : 1;
+		if (s.length <= head + tail) return s; // nothing between the pair
+		const inner = s.slice(head, s.length - tail);
+		if (!policy(inner)) return s;
+		s = inner.trim();
+	}
+	return s;
+}
+
+/**
+ * Drop a pair of quotes a caller wrapped a parameter value in when it meant to
+ * send the value bare: a model that escapes its own JSON sends `"k16"`, and a
+ * doubled escape sends `\"k16\"`. Only a matching pair that wraps the whole
+ * value is removed, and only when both ends use the same escape form. A pair
+ * with nothing between it is content and stays: `""` comes back as the two
+ * quote characters it was sent as, so `note: '""'` does not clear a note (the
+ * tool's own description promises `''` for that). The result is trimmed in
+ * every case, wrapped or not — a second repair hidden in a function named for
+ * the first.
+ *
+ * For token fields, and for the two bare words that behave exactly like them (`op`,
+ * and the `/kanban` verb): they have to match `CARD_ID_PATTERN` / `RUN_ID_PATTERN` /
+ * a column literal / an op literal, so a legitimate quote inside one is impossible
+ * and an aggressive peel cannot corrupt a value.
+ * Free text goes to `unwrapFreeText` instead.
+ *
+ * Parameter normalisation at the input seam, not an op repair: `applyOp` still
+ * refuses every op whose semantics it cannot honour.
+ */
+export function unwrapQuotes(raw: string): string {
+	return peelQuotes(raw, () => true);
+}
+
+/**
+ * `unwrapQuotes` for free text (`title`, `titles`, `note`), where a wrong peel
+ * cannot be undone: the mangled value is what gets stored, drawn in the pane
+ * and persisted into the session snapshot. A layer is peeled only when no quote
+ * character occurs inside it, so `'"yes" or "no"'` — whose opening quote is
+ * content, not a wrapper — and `'"it\'s"'` come back exactly as sent, quotes
+ * and all. Leaving a wrapper on is a cosmetic miss; cutting content out is not.
+ */
+export function unwrapFreeText(raw: string): string {
+	return peelQuotes(raw, (inner) => !QUOTE_CHARS.some((q) => inner.includes(q)));
 }
 
 export function isColumn(value: unknown): value is KanbanColumn {
@@ -182,7 +267,9 @@ function findCard(state: KanbanState, id: string): KanbanCard {
 	const card = state.cards.find((c) => c.id === id);
 	if (!card) {
 		const known = state.cards.map((c) => c.id).join(", ") || "none";
-		throw new KanbanError(`No card ${id}. Existing ids: ${known}.`);
+		// A mangled id is worth naming the shape for, so the caller can see what to send.
+		const shape = CARD_ID_PATTERN.test(id) ? "" : " (ids look like k3, sent bare — no quotes)";
+		throw new KanbanError(`No card ${id}${shape}. Existing ids: ${known}.`);
 	}
 	return card;
 }
@@ -1202,15 +1289,32 @@ export const KANBAN_USAGE =
 	"/kanban (reopen the board) · show · open · close · restart · add <title> · move <id> <column> [note] · note <id> <text> · " +
 	"rename <id> <title> · link <id> <run> · unlink <id> <run> · drop <id> · clear-done";
 
-/** Parse `/kanban` arguments. Pure; refusals of the op itself come from `applyOp`. */
+/**
+ * Parse `/kanban` arguments. Pure; refusals of the op itself come from `applyOp`.
+ * Each argument is run through `unwrapQuotes` (token fields) or `unwrapFreeText`
+ * (titles, notes) first, so `/kanban drop "k16"` works, and the verb too, so
+ * `/kanban "drop" k16` does not die on the subcommand.
+ */
 export function parseCommand(args: string): KanbanCommand {
 	const trimmed = args.trim();
 	if (!trimmed) return { kind: "default" };
 	const [sub = "", ...rest] = trimmed.split(/\s+/);
 	const tail = trimmed.slice(sub.length).trim();
+	/**
+	 * One whitespace-split token argument (an id, a column, a run id): artefact peeled,
+	 * control bytes gone. These are the arguments interpolated into refusal messages, so
+	 * an ESC must not survive into the terminal (see `cleanText`).
+	 */
+	const word = (i: number): string => cleanText(unwrapQuotes(rest[i] ?? ""));
+	/**
+	 * The verb is a token argument by every test but position: the switch matches the
+	 * repaired form, and the `Unknown subcommand` refusal echoes it back to the terminal,
+	 * so it gets the same peel + `cleanText` as `word` rather than the raw first token.
+	 */
+	const verb = cleanText(unwrapQuotes(sub));
 	const need = (n: number, usage: string): KanbanCommand | undefined =>
 		rest.length < n ? { kind: "error", message: `Usage: /kanban ${usage}` } : undefined;
-	switch (sub.toLowerCase()) {
+	switch (verb.toLowerCase()) {
 		case "show":
 		case "list":
 			return { kind: "show" };
@@ -1224,34 +1328,41 @@ export function parseCommand(args: string): KanbanCommand {
 		case "help":
 			return { kind: "help" };
 		case "add":
-			return need(1, "add <title>") ?? { kind: "op", op: { op: "add", titles: [tail] } };
+			return need(1, "add <title>") ?? { kind: "op", op: { op: "add", titles: [unwrapFreeText(tail)] } };
 		case "move": {
 			const bad = need(2, "move <id> <column> [note]");
 			if (bad) return bad;
-			const column = parseColumn(rest[1] ?? "");
-			if (!column) return { kind: "error", message: `Unknown column ${rest[1]}. Columns: ${KANBAN_COLUMNS.join(", ")}.` };
-			const note = rest.slice(2).join(" ");
-			return { kind: "op", op: { op: "move", id: rest[0]!, column, ...(note ? { note } : {}) } };
+			const name = word(1);
+			const column = parseColumn(name);
+			if (!column) return { kind: "error", message: `Unknown column ${name}. Columns: ${KANBAN_COLUMNS.join(", ")}.` };
+			const note = unwrapFreeText(rest.slice(2).join(" "));
+			return { kind: "op", op: { op: "move", id: word(0), column, ...(note ? { note } : {}) } };
 		}
 		case "note":
-			return need(1, "note <id> [text]") ?? { kind: "op", op: { op: "note", id: rest[0]!, note: rest.slice(1).join(" ") } };
+			return need(1, "note <id> [text]") ?? { kind: "op", op: { op: "note", id: word(0), note: unwrapFreeText(rest.slice(1).join(" ")) } };
 		case "rename":
-			return need(2, "rename <id> <title>") ?? { kind: "op", op: { op: "rename", id: rest[0]!, title: rest.slice(1).join(" ") } };
+			return need(2, "rename <id> <title>") ?? { kind: "op", op: { op: "rename", id: word(0), title: unwrapFreeText(rest.slice(1).join(" ")) } };
 		case "link":
-			return need(2, "link <id> <run-id>") ?? { kind: "op", op: { op: "link", id: rest[0]!, runId: rest[1]! } };
+			return need(2, "link <id> <run-id>") ?? { kind: "op", op: { op: "link", id: word(0), runId: word(1) } };
 		case "unlink":
-			return need(2, "unlink <id> <run-id>") ?? { kind: "op", op: { op: "unlink", id: rest[0]!, runId: rest[1]! } };
+			return need(2, "unlink <id> <run-id>") ?? { kind: "op", op: { op: "unlink", id: word(0), runId: word(1) } };
 		case "drop":
-			return need(1, "drop <id>") ?? { kind: "op", op: { op: "drop", id: rest[0]! } };
+			return need(1, "drop <id>") ?? { kind: "op", op: { op: "drop", id: word(0) } };
 		case "clear-done":
 		case "clear_done":
 			return { kind: "op", op: { op: "clear_done" } };
 		default:
-			return { kind: "error", message: `Unknown subcommand ${sub}. ${KANBAN_USAGE}` };
+			return { kind: "error", message: `Unknown subcommand ${verb}. ${KANBAN_USAGE}` };
 	}
 }
 
-/** Loose tool parameters → a typed op, refusing what cannot be honoured. */
+/**
+ * Loose tool parameters → a typed op, refusing what cannot be honoured. The token
+ * fields (`id`, `column`, `run_id`) are unwrapped aggressively and stripped of
+ * control bytes, because they are interpolated into the refusals below; the free
+ * text (`titles`, `title`, `note`) goes to `unwrapFreeText`, which never cuts
+ * content out of a value it stores. The `needs x` refusals test the repaired form.
+ */
 export function opFromParams(p: {
 	op: string;
 	titles?: string[];
@@ -1262,31 +1373,47 @@ export function opFromParams(p: {
 	run_id?: string;
 }): KanbanOp {
 	const needId = (): string => {
-		if (!p.id) throw new KanbanError(`${p.op} needs \`id\`.`);
-		return p.id;
+		const id = cleanText(unwrapQuotes(p.id ?? ""));
+		if (!id) throw new KanbanError(`${p.op} needs \`id\`.`);
+		return id;
 	};
 	const column = (): KanbanColumn => {
-		if (!p.column) throw new KanbanError(`${p.op} needs \`column\`.`);
-		const c = parseColumn(p.column);
-		if (!c) throw new KanbanError(`Unknown column ${p.column}. Columns: ${KANBAN_COLUMNS.join(", ")}.`);
+		const name = cleanText(unwrapQuotes(p.column ?? ""));
+		if (!name) throw new KanbanError(`${p.op} needs \`column\`.`);
+		const c = parseColumn(name);
+		if (!c) throw new KanbanError(`Unknown column ${name}. Columns: ${KANBAN_COLUMNS.join(", ")}.`);
 		return c;
 	};
 	switch (p.op) {
 		case "add":
 			if (!p.titles || p.titles.length === 0) throw new KanbanError("add needs `titles`: one short imperative per card.");
-			return { op: "add", titles: p.titles, ...(p.column ? { column: column() } : {}) };
-		case "move":
-			return { op: "move", id: needId(), column: column(), ...(p.note !== undefined ? { note: p.note } : {}) };
-		case "note":
+			return {
+				op: "add",
+				titles: p.titles.map(unwrapFreeText),
+				// `!== undefined`, not truthiness: an explicitly-sent blank column is a refusal,
+				// not a silent landing in backlog. `move` already refuses one, and this trim
+				// is exactly what `column: "  "` reaches us as.
+				...(p.column !== undefined ? { column: column() } : {}),
+			};
+		case "move": {
+			const note = p.note === undefined ? undefined : unwrapFreeText(p.note);
+			return { op: "move", id: needId(), column: column(), ...(note === undefined ? {} : { note }) };
+		}
+		case "note": {
 			if (p.note === undefined) throw new KanbanError("note needs `note` (empty clears it).");
-			return { op: "note", id: needId(), note: p.note };
-		case "rename":
-			if (!p.title) throw new KanbanError("rename needs `title`.");
-			return { op: "rename", id: needId(), title: p.title };
+			return { op: "note", id: needId(), note: unwrapFreeText(p.note) };
+		}
+		case "rename": {
+			const title = unwrapFreeText(p.title ?? "");
+			if (!title) throw new KanbanError("rename needs `title`.");
+			return { op: "rename", id: needId(), title };
+		}
 		case "link":
-		case "unlink":
-			if (!p.run_id) throw new KanbanError(`${p.op} needs \`run_id\` (the sub-xxxx id the subagent tool returned).`);
-			return { op: p.op, id: needId(), runId: p.run_id };
+		case "unlink": {
+			const runId = cleanText(unwrapQuotes(p.run_id ?? ""));
+			if (!runId) throw new KanbanError(`${p.op} needs \`run_id\` (the sub-xxxx id the subagent tool returned).`);
+			return { op: p.op, id: needId(), runId };
+		}
 		case "drop":
 			return { op: "drop", id: needId() };
 		case "clear_done":
@@ -1294,6 +1421,52 @@ export function opFromParams(p: {
 		default:
 			throw new KanbanError(`Unknown op ${p.op}.`);
 	}
+}
+
+/** Tool parameters that hold free text — repaired by `unwrapFreeText`'s policy. */
+export const FREE_TEXT_PARAMS = ["title", "note"] as const;
+/** Tool parameters that must match a pattern or a column literal, so a quote inside cannot be content. */
+export const TOKEN_PARAMS = ["id", "column", "run_id"] as const;
+
+/**
+ * pi's `prepareArguments` seam: raw tool-call arguments → arguments, before pi
+ * validates them against `KanbanParams`. pi validates *before* `execute` runs and
+ * `op` is a union of literals, so a model that sent `op: "\"drop\""` or
+ * `op: "CLEAR-DONE"` would otherwise get pi's generic validation dump instead of
+ * this module's prose. `opFromParams` keeps its own unwrapping: the tool has to
+ * stay correct if it is ever reached through a path that skips this shim.
+ *
+ * Three rules, one per kind of parameter: a token field (`id`, `column`, `run_id`) is
+ * peeled by `unwrapQuotes`; free text (`title`, `note`, and every string in `titles`)
+ * by `unwrapFreeText`; and `op` takes the token peel, then trim → lowercase → every
+ * run of whitespace or `-` becomes `_` — the same fold `parseColumn` does for columns,
+ * which is why `"CLEAR DONE"` and `"clear-done"` both arrive as `clear_done`.
+ *
+ * Returns a copy and never mutates the caller's object: `agent-loop.js` keeps the
+ * *original* arguments for the transcript while pi's own `edit` shim rewrites them in
+ * place. Strings are repaired; anything else — a non-string value, an unknown key, a
+ * value that is not an object at all — is passed through untouched for the
+ * schema to refuse. Never throws.
+ */
+export function prepareToolArgs(args: unknown): unknown {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return args;
+	const out: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+	const repair = (key: string, unwrap: (raw: string) => string): void => {
+		if (typeof out[key] === "string") out[key] = unwrap(out[key] as string);
+	};
+	for (const key of TOKEN_PARAMS) repair(key, unwrapQuotes);
+	for (const key of FREE_TEXT_PARAMS) repair(key, unwrapFreeText);
+	if (Array.isArray(out.titles)) {
+		out.titles = (out.titles as unknown[]).map((t) => (typeof t === "string" ? unwrapFreeText(t) : t));
+	}
+	if (typeof out.op === "string") {
+		// The op literals are `snake_case`, so `"clear-done"`, `CLEAR-DONE` and the
+		// quoted forms are all the same verb as far as the schema is concerned. The
+		// whitespace arm is `parseColumn`'s: no declared op literal contains a space, so
+		// folding one costs nothing legitimate and saves `"CLEAR DONE"` from the dump.
+		out.op = unwrapQuotes(out.op).trim().toLowerCase().replace(/[\s-]+/g, "_");
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------
