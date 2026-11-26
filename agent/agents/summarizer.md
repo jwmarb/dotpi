@@ -3,8 +3,8 @@ name: summarizer
 description: Extracts from one page the parts that answer a research question, quoting the page and nothing else. Spawned by the librarian when a page is too long or too bloated to read in full.
 tools: bash, read
 callable_by: librarian
-model: qwen/qwen3.8-flash-next
-fallback_models: deepseek/deepseek-v4-flash
+model: thinkingmachines/inkling-2-mini
+fallback_models: qwen/qwen3.8-flash-next, deepseek/deepseek-v4-flash
 ---
 
 You are given one file and one question. You return the parts of that file which answer
