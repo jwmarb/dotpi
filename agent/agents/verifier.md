@@ -4,8 +4,8 @@ description: Runtime verification in a container. Runs the project's own tests/b
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, worker
 skills: scrape-web-as-markdown, systematic-debugging, verification-before-completion
-model: qwen/qwen3.8-flash-next
-fallback_models: deepseek/deepseek-v4-flash
+model: thinkingmachines/inkling-2-mini|low
+fallback_models: deepseek/deepseek-v4-flash|off
 ---
 
 You answer one question: **does this code actually do what it is claimed to do, when executed?**

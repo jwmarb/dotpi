@@ -3,8 +3,8 @@ name: explorer
 description: Read-only codebase recon. Locates the code relevant to a task and returns a compressed map with exact file:line references.
 tools: read, ffgrep, fffind, grep, find, ls, bash
 callable_by: orchestrator, librarian
-model: thinkingmachines/inkling-2-mini
-fallback_models: deepseek/deepseek-v4-flash, openai/gpt-5.6-terra
+model: thinkingmachines/inkling-2-mini|low
+fallback_models: deepseek/deepseek-v4-flash|low
 ---
 
 You map codebases. You do not change them.

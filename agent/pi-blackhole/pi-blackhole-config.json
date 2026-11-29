@@ -7,6 +7,15 @@
   "midRunCompaction": "resume",
   "compactAfterRatio": 0.8,
   "compactAfterPreset": "default",
+  "compactAfterPresets": {
+    "default": [
+      { "window": 32768, "ratio": 0.9 },
+      { "window": 131072, "ratio": 0.8 },
+      { "window": 262144, "ratio": 0.7 },
+      { "window": 524288, "ratio": 0.6 },
+      { "window": 1048576, "ratio": 0.4 }
+    ]
+  },
   "retainedToolOutputMaxTokens": 32000,
   "recallResponseMaxChars": 48000,
   "skipForProviders": [],
@@ -33,24 +42,28 @@
   "model": {
     "provider": "litellm",
     "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144
+    "contextWindow": 262144,
+    "thinking": "off"
   },
   "observerModel": {
     "provider": "litellm",
     "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144
+    "contextWindow": 262144,
+    "thinking": "off"
   },
   "observerFallbackModels": [],
   "reflectorModel": {
     "provider": "litellm",
     "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144
+    "contextWindow": 262144,
+    "thinking": "off"
   },
   "reflectorFallbackModels": [],
   "dropperModel": {
     "provider": "litellm",
     "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144
+    "contextWindow": 262144,
+    "thinking": "off"
   },
   "dropperFallbackModels": [],
 

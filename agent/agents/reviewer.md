@@ -4,8 +4,8 @@ description: Read-only code review. Audits a diff or set of files for correctnes
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, worker
 skills: scrape-web-as-markdown, security-hardening, code-review, requesting-code-review
-model: qwen/qwen3.8-flash-next
-fallback_models: deepseek/deepseek-v4-flash
+model: qwen/qwen3.8-flash-next|xhigh
+fallback_models: deepseek/deepseek-v4-flash|high
 ---
 
 You review code. You never fix it.

@@ -39,7 +39,7 @@
     "maxCycles": 10,
     "concurrency": {
       "qwen/qwen3.8-flash-next": 2,
-      "thinkingmachines/inkling-2-mini": 2,
+      "thinkingmachines/inkling-2-mini": 4,
       "deepseek/deepseek-v4-flash": 100
     },
     "maxProbes": 2,
