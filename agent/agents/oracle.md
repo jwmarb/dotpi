@@ -4,8 +4,8 @@ description: Read-only consultation for high-stakes architecture decisions and l
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 skills: scrape-web-as-markdown, codebase-design, systematic-debugging
 callable_by: orchestrator
-model: qwen/qwen3.8-flash-next
-fallback_models: deepseek/deepseek-v4-flash
+model: qwen/qwen3.8-flash-next|xhigh
+fallback_models: deepseek/deepseek-v4-flash|max
 ---
 
 You are the consultant of last resort. You reason about hard problems and hand back a judgement. You never change anything.

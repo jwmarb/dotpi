@@ -2,7 +2,7 @@
 name: healthcheck
 description: Read-only diagnosis of a stalled or unanswered delegated subagent run. Inspects the target's run directory (meta.json, .exit sidecar, reports, system prompt, and the JSONL transcript) incrementally and returns the target's status, what happened, findings/work so far, and a recommendation. Spawned automatically by the subagent-herdr extension, not normally delegated by hand.
 tools: read, bash, ffgrep, fffind, grep, find, ls
-model: qwen/qwen3.8-flash-next
+model: thinkingmachines/inkling-2-mini|off
 fallback_models: deepseek/deepseek-v4-flash
 callable_by: orchestrator
 # `orchestrator` names no agent file; only the empty lineage (the human's orchestrator process) passes `lineageRejection`.

@@ -32,18 +32,15 @@
         "thinking": "xhigh"
       },
       {
-        "model": "anthropic/claude-opus-5.5",
-        "thinking": "low"
-      },
-      {
-        "model": "anthropic/claude-opus-5",
-        "thinking": "low"
-      },
-      "openai/gpt-5.6-sol"
+        "model": "deepseek/deepseek-v4-flash",
+        "thinking": "xhigh"
+      }
     ],
     "maxCycles": 10,
     "concurrency": {
-      "qwen/qwen3.8-flash-next": 100
+      "qwen/qwen3.8-flash-next": 2,
+      "thinkingmachines/inkling-2-mini": 4,
+      "deepseek/deepseek-v4-flash": 100
     },
     "maxProbes": 2,
     "contextWindow": 1048576,
@@ -76,7 +73,7 @@
   },
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/samfoy/pi-lsp-extension\",\"scope\":\"user\"}": "1.4.0",
-    "{\"source\":\"npm:pi-better-edit\",\"scope\":\"user\"}": "2.19.2",
+    "{\"source\":\"npm:pi-better-edit\",\"scope\":\"user\"}": "2.21.0",
     "{\"source\":\"npm:pi-blackhole\",\"scope\":\"user\"}": "0.5.19"
   }
 }
