@@ -4,7 +4,7 @@ description: Read-only external research. Looks up library/API documentation on 
 tools: bash, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, oracle, reviewer, spiker, verifier, worker
 skills: scrape-web-as-markdown
-model: qwen/qwen3.8-flash-next|low
+model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: deepseek/deepseek-v4-flash|low
 ---
 

@@ -3,7 +3,7 @@ name: explorer
 description: Read-only codebase recon. Locates the code relevant to a task and returns a compressed map with exact file:line references.
 tools: read, ffgrep, fffind, grep, find, ls, bash
 callable_by: orchestrator, librarian
-model: thinkingmachines/inkling-2-mini|low
+model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: deepseek/deepseek-v4-flash|low
 ---
 

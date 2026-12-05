@@ -4,7 +4,7 @@ description: Read-only implementation planner. Turns a goal into an ordered, fil
 tools: read, ffgrep, fffind, grep, find, ls, read_skill
 skills: writing-plans
 callable_by: orchestrator
-model: qwen/qwen3.8-flash-next|xhigh
+model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: deepseek/deepseek-v4-flash|max
 ---
 

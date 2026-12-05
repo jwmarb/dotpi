@@ -4,7 +4,7 @@ description: Proves an API actually behaves as documented by running a throwaway
 tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, librarian
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion
-model: qwen/qwen3.8-flash-next|low
+model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: deepseek/deepseek-v4-flash|low
 ---
 

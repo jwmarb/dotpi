@@ -41,28 +41,28 @@
 
   "model": {
     "provider": "litellm",
-    "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144,
+    "id": "qwen/qwen4-35b-a3b",
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "observerModel": {
     "provider": "litellm",
-    "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144,
+    "id": "qwen/qwen4-35b-a3b",
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "observerFallbackModels": [],
   "reflectorModel": {
     "provider": "litellm",
-    "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144,
+    "id": "qwen/qwen4-35b-a3b",
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "reflectorFallbackModels": [],
   "dropperModel": {
     "provider": "litellm",
-    "id": "thinkingmachines/inkling-2-mini",
-    "contextWindow": 262144,
+    "id": "qwen/qwen4-35b-a3b",
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "dropperFallbackModels": [],

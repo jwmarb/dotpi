@@ -3,7 +3,7 @@ name: summarizer
 description: Extracts from one page the parts that answer a research question, quoting the page and nothing else. Spawned by the librarian when a page is too long or too bloated to read in full.
 tools: bash, read
 callable_by: librarian
-model: thinkingmachines/inkling-2-mini|off
+model: qwen/qwen4-35b-a3b|off
 fallback_models: qwen/qwen3.8-flash-next|off, deepseek/deepseek-v4-flash|off
 ---
 

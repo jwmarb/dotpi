@@ -4,7 +4,7 @@ description: Implements a single well-specified change end to end — edits file
 tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks
 callable_by: orchestrator
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion, typescript-style, python-style, rust-style
-model: thinkingmachines/inkling-2-mini|high
+model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: qwen/qwen3.8-flash-next, deepseek/deepseek-v4-flash
 ---
 

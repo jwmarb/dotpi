@@ -28,7 +28,7 @@
   "modelFallback": {
     "chain": [
       {
-        "model": "qwen/qwen3.8-flash-next",
+        "model": "qwen/qwen4-35b-a3b",
         "thinking": "xhigh"
       },
       {
@@ -38,6 +38,7 @@
     ],
     "maxCycles": 10,
     "concurrency": {
+      "qwen/qwen4-35b-a3b": 32,
       "qwen/qwen3.8-flash-next": 2,
       "thinkingmachines/inkling-2-mini": 4,
       "deepseek/deepseek-v4-flash": 100
