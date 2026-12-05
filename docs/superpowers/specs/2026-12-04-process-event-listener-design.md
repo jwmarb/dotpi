@@ -19,8 +19,13 @@ on_halt("python3 ./process-that-takes-a-long-time.py", timeout=300)
 
 ## Goals
 
-- A pi extension tool, `on_halt`, available to **every** agent (orchestrator,
-  workers, children) with no per-agent wiring.
+- A pi extension tool, `on_halt`, granted per-agent: the orchestrator and the
+  command-running agents (worker, spiker, verifier) carry it in their
+  `tools:` grant (`agent/agents/*.md`).
+  *Erratum (re-review 2026-12-04):* the original goal read "available to
+  **every** agent (orchestrator, workers, children) with no per-agent
+  wiring"; the shipped tool rides in per-agent `tools:` grants, not a
+  wiring-free broadcast.
 - The tool returns immediately with a watch id and ack; the agent ends its
   turn instead of blocking or sleeping.
 - On process exit or timeout, the agent receives a chat message (via

@@ -289,7 +289,8 @@ export interface HaltEffects {
 }
 
 export interface Watchdog {
-	watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined };
+	/** `spawnError` is set only when the spawn threw synchronously (pid stays undefined). */
+	watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string };
 	/** Ids of unsettled watches, in start order. */
 	active(): readonly string[];
 }
@@ -336,7 +337,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		})();
 	};
 
-	function watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined } {
+	function watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string } {
 		const id = effects.nextId();
 		const start = Date.now();
 		const acc = createOutputAccumulator();
@@ -356,7 +357,9 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 			handle = effects.spawn({ command: input.command, cwd: input.cwd });
 		} catch (err) {
 			// A spawn that throws synchronously must not throw into the tool
-			// call: report it as a wake and return without a pid.
+			// call: report it as a wake and return without a pid. The cause
+			// rides along for the tool's TUI line.
+			const message = err instanceof Error ? err.message : String(err);
 			sendSafe(formatWakeMessage({
 				id,
 				command: input.command,
@@ -365,12 +368,12 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 				exitCode: null,
 				signal: null,
 				killPhase: null,
-				spawnError: err instanceof Error ? err.message : String(err),
+				spawnError: message,
 				elapsedMs: Date.now() - start,
 				output: "",
 				totalChars: 0,
 			}));
-			return { id, pid: undefined };
+			return { id, pid: undefined, spawnError: message };
 		}
 
 		const record: WatchRecord = { handle, cancelTimers: [], settled: false };
@@ -594,7 +597,7 @@ export const onHaltTool = defineTool({
 		}
 		// Narrowed to the one field used, so tests can pass a bare stub.
 		const cwd = (ctx as HaltToolContext | undefined)?.cwd ?? process.cwd();
-		const { id, pid } = boundWatchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
+		const { id, pid, spawnError } = boundWatchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
 		if (pid === undefined) {
 			// The spawn failed: the watchdog has sent its error wake, but the
 			// tool result must not ack a watch that is not watching — a green
@@ -607,7 +610,7 @@ export const onHaltTool = defineTool({
 						`the [on_halt] error message names the spawn failure. No watch is running; do not wait for a result, ` +
 						`and do not retry in a loop without reading the spawn error.`,
 				}],
-				details: { id, command, timeout, pid, status: "spawn-failed" as const },
+				details: { id, command, timeout, pid, status: "spawn-failed" as const, ...(spawnError !== undefined ? { spawnError } : {}) },
 				isError: true,
 			};
 		}
@@ -629,10 +632,13 @@ export const onHaltTool = defineTool({
 	},
 
 	renderResult(result, _options, theme) {
-		const details = result.details as { id?: string; command?: string; timeout?: number; status?: string } | undefined;
+		const details = result.details as { id?: string; command?: string; timeout?: number; status?: string; spawnError?: string } | undefined;
 		if (details?.status === "spawn-failed") {
-			// Never paint a failed spawn green: the watch never started.
-			return new Text(theme.fg("warning", `✗ spawn failed — ${details!.command} (watch ${details!.id} never started)`), 0, 0);
+			// Never paint a failed spawn green: the watch never started. The
+			// model-facing wake carries the full spawn error; the TUI line gets
+			// its first line so a terminal reader sees the cause too.
+			const cause = details.spawnError !== undefined && details.spawnError.length > 0 ? `: ${details.spawnError.split("\n")[0]}` : "";
+			return new Text(theme.fg("warning", `✗ spawn failed — ${details!.command} (watch ${details!.id} never started${cause})`), 0, 0);
 		}
 		if (details?.status !== "watching") {
 			// Covers pi's own error results, which carry details: {} —

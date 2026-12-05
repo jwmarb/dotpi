@@ -777,6 +777,8 @@ describe("onHaltTool.execute", () => {
 		expect(result.isError).toBe(true);
 		expect(result.details).toMatchObject({ status: "spawn-failed", timeout: 30 });
 		expect((result.details as { pid: unknown }).pid).toBeUndefined();
+		// The cause rides in details so renderResult's TUI line can show it.
+		expect((result.details as { spawnError?: string }).spawnError).toContain("spawn bash ENOENT");
 		const text = (result.content[0] as { text: string }).text;
 		// The result names the failure and tells the model not to wait for a wake.
 		expect(text.toLowerCase()).toContain("spawn");
