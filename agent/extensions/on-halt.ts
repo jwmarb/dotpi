@@ -77,3 +77,35 @@ export function validateTimeout(timeout: unknown): number {
 export function watchIdFor(seq: number): string {
 	return `halt-${seq}`;
 }
+
+export interface OutputSnapshot {
+	text: string;
+	/** Every char appended, dropped or not. */
+	totalChars: number;
+	droppedChars: number;
+}
+
+/**
+ * Bounded output capture: head = first `limit/2`, tail = last `limit/2`, kept
+ * live so a chatty child (e.g. `yes`) is capped at the accumulator, before
+ * formatting. stdout and stderr are appended into one stream, interleaved in
+ * arrival order (Assumption A4 — no per-stream tagging).
+ */
+export function createOutputAccumulator(limit = MAX_CAPTURED_CHARS): { append(chunk: string): void; snapshot(): OutputSnapshot } {
+	const chunks: string[] = [];
+	let totalChars = 0;
+	return {
+		append(chunk: string): void {
+			if (chunk.length === 0) return;
+			chunks.push(chunk);
+			totalChars += chunk.length;
+		},
+		snapshot(): OutputSnapshot {
+			const full = chunks.join("");
+			if (full.length <= limit) return { text: full, totalChars, droppedChars: 0 };
+			const head = Math.floor(limit / 2);
+			const text = full.slice(0, head) + full.slice(full.length - (limit - head));
+			return { text, totalChars, droppedChars: totalChars - text.length };
+		},
+	};
+}

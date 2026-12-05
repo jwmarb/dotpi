@@ -7,6 +7,7 @@ import {
 	classifyExit,
 	validateTimeout,
 	watchIdFor,
+	createOutputAccumulator,
 } from "../on-halt.js";
 
 test("caps and constants match the spec", () => {
@@ -38,4 +39,26 @@ describe("validateTimeout", () => {
 test("watchIdFor is the id grammar the wake message names", () => {
 	expect(watchIdFor(1)).toBe("halt-1");
 	expect(watchIdFor(42)).toBe("halt-42");
+});
+describe("createOutputAccumulator", () => {
+	test("keeps everything under the limit and reports no drops", () => {
+		const acc = createOutputAccumulator(20);
+		acc.append("hello "); acc.append("world");
+		expect(acc.snapshot()).toEqual({ text: "hello world", totalChars: 11, droppedChars: 0 });
+	});
+	test("keeps head and tail, drops the middle, counts every dropped char", () => {
+		const acc = createOutputAccumulator(20);
+		for (let i = 0; i < 10; i++) acc.append("0123456789");        // 100 chars
+		const s = acc.snapshot();
+		expect(s.text.startsWith("0123456789")).toBe(true);
+		expect(s.text.endsWith("0123456789")).toBe(true);
+		expect(s.totalChars).toBe(100);
+		expect(s.droppedChars).toBe(100 - s.text.length);
+		expect(s.text.length).toBeLessThanOrEqual(20);
+	});
+	test("stdout and stderr interleaved into one stream keep arrival order", () => {
+		const acc = createOutputAccumulator(100);
+		acc.append("a"); acc.append("B"); acc.append("c");
+		expect(acc.snapshot().text).toBe("aBc");
+	});
 });
