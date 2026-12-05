@@ -21,6 +21,7 @@ have their own AGENTS.md.
 | `pi-bolt-host.ts` | No-op unless compiled. Under Pi-Bolt it gives pi-blackhole a resolvable host package |
 | `sessions.ts` | `/sessions`: session list from pi's `SessionManager.list()` |
 | `sleep.ts` | `sleep` tool: bounded pause, edge-triggered wake. Minimal template (`:205` → `:206`) |
+| `on-halt.ts` | `on_halt` tool: background `bash -c` watch; wakes the agent with an `[on_halt]` steer message on exit/error/timeout. The state machine is `createWatchdog` behind `HaltEffects`, tested in `lib/on-halt.test.ts` |
 | `startup-fetch.ts` | `/fetch`, `/builtin-header`: neofetch-style header. Reads `settings.json` `startupFetch` through `lib/settings.ts` (so a project `.pi/settings.json` overrides it) and writes it with `patchSettingsKey` (global file only) |
 | `thinking-indicator.ts` | alt+t spinner + `setHiddenThinkingLabel`. Most hooks of any single file |
 | `todo.ts` | `todo` tool + `/todos`. **Registered only in a subagent child** (`PI_SUBAGENT_RUN_ID`, `:166`) |
