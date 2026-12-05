@@ -514,7 +514,7 @@ interface HaltToolContext {
 
 let boundWatchdog: Watchdog | undefined;
 
-/** The default export binds the real watchdog; tests bind a fake one. */
+/** @internal — test seam: the default export binds the real watchdog; tests bind a fake one. */
 export function setWatchdog(w: Watchdog): void {
 	boundWatchdog = w;
 }
@@ -567,6 +567,22 @@ export const onHaltTool = defineTool({
 		// Narrowed to the one field used, so tests can pass a bare stub.
 		const cwd = (ctx as HaltToolContext | undefined)?.cwd ?? process.cwd();
 		const { id, pid } = boundWatchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
+		if (pid === undefined) {
+			// The spawn failed: the watchdog has sent its error wake, but the
+			// tool result must not ack a watch that is not watching — a green
+			// "Watching …" here would tell the model to end its turn waiting for
+			// a message that never comes.
+			return {
+				content: [{
+					type: "text",
+					text: `Failed to start "${command}" (watch ${id}): the background process could not be spawned — ` +
+						`the [on_halt] error message names the spawn failure. No watch is running; do not wait for a result, ` +
+						`and do not retry in a loop without reading the spawn error.`,
+				}],
+				details: { id, command, timeout, pid, status: "spawn-failed" as const },
+				isError: true,
+			};
+		}
 		const text =
 			`Watching "${command}" as ${id} (pid ${pid}, timeout ${timeout}s). This runs in the background — do not poll, sleep, or re-run it. ` +
 			`End your turn now: an [on_halt] message arrives with the outcome (success, error, or timed out) and the captured output when the process finishes.`;
@@ -586,6 +602,10 @@ export const onHaltTool = defineTool({
 
 	renderResult(result, _options, theme) {
 		const details = result.details as { id?: string; command?: string; timeout?: number; status?: string } | undefined;
+		if (details?.status === "spawn-failed") {
+			// Never paint a failed spawn green: the watch never started.
+			return new Text(theme.fg("warning", `✗ spawn failed — ${details!.command} (watch ${details!.id} never started)`), 0, 0);
+		}
 		if (details?.status !== "watching") {
 			// Covers pi's own error results, which carry details: {} —
 			// rendering those as a green success would hide the failure.

@@ -1,7 +1,7 @@
 ---
 name: worker
 description: Implements a single well-specified change end to end — edits files, runs the project's own checks, and reports them in a fixed receipt. It grades nothing; the orchestrator grades it. Use when the task is already decided.
-tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks
+tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks, on_halt
 callable_by: orchestrator
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion, typescript-style, python-style, rust-style
 model: qwen/qwen4-35b-a3b|xhigh

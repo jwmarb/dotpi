@@ -716,6 +716,24 @@ describe("onHaltTool.execute", () => {
 		expect(rec.spawned.length).toBe(1);
 		expect(rec.children[0]!.killCalls).toEqual([]);
 	});
+
+	test("a failed spawn returns isError with details.status spawn-failed, never the green ack", async () => {
+		const fx = fakeEffects({ spawnThrows: new Error("spawn bash ENOENT") });
+		setWatchdog(createWatchdog(fx.effects));
+		const result = await onHaltTool.execute("call-8", { command: "true", timeout: 30 }, undefined, undefined, { cwd: "/work" } as any);
+		expect(result.isError).toBe(true);
+		expect(result.details).toMatchObject({ status: "spawn-failed", timeout: 30 });
+		expect((result.details as { pid: unknown }).pid).toBeUndefined();
+		const text = (result.content[0] as { text: string }).text;
+		// The result names the failure and tells the model not to wait for a wake.
+		expect(text.toLowerCase()).toContain("spawn");
+		expect(text).not.toContain("Watching");
+		// The watchdog's error wake still names the spawn failure (sent
+		// synchronously on the spawn-throws path).
+		expect(fx.sent.length).toBe(1);
+		expect(fx.sent[0]).toContain("spawn failed");
+		expect(fx.sent[0]).toContain("spawn bash ENOENT");
+	});
 });
 
 test("the default export registers on_halt", () => {

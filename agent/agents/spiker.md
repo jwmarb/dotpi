@@ -1,7 +1,7 @@
 ---
 name: spiker
 description: Proves an API actually behaves as documented by running a throwaway executable spike in a scratch sandbox. Use when correctness depends on real library behavior, not on what the docs claim.
-tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks
+tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks, on_halt
 callable_by: orchestrator, librarian
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion
 model: qwen/qwen4-35b-a3b|xhigh

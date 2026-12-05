@@ -1,7 +1,7 @@
 ---
 name: verifier
 description: Runtime verification in a container. Runs the project's own tests/build inside Docker against the live working tree and reports whether the goal is demonstrably satisfied by execution. Never edits the project.
-tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
+tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks, on_halt
 callable_by: orchestrator, worker
 skills: scrape-web-as-markdown, systematic-debugging, verification-before-completion
 model: qwen/qwen4-35b-a3b|low
