@@ -109,3 +109,16 @@ export function createOutputAccumulator(limit = MAX_CAPTURED_CHARS): { append(ch
 		},
 	};
 }
+
+/**
+ * Truncate a captured output to the wake-message cap: head = `cap/2`, tail =
+ * the rest, joined with the spec's `[…truncated N chars…]` marker (the N is
+ * the dropped char count, never the rendered marker length). Applied inside
+ * the formatter, so no caller can leak a 64 000-char body.
+ */
+export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS): string {
+	if (text.length <= cap) return text;
+	const head = Math.floor(cap / 2);
+	const tail = cap - head;
+	return `${text.slice(0, head)}\n\n[…truncated ${text.length - cap} chars…]\n\n${text.slice(text.length - tail)}`;
+}

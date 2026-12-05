@@ -8,6 +8,7 @@ import {
 	validateTimeout,
 	watchIdFor,
 	createOutputAccumulator,
+	truncateOutput,
 } from "../on-halt.js";
 
 test("caps and constants match the spec", () => {
@@ -60,5 +61,24 @@ describe("createOutputAccumulator", () => {
 		const acc = createOutputAccumulator(100);
 		acc.append("a"); acc.append("B"); acc.append("c");
 		expect(acc.snapshot().text).toBe("aBc");
+	});
+});
+
+describe("truncateOutput", () => {
+	test("short text passes through untouched", () => expect(truncateOutput("abc")).toBe("abc"));
+	test("a text exactly at the cap passes through untouched", () => {
+		const text = "x".repeat(MAX_OUTPUT_CHARS);
+		expect(truncateOutput(text)).toBe(text);
+	});
+	test("head + marker + tail, with the dropped count in the marker", () => {
+		const text = "H".repeat(10) + "M".repeat(10) + "T".repeat(10);
+		const out = truncateOutput(text, 20);
+		expect(out.startsWith("H".repeat(10))).toBe(true);
+		expect(out.endsWith("T".repeat(10))).toBe(true);
+		expect(out).toContain("[…truncated 10 chars…]");
+	});
+	test("the marker reports the char count, not the rendered length", () => {
+		const out = truncateOutput("z".repeat(MAX_OUTPUT_CHARS + 1), MAX_OUTPUT_CHARS);
+		expect(out).toContain("[…truncated 1 chars…]");
 	});
 });
