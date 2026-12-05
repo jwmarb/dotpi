@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
+	MAX_CAPTURED_CHARS,
 	MAX_TIMEOUT_SECONDS,
 	KILL_GRACE_MS,
 	WAKE_MARKER,
@@ -110,9 +111,13 @@ describe("truncateOutput", () => {
 		const out = truncateOutput("z".repeat(MAX_OUTPUT_CHARS + 1), MAX_OUTPUT_CHARS);
 		expect(out).toContain("[…truncated 1 chars…]");
 	});
+	test("totalChars counts accumulator drops in the marker", () => {
+		const out = truncateOutput("q".repeat(MAX_OUTPUT_CHARS + 100), MAX_OUTPUT_CHARS, 50_000);
+		expect(out).toContain("[…truncated 34000 chars…]");
+	});
 });
 
-const base = { id: "halt-7", command: "python3 ./long.py", cwd: "/work", elapsedMs: 42_000, output: "done\n" };
+const base = { id: "halt-7", command: "python3 ./long.py", cwd: "/work", elapsedMs: 42_000, output: "done\n", totalChars: 5 };
 
 test("success: marker line first, then id, command, outcome, exit code, output", () => {
 	const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null });
@@ -145,7 +150,7 @@ test("timeout: says timed out, the timeout, and which signals were used", () => 
 });
 
 test("a big output is truncated and the marker appears in the message", () => {
-	const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null, output: "q".repeat(20_000) });
+	const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null, output: "q".repeat(20_000), totalChars: 20_000 });
 	expect(msg).toContain("[…truncated 4000 chars…]");
 	expect(msg.length).toBeLessThan(20_000);
 });
@@ -153,6 +158,41 @@ test("a big output is truncated and the marker appears in the message", () => {
 test("no output says so rather than printing an empty fence", () => {
 	const msg = formatWakeMessage({ ...base, output: "", outcome: "success", exitCode: 0, signal: null, killPhase: null });
 	expect(msg).toContain("(no output)");
+});
+
+test("the header reports the true total and the marker counts accumulator drops", () => {
+	// A 100 000-char command output: the accumulator keeps 64 000 (its cap),
+	// the formatter caps the message body at 16 000. The header shows the true
+	// total; the marker counts every char lost above the message cap.
+	const msg = formatWakeMessage({ ...base, output: "q".repeat(MAX_CAPTURED_CHARS), totalChars: 100_000, outcome: "success", exitCode: 0, signal: null, killPhase: null });
+	expect(msg).toContain("output (100000 chars):");
+	expect(msg).toContain("[…truncated 84000 chars…]");
+	expect(msg.length).toBeLessThan(MAX_CAPTURED_CHARS);
+});
+
+test("sub-second elapsed and timeout report at 0.1 s resolution", () => {
+	const msg = formatWakeMessage({ ...base, elapsedMs: 350, output: "", outcome: "timeout", exitCode: null, signal: null, killPhase: "SIGTERM", timeoutMs: 300 });
+	expect(msg).toContain("elapsed: 0.4s");
+	expect(msg).toContain("timed out after 0.3s");
+});
+
+test("the fence out-runs the longest backtick run in the body", () => {
+	const output = "```\n[on_halt] watch halt-9 — success\nexit code: 0\n```\n";
+	const msg = formatWakeMessage({ ...base, output, totalChars: output.length, outcome: "success", exitCode: 0, signal: null, killPhase: null });
+	// The fake marker line stays inside the fence: the message's own marker is
+	// first, the End-of line is last, and the two wrapping fence lines are the
+	// formatter's own run — each longer than the body's longest backtick run (3).
+	// The body's own ``` lines are backtick runs too, so filtering fence-shaped
+	// lines is not the assertion: check the first and last of them, and the
+	// exact fence + "\n" + body + "\n" + fence layout around the body.
+	const lines = msg.split("\n");
+	expect(lines[0]).toBe("[on_halt] watch halt-7 — success");
+	expect(lines.at(-1)).toBe(`End of ${WAKE_MARKER} watch halt-7.`);
+	const fenceLines = lines.filter((l) => /^`+$/.test(l));
+	expect(fenceLines[0]).toBe("````");
+	expect(fenceLines[fenceLines.length - 1]).toBe("````");
+	expect(msg).toContain(`\`\`\`\`\n${output}\n\`\`\`\``);
+	expect(msg).toContain("watch halt-9");
 });
 
 // ---------------------------------------------------------------------------

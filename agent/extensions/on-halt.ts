@@ -24,7 +24,7 @@
  * (auto-discovered; hot-reload with /reload)
  */
 
-import { defineTool, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -158,16 +158,44 @@ export function createOutputAccumulator(limit = MAX_CAPTURED_CHARS): { append(ch
 /**
  * Truncate a captured output to the wake-message cap: head = `cap/2`, tail =
  * the rest, joined with the spec's `[…truncated N chars…]` marker (the N is
- * the dropped char count, never the rendered marker length). Applied inside
- * the formatter, so no caller can leak a 64 000-char body.
+ * the dropped char count, never the rendered marker length). `totalChars` is
+ * the command's true output total: chars dropped by the accumulator (before
+ * this cap ever applied) must count in the marker too, so the message never
+ * under-reports the loss. Applied inside the formatter, so no caller can leak
+ * a 64 000-char body.
  */
-export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS): string {
+export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS, totalChars: number = text.length): string {
 	if (text.length <= cap) return text;
 	const head = Math.floor(cap / 2);
 	const tail = cap - head;
-	return `${text.slice(0, head)}\n\n[…truncated ${text.length - cap} chars…]\n\n${text.slice(text.length - tail)}`;
+	return `${text.slice(0, head)}\n\n[…truncated ${totalChars - cap} chars…]\n\n${text.slice(text.length - tail)}`;
 }
 
+/**
+ * Seconds at 0.1 s resolution, the way sleep.ts reports elapsed: a sub-second
+ * watch must not read `0s`.
+ */
+function formatSeconds(ms: number): string {
+	return `${Math.round(ms / 100) / 10}s`;
+}
+
+/**
+ * A fence that out-runs the longest backtick run in the body: a command that
+ * prints ``` plus a fake `[on_halt]` line must not break out of the fence.
+ */
+function fenceFor(body: string): string {
+	let run = 0;
+	let maxRun = 0;
+	for (const ch of body) {
+		if (ch === "`") {
+			run += 1;
+			if (run > maxRun) maxRun = run;
+		} else {
+			run = 0;
+		}
+	}
+	return "`".repeat(Math.max(3, maxRun + 1));
+}
 export interface WakeMessageInput {
 	id: string;
 	command: string;
@@ -181,7 +209,10 @@ export interface WakeMessageInput {
 	spawnError?: string;
 	elapsedMs: number;
 	timeoutMs?: number;
+	/** The accumulator's snapshot text — head + tail, bounded by MAX_CAPTURED_CHARS. */
 	output: string;
+	/** The command's true output total, including chars the accumulator dropped. */
+	totalChars: number;
 }
 
 /**
@@ -201,20 +232,22 @@ export function formatWakeMessage(input: WakeMessageInput): string {
 		lines.push(`spawn failed: ${input.spawnError}`);
 	} else if (input.outcome === "timeout") {
 		const phase = input.killPhase ? ` (${input.killPhase})` : "";
-		lines.push(`timed out after ${Math.round((input.timeoutMs ?? 0) / 1000)}s${phase}`);
+		lines.push(`timed out after ${formatSeconds(input.timeoutMs ?? 0)}${phase}`);
 	} else if (input.signal !== null) {
 		lines.push(`signal: ${input.signal}`);
 	} else {
 		lines.push(`exit code: ${input.exitCode}`);
 	}
-	lines.push(`elapsed: ${Math.round(input.elapsedMs / 1000)}s`);
+	lines.push(`elapsed: ${formatSeconds(input.elapsedMs)}`);
 	if (input.output.length === 0) {
 		lines.push("(no output)");
 	} else {
-		lines.push(`output (${input.output.length} chars):`);
-		lines.push("```");
-		lines.push(truncateOutput(input.output));
-		lines.push("```");
+		lines.push(`output (${input.totalChars} chars):`);
+		const body = truncateOutput(input.output, MAX_OUTPUT_CHARS, input.totalChars);
+		const fence = fenceFor(body);
+		lines.push(fence);
+		lines.push(body);
+		lines.push(fence);
 	}
 	lines.push(`End of ${WAKE_MARKER} watch ${input.id}.`);
 	return lines.join("\n");
