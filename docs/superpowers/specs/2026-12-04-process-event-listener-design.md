@@ -30,7 +30,15 @@ on_halt("python3 ./process-that-takes-a-long-time.py", timeout=300)
 - Timeout kills the process: SIGTERM, then SIGKILL after a 5 s grace; the
   message reports `timed out` plus partial output.
 - Multiple concurrent watches are supported; each wake names its watch id.
-
+- System prompts encourage its use for long-running commands, in two layers:
+  1. The tool's own `description` + `promptGuidelines` (the `sleep.ts`
+     pattern) — `dynamic-prompt.ts` injects tools into every agent's system
+     prompt at runtime, so the guidance rides automatically: use `on_halt`
+     for long-running commands instead of blocking bash or sleep-polling;
+     after calling it, end the turn.
+  2. A one-line CONVENTIONS entry in the root `AGENTS.md` (which rides in
+     every context): long-running commands go through `on_halt`, not
+     blocking bash.
 ## Non-goals / anti-goals
 
 - **Not** a replacement for `sleep` (bounded delays with no process) or for
