@@ -168,7 +168,9 @@ export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS, tot
 	if (text.length <= cap) return text;
 	const head = Math.floor(cap / 2);
 	const tail = cap - head;
-	return `${text.slice(0, head)}\n\n[…truncated ${totalChars - cap} chars…]\n\n${text.slice(text.length - tail)}`;
+	// The marker count is clamped at zero: through the formatter totalChars is
+	// always >= text.length > cap, but the marker must never print a negative.
+	return `${text.slice(0, head)}\n\n[…truncated ${Math.max(0, totalChars - cap)} chars…]\n\n${text.slice(text.length - tail)}`;
 }
 
 /**
@@ -278,6 +280,12 @@ export interface HaltEffects {
 	nextId(): string;
 	/** How long a SIGTERM-ignoring child gets before SIGKILL. Default KILL_GRACE_MS. */
 	graceMs?: number;
+	/** Bound on the stdio drain wait after the first settlement report.
+	 * Default KILL_GRACE_MS. A process outside the killed group (setsid,
+	 * systemd-run, a double-fork daemon) can hold the write end of stdout
+	 * open past the child's exit; the grace guarantees the wake arrives with
+	 * whatever output was retained. */
+	drainMs?: number;
 }
 
 export interface Watchdog {
@@ -297,10 +305,14 @@ interface WatchRecord {
  * both streams into one accumulator, arms the timeout, and settles exactly
  * once: the first exit/error report is the single settlement path (a
  * `settled` latch — whichever settles first cleans up the rest). Settlement
- * waits for the stdio pumps to finish before snapshotting, so the captured
- * tail is the tail that arrived, not whatever had been read by the instant
- * `exit` fired; then it classifies the outcome, sends the wake through
- * `effects.send`, and drops the record.
+ * waits for the stdio pumps to finish before snapshotting — bounded by a
+ * drain grace (`effects.drainMs`, default KILL_GRACE_MS), because a writer
+ * outside the killed group can hold the write end of stdout open forever and
+ * the wake must not depend on stream EOF. Whichever wins — drained or grace —
+ * the snapshot is safe: the accumulator retains a bounded head/tail readable
+ * mid-stream. Then it classifies the outcome, sends the wake through
+ * `effects.send`, and drops the record. `elapsed` is snapshotted when the
+ * first report arrives, so drain lag cannot inflate it.
  */
 export function createWatchdog(effects: HaltEffects): Watchdog {
 	const watches = new Map<string, WatchRecord>();
@@ -308,7 +320,8 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 	/**
 	 * Drain one stream into the accumulator; a broken pipe must not throw.
 	 * Resolves when the stream ends — the settle waits for every pump before
-	 * snapshotting, so the tail truncation preserves is the tail that arrived.
+	 * snapshotting, bounded by the drain grace in `scheduleWake` so a writer
+	 * that never closes its end cannot stall the wake.
 	 */
 	const pump = (stream: NodeJS.ReadableStream | null, acc: { append(chunk: string): void }): Promise<void> | null => {
 		if (!stream) return null;
@@ -374,14 +387,26 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 			// Single settlement: the first report wins, and the drain wait runs once.
 			if (record.settled || wakeInfo !== undefined) return;
 			wakeInfo = info;
+			// Elapsed reflects the watch, not drain lag: snapshot it the moment
+			// the first report arrives, before any waiting.
+			const elapsedMs = Date.now() - start;
 			// The process is done. Cancel the timers now — the drain wait must
-			// not be raced by a timeout kill — and snapshot only after every pump
-			// has finished: the tail is exactly what truncation preserves, and on
-			// `exit` the stdio pipes may not have drained yet.
+			// not be raced by a timeout kill.
 			for (const cancel of record.cancelTimers.splice(0)) cancel();
-			void Promise.all(pumps).then(() => {
+			// Settle on whichever wins: the stdio drain finishing (on `exit` the
+			// pipes may not have drained yet, so the tail is exactly what arrived)
+			// or the drain grace expiring. A command whose exit leaves the stdout
+			// write-end open in a process OUTSIDE the killed group (setsid /
+			// systemd-run / double-fork daemon) never reaches stream EOF; the wake
+			// must not wait on it. The accumulator is safe to read mid-stream — it
+			// retains a bounded head/tail — so a grace settlement still carries
+			// whatever output arrived. The grace timer is a plain setTimeout: it is
+			// internal bookkeeping, not a watch timer the effects bag tracks.
+			let cancelDrainGrace: () => void = () => {};
+			const settle = (): void => {
 				if (record.settled) return;
 				record.settled = true;
+				cancelDrainGrace();
 				const snap = acc.snapshot();
 				sendSafe(formatWakeMessage({
 					id,
@@ -392,13 +417,16 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 					signal: info.signal,
 					killPhase: timedOut ? (sigkillFired ? "SIGTERM+SIGKILL" : "SIGTERM") : null,
 					...(info.spawnError !== undefined ? { spawnError: info.spawnError } : {}),
-					elapsedMs: Date.now() - start,
+					elapsedMs,
 					timeoutMs: input.timeoutMs,
 					output: snap.text,
 					totalChars: snap.totalChars,
 				}));
 				watches.delete(id);
-			});
+			};
+			const drainGrace = setTimeout(settle, effects.drainMs ?? KILL_GRACE_MS);
+			cancelDrainGrace = () => clearTimeout(drainGrace);
+			void Promise.all(pumps).then(settle);
 		};
 
 		handle.once("exit", (code, signal) => scheduleWake({ exitCode: code, signal }));
