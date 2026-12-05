@@ -202,6 +202,15 @@ test("the fence out-runs the longest backtick run in the body", () => {
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
+/** The settle now waits for stdio drain: poll until `count` wakes have been sent. */
+async function awaitWakes(sent: string[], count = 1): Promise<void> {
+	const deadline = Date.now() + 2_000;
+	while (sent.length < count) {
+		if (Date.now() > deadline) throw new Error(`no wake within 2 s (${sent.length}/${count} sent)`);
+		await new Promise((r) => setTimeout(r, 5));
+	}
+}
+
 class FakeStream {
 	private queue: string[] = [];
 	private waiter: (() => void) | null = null;
@@ -252,16 +261,20 @@ class FakeChild implements ChildHandle {
 
 	emitExit(code: number | null, signal: string | null): void {
 		this.exit = { code, signal };
-		this.stdout.close();
-		this.stderr.close();
+		// The streams stay open: a real child's `exit` does not promise the
+		// pipes have drained — the settle waits for the pumps, and the test
+		// closes them explicitly with closeStreams().
 		for (const cb of this.exitCbs.splice(0)) cb(code, signal);
 	}
 
 	emitError(err: Error): void {
 		this.error = err;
+		for (const cb of this.errorCbs.splice(0)) cb(err);
+	}
+
+	closeStreams(): void {
 		this.stdout.close();
 		this.stderr.close();
-		for (const cb of this.errorCbs.splice(0)) cb(err);
 	}
 
 	kill(signal: "SIGTERM" | "SIGKILL"): void {
@@ -310,39 +323,46 @@ test("exit 0 sends one success wake naming the watch id", async () => {
 	expect(r.id).toBe("halt-1");
 	const child = fx.children[0]!;
 	child.stdout.write("hello\n");
-	await tick();
 	child.emitExit(0, null);
+	child.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]!.startsWith("[on_halt] watch halt-1 — success\n")).toBe(true);
 	expect(fx.sent[0]).toContain("hello");
 	expect(wd.active()).toEqual([]);
 });
 
-test("non-zero exit sends an error wake with the exit code", () => {
+test("non-zero exit sends an error wake with the exit code", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "exit 4", cwd: "/work", timeoutMs: 30_000 });
 	fx.children[0]!.emitExit(4, null);
+	fx.children[0]!.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("— error");
 	expect(fx.sent[0]).toContain("exit code: 4");
 });
 
-test("signal death sends an error wake with the signal", () => {
+test("signal death sends an error wake with the signal", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "crash", cwd: "/work", timeoutMs: 30_000 });
 	fx.children[0]!.emitExit(null, "SIGSEGV");
+	fx.children[0]!.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("— error");
 	expect(fx.sent[0]).toContain("signal: SIGSEGV");
 });
 
-test("spawn error sends an error wake and never throws", () => {
+test("spawn error sends an error wake and never throws", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
 	fx.children[0]!.emitError(new Error("spawn bash ENOENT"));
+	fx.children[0]!.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("spawn failed");
 	expect(fx.sent[0]).toContain("spawn bash ENOENT");
@@ -359,7 +379,7 @@ test("a synchronous spawn throw is reported as a wake, not thrown into the tool 
 	expect(wd.active()).toEqual([]);
 });
 
-test("timeout SIGTERMs the child, reports timeout, and cancels the grace timer when it dies", () => {
+test("timeout SIGTERMs the child, reports timeout, and cancels the grace timer when it dies", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "sleep 30", cwd: "/work", timeoutMs: 30_000 });
@@ -372,13 +392,15 @@ test("timeout SIGTERMs the child, reports timeout, and cancels the grace timer w
 	expect(fx.timers.length).toBe(2);
 	child.emitExit(null, "SIGTERM");
 	expect(fx.timers.length).toBe(0);
+	child.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("— timeout");
 	expect(fx.sent[0]).toContain("timed out after 30s (SIGTERM)");
 	expect(fx.sent[0]).not.toContain("SIGKILL");
 });
 
-test("a child that ignores SIGTERM is SIGKILLed after the grace and reports SIGTERM+SIGKILL", () => {
+test("a child that ignores SIGTERM is SIGKILLed after the grace and reports SIGTERM+SIGKILL", async () => {
 	const fx = fakeEffects({ graceMs: 200 });
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "trap '' TERM; sleep 30", cwd: "/work", timeoutMs: 300 });
@@ -390,6 +412,8 @@ test("a child that ignores SIGTERM is SIGKILLed after the grace and reports SIGT
 	fx.timers[1]!.cb(); // grace expired → SIGKILL
 	expect(child.killCalls).toEqual(["SIGTERM", "SIGKILL"]);
 	child.emitExit(null, "SIGKILL");
+	child.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("timed out");
 	expect(fx.sent[0]).toContain("SIGTERM+SIGKILL");
@@ -401,26 +425,31 @@ test("a child exiting on its own cancels the timeout timer", () => {
 	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
 	expect(fx.timers.length).toBe(1);
 	fx.children[0]!.emitExit(0, null);
+	fx.children[0]!.closeStreams();
 	expect(fx.timers.length).toBe(0);
 });
 
-test("an exit arriving before watch() returns is still sent (no ack gating)", () => {
+test("an exit arriving before watch() returns is still sent (no ack gating)", async () => {
 	const fx = fakeEffects({ exitOnSpawn: { code: 0, signal: null } });
 	const wd = createWatchdog(fx.effects);
 	const r = wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
-	// The moment watch() returns — no await, no ack round-trip.
+	// The exit was replayed inside watch(); the wake follows the stdio drain.
+	fx.children[0]!.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain(`[on_halt] watch ${r.id} — success`);
 	expect(wd.active()).toEqual([]);
 });
 
-test("concurrent watches get unique ids and each wakes exactly itself", () => {
+test("concurrent watches get unique ids and each wakes exactly itself", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	const a = wd.watch({ command: "run-a", cwd: "/work", timeoutMs: 30_000 });
 	const b = wd.watch({ command: "run-b", cwd: "/work", timeoutMs: 30_000 });
 	expect([a.id, b.id]).toEqual(["halt-1", "halt-2"]);
 	fx.children[0]!.emitExit(0, null);
+	fx.children[0]!.closeStreams();
+	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("halt-1");
 	expect(fx.sent[0]).toContain("command: run-a");
@@ -428,7 +457,7 @@ test("concurrent watches get unique ids and each wakes exactly itself", () => {
 	expect(wd.active()).toEqual(["halt-2"]);
 });
 
-test("active() empties as watches settle", () => {
+test("active() empties as watches settle", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "run-a", cwd: "/work", timeoutMs: 30_000 });
@@ -436,8 +465,44 @@ test("active() empties as watches settle", () => {
 	expect(wd.active()).toEqual(["halt-1", "halt-2"]);
 	fx.children[0]!.emitExit(0, null);
 	fx.children[1]!.emitExit(1, null);
+	fx.children[0]!.closeStreams();
+	fx.children[1]!.closeStreams();
+	await awaitWakes(fx.sent, 2);
 	expect(wd.active()).toEqual([]);
 	expect(fx.sent.length).toBe(2);
+});
+
+test("the wake waits for the streams to drain: output emitted before close is captured", async () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "shout", cwd: "/work", timeoutMs: 30_000 });
+	const child = fx.children[0]!;
+	// Write, then exit, and only then close: when the exit lands the pump has
+	// not necessarily consumed the queue. Settling on `exit` alone would
+	// snapshot an accumulator that had not drained.
+	child.stdout.write("the tail line\n");
+	child.emitExit(0, null);
+	child.closeStreams();
+	await awaitWakes(fx.sent);
+	expect(fx.sent[0]).toContain("the tail line");
+});
+
+test("a throwing send cannot propagate out of the watchdog", async () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog({ ...fx.effects, send: () => { throw new Error("stale"); } });
+	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	const child = fx.children[0]!;
+	child.emitExit(0, null);
+	child.closeStreams();
+	await new Promise((r) => setTimeout(r, 50));
+	// The wake was attempted and swallowed: nothing thrown, nothing recorded.
+	expect(fx.sent.length).toBe(0);
+});
+
+test("a throwing send cannot propagate from the spawn-failure path", () => {
+	const fx = fakeEffects({ spawnThrows: new Error("spawn bash ENOENT") });
+	const wd = createWatchdog({ ...fx.effects, send: () => { throw new Error("stale"); } });
+	expect(() => wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 })).not.toThrow();
 });
 
 // ---------------------------------------------------------------------------
@@ -526,6 +591,37 @@ describe("real bash -c watches", () => {
 		const msg = await waitForSend(sent);
 		expect(msg).toContain("[…truncated ");
 		expect(msg.length).toBeLessThan(20_000);
+	});
+
+	test.skipIf(process.platform === "win32")("multi-byte output arrives intact across chunk boundaries", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		// 3 000 é✓ repeats (~15 KB of UTF-8) straddle the pipe's read-buffer chunk
+		// boundaries; the stream decodes as utf8, so not one character may be
+		// mangled by a split multi-byte sequence.
+		wd.watch({ command: "printf 'héllo →✓\\n'; for i in $(seq 1 3000); do printf 'é✓'; done", cwd: process.cwd(), timeoutMs: 30_000 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("héllo →✓");
+		// Count within the output body only: the `command:` header echoes the
+		// command line, which contains one é✓ of its own.
+		const body = msg.slice(msg.indexOf("output ("));
+		expect(body.split("é✓").length - 1).toBe(3000);
+		expect(msg).not.toContain("\uFFFD");
+	});
+
+	test.skipIf(process.platform === "win32")("timeout kills the whole process group: a compound command's grandchildren die too", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }, 300));
+		// The backgrounded `sleep 30` is not the watched process itself; only a
+		// process-group kill (detached spawn + kill(-pid, …)) takes it down with
+		// the shell instead of orphaning it.
+		const { pid } = wd.watch({ command: "sleep 30 & echo pid:$! >&2; wait", cwd: process.cwd(), timeoutMs: 300 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("timed out");
+		const grandchild = msg.match(/pid:(\d+)/);
+		expect(grandchild).not.toBeNull();
+		await waitForGone(Number(grandchild![1]));
+		await waitForGone(pid!);
 	});
 });
 

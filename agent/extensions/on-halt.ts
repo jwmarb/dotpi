@@ -295,17 +295,24 @@ interface WatchRecord {
 /**
  * One `createWatchdog` per pi process. Each watch spawns the command, pipes
  * both streams into one accumulator, arms the timeout, and settles exactly
- * once: the exit listener is the single settlement path (a `settled` latch —
- * whichever settles first cleans up the rest), classifies the outcome, sends
- * the wake through `effects.send`, and drops the record.
+ * once: the first exit/error report is the single settlement path (a
+ * `settled` latch — whichever settles first cleans up the rest). Settlement
+ * waits for the stdio pumps to finish before snapshotting, so the captured
+ * tail is the tail that arrived, not whatever had been read by the instant
+ * `exit` fired; then it classifies the outcome, sends the wake through
+ * `effects.send`, and drops the record.
  */
 export function createWatchdog(effects: HaltEffects): Watchdog {
 	const watches = new Map<string, WatchRecord>();
 
-	/** Drain one stream into the accumulator; a broken pipe must not throw. */
-	const pump = (stream: NodeJS.ReadableStream | null, acc: { append(chunk: string): void }): void => {
-		if (!stream) return;
-		void (async () => {
+	/**
+	 * Drain one stream into the accumulator; a broken pipe must not throw.
+	 * Resolves when the stream ends — the settle waits for every pump before
+	 * snapshotting, so the tail truncation preserves is the tail that arrived.
+	 */
+	const pump = (stream: NodeJS.ReadableStream | null, acc: { append(chunk: string): void }): Promise<void> | null => {
+		if (!stream) return null;
+		return (async () => {
 			try {
 				for await (const chunk of stream as AsyncIterable<Uint8Array | string>) {
 					acc.append(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
@@ -323,60 +330,81 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		let timedOut = false;
 		let sigkillFired = false;
 
-		const wake = (exitCode: number | null, signal: string | null, spawnError?: string): void => {
-			if (record.settled) return;
-			record.settled = true;
-			for (const cancel of record.cancelTimers.splice(0)) cancel();
-			effects.send(
-				formatWakeMessage({
-					id,
-					command: input.command,
-					cwd: input.cwd,
-					outcome: classifyExit({ exitCode, signal, timedOut }),
-					exitCode,
-					signal,
-					killPhase: timedOut ? (sigkillFired ? "SIGTERM+SIGKILL" : "SIGTERM") : null,
-					...(spawnError !== undefined ? { spawnError } : {}),
-					elapsedMs: Date.now() - start,
-					timeoutMs: input.timeoutMs,
-					output: acc.snapshot().text,
-				}),
-			);
-			watches.delete(id);
+		// A stale runtime makes every send throw synchronously; an unwrapped
+		// throw from a timer/process-exit callback reaches pi's
+		// uncaughtException handler. The watchdog defends itself even when the
+		// caller forgot to wrap.
+		const sendSafe = (text: string): void => {
+			try { effects.send(text); } catch { /* never propagate */ }
 		};
+
 		let handle: ChildHandle;
 		try {
 			handle = effects.spawn({ command: input.command, cwd: input.cwd });
 		} catch (err) {
 			// A spawn that throws synchronously must not throw into the tool
 			// call: report it as a wake and return without a pid.
-			effects.send(
-				formatWakeMessage({
-					id,
-					command: input.command,
-					cwd: input.cwd,
-					outcome: "error",
-					exitCode: null,
-					signal: null,
-					killPhase: null,
-					spawnError: err instanceof Error ? err.message : String(err),
-					elapsedMs: Date.now() - start,
-					output: "",
-				}),
-			);
+			sendSafe(formatWakeMessage({
+				id,
+				command: input.command,
+				cwd: input.cwd,
+				outcome: "error",
+				exitCode: null,
+				signal: null,
+				killPhase: null,
+				spawnError: err instanceof Error ? err.message : String(err),
+				elapsedMs: Date.now() - start,
+				output: "",
+				totalChars: 0,
+			}));
 			return { id, pid: undefined };
 		}
 
 		const record: WatchRecord = { handle, cancelTimers: [], settled: false };
 		watches.set(id, record);
 
-		handle.once("exit", (code, signal) => wake(code, signal));
-		handle.once("error", (err) => wake(null, null, err instanceof Error ? err.message : String(err)));
+		const pumps: Promise<void>[] = [];
+		const stdoutPump = pump(handle.stdout, acc);
+		if (stdoutPump) pumps.push(stdoutPump);
+		const stderrPump = pump(handle.stderr, acc);
+		if (stderrPump) pumps.push(stderrPump);
 
-		pump(handle.stdout, acc);
-		pump(handle.stderr, acc);
+		let wakeInfo: { exitCode: number | null; signal: string | null; spawnError?: string } | undefined;
+		const scheduleWake = (info: NonNullable<typeof wakeInfo>): void => {
+			// Single settlement: the first report wins, and the drain wait runs once.
+			if (record.settled || wakeInfo !== undefined) return;
+			wakeInfo = info;
+			// The process is done. Cancel the timers now — the drain wait must
+			// not be raced by a timeout kill — and snapshot only after every pump
+			// has finished: the tail is exactly what truncation preserves, and on
+			// `exit` the stdio pipes may not have drained yet.
+			for (const cancel of record.cancelTimers.splice(0)) cancel();
+			void Promise.all(pumps).then(() => {
+				if (record.settled) return;
+				record.settled = true;
+				const snap = acc.snapshot();
+				sendSafe(formatWakeMessage({
+					id,
+					command: input.command,
+					cwd: input.cwd,
+					outcome: classifyExit({ exitCode: info.exitCode, signal: info.signal, timedOut }),
+					exitCode: info.exitCode,
+					signal: info.signal,
+					killPhase: timedOut ? (sigkillFired ? "SIGTERM+SIGKILL" : "SIGTERM") : null,
+					...(info.spawnError !== undefined ? { spawnError: info.spawnError } : {}),
+					elapsedMs: Date.now() - start,
+					timeoutMs: input.timeoutMs,
+					output: snap.text,
+					totalChars: snap.totalChars,
+				}));
+				watches.delete(id);
+			});
+		};
 
-		if (!record.settled) {
+		handle.once("exit", (code, signal) => scheduleWake({ exitCode: code, signal }));
+		handle.once("error", (err) => scheduleWake({ exitCode: null, signal: null, spawnError: err instanceof Error ? err.message : String(err) }));
+
+		if (wakeInfo === undefined) {
 			const cancelTimeout = effects.setTimer(() => {
 				if (record.settled) return;
 				timedOut = true;
@@ -408,8 +436,11 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 
 // ---------------------------------------------------------------------------
 // The real effects: `bash -c` spawns, real timers, a module-level id counter.
-// Not detached and no `shell: true` (Assumption A5): the watcher must signal
-// the child directly. A host without `bash` on PATH fails the spawn, which
+// No `shell: true` (Assumption A5): the watcher must signal the child itself.
+// The child is spawned **detached** (its own process group, POSIX) so the
+// timeout kill lands on the whole group — grandchildren of a compound command
+// (`bash -c 'sleep 30; echo x'`) die with it instead of surviving into an
+// orphaned accumulator. A host without `bash` on PATH fails the spawn, which
 // surfaces as an error wake (Task 5's spawn-error paths), never silently.
 // ---------------------------------------------------------------------------
 
@@ -418,11 +449,17 @@ let spawnSeq = 0;
 export function createSpawnEffects(send: (text: string) => void, graceMs?: number): HaltEffects {
 	return {
 		spawn(input: { command: string; cwd: string }): ChildHandle {
+			const detached = process.platform !== "win32";
 			const child = spawn("bash", ["-c", input.command], {
 				cwd: input.cwd,
 				stdio: ["ignore", "pipe", "pipe"],
 				env: process.env,
+				detached,
 			});
+			// Decode in the stream layer: a multi-byte char straddling a chunk
+			// boundary must not be split into invalid per-chunk decodes.
+			child.stdout?.setEncoding("utf8");
+			child.stderr?.setEncoding("utf8");
 			return {
 				get pid(): number | undefined {
 					return child.pid;
@@ -437,7 +474,20 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 					}
 				},
 				kill(signal: "SIGTERM" | "SIGKILL"): void {
-					child.kill(signal);
+					// Kill the whole process group when there is one, so the
+					// compound command's grandchildren die with the child; fall
+					// back to the direct child (Windows, or no pid yet).
+					try {
+						if (detached && child.pid !== undefined) {
+							process.kill(-child.pid, signal);
+							return;
+						}
+					} catch {
+						// Died race: the group may be gone between the timer
+						// firing and the signal landing; the direct kill below
+						// hits the same ESRCH and the outer catch swallows it.
+					}
+					try { child.kill(signal); } catch { /* same race */ }
 				},
 			};
 		},
