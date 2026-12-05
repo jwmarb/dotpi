@@ -1,6 +1,6 @@
 {
   "$schema": "../schemas/pi-settings.schema.json",
-  "lastChangelogVersion": "1.6.0",
+  "lastChangelogVersion": "1.7.0",
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
@@ -74,7 +74,7 @@
   },
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/samfoy/pi-lsp-extension\",\"scope\":\"user\"}": "1.4.0",
-    "{\"source\":\"npm:pi-better-edit\",\"scope\":\"user\"}": "2.21.0",
-    "{\"source\":\"npm:pi-blackhole\",\"scope\":\"user\"}": "0.5.19"
+    "{\"source\":\"npm:pi-better-edit\",\"scope\":\"user\"}": "2.21.2",
+    "{\"source\":\"npm:pi-blackhole\",\"scope\":\"user\"}": "0.5.20"
   }
 }
