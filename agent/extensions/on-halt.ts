@@ -122,3 +122,55 @@ export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS): st
 	const tail = cap - head;
 	return `${text.slice(0, head)}\n\n[…truncated ${text.length - cap} chars…]\n\n${text.slice(text.length - tail)}`;
 }
+
+export interface WakeMessageInput {
+	id: string;
+	command: string;
+	cwd: string;
+	outcome: HaltOutcome;
+	exitCode: number | null;
+	signal: string | null;
+	/** Set only on timeout: which signals the kill escalated through. */
+	killPhase: "SIGTERM" | "SIGTERM+SIGKILL" | null;
+	/** Set instead of the status line when the spawn itself failed. */
+	spawnError?: string;
+	elapsedMs: number;
+	timeoutMs?: number;
+	output: string;
+}
+
+/**
+ * The wake-message grammar. Fixed layout: marker line first (so the agent and
+ * tests recognize an `[on_halt]` report), then id/command/cwd, the status line
+ * (`exit code: N` / `signal: SIG…` / `timed out after Ns (…)` / `spawn failed:`),
+ * elapsed, and a fenced body of `truncateOutput(output)` — applied here, inside
+ * the formatter, so no caller can leak a 64 000-char body. Empty output says
+ * `(no output)` rather than printing an empty fence.
+ */
+export function formatWakeMessage(input: WakeMessageInput): string {
+	const lines: string[] = [];
+	lines.push(`${WAKE_MARKER} watch ${input.id} — ${input.outcome}`);
+	lines.push(`command: ${input.command}`);
+	lines.push(`cwd: ${input.cwd}`);
+	if (input.spawnError !== undefined) {
+		lines.push(`spawn failed: ${input.spawnError}`);
+	} else if (input.outcome === "timeout") {
+		const phase = input.killPhase ? ` (${input.killPhase})` : "";
+		lines.push(`timed out after ${Math.round((input.timeoutMs ?? 0) / 1000)}s${phase}`);
+	} else if (input.signal !== null) {
+		lines.push(`signal: ${input.signal}`);
+	} else {
+		lines.push(`exit code: ${input.exitCode}`);
+	}
+	lines.push(`elapsed: ${Math.round(input.elapsedMs / 1000)}s`);
+	if (input.output.length === 0) {
+		lines.push("(no output)");
+	} else {
+		lines.push(`output (${input.output.length} chars):`);
+		lines.push("```");
+		lines.push(truncateOutput(input.output));
+		lines.push("```");
+	}
+	lines.push(`End of ${WAKE_MARKER} watch ${input.id}.`);
+	return lines.join("\n");
+}

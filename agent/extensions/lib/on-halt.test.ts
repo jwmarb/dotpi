@@ -9,6 +9,7 @@ import {
 	watchIdFor,
 	createOutputAccumulator,
 	truncateOutput,
+	formatWakeMessage,
 } from "../on-halt.js";
 
 test("caps and constants match the spec", () => {
@@ -81,4 +82,47 @@ describe("truncateOutput", () => {
 		const out = truncateOutput("z".repeat(MAX_OUTPUT_CHARS + 1), MAX_OUTPUT_CHARS);
 		expect(out).toContain("[…truncated 1 chars…]");
 	});
+});
+
+const base = { id: "halt-7", command: "python3 ./long.py", cwd: "/work", elapsedMs: 42_000, output: "done\n" };
+
+test("success: marker line first, then id, command, outcome, exit code, output", () => {
+	const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null });
+	expect(msg.startsWith("[on_halt] watch halt-7 — success\n")).toBe(true);
+	expect(msg).toContain("command: python3 ./long.py");
+	expect(msg).toContain("cwd: /work");
+	expect(msg).toContain("exit code: 0");
+	expect(msg).toContain("elapsed: 42s");
+	expect(msg).toContain("done\n");
+	expect(msg).toContain("End of [on_halt] watch halt-7.");
+});
+
+test("error: names the exit code and no signal line", () => {
+	const msg = formatWakeMessage({ ...base, outcome: "error", exitCode: 3, signal: null, killPhase: null });
+	expect(msg).toContain("[on_halt] watch halt-7 — error");
+	expect(msg).toContain("exit code: 3");
+	expect(msg).not.toContain("signal:");
+});
+
+test("signal death: names the signal and no exit code", () => {
+	const msg = formatWakeMessage({ ...base, outcome: "error", exitCode: null, signal: "SIGSEGV", killPhase: null });
+	expect(msg).toContain("signal: SIGSEGV");
+	expect(msg).not.toContain("exit code:");
+});
+
+test("timeout: says timed out, the timeout, and which signals were used", () => {
+	const msg = formatWakeMessage({ ...base, outcome: "timeout", exitCode: null, signal: "SIGKILL", killPhase: "SIGTERM+SIGKILL", timeoutMs: 300_000 });
+	expect(msg).toContain("timed out after 300s");
+	expect(msg).toContain("SIGTERM+SIGKILL");
+});
+
+test("a big output is truncated and the marker appears in the message", () => {
+	const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null, output: "q".repeat(20_000) });
+	expect(msg).toContain("[…truncated 4000 chars…]");
+	expect(msg.length).toBeLessThan(20_000);
+});
+
+test("no output says so rather than printing an empty fence", () => {
+	const msg = formatWakeMessage({ ...base, output: "", outcome: "success", exitCode: 0, signal: null, killPhase: null });
+	expect(msg).toContain("(no output)");
 });
