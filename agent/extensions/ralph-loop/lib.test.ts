@@ -407,10 +407,10 @@ describe("stopMessage", () => {
 // ---------------------------------------------------------------------------
 
 /**
- * A realistic oracle reply, shaped like the one measured from a live
+ * A realistic advisor reply, shaped like the one measured from a live
  * `openai/gpt-5.6-sol` gate run: a `<result>` envelope with the marker inside.
  */
-function oracleReply(marker: Verdict | "none" = "approve"): string {
+function advisorReply(marker: Verdict | "none" = "approve"): string {
 	const tag =
 		marker === "none"
 			? ""
@@ -429,14 +429,14 @@ function oracleReply(marker: Verdict | "none" = "approve"): string {
 }
 
 describe("parseVerdict", () => {
-	test("reads each verdict out of a realistic oracle reply", () => {
-		expect(parseVerdict(oracleReply("approve")).verdict).toBe("approve");
-		expect(parseVerdict(oracleReply("reject")).verdict).toBe("reject");
-		expect(parseVerdict(oracleReply("inconclusive")).verdict).toBe("inconclusive");
+	test("reads each verdict out of a realistic advisor reply", () => {
+		expect(parseVerdict(advisorReply("approve")).verdict).toBe("approve");
+		expect(parseVerdict(advisorReply("reject")).verdict).toBe("reject");
+		expect(parseVerdict(advisorReply("inconclusive")).verdict).toBe("inconclusive");
 	});
 
 	test("a missing marker is inconclusive, never approval", () => {
-		const result = parseVerdict(oracleReply("none"));
+		const result = parseVerdict(advisorReply("none"));
 		expect(result.verdict).toBe("inconclusive");
 		expect(result.reason).toContain("no <verdict> marker");
 	});
@@ -478,7 +478,7 @@ describe("parseVerdict", () => {
 	});
 
 	test("findings carry the result body for feedback", () => {
-		const result = parseVerdict(oracleReply("reject"));
+		const result = parseVerdict(advisorReply("reject"));
 		expect(result.findings).toContain("## Verdict");
 		expect(result.findings).not.toContain("<result>");
 	});

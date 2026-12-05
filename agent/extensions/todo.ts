@@ -28,7 +28,7 @@
  * `.exit` sidecar, tells the parent the run is done, closes its own pane and
  * shuts down. A continuation after that is either killed with the pane or,
  * worse, a child still editing files after its parent was told it finished
- * (decided with the oracle). Completion gating belongs to `child-done`.
+ * (decided with the advisor). Completion gating belongs to `child-done`.
  *
  * WHY THE STATE IS IN MEMORY, REBUILT FROM THE BRANCH
  *

@@ -1,7 +1,7 @@
 /**
  * Ralph loop — the runtime verification gate.
  *
- * The static gate (`gate.ts`) asks oracle to *read* the repository. This one
+ * The static gate (`gate.ts`) asks advisor to *read* the repository. This one
  * asks the `verifier` agent to *run* it: the project's own tests, inside a
  * container, against the live working tree. Executable evidence rather than a
  * careful reading.

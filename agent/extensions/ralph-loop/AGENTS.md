@@ -1,4 +1,4 @@
-# ralph-loop — settle-driven completion loop, plus the oracle/verifier `--verify` gates and their Docker images
+# ralph-loop — settle-driven completion loop, plus the advisor/verifier `--verify` gates and their Docker images
 
 The command surface, the completion tag and the `--verify` modes are in the root `AGENTS.md`. This file covers
 the internals. Line refs were checked on 2026-11-10.
@@ -10,7 +10,7 @@ the internals. Line refs were checked on 2026-11-10.
 | `index.ts` | Session wiring only: loop state, footer, the three `registerCommand`s (`:728-744`), and the `agent_settled` handler (`:334`), which is the whole contract |
 | `lib.ts` | Pure logic with **zero imports**: `parseArgs` (`:180`, the one place verify mode is decided), `detectCompletion` (`:264`), fingerprinting, prompt rendering, verdict parsing, and `decideVerificationTransition` (`:628`) |
 | `gate-agent.ts` | `resolveGateAgent` (`:68`) reads `agents/<name>.md` via `join(agentsDir(), …)` (`:79`) and returns `{chain, tools, promptBody}`. It is the one seam both gates use |
-| `gate.ts` | Static gate (`oracle`): `captureBaseline` (`:108`), `withChainEnv` (`:70`), `runGate` |
+| `gate.ts` | Static gate (`advisor`): `captureBaseline` (`:108`), `withChainEnv` (`:70`), `runGate` |
 | `runtime-gate.ts` | Runtime gate (`verifier`, `RUNTIME_TIMEOUT_MS` 600 s `:61`, `parseRuntimeVerdict` `:74`). The docker-run recipe is *prompt text* for the verifier. This code never runs the tests itself |
 | `image.ts` | `ensureImage` (`:513`): project profile and digest, web detection, Dockerfile synthesis, base-image build. Docker is used only for `image inspect`/`version`/`build` |
 | `lib.test.ts` | The only suite (it also imports `index.js` for `GATE_FALLBACK_MODEL`) |
@@ -38,7 +38,7 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
   daemon (`image.ts:518-523`), no manifest (`:549-555`) and a failed image build (`:565-591`).
 - The gate children are headless `piExecutable() -p --no-session --model fallback/auto --tools …`, with the chain
   set as `PI_FALLBACK_CHAIN` by `withChainEnv`. Never pass `--provider` or `--no-extensions`, because the serving
-  provider is `litellm.ts`, which is an extension. If an agent file has no `model`, the fallbacks are `oracle` →
+  provider is `litellm.ts`, which is an extension. If an agent file has no `model`, the fallbacks are `advisor` →
   `openai/gpt-5.6-sol` and `verifier` → `anthropic/claude-opus-5`.
 - Images: the base is `ralph-verify/base:latest` (`image.ts:89`), built on demand from
   `agentDir()/docker/verify-base.Dockerfile`. The project image is `ralph-verify/<slug>:<16-hex sha256>` over
@@ -71,7 +71,7 @@ cd agent/extensions/ralph-loop && ../subagent-herdr/node_modules/.bin/tsc -p tsc
 - Accepting prose ("Done.") as completion. On the other side, rejecting documented near-misses of the tag is what
   made agents loop forever upstream.
 - Re-prompting after `aborted`, or letting a loop survive `session_start`.
-- Widening oracle's tools to get behavioural proof. Use the runtime gate.
+- Widening advisor's tools to get behavioural proof. Use the runtime gate.
 - Gating only the first claim. The repair after a rejection needs auditing most.
 - Letting gate wording affect the stall fingerprint, or resetting `stallCount` on new audit info.
 - Letting the verifier write a test to create evidence, or dropping `:ro` mounts. Redirect writes to `/tmp`.

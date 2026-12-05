@@ -11,7 +11,7 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
 
 | Question | Answer |
 |---|---|
-| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, oracle, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here |
+| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here |
 | Which skills exist / are slash-only | `find agent/skills -name SKILL.md`; `grep -rl 'disable-model-invocation: true' agent/skills` — count with the grep, never keep a number here. 12 category dirs; `skills/other/` holds only the ignored `uarizona-hpc` |
 | Skill with its own tool/agents | `technical-analysis` alone (`tools: trade_journal`, 3 `agents/*.md`, no `openai.yaml`); `automate-browser` has `allowed-tools:` + `hidden: true`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
 | Prompt templates | `prompts/git-commit.md` (`name: git-commits`) |
@@ -52,7 +52,7 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
   unused capability — `worker.md` grades nothing and the orchestrator grades once per deliverable;
   to enforce that, drop `worker` from their `callable_by` and from `EXPECTED`, and
   `lineageRejection` refuses the spawn); `reviewer, verifier,
-  spiker, oracle → librarian`; `librarian → summarizer, spiker, explorer`. Adding an edge = callee's
+  spiker, advisor → librarian`; `librarian → summarizer, spiker, explorer`. Adding an edge = callee's
   `callable_by` + caller's body + `EXPECTED` in `subagent-herdr/lib.test.ts`. Enforced by
   `lineageRejection`/`delegationRoster` in `extensions/lib/agents.ts`.
 - **`fallback_models` feeds the child's router**: `childFallbackChain` (`subagent-herdr/lib.ts`) →

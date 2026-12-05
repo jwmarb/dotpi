@@ -91,7 +91,7 @@ export interface LoopOptions {
 	 * stops.
 	 *
 	 * - `off` — the claim is taken at face value (the default; free)
-	 * - `static` — oracle reads the repository and judges the claim
+	 * - `static` — advisor reads the repository and judges the claim
 	 * - `runtime` — the verifier runs the project's tests in a container
 	 * - `both` — static first, then runtime; either one rejecting sends the
 	 *   findings back
@@ -350,7 +350,7 @@ export const DEFAULT_MAX_VERIFICATIONS = 3;
 /** How long a gate audit may run before it is treated as inconclusive. */
 export const VERIFY_TIMEOUT_MS = 180_000;
 
-/** Cap on oracle findings injected into a continuation, in characters. */
+/** Cap on advisor findings injected into a continuation, in characters. */
 export const FINDINGS_MAX_CHARS = 12_000;
 
 /**
@@ -365,14 +365,14 @@ export type Verdict = "approve" | "reject" | "inconclusive";
 /** A parsed gate result. */
 export interface VerificationResult {
 	verdict: Verdict;
-	/** The oracle's write-up, for feeding back on a rejection. */
+	/** The advisor's write-up, for feeding back on a rejection. */
 	findings: string;
 	/** Why the verdict was inconclusive, when it was. */
 	reason?: string;
 }
 
 /**
- * Parse the gate's verdict marker out of an oracle reply.
+ * Parse the gate's verdict marker out of an advisor reply.
  *
  * Strict by design, and safe *because* it is strict: anything ambiguous maps to
  * `inconclusive`, which stops the loop. Upstream's equivalent gate was strict
@@ -423,9 +423,9 @@ export function parseVerdict(stdout: string): VerificationResult {
 }
 
 /**
- * Pull the body out of the oracle's `<result>` envelope.
+ * Pull the body out of the advisor's `<result>` envelope.
  *
- * The oracle contract is "only what is inside `<result>` reaches the caller",
+ * The advisor contract is "only what is inside `<result>` reaches the caller",
  * so that is the part worth quoting back. Returns "" when there is no envelope.
  */
 export function extractResultBody(text: string): string {

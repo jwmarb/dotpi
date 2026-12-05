@@ -41,7 +41,7 @@ export interface ResolvedGateAgent {
 
 /** What varies between the gate adapters. */
 export interface GateAgentDefaults {
-	/** Agent definition name, e.g. `oracle` or `verifier`. */
+	/** Agent definition name, e.g. `advisor` or `verifier`. */
 	name: string;
 	/** Model to use when the definition yields none. */
 	fallbackModel: string;

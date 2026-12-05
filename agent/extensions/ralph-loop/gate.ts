@@ -3,7 +3,7 @@
  *
  * Runs an independent audit of a completion claim. When the loop's agent emits
  * the completion tag, the gate spawns a headless one-shot `pi` child running
- * the `oracle` agent definition, hands it the goal, the loop's starting point,
+ * the `advisor` agent definition, hands it the goal, the loop's starting point,
  * and the agent's own claim, and asks it to inspect the repository and return a
  * verdict.
  *
@@ -18,8 +18,8 @@
  *
  * ## What the gate can and cannot establish
  *
- * oracle is read-only and forbidden from running tests or builds
- * (`agent/agents/oracle.md`). So the gate audits *code and evidence*, not
+ * advisor is read-only and forbidden from running tests or builds
+ * (`agent/agents/advisor.md`). So the gate audits *code and evidence*, not
  * runtime behaviour. That limit is the reason `inconclusive` is a first-class
  * verdict rather than an error: "I cannot confirm this without executing it" is
  * a correct and useful answer, and it must not be silently read as approval.
@@ -130,7 +130,7 @@ export interface GateRequest {
 	evidence: VerificationEvidence;
 	/** Absolute path of the running `pi` binary (`piExecutable()`: `argv[1]`, or the executable under Pi-Bolt). */
 	piBinary: string;
-	/** Agent definition name, e.g. `oracle`. */
+	/** Agent definition name, e.g. `advisor`. */
 	agent: string;
 	/** Model used when the definition yields none. */
 	fallbackModel: string;

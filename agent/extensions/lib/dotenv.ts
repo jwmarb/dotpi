@@ -100,7 +100,7 @@ let cached: LoadResult | null = null;
  * already set.
  *
  * **The real environment wins.** This keeps `LITELLM_API_KEY=other pi` working
- * as a one-off override, and it is load-bearing for spawned children: oracle
+ * as a one-off override, and it is load-bearing for spawned children: advisor
  * reviews and rework workers inherit `...process.env` from the orchestrator
  * (docs/adr/0039), so a child must never have an inherited value replaced by a
  * file it did not choose.

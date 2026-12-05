@@ -73,14 +73,14 @@ describe("parseAgentFile", () => {
   test("parses the snake_case fallback_models key from the agent files", () => {
     const content = [
       "---",
-      "name: oracle",
+      "name: advisor",
       "description: High-stakes consultation",
       "model: openai/gpt-5.6-sol",
       "fallback_models: anthropic/claude-opus-5, qwen/qwen3.8-27b",
       "---",
       "You advise.",
     ].join("\n");
-    const a = parseAgentFile(content, "oracle.md");
+    const a = parseAgentFile(content, "advisor.md");
     expect(a!.fallbackModels).toEqual(["anthropic/claude-opus-5", "qwen/qwen3.8-27b"]);
   });
 
@@ -445,12 +445,12 @@ describe("delegationRoster", () => {
     const agentsDir = agentsFixture("lineage", {
       "worker.md": def("worker", "callable_by: orchestrator\n"),
       "reviewer.md": def("reviewer", "callable_by: worker\n"),
-      "oracle.md": def("oracle", "callable_by: orchestrator\n"),
+      "advisor.md": def("advisor", "callable_by: orchestrator\n"),
     });
     const skillsDir = skillsFixture("roster-lineage", {});
     const roster = await delegationRoster({ roots: { agentsDirs: [agentsDir], skillsDirs: [skillsDir] }, lineage: ["worker"] });
-    expect(roster.all.map((a) => a.name)).toEqual(["oracle", "reviewer", "worker"]);
-    // worker is a cycle and oracle is orchestrator-only; reviewer names worker.
+    expect(roster.all.map((a) => a.name)).toEqual(["advisor", "reviewer", "worker"]);
+    // worker is a cycle and advisor is orchestrator-only; reviewer names worker.
     expect(roster.spawnable.map((a) => a.name)).toEqual(["reviewer"]);
   });
 });

@@ -91,13 +91,13 @@ const DISPATCH_TIMEOUT_MS = 30_000;
 
 /**
  * The agent definition the gate runs as. Its model and tool allowlist are read
- * from `agent/agents/oracle.md`, so the gate stays in sync with the fleet
+ * from `agent/agents/advisor.md`, so the gate stays in sync with the fleet
  * definition instead of hard-coding a model here.
  */
-const GATE_AGENT = "oracle";
+const GATE_AGENT = "advisor";
 
 /**
- * Fallback model if the agent definition cannot be read. Matches oracle.md's
+ * Fallback model if the agent definition cannot be read. Matches advisor.md's
  * declared model so behaviour does not silently change.
  */
 export const GATE_FALLBACK_MODEL = "openai/gpt-5.6-sol";
@@ -485,7 +485,7 @@ export default function activate(pi: ExtensionAPI): void {
 		let result: VerificationResult;
 
 		try {
-			// --- Static pass: oracle reads the repository -------------------------
+			// --- Static pass: advisor reads the repository -------------------------
 			if (snapshot.verify === "static" || snapshot.verify === "both") {
 				phase("auditing");
 				ctx.ui.notify(`Auditing the completion claim (${budget})…`, "info");

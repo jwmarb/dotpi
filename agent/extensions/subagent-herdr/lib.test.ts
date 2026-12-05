@@ -1891,7 +1891,7 @@ describe("rundir record shapes", () => {
 
 describe("agentNameRejection", () => {
   test("accepts the names this repo's agents actually use", () => {
-    for (const n of ["worker", "explorer", "librarian", "oracle", "planner", "reviewer", "spiker"]) {
+    for (const n of ["worker", "explorer", "librarian", "advisor", "planner", "reviewer", "spiker"]) {
       expect(agentNameRejection(n)).toBeUndefined();
     }
   });
@@ -1949,7 +1949,7 @@ describe("herdrAgentName", () => {
   // The scoped name is what herdr actually receives, so it — not the bare
   // definition name — is what has to satisfy herdr's rule.
   test("stays a name herdr accepts for every agent in this repo", () => {
-    for (const n of ["worker", "explorer", "librarian", "oracle", "planner", "reviewer", "spiker", "verifier"]) {
+    for (const n of ["worker", "explorer", "librarian", "advisor", "planner", "reviewer", "spiker", "verifier"]) {
       const scoped = herdrAgentName(n, makeRunId());
       expect(agentNameRejection(scoped)).toBeUndefined();
       expect(scoped.length).toBeLessThanOrEqual(32);
@@ -2065,7 +2065,7 @@ describe("formatNotice / parseNotice", () => {
   });
 
   test("accepts every agent name this repo actually uses", () => {
-    for (const agent of ["explorer", "librarian", "oracle", "planner", "reviewer", "spiker", "verifier", "worker"]) {
+    for (const agent of ["explorer", "librarian", "advisor", "planner", "reviewer", "spiker", "verifier", "worker"]) {
       expect(parseNotice(formatNotice("sub-00ff", agent, "done"))?.agent).toBe(agent);
     }
   });
@@ -3119,14 +3119,14 @@ describe("lineageRejection: cycles", () => {
 
 describe("lineageRejection: callable_by", () => {
   test("an agent with no callable_by is orchestrator-only, never implicitly public", () => {
-    expect(lineageRejection("worker", undefined, ["oracle"])).toBeDefined();
-    expect(lineageRejection("worker", [], ["oracle"])).toBeDefined();
+    expect(lineageRejection("worker", undefined, ["advisor"])).toBeDefined();
+    expect(lineageRejection("worker", [], ["advisor"])).toBeDefined();
     expect(lineageRejection("worker", undefined, [])).toBeUndefined();
-    expect(lineageRejection("worker", undefined, ["oracle"])).toContain("orchestrator");
+    expect(lineageRejection("worker", undefined, ["advisor"])).toContain("orchestrator");
   });
 
   test("`any` is the explicit public declaration", () => {
-    expect(lineageRejection("x", ["any"], ["oracle"])).toBeUndefined();
+    expect(lineageRejection("x", ["any"], ["advisor"])).toBeUndefined();
     expect(lineageRejection("x", ["any"], ["worker", "librarian"])).toBeUndefined();
     // `any` does not override the cycle rule.
     expect(lineageRejection("x", ["any"], ["x"])).toBeDefined();
@@ -3364,8 +3364,8 @@ describe("the fleet delegation graph (agents/*.md callable_by)", () => {
   const EXPECTED: Record<string, string[]> = {
     explorer: ["orchestrator", "librarian"],
     healthcheck: ["orchestrator"],
-    librarian: ["orchestrator", "oracle", "reviewer", "spiker", "verifier", "worker"],
-    oracle: ["orchestrator"],
+    librarian: ["orchestrator", "advisor", "reviewer", "spiker", "verifier", "worker"],
+    advisor: ["orchestrator"],
     planner: ["orchestrator"],
     reviewer: ["orchestrator", "worker"],
     spiker: ["orchestrator", "librarian"],
@@ -3515,7 +3515,7 @@ describe("the fleet delegation graph (agents/*.md callable_by)", () => {
     expect(roster(["worker", "reviewer"])).toEqual(["librarian"]);
     expect(roster(["worker", "reviewer", "librarian"])).toEqual(["explorer", "spiker", "summarizer"]);
     expect(roster(["librarian", "spiker"])).toEqual([]);
-    expect(roster(["oracle"])).toEqual(["librarian"]);
+    expect(roster(["advisor"])).toEqual(["librarian"]);
     expect(roster(["explorer"])).toEqual([]);
   });
 });
@@ -3592,7 +3592,7 @@ describe("parseAgentFile callable_by key", () => {
   test("reads both spellings; absent means orchestrator-only", () => {
     const mk = (fm: string) => parseAgentFile(`---\nname: a\n${fm}\n---\nbody`, "a.md");
     expect(mk("callable_by: librarian")?.callableBy).toEqual(["librarian"]);
-    expect(mk("callable_by: librarian, oracle")?.callableBy).toEqual(["librarian", "oracle"]);
+    expect(mk("callable_by: librarian, advisor")?.callableBy).toEqual(["librarian", "advisor"]);
     expect(mk("callable_by:\n  - librarian")?.callableBy).toEqual(["librarian"]);
     // Absent must stay undefined — the guard reads that as orchestrator-only.
     expect(mk("model: x")?.callableBy).toBeUndefined();

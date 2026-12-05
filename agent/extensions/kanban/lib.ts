@@ -7,7 +7,7 @@
  * runtime dependency is `@earendil-works/pi-tui`'s width helpers, which resolve
  * through this directory's `tsconfig.json` `paths` in all three.
  *
- * DESIGN (decided with the oracle; see agent/extensions/AGENTS.md)
+ * DESIGN (decided with the advisor; see agent/extensions/AGENTS.md)
  *
  * 1. **One writer.** Canonical state is a full snapshot recorded in the session
  *    branch — a `kanban` tool result's `details.state`, or a `custom` entry of
