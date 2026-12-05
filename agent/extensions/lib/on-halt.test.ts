@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
+import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
 	MAX_TIMEOUT_SECONDS,
 	KILL_GRACE_MS,
@@ -12,6 +12,8 @@ import {
 	formatWakeMessage,
 	createWatchdog,
 	createSpawnEffects,
+	onHaltTool,
+	setWatchdog,
 	type ChildHandle,
 	type HaltEffects,
 } from "../on-halt.js";
@@ -463,4 +465,103 @@ describe("real bash -c watches", () => {
 		expect(msg).toContain("[…truncated ");
 		expect(msg.length).toBeLessThan(20_000);
 	});
+});
+
+// ---------------------------------------------------------------------------
+// The tool itself: schema, ack, prompt guidance, registration.
+// ---------------------------------------------------------------------------
+
+/** A recording effects bag: spawn inputs and sends are visible to the test. */
+function recordingEffects(): { effects: HaltEffects; spawned: { command: string; cwd: string }[]; sent: string[]; children: FakeChild[] } {
+	const spawned: { command: string; cwd: string }[] = [];
+	const sent: string[] = [];
+	const children: FakeChild[] = [];
+	let seq = 0;
+	const effects: HaltEffects = {
+		spawn(input) {
+			spawned.push(input);
+			const child = new FakeChild();
+			children.push(child);
+			return child;
+		},
+		send: (text) => { sent.push(text); },
+		setTimer: () => () => {},
+		nextId: () => watchIdFor(++seq),
+	};
+	return { effects, spawned, sent, children };
+}
+
+describe("onHaltTool schema", () => {
+	test("command and timeout are both required; timeout is bounded (0, 86400]", () => {
+		const s = onHaltTool.parameters as { properties: Record<string, { exclusiveMinimum?: number; maximum?: number }>; required?: string[] };
+		expect(s.properties.command).toBeDefined();
+		expect(s.properties.timeout).toBeDefined();
+		expect(s.required).toEqual(expect.arrayContaining(["command", "timeout"]));
+		expect(s.properties.timeout.exclusiveMinimum).toBe(0);
+		expect(s.properties.timeout.maximum).toBe(MAX_TIMEOUT_SECONDS);
+	});
+	test("advertises itself in the system prompt", () => {
+		expect(onHaltTool.promptSnippet?.length).toBeGreaterThan(0);
+		expect(onHaltTool.promptGuidelines?.join(" ")).toContain("on_halt");
+	});
+});
+
+describe("onHaltTool.execute", () => {
+	test("returns the ack immediately, with the watch id and pid, and does not terminate", async () => {
+		const fx = fakeEffects();
+		setWatchdog(createWatchdog(fx.effects));
+		const result = await onHaltTool.execute("call-1", { command: "sleep 30", timeout: 300 }, undefined, undefined, { cwd: "/work" } as any);
+		// Capture the id first: bun 1.4.5's toMatchObject overwrites matched
+		// received properties with the matcher objects (verified against this bun).
+		const watchId = (result.details as { id: string }).id;
+		expect(result.details).toMatchObject({ id: expect.stringMatching(/^halt-\d+$/), status: "watching", timeout: 300 });
+		const text = (result.content[0] as { text: string }).text;
+		// The ack text says "End your turn now" (capital, per the plan's verbatim
+		// wording); the assertion pins the instruction, not its case.
+		expect(text.toLowerCase()).toContain("end your turn");
+		expect(text).toContain(watchId);
+		expect(result.terminate).toBeUndefined();     // A3: the ack must not end the batch
+		expect(result.isError).toBeUndefined();
+		// The watch is live: a timeout timer is armed, nothing has settled.
+		expect(fx.timers.length).toBe(1);
+		expect(fx.timers[0]!.ms).toBe(300_000);
+	});
+	test("an out-of-range timeout rejects before spawning", async () => {
+		const rec = recordingEffects();
+		setWatchdog(createWatchdog(rec.effects));
+		expect(rec.spawned.length).toBe(0);
+		await expect(onHaltTool.execute("call-2", { command: "true", timeout: 0 }, undefined, undefined, {} as any)).rejects.toThrow();
+		expect(rec.spawned.length).toBe(0);
+	});
+	test("an empty command rejects before spawning", async () => {
+		const rec = recordingEffects();
+		setWatchdog(createWatchdog(rec.effects));
+		await expect(onHaltTool.execute("call-3", { command: "", timeout: 30 }, undefined, undefined, {} as any)).rejects.toThrow();
+		await expect(onHaltTool.execute("call-4", { command: "   ", timeout: 30 }, undefined, undefined, {} as any)).rejects.toThrow();
+		expect(rec.spawned.length).toBe(0);
+	});
+	test("cwd comes from the session ctx; a missing ctx cwd falls back to process.cwd()", async () => {
+		const rec = recordingEffects();
+		setWatchdog(createWatchdog(rec.effects));
+		await onHaltTool.execute("call-5", { command: "true", timeout: 30 }, undefined, undefined, { cwd: "/work" } as any);
+		expect(rec.spawned[0]!.cwd).toBe("/work");
+		await onHaltTool.execute("call-6", { command: "true", timeout: 30 }, undefined, undefined, undefined);
+		expect(rec.spawned[1]!.cwd).toBe(process.cwd());
+	});
+	test("a turn abort mid-launch does not kill the watched process", async () => {
+		const rec = recordingEffects();
+		setWatchdog(createWatchdog(rec.effects));
+		const controller = new AbortController();
+		controller.abort();
+		const result = await onHaltTool.execute("call-7", { command: "sleep 30", timeout: 300 }, controller.signal, undefined, { cwd: "/work" } as any);
+		expect(result.details).toMatchObject({ status: "watching" });
+		expect(rec.spawned.length).toBe(1);
+		expect(rec.children[0]!.killCalls).toEqual([]);
+	});
+});
+
+test("the default export registers on_halt", () => {
+	const tools: any[] = [];
+	onHaltDefault({ registerTool: (t: any) => tools.push(t) } as any);
+	expect(tools.map((t) => t.name)).toEqual(["on_halt"]);
 });

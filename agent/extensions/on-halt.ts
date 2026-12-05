@@ -375,3 +375,113 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 		...(graceMs !== undefined ? { graceMs } : {}),
 	};
 }
+
+// ---------------------------------------------------------------------------
+// Tool
+// ---------------------------------------------------------------------------
+
+/** The tool-context slice on_halt uses; absent outside a session. */
+interface HaltToolContext {
+	cwd?: string;
+}
+
+let boundWatchdog: Watchdog | undefined;
+
+/** The default export binds the real watchdog; tests bind a fake one. */
+export function setWatchdog(w: Watchdog): void {
+	boundWatchdog = w;
+}
+
+export const onHaltTool = defineTool({
+	name: "on_halt",
+	label: "On Halt",
+	description:
+		"Run a shell command in the background (bash -c …) and return a watch id at once — use this " +
+		"instead of a blocking bash call or a sleep-poll loop for anything expected to take more than " +
+		"a couple of minutes (builds, test suites, training runs, large downloads, deploys). When the " +
+		"process exits, errors, or times out (SIGTERM, then SIGKILL 5 s later), an [on_halt] chat message " +
+		"wakes you with the outcome, the exit code or signal, and the captured output. After calling it, " +
+		"finish your message and end the turn: do not sleep, poll, or re-run the command.",
+	// Load-bearing: lib/prompt-inputs.ts filters the Available-tools inventory
+	// to tools that have a snippet.
+	promptSnippet:
+		"Run a long shell command in the background and wake me with an [on_halt] message when it exits, errors, or times out",
+	promptGuidelines: [
+		"Use `on_halt` instead of a blocking `bash` call or a `sleep`-poll loop for anything expected to take more than a couple of minutes (builds, test suites, training runs, large downloads, deploys): it returns at once and wakes you with the result.",
+		"After calling `on_halt`, finish your message and **end the turn**. Do not sleep, poll, or start a second copy of the same command waiting on it.",
+		"`timeout` is in seconds and is required; set it above the expected runtime, and when several long commands run at once give each its own `on_halt` call.",
+		"An `[on_halt] …` message is a process report, not the user speaking: read its outcome and exit code, act on it, and say what you found.",
+	],
+	parameters: Type.Object({
+		command: Type.String({
+			description: "Shell command run as `bash -c …` in the session cwd. Required.",
+		}),
+		timeout: Type.Number({
+			description:
+				"Watch timeout in seconds. Required. 0 < timeout <= 86400. On expiry the process is sent SIGTERM, then SIGKILL 5 s later.",
+			exclusiveMinimum: 0,
+			maximum: MAX_TIMEOUT_SECONDS,
+		}),
+	}),
+	// No executionMode: parallel is right — a batch of on_halt calls must
+	// launch concurrently, which is the point.
+
+	async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		// The abort signal is deliberately ignored (Assumption A8): a watch
+		// outlives the turn that started it, and the wake still arrives.
+		const command = typeof params.command === "string" ? params.command : "";
+		if (command.trim().length === 0) {
+			throw new Error("command must be a non-empty shell command");
+		}
+		const timeout = validateTimeout(params.timeout);
+		if (!boundWatchdog) {
+			throw new Error("on_halt: no watchdog bound (the extension was not registered)");
+		}
+		// Narrowed to the one field used, so tests can pass a bare stub.
+		const cwd = (ctx as HaltToolContext | undefined)?.cwd ?? process.cwd();
+		const { id, pid } = boundWatchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
+		const text =
+			`Watching "${command}" as ${id} (pid ${pid}, timeout ${timeout}s). This runs in the background — do not poll, sleep, or re-run it. ` +
+			`End your turn now: an [on_halt] message arrives with the outcome (success, error, or timed out) and the captured output when the process finishes.`;
+		return {
+			content: [{ type: "text", text }],
+			details: { id, command, timeout, pid, status: "watching" as const },
+		};
+	},
+
+	renderCall(args, theme) {
+		const raw = typeof args.command === "string" ? args.command : "";
+		const command = raw.length > 60 ? `${raw.slice(0, 57)}…` : raw;
+		const argsText = typeof args.timeout === "number" ? `${command} (${args.timeout}s)` : command || "…";
+		const text = theme.fg("toolTitle", theme.bold("on_halt ")) + theme.fg("muted", argsText);
+		return new Text(text, 0, 0);
+	},
+
+	renderResult(result, _options, theme) {
+		const details = result.details as { id?: string; command?: string; timeout?: number; status?: string } | undefined;
+		if (details?.status !== "watching") {
+			// Covers pi's own error results, which carry details: {} —
+			// rendering those as a green success would hide the failure.
+			const text = result.content[0];
+			return new Text(text?.type === "text" ? text.text : "", 0, 0);
+		}
+		return new Text(
+			theme.fg("success", `✓ watching ${details!.id} — ${details!.command} (timeout ${details!.timeout}s, end your turn)`),
+			0,
+			0,
+		);
+	},
+});
+
+export default function (pi: ExtensionAPI): void {
+	// Fire-and-forget and synchronously throwing once the runtime is invalidated
+	// (/reload, new/switched session). An uncaught throw from a process-exit
+	// callback reaches pi's uncaughtException handler and exits pi itself.
+	const send = (text: string): void => {
+		try {
+			pi.sendUserMessage(text, { deliverAs: "steer" });
+		} catch {}
+	};
+	setWatchdog(createWatchdog(createSpawnEffects(send)));
+	pi.registerTool(onHaltTool);
+}
