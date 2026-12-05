@@ -25,6 +25,7 @@
  */
 
 import { defineTool, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
@@ -326,4 +327,51 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 	}
 
 	return { watch, active: () => [...watches.keys()] };
+}
+
+// ---------------------------------------------------------------------------
+// The real effects: `bash -c` spawns, real timers, a module-level id counter.
+// Not detached and no `shell: true` (Assumption A5): the watcher must signal
+// the child directly. A host without `bash` on PATH fails the spawn, which
+// surfaces as an error wake (Task 5's spawn-error paths), never silently.
+// ---------------------------------------------------------------------------
+
+let spawnSeq = 0;
+
+export function createSpawnEffects(send: (text: string) => void, graceMs?: number): HaltEffects {
+	return {
+		spawn(input: { command: string; cwd: string }): ChildHandle {
+			const child = spawn("bash", ["-c", input.command], {
+				cwd: input.cwd,
+				stdio: ["ignore", "pipe", "pipe"],
+				env: process.env,
+			});
+			return {
+				get pid(): number | undefined {
+					return child.pid;
+				},
+				stdout: child.stdout,
+				stderr: child.stderr,
+				once(event: "exit" | "error", cb: (...args: never[]) => void): void {
+					if (event === "exit") {
+						child.once("exit", cb as (code: number | null, signal: NodeJS.Signals | null) => void);
+					} else {
+						child.once("error", cb as (err: Error) => void);
+					}
+				},
+				kill(signal: "SIGTERM" | "SIGKILL"): void {
+					child.kill(signal);
+				},
+			};
+		},
+		send,
+		setTimer(cb: () => void, ms: number): () => void {
+			const timer = setTimeout(cb, ms);
+			return () => clearTimeout(timer);
+		},
+		nextId(): string {
+			return watchIdFor(++spawnSeq);
+		},
+		...(graceMs !== undefined ? { graceMs } : {}),
+	};
 }

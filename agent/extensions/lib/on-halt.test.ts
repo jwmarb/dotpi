@@ -11,6 +11,7 @@ import {
 	truncateOutput,
 	formatWakeMessage,
 	createWatchdog,
+	createSpawnEffects,
 	type ChildHandle,
 	type HaltEffects,
 } from "../on-halt.js";
@@ -373,4 +374,93 @@ test("active() empties as watches settle", () => {
 	fx.children[1]!.emitExit(1, null);
 	expect(wd.active()).toEqual([]);
 	expect(fx.sent.length).toBe(2);
+});
+
+// ---------------------------------------------------------------------------
+// Real-process integration — the `bash -c` contract against live processes.
+// Skipped on win32: `bash` resolved from PATH is POSIX (Assumption A5);
+// precedent: lib/kanban's `test.skipIf(!sh)` in kanban/lib.test.ts.
+// ---------------------------------------------------------------------------
+
+/** Poll helper capped at 5 s — the plan's budget for a real wake. */
+async function waitForSend(sent: string[]): Promise<string> {
+	const deadline = Date.now() + 5_000;
+	while (sent.length === 0) {
+		if (Date.now() > deadline) throw new Error("no wake sent within 5 s");
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	return sent[0]!;
+}
+
+/** `process.kill(pid, 0)` throws once the child is really gone. */
+async function waitForGone(pid: number): Promise<void> {
+	const deadline = Date.now() + 2_000;
+	for (;;) {
+		try {
+			process.kill(pid, 0);
+		} catch {
+			return;
+		}
+		if (Date.now() > deadline) throw new Error(`pid ${pid} still alive 2 s after the wake`);
+		await new Promise((r) => setTimeout(r, 25));
+	}
+}
+
+describe("real bash -c watches", () => {
+	test.skipIf(process.platform === "win32")("success: exit 0 wakes with the output", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		wd.watch({ command: "echo hi; exit 0", cwd: process.cwd(), timeoutMs: 30_000 });
+		const msg = await waitForSend(sent);
+		expect(msg.startsWith("[on_halt]")).toBe(true);
+		expect(msg).toContain("— success");
+		expect(msg).toContain("exit code: 0");
+		expect(msg).toContain("hi");
+	});
+
+	test.skipIf(process.platform === "win32")("error: a non-zero exit captures stderr", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		wd.watch({ command: "echo bad >&2; exit 3", cwd: process.cwd(), timeoutMs: 30_000 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("— error");
+		expect(msg).toContain("exit code: 3");
+		expect(msg).toContain("bad");
+	});
+
+	test.skipIf(process.platform === "win32")("signal death: kill -TERM $$ names the signal", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		wd.watch({ command: "kill -TERM $$", cwd: process.cwd(), timeoutMs: 30_000 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("— error");
+		expect(msg).toContain("signal: SIGTERM");
+	});
+
+	test.skipIf(process.platform === "win32")("timeout: SIGTERM lands and the child is gone", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		const { pid } = wd.watch({ command: "sleep 30", cwd: process.cwd(), timeoutMs: 300 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("timed out");
+		await waitForGone(pid!);
+	});
+
+	test.skipIf(process.platform === "win32")("a SIGTERM-ignoring child is SIGKILLed after the grace", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }, 300));
+		const { pid } = wd.watch({ command: 'trap "" TERM; sleep 30', cwd: process.cwd(), timeoutMs: 300 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("SIGTERM+SIGKILL");
+		await waitForGone(pid!);
+	});
+
+	test.skipIf(process.platform === "win32")("a runaway child is truncated into the message cap", async () => {
+		const sent: string[] = [];
+		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
+		wd.watch({ command: "yes | head -c 500000", cwd: process.cwd(), timeoutMs: 30_000 });
+		const msg = await waitForSend(sent);
+		expect(msg).toContain("[…truncated ");
+		expect(msg.length).toBeLessThan(20_000);
+	});
 });
