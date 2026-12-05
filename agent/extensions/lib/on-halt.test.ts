@@ -70,7 +70,6 @@ describe("createOutputAccumulator", () => {
 		acc.append("a"); acc.append("B"); acc.append("c");
 		expect(acc.snapshot().text).toBe("aBc");
 	});
-});
 	test("retention is bounded at the limit: a chatty child cannot grow the heap", () => {
 		const acc = createOutputAccumulator(1000);
 		for (let i = 0; i < 1000; i++) acc.append("x".repeat(100)); // 100 000 chars = 100× the limit
@@ -93,6 +92,7 @@ describe("createOutputAccumulator", () => {
 		expect(s.totalChars).toBe(120);
 		expect(s.droppedChars).toBe(20);
 	});
+});
 
 describe("truncateOutput", () => {
 	test("short text passes through untouched", () => expect(truncateOutput("abc")).toBe("abc"));
@@ -200,9 +200,9 @@ test("the fence out-runs the longest backtick run in the body", () => {
 // log — the BriefingEffects pattern in subagent-herdr/briefing.ts).
 // ---------------------------------------------------------------------------
 
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-/** The settle now waits for stdio drain: poll until `count` wakes have been sent. */
+/** Poll until `count` wakes have been sent. The 2 s deadline is shorter than
+ * the default drain grace (KILL_GRACE_MS = 5 s), so a wake that settled only
+ * on the grace fails here: every closeStreams test pins drain-wins settle. */
 async function awaitWakes(sent: string[], count = 1): Promise<void> {
 	const deadline = Date.now() + 2_000;
 	while (sent.length < count) {
@@ -289,7 +289,7 @@ interface FakeFx {
 	children: FakeChild[];
 }
 
-function fakeEffects(opts?: { graceMs?: number; exitOnSpawn?: { code: number | null; signal: string | null }; spawnThrows?: Error }): FakeFx {
+function fakeEffects(opts?: { graceMs?: number; drainMs?: number; exitOnSpawn?: { code: number | null; signal: string | null }; spawnThrows?: Error }): FakeFx {
 	const sent: string[] = [];
 	const timers: { cb: () => void; ms: number }[] = [];
 	const children: FakeChild[] = [];
@@ -312,6 +312,7 @@ function fakeEffects(opts?: { graceMs?: number; exitOnSpawn?: { code: number | n
 		},
 		nextId: () => watchIdFor(++seq),
 		...(opts?.graceMs !== undefined ? { graceMs: opts.graceMs } : {}),
+		...(opts?.drainMs !== undefined ? { drainMs: opts.drainMs } : {}),
 	};
 	return { effects, sent, timers, children };
 }
@@ -366,6 +367,24 @@ test("spawn error sends an error wake and never throws", async () => {
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("spawn failed");
 	expect(fx.sent[0]).toContain("spawn bash ENOENT");
+	expect(wd.active()).toEqual([]);
+});
+
+test("a second settlement report on the same child is latched: exactly one wake", async () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	const child = fx.children[0]!;
+	child.emitExit(0, null);
+	// Both later reports hit the wakeInfo latch: the exit report wins, the
+	// error and the second exit are dropped — one wake, and the record is gone.
+	child.emitError(new Error("late error after exit"));
+	child.emitExit(1, null);
+	child.closeStreams();
+	await awaitWakes(fx.sent);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("exit code: 0");
+	expect(fx.sent[0]).not.toContain("spawn failed");
 	expect(wd.active()).toEqual([]);
 });
 
@@ -433,6 +452,9 @@ test("an exit arriving before watch() returns is still sent (no ack gating)", as
 	const fx = fakeEffects({ exitOnSpawn: { code: 0, signal: null } });
 	const wd = createWatchdog(fx.effects);
 	const r = wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	// The wakeInfo gate: the replayed exit arrived during watch(), so no
+	// timeout timer was ever armed (the drain grace is not an effects timer).
+	expect(fx.timers.length).toBe(0);
 	// The exit was replayed inside watch(); the wake follows the stdio drain.
 	fx.children[0]!.closeStreams();
 	await awaitWakes(fx.sent);
@@ -485,6 +507,22 @@ test("the wake waits for the streams to drain: output emitted before close is ca
 	child.closeStreams();
 	await awaitWakes(fx.sent);
 	expect(fx.sent[0]).toContain("the tail line");
+});
+
+test("a stream that never ends does not stall the wake: the drain grace settles it", async () => {
+	const fx = fakeEffects({ drainMs: 50 });
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "daemon", cwd: "/work", timeoutMs: 30_000 });
+	const child = fx.children[0]!;
+	child.stdout.write("retained before the stall\n");
+	child.emitExit(0, null);
+	// Neither stream is closed: a writer outside the killed group keeps the
+	// pipe open past the child's exit, so the pumps never resolve. The wake
+	// must still arrive — after the drain grace — with whatever was retained.
+	await awaitWakes(fx.sent);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("retained before the stall");
+	expect(wd.active()).toEqual([]);
 });
 
 test("a throwing send cannot propagate out of the watchdog", async () => {
@@ -596,16 +634,31 @@ describe("real bash -c watches", () => {
 	test.skipIf(process.platform === "win32")("multi-byte output arrives intact across chunk boundaries", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
-		// 3 000 é✓ repeats (~15 KB of UTF-8) straddle the pipe's read-buffer chunk
-		// boundaries; the stream decodes as utf8, so not one character may be
-		// mangled by a split multi-byte sequence.
-		wd.watch({ command: "printf 'héllo →✓\\n'; for i in $(seq 1 3000); do printf 'é✓'; done", cwd: process.cwd(), timeoutMs: 30_000 });
+		// 200 000 bytes of 5-byte "é✓" sequences: the pipe's 64 KiB read buffer
+		// chunks the stream at byte boundaries that land mid-sequence — any
+		// stream > 65 536 bytes of multi-byte chars has split reads (a
+		// 65 536-byte read boundary sits 1 byte into an é, since 65 536 mod 5 =
+		// 1). Under per-chunk `Buffer.toString("utf-8")` decoding every split
+		// sequence decodes to U+FFFD at its boundary, so the no-U+FFFD
+		// assertions below would fail; setEncoding("utf8") keeps the decoder
+		// stateful across chunks, so not one character may be mangled. The
+		// accumulator drops the middle (~100 000 chars > its 64 000 cap), so
+		// the head and tail regions around the truncation marker are checked
+		// separately.
+		wd.watch({ command: "printf 'héllo →✓\\n'; yes 'é✓' | head -c 200000", cwd: process.cwd(), timeoutMs: 30_000 });
 		const msg = await waitForSend(sent);
 		expect(msg).toContain("héllo →✓");
 		// Count within the output body only: the `command:` header echoes the
 		// command line, which contains one é✓ of its own.
 		const body = msg.slice(msg.indexOf("output ("));
-		expect(body.split("é✓").length - 1).toBe(3000);
+		const marker = body.indexOf("[…truncated ");
+		expect(marker).toBeGreaterThan(0);
+		const headPart = body.slice(0, marker);
+		const tailPart = body.slice(marker);
+		// Both retained regions are dense in intact é✓ pairs: the 16 000-char
+		// message cap keeps ~8 000 chars of each side (~2 600 pairs per side).
+		expect(headPart.split("é✓").length - 1).toBeGreaterThan(1000);
+		expect(tailPart.split("é✓").length - 1).toBeGreaterThan(1000);
 		expect(msg).not.toContain("\uFFFD");
 	});
 
