@@ -174,3 +174,156 @@ export function formatWakeMessage(input: WakeMessageInput): string {
 	lines.push(`End of ${WAKE_MARKER} watch ${input.id}.`);
 	return lines.join("\n");
 }
+
+// ---------------------------------------------------------------------------
+// The watcher: a process-exit state machine behind an effects bag (the
+// BriefingEffects pattern — a fake is an object literal with a call log).
+// ---------------------------------------------------------------------------
+
+/** The slice of a spawned child the watcher uses; faked in lib/on-halt.test.ts. */
+export interface ChildHandle {
+	readonly pid: number | undefined;
+	readonly stdout: NodeJS.ReadableStream | null;
+	readonly stderr: NodeJS.ReadableStream | null;
+	once(event: "exit", cb: (code: number | null, signal: string | null) => void): void;
+	once(event: "error", cb: (err: Error) => void): void;
+	kill(signal: "SIGTERM" | "SIGKILL"): void;
+}
+
+/** Everything the watcher needs from outside. */
+export interface HaltEffects {
+	spawn(input: { command: string; cwd: string }): ChildHandle;
+	/** Wrapped by the caller; never throws. */
+	send(text: string): void;
+	/** Returns a cancel fn. */
+	setTimer(cb: () => void, ms: number): () => void;
+	nextId(): string;
+	/** How long a SIGTERM-ignoring child gets before SIGKILL. Default KILL_GRACE_MS. */
+	graceMs?: number;
+}
+
+export interface Watchdog {
+	watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined };
+	/** Ids of unsettled watches, in start order. */
+	active(): readonly string[];
+}
+
+interface WatchRecord {
+	handle: ChildHandle;
+	cancelTimers: (() => void)[];
+	settled: boolean;
+}
+
+/**
+ * One `createWatchdog` per pi process. Each watch spawns the command, pipes
+ * both streams into one accumulator, arms the timeout, and settles exactly
+ * once: the exit listener is the single settlement path (a `settled` latch —
+ * whichever settles first cleans up the rest), classifies the outcome, sends
+ * the wake through `effects.send`, and drops the record.
+ */
+export function createWatchdog(effects: HaltEffects): Watchdog {
+	const watches = new Map<string, WatchRecord>();
+
+	/** Drain one stream into the accumulator; a broken pipe must not throw. */
+	const pump = (stream: NodeJS.ReadableStream | null, acc: { append(chunk: string): void }): void => {
+		if (!stream) return;
+		void (async () => {
+			try {
+				for await (const chunk of stream as AsyncIterable<Uint8Array | string>) {
+					acc.append(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8"));
+				}
+			} catch {
+				// The pipe breaking when pi exits is not an error to report.
+			}
+		})();
+	};
+
+	function watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined } {
+		const id = effects.nextId();
+		const start = Date.now();
+		const acc = createOutputAccumulator();
+		let timedOut = false;
+		let sigkillFired = false;
+
+		const wake = (exitCode: number | null, signal: string | null, spawnError?: string): void => {
+			if (record.settled) return;
+			record.settled = true;
+			for (const cancel of record.cancelTimers.splice(0)) cancel();
+			effects.send(
+				formatWakeMessage({
+					id,
+					command: input.command,
+					cwd: input.cwd,
+					outcome: classifyExit({ exitCode, signal, timedOut }),
+					exitCode,
+					signal,
+					killPhase: timedOut ? (sigkillFired ? "SIGTERM+SIGKILL" : "SIGTERM") : null,
+					...(spawnError !== undefined ? { spawnError } : {}),
+					elapsedMs: Date.now() - start,
+					timeoutMs: input.timeoutMs,
+					output: acc.snapshot().text,
+				}),
+			);
+			watches.delete(id);
+		};
+		let handle: ChildHandle;
+		try {
+			handle = effects.spawn({ command: input.command, cwd: input.cwd });
+		} catch (err) {
+			// A spawn that throws synchronously must not throw into the tool
+			// call: report it as a wake and return without a pid.
+			effects.send(
+				formatWakeMessage({
+					id,
+					command: input.command,
+					cwd: input.cwd,
+					outcome: "error",
+					exitCode: null,
+					signal: null,
+					killPhase: null,
+					spawnError: err instanceof Error ? err.message : String(err),
+					elapsedMs: Date.now() - start,
+					output: "",
+				}),
+			);
+			return { id, pid: undefined };
+		}
+
+		const record: WatchRecord = { handle, cancelTimers: [], settled: false };
+		watches.set(id, record);
+
+		handle.once("exit", (code, signal) => wake(code, signal));
+		handle.once("error", (err) => wake(null, null, err instanceof Error ? err.message : String(err)));
+
+		pump(handle.stdout, acc);
+		pump(handle.stderr, acc);
+
+		if (!record.settled) {
+			const cancelTimeout = effects.setTimer(() => {
+				if (record.settled) return;
+				timedOut = true;
+				try {
+					handle.kill("SIGTERM");
+				} catch {
+					// The child may have died between the timer firing and the kill.
+				}
+				record.cancelTimers.push(
+					effects.setTimer(() => {
+						if (record.settled) return;
+						sigkillFired = true;
+						try {
+							handle.kill("SIGKILL");
+						} catch {
+							// Same race as above.
+						}
+					}, effects.graceMs ?? KILL_GRACE_MS),
+				);
+			}, input.timeoutMs);
+			record.cancelTimers.push(cancelTimeout);
+		}
+
+		return { id, pid: handle.pid };
+	}
+
+	return { watch, active: () => [...watches.keys()] };
+}

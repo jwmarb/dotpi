@@ -10,6 +10,9 @@ import {
 	createOutputAccumulator,
 	truncateOutput,
 	formatWakeMessage,
+	createWatchdog,
+	type ChildHandle,
+	type HaltEffects,
 } from "../on-halt.js";
 
 test("caps and constants match the spec", () => {
@@ -125,4 +128,249 @@ test("a big output is truncated and the marker appears in the message", () => {
 test("no output says so rather than printing an empty fence", () => {
 	const msg = formatWakeMessage({ ...base, output: "", outcome: "success", exitCode: 0, signal: null, killPhase: null });
 	expect(msg).toContain("(no output)");
+});
+
+// ---------------------------------------------------------------------------
+// The watchdog, behind fake effects (a fake is an object literal with a call
+// log — the BriefingEffects pattern in subagent-herdr/briefing.ts).
+// ---------------------------------------------------------------------------
+
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+class FakeStream {
+	private queue: string[] = [];
+	private waiter: (() => void) | null = null;
+	private closed = false;
+	write(chunk: string): void {
+		this.queue.push(chunk);
+		if (this.waiter) { const w = this.waiter; this.waiter = null; w(); }
+	}
+	close(): void {
+		this.closed = true;
+		if (this.waiter) { const w = this.waiter; this.waiter = null; w(); }
+	}
+	async *[Symbol.asyncIterator](): AsyncGenerator<string, void, unknown> {
+		while (true) {
+			while (this.queue.length > 0) yield this.queue.shift()!;
+			if (this.closed) return;
+			await new Promise<void>((resolve) => { this.waiter = resolve; });
+		}
+	}
+}
+
+class FakeChild implements ChildHandle {
+	readonly pid: number | undefined = 4242;
+	readonly stdout = new FakeStream();
+	readonly stderr = new FakeStream();
+	readonly killCalls: ("SIGTERM" | "SIGKILL")[] = [];
+	private exitCbs: ((code: number | null, signal: string | null) => void)[] = [];
+	private errorCbs: ((err: Error) => void)[] = [];
+	private exit: { code: number | null; signal: string | null } | undefined;
+	private error: Error | undefined;
+
+	constructor(earlyExit?: { code: number | null; signal: string | null }) {
+		if (earlyExit) this.exit = earlyExit;
+	}
+
+	once(event: "exit", cb: (code: number | null, signal: string | null) => void): void;
+	once(event: "error", cb: (err: Error) => void): void;
+	once(event: "exit" | "error", cb: (...args: never[]) => void): void {
+		if (event === "exit") {
+			// Replay: an exit that arrived before the listener was registered.
+			if (this.exit !== undefined) return void cb(this.exit.code as never, this.exit.signal as never);
+			this.exitCbs.push(cb as never);
+		} else {
+			if (this.error !== undefined) return void cb(this.error as never);
+			this.errorCbs.push(cb as never);
+		}
+	}
+
+	emitExit(code: number | null, signal: string | null): void {
+		this.exit = { code, signal };
+		this.stdout.close();
+		this.stderr.close();
+		for (const cb of this.exitCbs.splice(0)) cb(code, signal);
+	}
+
+	emitError(err: Error): void {
+		this.error = err;
+		this.stdout.close();
+		this.stderr.close();
+		for (const cb of this.errorCbs.splice(0)) cb(err);
+	}
+
+	kill(signal: "SIGTERM" | "SIGKILL"): void {
+		this.killCalls.push(signal);
+	}
+}
+
+interface FakeFx {
+	effects: HaltEffects;
+	sent: string[];
+	timers: { cb: () => void; ms: number }[];
+	children: FakeChild[];
+}
+
+function fakeEffects(opts?: { graceMs?: number; exitOnSpawn?: { code: number | null; signal: string | null }; spawnThrows?: Error }): FakeFx {
+	const sent: string[] = [];
+	const timers: { cb: () => void; ms: number }[] = [];
+	const children: FakeChild[] = [];
+	let seq = 0;
+	const effects: HaltEffects = {
+		spawn: () => {
+			if (opts?.spawnThrows) throw opts.spawnThrows;
+			const child = new FakeChild(opts?.exitOnSpawn);
+			children.push(child);
+			return child;
+		},
+		send: (text) => { sent.push(text); },
+		setTimer: (cb, ms) => {
+			const entry = { cb, ms };
+			timers.push(entry);
+			return () => {
+				const i = timers.indexOf(entry);
+				if (i >= 0) timers.splice(i, 1);
+			};
+		},
+		nextId: () => watchIdFor(++seq),
+		...(opts?.graceMs !== undefined ? { graceMs: opts.graceMs } : {}),
+	};
+	return { effects, sent, timers, children };
+}
+
+test("exit 0 sends one success wake naming the watch id", async () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	const r = wd.watch({ command: "echo hello", cwd: "/work", timeoutMs: 30_000 });
+	expect(r.id).toBe("halt-1");
+	const child = fx.children[0]!;
+	child.stdout.write("hello\n");
+	await tick();
+	child.emitExit(0, null);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]!.startsWith("[on_halt] watch halt-1 — success\n")).toBe(true);
+	expect(fx.sent[0]).toContain("hello");
+	expect(wd.active()).toEqual([]);
+});
+
+test("non-zero exit sends an error wake with the exit code", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "exit 4", cwd: "/work", timeoutMs: 30_000 });
+	fx.children[0]!.emitExit(4, null);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("— error");
+	expect(fx.sent[0]).toContain("exit code: 4");
+});
+
+test("signal death sends an error wake with the signal", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "crash", cwd: "/work", timeoutMs: 30_000 });
+	fx.children[0]!.emitExit(null, "SIGSEGV");
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("— error");
+	expect(fx.sent[0]).toContain("signal: SIGSEGV");
+});
+
+test("spawn error sends an error wake and never throws", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	fx.children[0]!.emitError(new Error("spawn bash ENOENT"));
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("spawn failed");
+	expect(fx.sent[0]).toContain("spawn bash ENOENT");
+	expect(wd.active()).toEqual([]);
+});
+
+test("a synchronous spawn throw is reported as a wake, not thrown into the tool call", () => {
+	const fx = fakeEffects({ spawnThrows: new Error("spawn bash ENOENT") });
+	const wd = createWatchdog(fx.effects);
+	const r = wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	expect(r.pid).toBeUndefined();
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("spawn failed");
+	expect(wd.active()).toEqual([]);
+});
+
+test("timeout SIGTERMs the child, reports timeout, and cancels the grace timer when it dies", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "sleep 30", cwd: "/work", timeoutMs: 30_000 });
+	const child = fx.children[0]!;
+	expect(fx.timers.length).toBe(1);
+	expect(fx.timers[0]!.ms).toBe(30_000);
+	fx.timers[0]!.cb();
+	expect(child.killCalls).toEqual(["SIGTERM"]);
+	// The grace timer is armed and must be cancelled when the child dies.
+	expect(fx.timers.length).toBe(2);
+	child.emitExit(null, "SIGTERM");
+	expect(fx.timers.length).toBe(0);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("— timeout");
+	expect(fx.sent[0]).toContain("timed out after 30s (SIGTERM)");
+	expect(fx.sent[0]).not.toContain("SIGKILL");
+});
+
+test("a child that ignores SIGTERM is SIGKILLed after the grace and reports SIGTERM+SIGKILL", () => {
+	const fx = fakeEffects({ graceMs: 200 });
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "trap '' TERM; sleep 30", cwd: "/work", timeoutMs: 300 });
+	const child = fx.children[0]!;
+	fx.timers[0]!.cb(); // timeout → SIGTERM
+	expect(child.killCalls).toEqual(["SIGTERM"]);
+	expect(fx.timers.length).toBe(2);
+	expect(fx.timers[1]!.ms).toBe(200);
+	fx.timers[1]!.cb(); // grace expired → SIGKILL
+	expect(child.killCalls).toEqual(["SIGTERM", "SIGKILL"]);
+	child.emitExit(null, "SIGKILL");
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("timed out");
+	expect(fx.sent[0]).toContain("SIGTERM+SIGKILL");
+});
+
+test("a child exiting on its own cancels the timeout timer", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	expect(fx.timers.length).toBe(1);
+	fx.children[0]!.emitExit(0, null);
+	expect(fx.timers.length).toBe(0);
+});
+
+test("an exit arriving before watch() returns is still sent (no ack gating)", () => {
+	const fx = fakeEffects({ exitOnSpawn: { code: 0, signal: null } });
+	const wd = createWatchdog(fx.effects);
+	const r = wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+	// The moment watch() returns — no await, no ack round-trip.
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain(`[on_halt] watch ${r.id} — success`);
+	expect(wd.active()).toEqual([]);
+});
+
+test("concurrent watches get unique ids and each wakes exactly itself", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	const a = wd.watch({ command: "run-a", cwd: "/work", timeoutMs: 30_000 });
+	const b = wd.watch({ command: "run-b", cwd: "/work", timeoutMs: 30_000 });
+	expect([a.id, b.id]).toEqual(["halt-1", "halt-2"]);
+	fx.children[0]!.emitExit(0, null);
+	expect(fx.sent.length).toBe(1);
+	expect(fx.sent[0]).toContain("halt-1");
+	expect(fx.sent[0]).toContain("command: run-a");
+	expect(fx.sent[0]).not.toContain("halt-2");
+	expect(wd.active()).toEqual(["halt-2"]);
+});
+
+test("active() empties as watches settle", () => {
+	const fx = fakeEffects();
+	const wd = createWatchdog(fx.effects);
+	wd.watch({ command: "run-a", cwd: "/work", timeoutMs: 30_000 });
+	wd.watch({ command: "run-b", cwd: "/work", timeoutMs: 30_000 });
+	expect(wd.active()).toEqual(["halt-1", "halt-2"]);
+	fx.children[0]!.emitExit(0, null);
+	fx.children[1]!.emitExit(1, null);
+	expect(wd.active()).toEqual([]);
+	expect(fx.sent.length).toBe(2);
 });
