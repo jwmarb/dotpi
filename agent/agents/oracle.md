@@ -4,7 +4,7 @@ description: Read-only consultation for high-stakes architecture decisions and l
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 skills: scrape-web-as-markdown, codebase-design, systematic-debugging
 callable_by: orchestrator
-model: qwen/qwen4-35b-a3b|xhigh
+model: qwen/qwen3.8-flash-next|xhigh
 fallback_models: deepseek/deepseek-v4-flash|max
 ---
 
