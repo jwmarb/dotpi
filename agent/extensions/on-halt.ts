@@ -89,23 +89,67 @@ export interface OutputSnapshot {
 /**
  * Bounded output capture: head = first `limit/2`, tail = last `limit/2`, kept
  * live so a chatty child (e.g. `yes`) is capped at the accumulator, before
- * formatting. stdout and stderr are appended into one stream, interleaved in
- * arrival order (Assumption A4 — no per-stream tagging).
+ * formatting. The bound is enforced **at append time**: retention never
+ * exceeds `limit` chars, so a child watched for 24 h (e.g. `tail -f`) cannot
+ * grow the pi process's heap with its output. stdout and stderr are appended
+ * into one stream, interleaved in arrival order (Assumption A4 — no
+ * per-stream tagging).
  */
-export function createOutputAccumulator(limit = MAX_CAPTURED_CHARS): { append(chunk: string): void; snapshot(): OutputSnapshot } {
-	const chunks: string[] = [];
+export function createOutputAccumulator(limit = MAX_CAPTURED_CHARS): { append(chunk: string): void; retainedChars(): number; snapshot(): OutputSnapshot } {
+	const headSize = Math.floor(limit / 2);
+	const tailSize = limit - headSize;
+	const head: string[] = [];
+	const tail: string[] = [];
+	let headLen = 0;
+	let tailLen = 0;
 	let totalChars = 0;
+	let headFull = false;
+
+	/** Append to the rolling tail, dropping from the front to keep `tailSize`. */
+	const pushTail = (chunk: string): void => {
+		tail.push(chunk);
+		tailLen += chunk.length;
+		while (tailLen > tailSize && tail.length > 0) {
+			const front = tail[0]!;
+			const excess = tailLen - tailSize;
+			if (front.length <= excess) {
+				tail.shift();
+				tailLen -= front.length;
+			} else {
+				tail[0] = front.slice(excess);
+				tailLen -= excess;
+			}
+		}
+	};
+
 	return {
 		append(chunk: string): void {
 			if (chunk.length === 0) return;
-			chunks.push(chunk);
 			totalChars += chunk.length;
+			if (!headFull) {
+				const room = headSize - headLen;
+				if (chunk.length <= room) {
+					head.push(chunk);
+					headLen += chunk.length;
+					if (headLen >= headSize) headFull = true;
+					return;
+				}
+				if (room > 0) {
+					head.push(chunk.slice(0, room));
+					headLen += room;
+				}
+				headFull = true;
+				pushTail(chunk.slice(room));
+				return;
+			}
+			pushTail(chunk);
+		},
+		/** Chars retained in memory right now — the append-time bound, testable. */
+		retainedChars(): number {
+			return headLen + tailLen;
 		},
 		snapshot(): OutputSnapshot {
-			const full = chunks.join("");
-			if (full.length <= limit) return { text: full, totalChars, droppedChars: 0 };
-			const head = Math.floor(limit / 2);
-			const text = full.slice(0, head) + full.slice(full.length - (limit - head));
+			const text = head.join("") + tail.join("");
 			return { text, totalChars, droppedChars: totalChars - text.length };
 		},
 	};

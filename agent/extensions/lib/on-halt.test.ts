@@ -70,6 +70,28 @@ describe("createOutputAccumulator", () => {
 		expect(acc.snapshot().text).toBe("aBc");
 	});
 });
+	test("retention is bounded at the limit: a chatty child cannot grow the heap", () => {
+		const acc = createOutputAccumulator(1000);
+		for (let i = 0; i < 1000; i++) acc.append("x".repeat(100)); // 100 000 chars = 100× the limit
+		expect(acc.retainedChars()).toBeLessThanOrEqual(1000);
+		const s = acc.snapshot();
+		expect(acc.retainedChars()).toBe(1000);
+		expect(s.totalChars).toBe(100_000);
+		expect(s.text.length).toBe(1000);
+		expect(s.text).toBe("x".repeat(1000));
+		expect(s.droppedChars).toBe(99_000);
+	});
+	test("retention tracks the stream until the limit, then pins there", () => {
+		const acc = createOutputAccumulator(100);
+		acc.append("a".repeat(60));
+		expect(acc.retainedChars()).toBe(60);
+		acc.append("b".repeat(60));
+		expect(acc.retainedChars()).toBe(100);
+		const s = acc.snapshot();
+		expect(s.text).toBe("a".repeat(50) + "b".repeat(50));
+		expect(s.totalChars).toBe(120);
+		expect(s.droppedChars).toBe(20);
+	});
 
 describe("truncateOutput", () => {
 	test("short text passes through untouched", () => expect(truncateOutput("abc")).toBe("abc"));
