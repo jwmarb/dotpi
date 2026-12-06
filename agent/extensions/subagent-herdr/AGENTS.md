@@ -1,7 +1,7 @@
 # subagent-herdr — herdr-backed delegation: `subagent`/`subagent_tasks`, run dirs, the child completion handshake
 
 Every delegation is a herdr tab in the orchestrator's workspace running a native `pi` TUI. If the workspace is
-unknown or `tab create` is unavailable, it falls back to a pane split (`herdr.ts:293-300`). Each delegation also
+unknown or `tab create` is unavailable, it falls back to a pane split (`herdr.ts:295-298`). Each delegation also
 gets a run dir under `agent/subagent-runs/`. Line refs were checked on 2026-11-22 against herdr **0.9.0** (`herdr --version`).
 
 ## WHERE TO LOOK
@@ -97,7 +97,13 @@ cd agent/extensions/subagent-herdr && npm install && ./node_modules/.bin/tsc -p 
 This paths-less scope resolves `@earendil-works/*` through the repo-root `node_modules` link. It is the first scope
 to fail if that link is missing. Copy `model-fallback/tsconfig.json`'s `paths` to opt in.
 
-## ANTI-PATTERNS
+### Test harness notes
+
+- `tsconfig.json` `include` omits every `*.test.ts` — `tsc -p tsconfig.json` typechecks only the 11 runtime modules. Tests are never typechecked by this config.
+- `wake.test.ts` has no corresponding `wake.ts` — it is the largest suite (4527 lines) and tests `index.ts` factory wiring. Naming trap.
+- Test env isolation is manual: `loadExtensionInDir` repoints `PI_CODING_AGENT_DIR` at a temp dir per test and *leaves it set*, so each suite must capture and restore it or sibling suites in the same process see the wrong env.
+
+
 
 - Hand-writing run-dir paths, JSON shapes or the notice grammar outside `rundir.ts`.
 - Any blocking wait, poll loop or sleep-until-done in the parent. Switching the wake back to `followUp`.

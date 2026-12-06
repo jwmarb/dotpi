@@ -4,7 +4,7 @@
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
-  "hideThinkingBlock": false,
+  "hideThinkingBlock": true,
   "steeringMode": "all",
   "extensions": [
     "+builtin:mcp",

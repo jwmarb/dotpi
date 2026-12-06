@@ -1,6 +1,6 @@
 # kanban — the orchestrator's board: single-writer state, settle guard, read-only side-pane viewer
 
-The inventory row is in the repo-root `AGENTS.md` (`:50`). This file covers what you need to change the module itself.
+The inventory row is in the repo-root `AGENTS.md` (`:51`). This file covers what you need to change the module itself.
 Line refs were checked on 2026-11-24. The files change often, so grep for the exported name if a ref misses.
 
 ## WHERE TO LOOK
