@@ -601,7 +601,7 @@ describe("the kanban board section is gated on the tool existing", () => {
     // three-trivial-step request became a board the user has to look at. The per-call cap is
     // the one a planner's plan runs into, and the prose points at the cap instead of restating
     // it: the model learns the real number from the tool's own refusal, which interpolates
-    // `MAX_ADD_PER_CALL` (`kanban/lib.ts:311`). Do not re-add a numeral here — asserting on the
+    // `MAX_ADD_PER_CALL` (`kanban/lib.ts:304`). Do not re-add a numeral here — asserting on the
     // pointer keeps raising that cap a one-line change with nothing to resync.
     const s = board({ hasKanban: true });
     expect(s).toContain("Skip the board for a single step, or for trivial work");

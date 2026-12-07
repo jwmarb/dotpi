@@ -104,13 +104,13 @@ import {
   qualifiesAsAnswer,
   reportsPath,
   requiresResultBlock,
-  RUN_ID_PATTERN,
   runDirBasesOf,
   runsDir,
   systemPromptPath,
   visibleTextOf,
 } from "./rundir.js";
 import { agentDir } from "../lib/layout.js";
+import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";

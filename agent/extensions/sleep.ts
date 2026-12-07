@@ -2,10 +2,11 @@
  * sleep extension — lets the agent pause for a bounded delay, then carry on.
  *
  * Registers a `sleep` tool: the model calls it with a required timeout in
- * seconds (0 < timeout <= 3600). The tool waits that long (abortably) and
- * then returns an ordinary result, so the agent loop makes another model call
- * and the agent resumes exactly where it left off — the point is "wait for
- * the background job, then check on it", not "stop working".
+ * seconds (0 < timeout <= MAX_TIMEOUT_SECONDS). The tool waits that long
+ * (abortably) and then returns an ordinary result, so the agent loop makes
+ * another model call and the agent resumes exactly where it left off — the
+ * point is "wait for the background job, then check on it", not "stop
+ * working".
  *
  * It deliberately does NOT return `terminate: true`. It once did, and that
  * ended the run the moment the timer fired: the model never saw the result,
@@ -32,6 +33,7 @@
 import { defineTool, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { elapsedSeconds, validateTimeout } from "./lib/wait-budget.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -57,28 +59,6 @@ interface WakeSource {
 }
 
 // ---------------------------------------------------------------------------
-// Pure logic (tested from lib/sleep.test.ts)
-// ---------------------------------------------------------------------------
-
-/**
- * Validate a model-supplied timeout. Throws for non-number, non-finite,
- * non-positive, and over-limit values; returns valid fractional values
- * unchanged.
- */
-export function validateTimeout(timeout: unknown): number {
-    if (typeof timeout !== "number" || !Number.isFinite(timeout)) {
-        throw new Error(`timeout must be a finite number of seconds, got ${String(timeout)}`);
-    }
-    if (timeout <= 0) {
-        throw new Error(`timeout must be greater than 0 seconds, got ${timeout}`);
-    }
-    if (timeout > MAX_TIMEOUT_SECONDS) {
-        throw new Error(`timeout must be at most ${MAX_TIMEOUT_SECONDS} seconds, got ${timeout}`);
-    }
-    return timeout;
-}
-
-// ---------------------------------------------------------------------------
 // Tool
 // ---------------------------------------------------------------------------
 
@@ -86,13 +66,13 @@ export const sleepTool = defineTool({
     name: "sleep",
     label: "Sleep",
     description:
-        "Pause for a required timeout in seconds (0 < timeout <= 3600), then continue working: the " +
+        `Pause for a required timeout in seconds (0 < timeout <= ${MAX_TIMEOUT_SECONDS}), then continue working: the ` +
         "result comes back to you like any other tool result and the turn goes on. Use it to wait on " +
         "a bounded real-world delay (a background process, a CI run, a deploy) before checking on it. " +
         "It wakes early if a message (a subagent briefing, a user message) is queued while sleeping. " +
         "Do not use it to end your turn — to wait for a subagent or the user, just end the turn plainly.",
     promptSnippet:
-        "Pause for a required timeout (seconds, max 3600), then resume the turn; wakes early on a queued message",
+        `Pause for a required timeout (seconds, max ${MAX_TIMEOUT_SECONDS}), then resume the turn; wakes early on a queued message`,
     promptGuidelines: [
         "Use sleep to wait on a bounded real-world delay (background jobs, CI, deploys) and then continue: after it returns, check on whatever you were waiting for. The timeout is in seconds and is required.",
         "sleep does not end the turn. If the only thing left is waiting for a subagent briefing or a user reply, end the turn plainly instead of sleeping.",
@@ -101,7 +81,7 @@ export const sleepTool = defineTool({
     ],
     parameters: Type.Object({
         timeout: Type.Number({
-            description: "How long to sleep, in seconds. Required. 0 < timeout <= 3600.",
+            description: `How long to sleep, in seconds. Required. 0 < timeout <= ${MAX_TIMEOUT_SECONDS}.`,
             exclusiveMinimum: 0,
             maximum: MAX_TIMEOUT_SECONDS,
         }),
@@ -111,7 +91,7 @@ export const sleepTool = defineTool({
     executionMode: "sequential",
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        const timeout = validateTimeout(params.timeout);
+        const timeout = validateTimeout(params.timeout, MAX_TIMEOUT_SECONDS);
         const milliseconds = timeout * 1000;
         // Narrowed to the one method used, so tests can pass a bare stub.
         const wakeSource = ctx as WakeSource | undefined;
@@ -136,7 +116,7 @@ export const sleepTool = defineTool({
                 clearTimeout(timer);
                 clearInterval(poll);
                 signal?.removeEventListener("abort", onAbort);
-                const elapsed = Math.round((Date.now() - start) / 100) / 10;
+                const elapsed = elapsedSeconds(Date.now() - start);
                 const base =
                     status === "completed"
                         ? `Slept ${timeout} seconds. Continue with what you were waiting on.`

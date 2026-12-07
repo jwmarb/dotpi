@@ -9,7 +9,7 @@
  * Run from the repo root: `bun test agent/extensions/subagent-herdr/rundir.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,6 +20,7 @@ import {
   hasExitSidecar,
   isTerminalRecord,
   launchedBy,
+  listRunCandidates,
   pendingSpawnsOf,
   readExitSidecarAt,
   readRunRecordFromDisk,
@@ -546,5 +547,49 @@ describe("runDirBasesOf", () => {
   test("a distinct second argument is appended, once", () => {
     expect(runDirBasesOf("/a", "/b")).toEqual(["/a", "/b"]);
     expect(runDirBasesOf("/a", "/a")).toEqual(["/a"]);
+  });
+});
+
+describe("listRunCandidates", () => {
+  /** One real run dir under `base`, holding a `meta.json` that names `runId`. */
+  const runDirWith = (base: string, runId: string): string => {
+    const dir = join(base, runId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(record({ runId }), null, 2));
+    return dir;
+  };
+
+  test("a real run dir is admitted, with the record it holds", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWith(base, "sub-a111");
+    expect(listRunCandidates([base]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
+  });
+
+  test("a symlink planted at a run id is not admitted, though it points at a real run dir", () => {
+    // The runs dir is writable by every pi process, so a planted entry is a
+    // realistic input. `readRunRecordFromDisk` reads `meta.json` *through* a
+    // link, so a scan that filters only on the id shape admits a planted
+    // `sub-ffff -> <dir>` with every field attacker-chosen — and `saveMeta`
+    // writes through `dirFor`'s join, i.e. through the link, as the pi user.
+    // The load path used to refuse this by filtering `readdirSync` on
+    // `Dirent.isDirectory()` (d_type, which does not follow links); the scan
+    // that now backs it has to refuse it too, or every other reader of the
+    // scan — `allRunCandidates`, the settle pass, the child's own deferral —
+    // inherits the hole. A real run dir beside the link still loads: the guard
+    // refuses the link, not the directory.
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const planted = mkdtempSync(join(tmpdir(), "rundir-planted-"));
+    runDirWith(base, "sub-a222");
+    // The attacker's own directory, holding the `meta.json` the scan reads
+    // *through* the link — at its top level, which is where a run dir keeps it.
+    writeFileSync(join(planted, "meta.json"), JSON.stringify(record({ runId: "sub-ffff" }), null, 2));
+    symlinkSync(planted, join(base, "sub-ffff"));
+    expect(listRunCandidates([base]).map((c) => c.rec.runId)).toEqual(["sub-a222"]);
+  });
+
+  test("a plain file planted at a run id is not admitted", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    writeFileSync(join(base, "sub-eeee"), "{}");
+    expect(listRunCandidates([base])).toEqual([]);
   });
 });

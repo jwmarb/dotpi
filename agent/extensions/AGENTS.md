@@ -21,7 +21,7 @@ have their own AGENTS.md.
 | `on-halt.ts` | `on_halt` tool: background `bash -c` watch; wakes the agent with an `[on_halt]` steer message on exit/error/timeout. The state machine is `createWatchdog` behind `HaltEffects`, tested in `lib/on-halt.test.ts` |
 | `pi-bolt-host.ts` | No-op unless compiled. Under Pi-Bolt it gives pi-blackhole a resolvable host package |
 | `sessions.ts` | `/sessions`: session list from pi's `SessionManager.list()` |
-| `sleep.ts` | `sleep` tool: bounded pause, edge-triggered wake. Minimal template (`:205` → `:206`) |
+| `sleep.ts` | `sleep` tool: bounded pause, edge-triggered wake. Minimal template (`:185` → `:186`) |
 | `startup-fetch.ts` | `/fetch`, `/builtin-header`: neofetch-style header. Reads `settings.json` `startupFetch` through `lib/settings.ts` (so a project `.pi/settings.json` overrides it) and writes it with `patchSettingsKey` (global file only) |
 | `thinking-indicator.ts` | alt+t spinner + `setHiddenThinkingLabel`. Most hooks of any single file |
 | `todo.ts` | `todo` tool + `/todos`. **Registered only in a subagent child** (`PI_SUBAGENT_RUN_ID`, `:166`) |
@@ -50,6 +50,8 @@ have their own AGENTS.md.
 | `startup-images.ts` | Inline-image helpers for the startup header · startup-fetch |
 | `distro-logos.ts` | Logo arrays — **generated** art, do not hand-edit · startup-fetch |
 | `trade-journal-store.ts` | The journal grammar, kept here rather than inside the extension · trade-journal |
+| `run-identity.ts` | The run record's identity grammar — `RUN_ID_PATTERN` (joined into a path, so strict) and `CARD_ID_PATTERN` — and nothing else · kanban, subagent-herdr |
+| `wait-budget.ts` | The wait rules two tools share — `validateTimeout(timeout, limitSeconds)`, whose limit is a parameter because one exported name used to mean two numbers, and the 0.1 s-resolution elapsed pair `elapsedSeconds`/`formatElapsed`. Imports nothing, owns no timer · on-halt, sleep |
 
 The lib graph has no cycles, and neither that claim nor this table is kept by hand:
 `lib/module-graph.test.ts` re-derives both from the live tree (modules from

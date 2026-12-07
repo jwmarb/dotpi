@@ -14,7 +14,6 @@ import { discoverAgents, discoverSkillAgents, parseAgentFile, type AgentInfo } f
 import { ENV_AGENT_DIR, agentsDir, skillsDir } from "../lib/layout.js";
 import { resourceRoots } from "../lib/project-layer.js";
 import { FALLBACK_MODEL_REF } from "../model-fallback/lib.js";
-import { CARD_ID_PATTERN as BOARD_CARD_ID_PATTERN } from "../kanban/lib.js";
 import {
   admitSpawn,
   appendSkillCatalogue,
@@ -56,7 +55,6 @@ import {
   ANCESTRY_ENV,
   ancestorLabel,
   asRunRecord,
-  CARD_ID_PATTERN,
   exitPath,
   formatExitSidecar,
   formatNotice,
@@ -1762,15 +1760,6 @@ describe("rundir record shapes", () => {
     expect(parseReportLine(line)).toEqual({ at: 1700, message: "found the bug" });
   });
 
-  test("the card id shape is one contract: the spawn seam and the board's mint agree", () => {
-    // Two siblings, two mints, one shape: `subagent` validates the delegator's
-    // `card` against rundir's `CARD_ID_PATTERN`, and kanban mints ids with its
-    // own copy (siblings stay unlinked). A drift in either mint fails here
-    // before a child can be launched for a card the board cannot match, or
-    // vice versa.
-    for (const id of ["k1", "k20", "k999"]) expect(BOARD_CARD_ID_PATTERN.test(id)).toBe(CARD_ID_PATTERN.test(id));
-    for (const id of ["k0", "K1", "k", "x1", "k1a", ""]) expect(BOARD_CARD_ID_PATTERN.test(id)).toBe(CARD_ID_PATTERN.test(id));
-  });
 
   test("a report line tolerates a truncated tail and junk", () => {
     expect(parseReportLine('{"at":1,"message":"half')).toBeUndefined();

@@ -28,6 +28,7 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
 
 // ---------------------------------------------------------------------------
 // Pure logic (tested from lib/on-halt.test.ts)
@@ -54,24 +55,6 @@ export function classifyExit(e: { exitCode: number | null; signal: string | null
 	if (e.timedOut) return "timeout";
 	if (e.exitCode === 0 && e.signal === null) return "success";
 	return "error";
-}
-
-/**
- * Validate a model-supplied timeout. Throws for non-number, non-finite,
- * non-positive, and over-limit values; returns valid fractional values
- * unchanged.
- */
-export function validateTimeout(timeout: unknown): number {
-	if (typeof timeout !== "number" || !Number.isFinite(timeout)) {
-		throw new Error(`timeout must be a finite number of seconds, got ${String(timeout)}`);
-	}
-	if (timeout <= 0) {
-		throw new Error(`timeout must be greater than 0 seconds, got ${timeout}`);
-	}
-	if (timeout > MAX_TIMEOUT_SECONDS) {
-		throw new Error(`timeout must be at most ${MAX_TIMEOUT_SECONDS} seconds, got ${timeout}`);
-	}
-	return timeout;
 }
 
 /** The id grammar the wake message names. */
@@ -174,14 +157,6 @@ export function truncateOutput(text: string, cap: number = MAX_OUTPUT_CHARS, tot
 }
 
 /**
- * Seconds at 0.1 s resolution, the way sleep.ts reports elapsed: a sub-second
- * watch must not read `0s`.
- */
-function formatSeconds(ms: number): string {
-	return `${Math.round(ms / 100) / 10}s`;
-}
-
-/**
  * A fence that out-runs the longest backtick run in the body: a command that
  * prints ``` plus a fake `[on_halt]` line must not break out of the fence.
  */
@@ -234,13 +209,13 @@ export function formatWakeMessage(input: WakeMessageInput): string {
 		lines.push(`spawn failed: ${input.spawnError}`);
 	} else if (input.outcome === "timeout") {
 		const phase = input.killPhase ? ` (${input.killPhase})` : "";
-		lines.push(`timed out after ${formatSeconds(input.timeoutMs ?? 0)}${phase}`);
+		lines.push(`timed out after ${formatElapsed(input.timeoutMs ?? 0)}${phase}`);
 	} else if (input.signal !== null) {
 		lines.push(`signal: ${input.signal}`);
 	} else {
 		lines.push(`exit code: ${input.exitCode}`);
 	}
-	lines.push(`elapsed: ${formatSeconds(input.elapsedMs)}`);
+	lines.push(`elapsed: ${formatElapsed(input.elapsedMs)}`);
 	if (input.output.length === 0) {
 		lines.push("(no output)");
 	} else {
@@ -291,8 +266,6 @@ export interface HaltEffects {
 export interface Watchdog {
 	/** `spawnError` is set only when the spawn threw synchronously (pid stays undefined). */
 	watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string };
-	/** Ids of unsettled watches, in start order. */
-	active(): readonly string[];
 }
 
 interface WatchRecord {
@@ -312,12 +285,10 @@ interface WatchRecord {
  * the wake must not depend on stream EOF. Whichever wins — drained or grace —
  * the snapshot is safe: the accumulator retains a bounded head/tail readable
  * mid-stream. Then it classifies the outcome, sends the wake through
- * `effects.send`, and drops the record. `elapsed` is snapshotted when the
- * first report arrives, so drain lag cannot inflate it.
+ * `effects.send`. `elapsed` is snapshotted when the first report arrives, so
+ * drain lag cannot inflate it.
  */
 export function createWatchdog(effects: HaltEffects): Watchdog {
-	const watches = new Map<string, WatchRecord>();
-
 	/**
 	 * Drain one stream into the accumulator; a broken pipe must not throw.
 	 * Resolves when the stream ends — the settle waits for every pump before
@@ -377,7 +348,6 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		}
 
 		const record: WatchRecord = { handle, cancelTimers: [], settled: false };
-		watches.set(id, record);
 
 		const pumps: Promise<void>[] = [];
 		const stdoutPump = pump(handle.stdout, acc);
@@ -425,7 +395,6 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 					output: snap.text,
 					totalChars: snap.totalChars,
 				}));
-				watches.delete(id);
 			};
 			const drainGrace = setTimeout(settle, effects.drainMs ?? KILL_GRACE_MS);
 			cancelDrainGrace = () => clearTimeout(drainGrace);
@@ -462,7 +431,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		return { id, pid: handle.pid };
 	}
 
-	return { watch, active: () => [...watches.keys()] };
+	return { watch };
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +526,7 @@ export const onHaltTool = defineTool({
 		"Run a shell command in the background (bash -c …) and return a watch id at once — use this " +
 		"instead of a blocking bash call or a sleep-poll loop for anything expected to take more than " +
 		"a couple of minutes (builds, test suites, training runs, large downloads, deploys). When the " +
-		"process exits, errors, or times out (SIGTERM, then SIGKILL 5 s later), an [on_halt] chat message " +
+		`process exits, errors, or times out (SIGTERM, then SIGKILL ${KILL_GRACE_MS / 1000} s later), an [on_halt] chat message ` +
 		"wakes you with the outcome, the exit code or signal, and the captured output. After calling it, " +
 		"finish your message and end the turn: do not sleep, poll, or re-run the command.",
 	// Load-bearing: lib/prompt-inputs.ts filters the Available-tools inventory
@@ -575,8 +544,7 @@ export const onHaltTool = defineTool({
 			description: "Shell command run as `bash -c …` in the session cwd. Required.",
 		}),
 		timeout: Type.Number({
-			description:
-				"Watch timeout in seconds. Required. 0 < timeout <= 86400. On expiry the process is sent SIGTERM, then SIGKILL 5 s later.",
+			description: `Watch timeout in seconds. Required. 0 < timeout <= ${MAX_TIMEOUT_SECONDS}. On expiry the process is sent SIGTERM, then SIGKILL ${KILL_GRACE_MS / 1000} s later.`,
 			exclusiveMinimum: 0,
 			maximum: MAX_TIMEOUT_SECONDS,
 		}),
@@ -591,7 +559,7 @@ export const onHaltTool = defineTool({
 		if (command.trim().length === 0) {
 			throw new Error("command must be a non-empty shell command");
 		}
-		const timeout = validateTimeout(params.timeout);
+		const timeout = validateTimeout(params.timeout, MAX_TIMEOUT_SECONDS);
 		if (!boundWatchdog) {
 			throw new Error("on_halt: no watchdog bound (the extension was not registered)");
 		}

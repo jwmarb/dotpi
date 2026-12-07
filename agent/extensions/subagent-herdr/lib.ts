@@ -32,9 +32,9 @@ import {
   latestTodoCountsOfEntries,
   type TodoCounts,
 } from "../lib/todo.js";
+import { CARD_ID_PATTERN } from "../lib/run-identity.js";
 import {
   ANCESTRY_ENV,
-  CARD_ID_PATTERN,
   type ChildReport,
   type RunRecord,
   exitPath,

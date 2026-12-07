@@ -57,13 +57,13 @@ import {
   launchedBy,
   printableAgent,
   rerouteMarker,
-  RUN_ID_PATTERN,
   withinLifetime,
   type Notice,
   type NoticeReroute,
   type ParentRef,
   type RunRecord,
 } from "./rundir.js";
+import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 import type { RunLifecycle, RunObservation } from "./run-lifecycle.js";
 
 /**

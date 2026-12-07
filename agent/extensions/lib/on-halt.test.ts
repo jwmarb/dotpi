@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
 	MAX_CAPTURED_CHARS,
@@ -6,7 +7,6 @@ import onHaltDefault, {
 	KILL_GRACE_MS,
 	WAKE_MARKER,
 	classifyExit,
-	validateTimeout,
 	watchIdFor,
 	createOutputAccumulator,
 	truncateOutput,
@@ -32,16 +32,6 @@ describe("classifyExit", () => {
 	test("timeout outranks the exit status it caused", () => {
 		expect(classifyExit({ exitCode: null, signal: "SIGTERM", timedOut: true })).toBe("timeout");
 		expect(classifyExit({ exitCode: 0, signal: null, timedOut: true })).toBe("timeout");
-	});
-});
-
-describe("validateTimeout", () => {
-	test("accepts the range, rejects 0, negatives, NaN, infinity, and the ceiling+ε", () => {
-		expect(validateTimeout(300)).toBe(300);
-		expect(validateTimeout(0.5)).toBe(0.5);
-		expect(validateTimeout(MAX_TIMEOUT_SECONDS)).toBe(MAX_TIMEOUT_SECONDS);
-		for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "300", null, undefined, MAX_TIMEOUT_SECONDS + 0.001])
-			expect(() => validateTimeout(bad)).toThrow();
 	});
 });
 
@@ -330,7 +320,6 @@ test("exit 0 sends one success wake naming the watch id", async () => {
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]!.startsWith("[on_halt] watch halt-1 — success\n")).toBe(true);
 	expect(fx.sent[0]).toContain("hello");
-	expect(wd.active()).toEqual([]);
 });
 
 test("non-zero exit sends an error wake with the exit code", async () => {
@@ -367,7 +356,6 @@ test("spawn error sends an error wake and never throws", async () => {
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("spawn failed");
 	expect(fx.sent[0]).toContain("spawn bash ENOENT");
-	expect(wd.active()).toEqual([]);
 });
 
 test("a second settlement report on the same child is latched: exactly one wake", async () => {
@@ -377,7 +365,7 @@ test("a second settlement report on the same child is latched: exactly one wake"
 	const child = fx.children[0]!;
 	child.emitExit(0, null);
 	// Both later reports hit the wakeInfo latch: the exit report wins, the
-	// error and the second exit are dropped — one wake, and the record is gone.
+	// error and the second exit are dropped — one wake.
 	child.emitError(new Error("late error after exit"));
 	child.emitExit(1, null);
 	child.closeStreams();
@@ -385,7 +373,6 @@ test("a second settlement report on the same child is latched: exactly one wake"
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("exit code: 0");
 	expect(fx.sent[0]).not.toContain("spawn failed");
-	expect(wd.active()).toEqual([]);
 });
 
 test("a synchronous spawn throw is reported as a wake, not thrown into the tool call", () => {
@@ -395,7 +382,6 @@ test("a synchronous spawn throw is reported as a wake, not thrown into the tool 
 	expect(r.pid).toBeUndefined();
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("spawn failed");
-	expect(wd.active()).toEqual([]);
 });
 
 test("timeout SIGTERMs the child, reports timeout, and cancels the grace timer when it dies", async () => {
@@ -460,7 +446,6 @@ test("an exit arriving before watch() returns is still sent (no ack gating)", as
 	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain(`[on_halt] watch ${r.id} — success`);
-	expect(wd.active()).toEqual([]);
 });
 
 test("concurrent watches get unique ids and each wakes exactly itself", async () => {
@@ -476,22 +461,27 @@ test("concurrent watches get unique ids and each wakes exactly itself", async ()
 	expect(fx.sent[0]).toContain("halt-1");
 	expect(fx.sent[0]).toContain("command: run-a");
 	expect(fx.sent[0]).not.toContain("halt-2");
-	expect(wd.active()).toEqual(["halt-2"]);
 });
 
-test("active() empties as watches settle", async () => {
+test("two concurrent watches settle independently and each wakes exactly once", async () => {
 	const fx = fakeEffects();
 	const wd = createWatchdog(fx.effects);
 	wd.watch({ command: "run-a", cwd: "/work", timeoutMs: 30_000 });
 	wd.watch({ command: "run-b", cwd: "/work", timeoutMs: 30_000 });
-	expect(wd.active()).toEqual(["halt-1", "halt-2"]);
 	fx.children[0]!.emitExit(0, null);
 	fx.children[1]!.emitExit(1, null);
 	fx.children[0]!.closeStreams();
 	fx.children[1]!.closeStreams();
 	await awaitWakes(fx.sent, 2);
-	expect(wd.active()).toEqual([]);
 	expect(fx.sent.length).toBe(2);
+	// The two wakes are distinguishable: each names its own watch and command,
+	// so a wake that settled onto the wrong watch fails.
+	const wakeA = fx.sent.find((m) => m.includes("halt-1"));
+	const wakeB = fx.sent.find((m) => m.includes("halt-2"));
+	expect(wakeA).toBeDefined();
+	expect(wakeB).toBeDefined();
+	expect(wakeA).toContain("command: run-a");
+	expect(wakeB).toContain("command: run-b");
 });
 
 test("the wake waits for the streams to drain: output emitted before close is captured", async () => {
@@ -522,7 +512,6 @@ test("a stream that never ends does not stall the wake: the drain grace settles 
 	await awaitWakes(fx.sent);
 	expect(fx.sent.length).toBe(1);
 	expect(fx.sent[0]).toContain("retained before the stall");
-	expect(wd.active()).toEqual([]);
 });
 
 test("a throwing send cannot propagate out of the watchdog", async () => {
@@ -715,6 +704,39 @@ describe("onHaltTool schema", () => {
 		expect(onHaltTool.promptSnippet?.length).toBeGreaterThan(0);
 		expect(onHaltTool.promptGuidelines?.join(" ")).toContain("on_halt");
 	});
+});
+
+// The tool's own prose states its limits, so a numeral there can only drift from
+// the constants that own them: the cap and the kill grace are interpolated, and
+// `KILL_GRACE_MS / 1000` is the unit conversion at the prose boundary (the
+// constant is ms, the sentence is seconds). This is a source-text scan and not a
+// prompt assertion — a rendered string contains the interpolated number by
+// construction, so `not.toContain("86400")` on it would be self-contradictory,
+// unlike the pointer test in `lib/dynamic-prompt.test.ts`, whose prose points at
+// the cap instead of restating it. A suite reading a source file has its
+// precedent in `lib/module-graph.test.ts`.
+// Do not re-add a numeral here — the tool's own prose interpolates MAX_TIMEOUT_SECONDS and KILL_GRACE_MS.
+test("states its limits by interpolating the constants that own them", () => {
+	const src = readFileSync(new URL("../on-halt.ts", import.meta.url), "utf8");
+	// Derivation: the sentence names the constant, so raising a cap is a one-line
+	// change with no prose to resync.
+	expect(src).toContain("0 < timeout <= ${MAX_TIMEOUT_SECONDS}");
+	expect(src).toContain("SIGKILL ${KILL_GRACE_MS / 1000} s later");
+	// The hand-typed numeral is what the guard is for.
+	expect(src).not.toContain("SIGKILL 5 s later");
+	// …and nothing else in the file restates the cap once the two declaration
+	// lines that own them are stripped.
+	const undeclared = src.replace(/^export const (?:MAX_TIMEOUT_SECONDS|KILL_GRACE_MS) = .*$/gm, "");
+	expect(undeclared).not.toMatch(/86_?400/);
+	// The grace gets the same treatment, scoped to the sentences that state it:
+	// `5_?000` matches ANY numeral containing 5000 — a future `DRAIN_MS = 15000`,
+	// a duration in a comment — so run over the whole file it fires on unrelated
+	// code with a message pointing nowhere near the cause. Scoped this way it is a
+	// drift detector for the prose a model reads, not a lint over the file. The
+	// count keeps it honest if the wording ever moves off `s later`.
+	const graceSentences = undeclared.split("\n").filter((line) => line.includes("s later"));
+	expect(graceSentences).toHaveLength(2);
+	for (const sentence of graceSentences) expect(sentence).not.toMatch(/5_?000/);
 });
 
 describe("onHaltTool.execute", () => {

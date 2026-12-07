@@ -4,10 +4,11 @@
  * read of the run's session JSONL for the child's live todo counts.
  *
  * The *shape* belongs to `subagent-herdr/rundir.ts` (`metaPath`, the strict
- * `isRunRecord` over `RUN_STATUSES`, plus `hasExitSidecar` for the completion sidecar);
- * this module only reads, through those, so the record grammar is still spelled
- * once. Both the extension (settle guard, `show`) and the board process import
- * it, which is why it is separate from the pure `lib.ts`.
+ * `isRunRecord` over `RUN_STATUSES`, plus `hasExitSidecar` for the completion
+ * sidecar) and the id shape to `../lib/run-identity.ts`; this module only
+ * reads, through those, so the record grammar is still spelled once. Both the
+ * extension (settle guard, `show`) and the board process import it, which is
+ * why it is separate from the pure `lib.ts`.
  *
  * Status is advisory: it never moves a card. A record still saying `running`
  * after its child wrote the `.exit` sidecar (the parent reconciles lazily) is
@@ -26,7 +27,8 @@ import {
 	EVIDENCE_TAIL_BYTES,
 } from "../subagent-herdr/rundir.js";
 import { latestTodoCounts } from "../lib/todo.js";
-import { RUN_ID_PATTERN, type RunInfo, type RunInfos, type RunTodoCounts } from "./lib.js";
+import { type RunInfo, type RunInfos, type RunTodoCounts } from "./lib.js";
+import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
  * The ladder of tail windows `readRunTodos` walks on a miss: the common case
