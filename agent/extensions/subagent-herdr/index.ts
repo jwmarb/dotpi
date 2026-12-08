@@ -117,7 +117,7 @@
  *
  * @module subagent-herdr
  */
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -165,12 +165,10 @@ import {
 } from "../lib/agents.js";
 import { agentDir } from "../lib/layout.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
+import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 import {
-  asRunRecord,
   ancestorLabel,
-  CARD_ID_PATTERN,
   hasExitSidecar,
-  hasRunId,
   isRunStatus,
   launchedBy,
   listRunCandidates,
@@ -180,7 +178,6 @@ import {
   readRunRecordFromDisk,
   type Notice,
   parseNotice,
-  RUN_ID_PATTERN,
   type RunRecord,
   type RunIdBearing,
   runDir,
@@ -407,34 +404,12 @@ function saveMeta(rec: RunRecord): void {
  * `running` may be stale (the parent restarted, or the child died silently);
  * it is reclassified lazily by the next `status` / `wait` / `result` call,
  * not at load — probing herdr at extension load would slow every pi start.
+ * The trust gate is `readRunRecordFromDisk`'s (pattern + id/dir identity), not
+ * spelled here, and the base is `[RUNS_DIR]` because `runDirBases()` is declared
+ * below the load call.
  */
 function loadRegistry(): void {
-  let dirs: string[] = [];
-  try {
-    dirs = readdirSync(RUNS_DIR, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    return;
-  }
-  for (const d of dirs) {
-    try {
-      const parsed: unknown = JSON.parse(
-        readFileSync(metaPath(join(RUNS_DIR, d)), "utf-8"),
-      );
-      // The load-time trust gate, mirroring `readRunRecordFromDisk` (pattern
-      // plus dir-name equality): the shared runs dir is writable by every pi
-      // process, so a planted `meta.json` is a realistic input — and `dirFor`
-      // joins the id into a path, so an id outside the run-id shape, or one
-      // that is not its own dir's name, must not reach the display arms' path
-      // joins. `d` from `readdirSync` is always a single component, which is
-      // what the equality keeps a planted `runId` of `../x` off; the pattern
-      // keeps a dir whose name is not a run id off.
-      if (hasRunId(parsed) && RUN_ID_PATTERN.test(parsed.runId) && parsed.runId === d) {
-        runs.set(parsed.runId, asRunRecord(parsed));
-      }
-    } catch {
-      // Partial dir (crashed mid-spawn): ignored.
-    }
-  }
+  for (const { rec } of listRunCandidates([RUNS_DIR])) runs.set(rec.runId, rec);
 }
 
 loadRegistry();

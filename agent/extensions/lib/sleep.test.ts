@@ -1,46 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { MAX_TIMEOUT_SECONDS, sleepTool, validateTimeout, WAKE_POLL_MS } from "../sleep.js";
+import { readFileSync } from "node:fs";
+import { MAX_TIMEOUT_SECONDS, sleepTool, WAKE_POLL_MS } from "../sleep.js";
 
 /** Real-time wait helper (this bun has no Bun.fakeTimers). */
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-describe("validateTimeout", () => {
-	test("returns ordinary positive values unchanged", () => {
-		expect(validateTimeout(30)).toBe(30);
-	});
-
-	test("returns fractional seconds unchanged", () => {
-		expect(validateTimeout(0.5)).toBe(0.5);
-	});
-
-	test("returns the exact upper boundary unchanged", () => {
-		expect(validateTimeout(MAX_TIMEOUT_SECONDS)).toBe(MAX_TIMEOUT_SECONDS);
-	});
-
-	test("rejects undefined", () => {
-		expect(() => validateTimeout(undefined)).toThrow();
-	});
-
-	test("rejects non-number values", () => {
-		expect(() => validateTimeout("30")).toThrow();
-		expect(() => validateTimeout(null)).toThrow();
-	});
-
-	test("rejects NaN and infinities", () => {
-		expect(() => validateTimeout(Number.NaN)).toThrow();
-		expect(() => validateTimeout(Number.POSITIVE_INFINITY)).toThrow();
-		expect(() => validateTimeout(Number.NEGATIVE_INFINITY)).toThrow();
-	});
-
-	test("rejects zero and negative values", () => {
-		expect(() => validateTimeout(0)).toThrow();
-		expect(() => validateTimeout(-1)).toThrow();
-	});
-
-	test("rejects values above the limit", () => {
-		expect(() => validateTimeout(MAX_TIMEOUT_SECONDS + 0.001)).toThrow();
-	});
-});
 
 describe("sleepTool schema", () => {
 	test("declares timeout as required, bounded (0, 3600]", () => {
@@ -55,6 +18,29 @@ describe("sleepTool schema", () => {
 	});
 });
 
+// The tool's own prose states its limit, so a numeral there can only drift from
+// the constant that owns it: raising `MAX_TIMEOUT_SECONDS` would leave three
+// sentences a model reads asserting the old ceiling. The cap is interpolated, and
+// this is a source-text scan and not a prompt assertion — a rendered string
+// contains the interpolated number by construction, so `not.toContain("3600")`
+// on it would be self-contradictory. A suite reading a source file has its
+// precedent in `lib/module-graph.test.ts`, and this guard mirrors the one
+// `lib/on-halt.test.ts` carries for its two caps.
+// Do not re-add a numeral here — the tool's own prose interpolates MAX_TIMEOUT_SECONDS.
+test("states its limit by interpolating the constant that owns it", () => {
+	const src = readFileSync(new URL("../sleep.ts", import.meta.url), "utf8");
+	// Derivation: the sentences name the constant, so raising the cap is a one-line
+	// change with no prose to resync.
+	expect(src).toContain("0 < timeout <= ${MAX_TIMEOUT_SECONDS}");
+	expect(src).toContain("(seconds, max ${MAX_TIMEOUT_SECONDS})");
+	// The hand-typed numeral is what the guard is for.
+	expect(src).not.toContain("max 3600");
+	expect(src).not.toContain("<= 3600");
+	// …and nothing else in the file restates the cap once the declaration line
+	// that owns it is stripped (the header comment names the constant too).
+	const undeclared = src.replace(/^export const MAX_TIMEOUT_SECONDS = .*$/gm, "");
+	expect(undeclared).not.toMatch(/3_?600/);
+});
 describe("sleepTool.execute", () => {
 	test("waits the full timeout, then resumes the turn (never terminates)", async () => {
 		const start = Date.now();

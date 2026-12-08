@@ -45,8 +45,9 @@
  * @module subagent-herdr/rundir
  */
 
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
  * Directory holding every run's session, sidecar and metadata (gitignored).
@@ -76,16 +77,6 @@ export function runsDir(agentDir: string): string {
 export function runDir(agentDir: string, runId: string): string {
 	return join(runsDir(agentDir), runId);
 }
-
-/**
- * The kanban card id shape (`k3`): `k` plus a positive integer, no leading
- * zero. The canonical mint is `CARD_ID_PATTERN` in `kanban/lib.ts`; this copy
- * lives here because the shape is part of the run record and the seam, and
- * siblings must not import each other. `lib.test.ts` compares the two over a
- * table (k1, k20, k0, K1, k, k999, x1), so a drift in either mint fails the
- * suite.
- */
-export const CARD_ID_PATTERN = /^k([1-9][0-9]*)$/;
 
 /** The parent's registry record for a run. */
 export function metaPath(runDirPath: string): string {
@@ -586,6 +577,26 @@ export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord
 }
 
 /**
+ * Is this entry a directory in its own right, rather than a link to one?
+ *
+ * `lstatSync`, not `statSync`: the stat that follows a link reports the target,
+ * so a planted `sub-ffff -> <a directory>` would pass it — and
+ * {@link readRunRecordFromDisk} reads `meta.json` *through* the link, so the
+ * entry itself is the thing under test. The runs dir is writable by every pi
+ * process, which is what makes the planted entry a realistic input rather than a
+ * theoretical one. Any stat error — a dangling link, an entry removed between
+ * the listing and this call — is "no", this module's standing answer for a
+ * directory it cannot read.
+ */
+function isRealDirectory(path: string): boolean {
+	try {
+		return lstatSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Every record readable under `bases`, each with the directory it was found in.
  *
  * The candidate set {@link pendingSpawnsOf} and the spawns block are evaluated
@@ -598,7 +609,10 @@ export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord
  * Hostile by assumption: every field of a returned record came out of a
  * world-writable directory, which is why the predicates guard each one
  * (`launchedBy`'s `typeof` checks, {@link pendingSpawnsOf}'s finite
- * `startedAt`) and why the block renderer prints only what matches a pattern.
+ * `startedAt`) and why the block renderer prints only what matches a pattern. It
+ * is also why an entry has to be a directory in its own right: a symlink planted
+ * at a run id is refused here ({@link isRealDirectory}), because the record read
+ * below follows the link and would admit the target's fields as a run's.
  *
  * Deduped by run id with the first base winning — the same rule
  * `findRunRecordInAnyBase` applies — so a record present in both this process's
@@ -616,6 +630,8 @@ export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; d
 		}
 		for (const name of names) {
 			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
+			// The name is a run id; the entry still has to be a run *directory*.
+			if (!isRealDirectory(join(base, name))) continue;
 			const rec = readRunRecordFromDisk(base, name);
 			if (!rec) continue;
 			seen.add(name);
@@ -935,9 +951,6 @@ export const ANCESTRY_ENV = "PI_SUBAGENT_ANCESTRY";
 
 /** The parsed chain's bound: the delivery route has at most this many hops plus the parent. */
 export const MAX_ANCESTRY = 8;
-
-/** The run-id shape shared with the notice grammar (`sub-` + four hex). */
-export const RUN_ID_PATTERN = /^sub-[0-9a-f]{4}$/;
 
 /** One link in the ancestry chain, nearest ancestor first. */
 export interface AncestorEntry {

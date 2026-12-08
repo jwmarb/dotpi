@@ -3,9 +3,10 @@
  *
  * No pi-coding-agent import and no filesystem access: this module is imported by
  * the extension (`index.ts`, loaded by pi through jiti), by the standalone board
- * process (`board.ts`, run by bun in a herdr pane) and by `lib.test.ts`. The only
- * runtime dependency is `@earendil-works/pi-tui`'s width helpers, which resolve
- * through this directory's `tsconfig.json` `paths` in all three.
+ * process (`board.ts`, run by bun in a herdr pane) and by `lib.test.ts`. Its only
+ * runtime dependencies are `@earendil-works/pi-tui`'s width helpers, which resolve
+ * through this directory's `tsconfig.json` `paths` in all three, and the two id
+ * patterns of `../lib/run-identity.ts`, a pi-free module with zero imports.
  *
  * DESIGN (decided with the advisor; see agent/extensions/AGENTS.md)
  *
@@ -29,6 +30,7 @@
  */
 
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 import type { RunStatus } from "../subagent-herdr/rundir.js";
 
@@ -87,22 +89,13 @@ export const emptyState = (): KanbanState => ({
 	revision: 0,
 });
 
-/** The run-id shape `subagent-herdr`'s `makeRunId` mints. Strict: it is joined into a path. */
-export const RUN_ID_PATTERN = /^sub-[0-9a-f]{4}$/;
-/**
- * The kanban card id shape (`k3`): `k` plus a positive integer, no leading zero.
- * The canonical mint — `subagent-herdr/rundir.ts` keeps its own copy because
- * siblings stay unlinked, and `lib.test.ts` (subagent-herdr) compares the two
- * over a table.
- */
-export const CARD_ID_PATTERN = /^k([1-9][0-9]*)$/;
 
 export const MAX_CARDS = 200;
 export const MAX_TITLE = 200;
 export const MAX_NOTE = 500;
 export const MAX_RUNS_PER_CARD = 8;
 /**
- * Cards per `add` call. Enforced at `:311`, whose `KanbanError` interpolates this constant, so
+ * Cards per `add` call. Enforced at `:304`, whose `KanbanError` interpolates this constant, so
  * the refusal the model gets is the only place the number is spelled out. `dynamic-prompt.ts`
  * names the cap in its prose without restating it, and deliberately does not import this module
  * (board facts reach it through `promptInputs`) — an architectural choice, not a missing
