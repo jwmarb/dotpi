@@ -75,8 +75,10 @@ The user-facing surface (`fallback/auto`, `/fallback-chain`, the `settings.json`
 
 ## ANTI-PATTERNS
 
-- **Adding a chain entry without raising `retry.maxRetries`.** The live profile is exactly at budget (4 entries ×
-  `maxCycles` 10 = `maxRetries` 40): a fifth entry trips the shortfall warning and pi stops retrying mid-lap.
+- **Adding a chain entry without raising `retry.maxRetries`.** The warning fires when `maxRetries` < `chainLength × maxCycles`
+  (`requiredPhysicalRetries`, `lib.ts:1317`). Measured 2026-12-07 the live profile had headroom: chain of 2 × `maxCycles` 10 =
+  20 required against `maxRetries` 40. The counts live in `agent/settings.json`, never here; each added entry consumes
+  `maxCycles` of the headroom, and closing it trips the warning — pi stops retrying mid-lap.
 - **Restating the handoff.** Consumers import from here, one-way: `subagent-herdr/lib.ts:22-30`
   (`CHAIN_ENV`, `FALLBACK_MODEL_REF`, `formatChainItem`, …), `subagent-herdr/index.ts:162`,
   `ralph-loop/gate.ts:34`, `runtime-gate.ts:36`, `gate-agent.ts:33`, `startup-fetch.ts:37-46` (lib + `served.ts`).

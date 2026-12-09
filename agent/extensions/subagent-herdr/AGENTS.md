@@ -64,6 +64,7 @@ gets a run dir under `agent/subagent-runs/`. Line refs were checked on 2026-11-2
   holding a `<result>` used to read as completion — it shut the waiting worker down (measured while workers still
   launched graders: 83 of 116 nested graders reported after their worker was closed). Both detectors
   defer on **one** rule, `pendingSpawnsOf` (`rundir.ts:494`): the child returns from `agent_end` with no sidecar, notice,
+  nudge or close (`child-done.ts:854`), and the parent declines to settle it (`completionSignal`'s third input).
   Unfinished means **no `.exit` sidecar AND a status that is not terminal** (`isTerminalRecord`: `done`,
   `cancelled`, `failed` *with* `failedAttempts`, or a bare `failed` **once** `REVIVAL_WINDOW_MS` (6 min) has
   passed since it settled (`finishedAt`) — while that window runs the bare `failed` is still the lifecycle's
@@ -95,7 +96,7 @@ cd agent/extensions/subagent-herdr && npm install && ./node_modules/.bin/tsc -p 
 ```
 
 This paths-less scope resolves `@earendil-works/*` through the repo-root `node_modules` link. It is the first scope
-to fail if that link is missing. Copy `model-fallback/tsconfig.json`'s `paths` to opt in.
+to fail if that link is missing. An opt-in `paths` entry must be written for the *current* depth (4 climbs from a scope like this one, 3 from `agent/extensions`, to land on `$HOME`) — the entries on disk are misdirected; root `AGENTS.md` › COMMANDS measures it.
 
 ### Test harness notes
 
@@ -103,7 +104,7 @@ to fail if that link is missing. Copy `model-fallback/tsconfig.json`'s `paths` t
 - `wake.test.ts` has no corresponding `wake.ts` — it is the largest suite (4527 lines) and tests `index.ts` factory wiring. Naming trap.
 - Test env isolation is manual: `loadExtensionInDir` repoints `PI_CODING_AGENT_DIR` at a temp dir per test and *leaves it set*, so each suite must capture and restore it or sibling suites in the same process see the wrong env.
 
-
+## ANTI-PATTERNS
 
 - Hand-writing run-dir paths, JSON shapes or the notice grammar outside `rundir.ts`.
 - Any blocking wait, poll loop or sleep-until-done in the parent. Switching the wake back to `followUp`.

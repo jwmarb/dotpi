@@ -90,8 +90,8 @@ test top-level files through `../<name>.js`.
   checks what an included file imports: `startup-fetch.ts` pulls `auto-update/index.ts` and `auto-update/status.ts`
   into the program, while `trade-journal/index.ts`, imported by nothing, is genuinely unchecked. The check is
   `tsc -p tsconfig.json --listFilesOnly`, not this sentence. Its `paths` is a literal relative
-  `../../../../.bun/install/global/…`, and `typeRoots` borrows
-  `subagent-herdr/node_modules/@types`.
+  `../../../../.bun/install/global/…` — a climb that misses at the current depth, so what resolves is the
+  repo-root link (root `AGENTS.md` › COMMANDS measures it); `typeRoots` borrows `subagent-herdr/node_modules/@types`.
 
 ## ANTI-PATTERNS
 

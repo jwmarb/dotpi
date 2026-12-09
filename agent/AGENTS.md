@@ -12,7 +12,7 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
 | Question | Answer |
 |---|---|
 | Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here |
-| Which skills exist / are slash-only | `find agent/skills -name SKILL.md`; `grep -rl 'disable-model-invocation: true' agent/skills` — count with the grep, never keep a number here. 12 category dirs; `skills/other/` holds only the ignored `uarizona-hpc` |
+| Which skills exist / are slash-only | `find agent/skills -name SKILL.md`; `grep -rl 'disable-model-invocation: true' agent/skills` — count with the grep, never keep a number here. Category dirs are whatever `ls agent/skills` shows; `skills/other/` is the personal-identity slot, absent on this host (measured 2026-12-07) — the `.gitignore` rule `*/skills/other/uarizona-hpc/` ignores that one skill, not the directory |
 | Skill with its own tool/agents | `technical-analysis` alone (`tools: trade_journal`, 3 `agents/*.md`, no `openai.yaml`); `automate-browser` has `allowed-tools:` + `hidden: true`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
 | Prompt templates | `prompts/git-commit.md` (`name: git-commits`) |
 | Builtins / packages / router | `settings.json`: `+builtin:mcp`, `+codemode`, `-llama.cpp`, `-herdr`; `defaultProvider/defaultModel` = `fallback/auto`; `modelFallback.*`; `packages`; `piBolt.*` |
