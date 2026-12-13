@@ -50,7 +50,6 @@
   "packages": [
     "git:github.com/samfoy/pi-lsp-extension",
     "npm:@ff-labs/pi-fff",
-    "npm:pi-better-edit",
     "npm:pi-blackhole",
     {
       "source": "git:github.com/obra/superpowers",
