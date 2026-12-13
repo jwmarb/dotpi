@@ -1,0 +1,194 @@
+/**
+ * The per-process tunnel states file: its path, its grammar, and the merge.
+ *
+ * Every pi process with `remoteAgent` configured publishes its whole tunnel
+ * registry to `<statesDir>/<pid>.json` on every state change, so the kanban
+ * board can show the hosts OTHER sessions have tunneled. The grammar is a
+ * shared contract (a writer and a reader in different processes), so the rules
+ * that make it safe are pinned here: which path wins, which names are ours,
+ * atomicity and file mode, and the merge's rank order.
+ *
+ * The merge is the risky part — it decides what the user sees. Two rules in
+ * particular: a host present in no LIVE file is omitted (not shown as down),
+ * and the best state across live sessions wins, ties broken by `writtenAt`.
+ *
+ * Run from the repo root: `bun test agent/extensions/lib/tunnel-states.test.ts`
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { ENV_AGENT_DIR } from "./layout.js";
+import {
+	MAX_STATES_FILE_BYTES,
+	MAX_STATES_FILES,
+	TUNNEL_STATES_SCHEMA_VERSION,
+	readMergedTunnelStates,
+	staleStatesOwner,
+	statesFileName,
+	tunnelStatesDir,
+	writeStatesFile,
+	type MergedHost,
+	type StatesFile,
+	type TunnelHostState,
+} from "./tunnel-states.js";
+
+const envBefore = process.env[ENV_AGENT_DIR];
+const made: string[] = [];
+
+const tempDir = (): string => {
+	const dir = mkdtempSync(join(tmpdir(), "tunnel-states-"));
+	made.push(dir);
+	return dir;
+};
+
+afterEach(() => {
+	for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
+	if (envBefore === undefined) delete process.env[ENV_AGENT_DIR];
+	else process.env[ENV_AGENT_DIR] = envBefore;
+});
+
+/** One host's state row, as a states file carries it. */
+const host = (name: string, state: TunnelHostState["state"], extra: Partial<TunnelHostState> = {}): TunnelHostState => ({
+	name,
+	remote: `agent@${name}`,
+	remoteCwd: `/srv/${name}`,
+	state,
+	...extra,
+});
+
+/** One process's snapshot: a schema version, a pid, a timestamp, and rows. */
+const snapshot = (pid: number, writtenAt: string, states: TunnelHostState[]): StatesFile => ({
+	schemaVersion: TUNNEL_STATES_SCHEMA_VERSION,
+	pid,
+	writtenAt,
+	states,
+});
+
+/** Write every snapshot into one dir and merge it, all pids alive. */
+function merge(files: StatesFile[]): MergedHost[] {
+	const dir = tempDir();
+	for (const f of files) writeStatesFile(dir, f);
+	return readMergedTunnelStates(dir, { alive: () => true });
+}
+
+describe("tunnelStatesDir: where a process publishes", () => {
+	test("XDG_RUNTIME_DIR when set, the agent-dir cache otherwise — never /tmp", () => {
+		expect(tunnelStatesDir({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe("/run/user/1000/pi-remote/tunnels");
+		const agent = mkdtempSync(join(tmpdir(), "tunnel-states-agent-"));
+		try {
+			process.env[ENV_AGENT_DIR] = agent;
+			expect(tunnelStatesDir({})).toBe(join(agent, "cache", "pi-remote", "tunnels"));
+		} finally {
+			rmSync(agent, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("staleStatesOwner: which names are ours", () => {
+	test("accepts `<pid>.json` and nothing else", () => {
+		expect(staleStatesOwner("123.json")).toBe(123);
+		expect(staleStatesOwner("0.json")).toBe(0);
+		expect(staleStatesOwner("notes.json")).toBeUndefined();
+		expect(staleStatesOwner("123.txt")).toBeUndefined();
+		expect(staleStatesOwner("12.json.bak")).toBeUndefined();
+		expect(staleStatesOwner("-1.json")).toBeUndefined();
+		expect(staleStatesOwner("")).toBeUndefined();
+	});
+});
+
+describe("writeStatesFile: the file's shape on disk", () => {
+	test("round-trips, leaves no temp file behind, and is 0600", () => {
+		const dir = tempDir();
+		const states = [host("dev", "ready", { detail: "up", version: "1.0.0" })];
+		writeStatesFile(dir, snapshot(4242, "2026-12-13T00:00:00.000Z", states));
+		const name = statesFileName(4242);
+		expect(readdirSync(dir)).toEqual([name]);
+		expect(JSON.parse(readFileSync(join(dir, name), "utf8"))).toEqual(snapshot(4242, "2026-12-13T00:00:00.000Z", states));
+		expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+	});
+});
+
+describe("readMergedTunnelStates: the merge", () => {
+	test("a host is ready when ANY live session has it ready, and counts the sessions", () => {
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready", { version: "1.0.0" })]),
+			snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "idle")]),
+		]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
+	});
+
+	test("the best state wins: refused over idle, ready over connecting", () => {
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("a", "refused", { detail: "lost" }), host("b", "connecting")]),
+			snapshot(102, "2026-12-13T00:00:01.000Z", [host("a", "idle"), host("b", "ready")]),
+		]);
+		const byName = new Map(merged.map((m) => [m.name, m.state]));
+		expect(byName.get("a")).toBe("refused");
+		expect(byName.get("b")).toBe("ready");
+		expect(merged.every((m) => m.liveSessions === 2)).toBe(true);
+	});
+
+	test("an equal rank is broken by the newer writtenAt", () => {
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "idle", { detail: "from-old" })]),
+			snapshot(102, "2026-12-13T00:00:09.000Z", [host("rg", "idle", { detail: "from-new" })]),
+		]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
+	});
+
+	test("a dead pid's file is swept, and its host omitted rather than shown down", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready"), host("dead", "idle")]));
+		writeStatesFile(dir, snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "ready")]));
+		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
+		expect(readdirSync(dir)).toEqual([statesFileName(102)]);
+	});
+
+	test("foreign, unparseable, wrong-schema and oversize files are ignored", () => {
+		const dir = tempDir();
+		const good = snapshot(200, "2026-12-13T00:00:00.000Z", [host("rg", "ready")]);
+		writeStatesFile(dir, good);
+		writeFileSync(join(dir, "notes.txt"), "not ours\n");
+		writeFileSync(join(dir, "12.json.bak"), "{}\n");
+		writeFileSync(join(dir, "201.json"), "{ not json\n");
+		writeFileSync(join(dir, "202.json"), JSON.stringify({ ...good, schemaVersion: 2 }));
+		// Bigger than the cap the reader enforces: one oversized detail is enough.
+		writeFileSync(join(dir, "203.json"), JSON.stringify({ ...good, pid: 203, states: [host("huge", "idle", { detail: "x".repeat(MAX_STATES_FILE_BYTES) })] }));
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
+			{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 },
+		]);
+	});
+
+	test("a state it does not know drops that row, and the host with it", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(301, "2026-12-13T00:00:00.000Z", [
+			{ ...host("rg", "idle"), state: "exploded" as unknown as TunnelHostState["state"] },
+			{ name: "noremote", remote: "agent@n", remoteCwd: "/srv/n", state: "ready" },
+		]));
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
+			{ name: "noremote", remote: "agent@n", remoteCwd: "/srv/n", state: "ready", liveSessions: 1 },
+		]);
+	});
+
+	test("reads at most MAX_STATES_FILES files", () => {
+		const dir = tempDir();
+		for (let i = 1; i <= MAX_STATES_FILES + 1; i++) {
+			writeFileSync(join(dir, `${String(i).padStart(6, "0")}.json`), JSON.stringify(snapshot(i, "2026-12-13T00:00:00.000Z", [host(`h${i}`, "ready")])));
+		}
+		const merged = readMergedTunnelStates(dir, { alive: () => true });
+		expect(merged.length).toBe(MAX_STATES_FILES);
+		// The 65th (lexicographically last) is the one never read.
+		expect(merged.some((m) => m.name === `h${MAX_STATES_FILES + 1}`)).toBe(false);
+	});
+
+	test("merges sort by host name", () => {
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("prod", "ready"), host("dev", "ready"), host("mid", "ready")]),
+		]);
+		expect(merged.map((m) => m.name)).toEqual(["dev", "mid", "prod"]);
+	});
+});
+
