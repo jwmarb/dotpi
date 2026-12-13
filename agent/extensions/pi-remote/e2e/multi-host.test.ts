@@ -54,7 +54,21 @@ const e2eTest = (name: string, fn: () => Promise<void>): void => {
 };
 
 const LOCAL_BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "pi-remote-agent");
-
+/** The repo root, derived — the driver template and the child spawn below name no checkout. */
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "..", "..");
+const EXT_DIR = path.join(REPO_ROOT, "agent", "extensions");
+/**
+ * The running pi's CLI — the package's `bin.pi` — derived, not hard-coded:
+ * `/home/joseph/.bun/bin/pi` exists only on this checkout's host (the
+ * container's e2e fails with ENOENT on it). The child's driver imports the
+ * package, so the same walk-up resolves it wherever the child runs.
+ */
+const PI_BIN = (() => {
+	const pkgDir = path.dirname(new URL(import.meta.resolve("@earendil-works/pi-coding-agent")).pathname);
+	const pkgRoot = path.dirname(pkgDir); // the package root, above the main's dir
+	const bin = JSON.parse(readFileSync(path.join(pkgRoot, "package.json"), "utf8")).bin as { pi?: string };
+	return path.join(pkgRoot, bin.pi ?? "dist/bundle/cli.js");
+})();
 /** The harness's spawn seam: every ssh rides the temp ssh config via -F. */
 function e2eSpawn(command: string, args: string[], options: Record<string, unknown>): ChildProcess {
 	if (command === "ssh") {
@@ -62,9 +76,9 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 		if (!config) {
 			throw new Error("PI_REMOTE_E2E_SSH_CONFIG is unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
 		}
-		// lib/remote-config.ts's sshArgs emits the push's stdin file as `-n <file>`
-		// argv — `-n` is an ssh FLAG, so strip the pair (the push's bytes ride the
-		// child's stdin via runTool).
+		// The lib fix landed (83c5f76: sshArgs emits no `-n <file>` pair), so the
+		// strip is now defensive only — remote-config.test.ts pins
+		// `not.toContain("-n")`; keep the strip until the lib is the only writer.
 		const nIdx = args.indexOf("-n");
 		if (nIdx !== -1) args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
 		return nodeSpawn("ssh", ["-F", config, ...args], options as never);
@@ -117,10 +131,16 @@ async function execCollect(host: string | undefined, command: string, cwd = ".")
 	return out;
 }
 
+/** The ControlPath socket for a host name — the ssh target is the identity (W5). */
+function sockFor(host: string): string {
+	return controlPathFor(remoteConfig()!.hosts[host]!);
+}
+
+
 /** The pid of a host's ssh ControlMaster (the tunnel's ssh process). */
 /** The pid of a host's ssh ControlMaster (the tunnel's ssh process). */
 function masterPid(host: string): number | undefined {
-	const sock = controlPathFor(host);
+	const sock = sockFor(host);
 	const out = execSync(`pgrep -f "ControlPath=${sock}" || true`, { encoding: "utf8" });
 	const pids = out.trim().split("\n").filter(Boolean).map(Number);
 	return pids.length > 0 ? pids[0] : undefined;
@@ -139,7 +159,7 @@ async function waitForReady(host: string, deadlineMs = 25_000): Promise<boolean>
 
 /** Kill a host's ssh ControlMaster so its tunnel goes down. */
 function killMaster(host: string): void {
-	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
+	execSync(`pkill -f "[C]ontrolPath=${sockFor(host)}" || true`);
 }
 
 /** Poll until a host's tunnel is ready (the backoff reconnect). */
@@ -155,7 +175,7 @@ async function waitForReady(host: string, deadlineMs = 25_000): Promise<boolean>
 
 /** Kill a host's ssh ControlMaster so its tunnel goes down. */
 function killMaster(host: string): void {
-	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
+	execSync(`pkill -f "[C]ontrolPath=${sockFor(host)}" || true`);
 }
 
 live("multi-host isolation over the routing hosts", () => {
@@ -300,8 +320,8 @@ live("multi-host isolation over the routing hosts", () => {
 const DRIVER_SOURCE = `import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { writeFile } from "node:fs/promises";
 import { Type } from "typebox";
-import * as RT from "/home/joseph/.pi/agent/extensions/lib/remote-tunnel.js";
-import { createWatchdog, createRemoteHaltEffects } from "/home/joseph/.pi/agent/extensions/on-halt.js";
+import * as RT from "${EXT_DIR}/lib/remote-tunnel.js";
+import { createWatchdog, createRemoteHaltEffects } from "${EXT_DIR}/on-halt.js";
 
 const OUT = process.env.E2E_DRIVER_OUT!;
 const HOST = process.env.E2E_DRIVER_HOST!;
@@ -381,7 +401,7 @@ function bootChild(host: string): Child {
 	chmodSync(path.join(shimDir, "ssh"), 0o755);
 	const out = path.join(project, "driver-out.txt");
 	const proc = nodeSpawn(
-		"/home/joseph/.bun/bin/pi",
+		PI_BIN,
 		["--mode", "rpc", "--no-session", "--offline", "--approve", "-e", path.join(extDir, "driver.ts")],
 		{
 			cwd: project,

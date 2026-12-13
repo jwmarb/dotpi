@@ -14,8 +14,9 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
   self-check re-runs at `session_start` AND every `before_agent_start` (pi-fff re-manages
   tools at `session_start`, `/reload` re-registers); an incumbent winning a routed name
   refuses the whole mode — loudly, naming each incumbent's source path — and a passing re-check
-  lifts the refusal. The edit trio (`read`/`edit`/`undo_last_edit`) is Task 11's vendored copy,
-  so it is not checked here.
+  lifts the refusal. The edit trio (`read`/`edit`/`undo_last_edit`) IS checked:
+  the vendored copy carries the sentinel, so an incumbent winning one of them
+  refuses the mode (the e2e pins the winner map).
 - **Search mandate.** In remote mode the fff search family (`ffgrep`/`fffind`/…) is deactivated
   via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured it);
   `grep`/`find` are ours and stay active.
@@ -28,7 +29,7 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
 
 Children are separate pi processes loading the same extensions and settings:
 they inherit remote mode and hold their own tunnels; the machine-scoped
-ControlMaster (`/tmp/pi-remote-<uid>-<fnv1a8(host)>.sock`, `ControlPersist=1800`)
+ControlMaster (`/tmp/pi-remote-<uid>-<fnv1a8(remote)>.sock` — hashed on the ssh target, W5; `ControlPersist=1800`)
 means no per-child handshake. A child spawned elsewhere than the orchestrator's
 cwd hits the loud out-of-root error by policy. `remoteAgent` is configured
 **per project** (`.pi/settings.json`) — a global key would drag every session,
@@ -45,10 +46,13 @@ keeps `ctx` — rather than the wrapped tool's four-argument `execute`; `relativ
 and `GREP_MAX_LINE_LENGTH` are mirrored locally because the package's exports map blocks the
 deep imports that would reach them.
 
+Reviewer-finding fixes (2026-12-13, cluster k23): C1 — a file payload over the single-frame cap (786336 raw bytes, `MAX_SINGLE_FRAME_BYTES`) rides `data` frames: `read_file` streams them before its `size`-only result, a chunked `write_file` declares the raw `size` and the payload follows as data frames; an over-cap line whose id is recoverable is answered `bad_request`, never dropped. W10 — every blocking fs/search op runs on `spawn_blocking`. W11 — `opFrame` defaults a 120 s op timeout; `grep`/`find` carry an `AbortSignal` that sends the wire's `cancel` frame. W4 — no `ssh -N` master: the serve channel's `ControlMaster=auto` creates the shared master. W5 — `controlPathFor` hashes the ssh target, not the host name. Suggestions: `Cargo.lock` counts as a source for build-if-stale; `write_file`'s temp opens `create_new`.
+
 ## Rust agent (`rust/`) — build, test, search hook
 
-- **Tests:** `cd agent/extensions/pi-remote/rust && cargo test` (codec split/oversize, exec
-  exit/signal/timeout/cancel/cap, fs atomic + mime, grep/find both engines).
+- **Tests:** `cd agent/extensions/pi-remote/rust && cargo test` (codec split/oversize + bad-line id extraction, exec
+  exit/signal/timeout/cancel/cap, fs atomic + mime + chunked read frames + WriteAccumulator + create_new temp,
+  dispatch spawn_blocking routing, grep/find both engines).
 - **Static build — the path this host took (plan Task 5):** `rustup target add
   x86_64-unknown-linux-musl` through `~/.cargo/bin/rustup`. rustup was installed with
   `--no-modify-path`, so `~/.cargo/bin` is **not** on PATH and the system `/usr/bin/cargo`

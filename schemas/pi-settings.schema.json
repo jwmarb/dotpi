@@ -270,7 +270,8 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
-                  "remote"
+                  "remote",
+                  "remoteCwd"
                 ],
                 "properties": {
                   "remote": {
@@ -279,7 +280,7 @@
                   },
                   "remoteCwd": {
                     "type": "string",
-                    "description": "Absolute path on the remote that the session's working directory maps into. Omitted: the remote user's home. Paths outside the mapped root error loudly instead of resolving on the remote — except the pi install's own directories (`~/.pi/agent`, a project's `.pi`), which stay local reads."
+                    "description": "Absolute path on the remote that the session's working directory maps into. Required: `remote-config.ts` rejects a missing value outright (the code already requires it). Paths outside the mapped root error loudly instead of resolving on the remote — except the pi install's own directories (`~/.pi/agent`, a project's `.pi`), which stay local reads."
                   }
                 }
               }

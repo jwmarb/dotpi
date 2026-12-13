@@ -80,9 +80,9 @@ That is the whole interface. The harness:
 - `halt-wake.test.ts` — remote `on_halt` watches: the wake names the host,
   timeout/kill classification, bounded capture, the down-host error, early
   sleep wake on a remote steer, cancel/kill.
-- `zz-experiment.test.ts` — a committed throwaway measurement (proves a
-  driver's import does not share the child extension's jiti cache); its
-  keep-or-delete ruling is recorded in its run's receipt.
+- (zz-experiment.test.ts — deleted: it duplicated multi-host's assertions and
+  hard-coded this checkout's paths; the keep-or-delete ruling it promised is
+  the deletion itself.)
 
 All suites start with `const live = process.env.PI_REMOTE_E2E === "1" ?
 describe : describe.skip;` — without the env var they self-skip, so
@@ -138,3 +138,8 @@ describe : describe.skip;` — without the env var they self-skip, so
   `opsFor().exec` — the tunnel maps the agent's `timeout`/`aborted` error
   frames to `{ timedOut }` / `{ aborted }` results, and the adapter is where
   pi's contract throws.
+
+- **Chunked file payloads (C1):** a file over the single-frame cap (786336 raw bytes, `MAX_SINGLE_FRAME_BYTES`) rides `data` frames — the write declares the raw `size` and the payload follows as data frames, the read streams 64 KiB chunks before a `size`-only result; an over-cap line whose id is recoverable is answered `bad_request`, never dropped. The 1 MiB boundary e2e test crosses both directions.
+- **No `ssh -N` master (W4):** the serve channel's `ControlMaster=auto` creates the shared master; the tunnel spawns no `-N` child, so a reconnect cannot orphan one.
+- **`controlPathFor` hashes the ssh target (W5):** two checkouts naming a host with different remotes get different sockets; one target, one master.
+- **Bounded op frames (W11):** `opFrame` defaults a 120 s timeout; `grep`/`find` carry an `AbortSignal` that sends the wire's `cancel` frame. A hung agent cannot wedge the session forever.

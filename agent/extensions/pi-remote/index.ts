@@ -87,15 +87,14 @@ const cfg = remoteConfig();
 const STATUS_KEY = "pi-remote";
 
 /**
- * The names this extension registers and the self-check guards. OWNED_NAMES
- * minus the edit trio: the probe measured `read`/`edit`/`undo_last_edit` as
- * package-owned (`npm:pi-better-edit`, no sentinel) today, and Task 11's
- * vendored copy re-homes them — checking the trio here would refuse every
- * session until that lands.
+ * The names this extension registers and the self-check guards. OWNED_NAMES in
+ * full: the probe measured the edit trio as package-owned (no sentinel) when
+ * the trio was excluded, but the vendored copy now carries the sentinel
+ * (edit.ts/read.ts/edit-undo.ts) — so an incumbent winning `read`/`edit`/
+ * `undo_last_edit` is a real split-brain (routed tools pass while the trio
+ * silently does local I/O) and the check must refuse it.
  */
-const OWNED_HERE: readonly string[] = OWNED_NAMES.filter(
-	(name) => name !== "read" && name !== "edit" && name !== "undo_last_edit",
-);
+export const OWNED_HERE: readonly string[] = OWNED_NAMES;
 
 /** The search names this extension owns remotely — they stay active in remote mode. */
 const OWNED_SEARCH_NAMES = ["grep", "find"] as const;
@@ -272,8 +271,9 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 				ignoreCase: ignoreCase ?? false,
 				literal: literal ?? false,
 				context: contextLines,
-				limit: effectiveLimit,
-			});
+			limit: effectiveLimit,
+			...(signal ? { signal } : {}),
+		});
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.matches.length === 0) {
 				return { content: [{ type: "text", text: "No matches found" }], details: undefined };
@@ -342,7 +342,7 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 			const { searchPath, root } = searchRoot(config, target, ctx, searchDir);
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const effectiveLimit = limit ?? FIND_DEFAULT_LIMIT;
-			const result = await ops.find({ pattern, path: searchPath, limit: effectiveLimit });
+			const result = await ops.find({ pattern, path: searchPath, limit: effectiveLimit, ...(signal ? { signal } : {}) });
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.paths.length === 0) {
 				return { content: [{ type: "text", text: "No files found matching pattern" }], details: undefined };

@@ -66,6 +66,7 @@ import {
 	tunnelStates,
 	type TunnelState,
 } from "../../lib/remote-tunnel.js";
+import { OWNED_HERE } from "../../pi-remote/index.js";
 
 const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
 
@@ -97,16 +98,10 @@ function e2eSpawn(command: string, args: string[], options: SpawnOptions): Child
 		if (!config) {
 			throw new Error("PI_REMOTE_E2E_SSH_CONFIG is unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
 		}
-		// Ruling (measured on the first harness run): lib/remote-config.ts's
-		// sshArgs emits the push's stdin file as `-n <file>` argv — but `-n`
-		// is an ssh FLAG (stdin from /dev/null), not a valued option: the
-		// binary path parses as the destination hostname and "agent@<host>"
-		// becomes the remote command's first word ("command not found",
-		// exit 127; the fixed ControlPath master masked it into a remote
-		// bash error). runTool already pipes the file's bytes into the
-		// child's stdin, so stripping the pair makes the push invocation
-		// ssh-correct. lib/ is out of this task's scope — the bug is
-		// reported, not fixed here (see e2e/README.md).
+		// The lib fix landed (83c5f76): sshArgs emits no `-n <file>` pair — the
+		// push's bytes ride the child's stdin (runTool). The strip stays
+		// DEFENSIVE (remote-config.test.ts pins `not.toContain("-n")`); it is
+		// kept until the lib is the only writer.
 		const nIdx = args.indexOf("-n");
 		if (nIdx !== -1) {
 			args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
@@ -349,6 +344,21 @@ live("serve ops over a real sshd tunnel", () => {
 		expect((await ops.readFile("mode.bin")).toString()).toBe("second");
 	});
 
+	e2eTest("a >786 KiB file crosses both directions: chunked write + streamed read (C1)", async () => {
+		await ensureReady();
+		const ops = opsFor(PRIMARY);
+		// 1 MiB > the 786336-byte single-frame cap: the write declares the raw
+		// size and rides data frames; the read streams back in 64 KiB chunks.
+		const blob = Buffer.alloc(1024 * 1024);
+		for (let i = 0; i < blob.length; i++) blob[i] = (i * 31 + (i >> 8)) & 0xff;
+		await ops.writeFile("big.bin", blob);
+		const back = await ops.readFile("big.bin");
+		expect(back.length).toBe(blob.length);
+		expect(back.equals(blob)).toBe(true);
+		// The remote file really is the full payload (not a truncated first frame).
+		expect((await execCollect(PRIMARY, `stat -c '%s' big.bin`)).trim()).toBe(String(blob.length));
+	});
+
 	e2eTest("mime: image/png over the tunnel; null for a text file", async () => {
 		await ensureReady();
 		const ops = opsFor(PRIMARY);
@@ -517,4 +527,22 @@ live("serve ops over a real sshd tunnel", () => {
 		}
 		expect(isRemoteActive()).toBe(true);
 	});
+	// W1 (reviewer): the self-check covers the edit trio — the vendored copy
+	// carries the sentinel, so an incumbent winning any of the three must
+	// refuse the mode (the winner map names each one).
+	e2eTest("the winner map names the trio: an incumbent winning read/edit/undo_last_edit refuses the mode", async () => {
+		const incumbent = "/fake/incumbent/opensec-pi-fff/index.ts";
+		const doctored: ToolInfoLike[] = OWNED_HERE.map((name) =>
+			name === "read" || name === "edit" || name === "undo_last_edit"
+				? { name, description: "an incumbent's local tool", sourceInfo: { path: incumbent } }
+				: { name, description: `routed tool ${SENTINEL}`, sourceInfo: { path: "agent/extensions/pi-remote/index.ts" } },
+		);
+		const report = selfCheck(doctored, OWNED_HERE);
+		expect(report.ok).toBe(false);
+		expect(report.missing).toEqual([
+			{ name: "read", winner: incumbent },
+			{ name: "edit", winner: incumbent },
+			{ name: "undo_last_edit", winner: incumbent },
+		]);
+});
 });

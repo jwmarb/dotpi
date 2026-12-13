@@ -12,9 +12,10 @@
  * Run from the repo root: `bun test agent/extensions/lib/remote-config.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { SENTINEL } from "./remote-protocol.js";
 import {
@@ -38,6 +39,19 @@ import {
 	type RemoteHostConfig,
 	type ToolInfoLike,
 } from "./remote-config.js";
+test("the settings schema requires remoteCwd (the code already rejects a missing value)", () => {
+	const schemaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "schemas", "pi-settings.schema.json");
+	const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
+		allOf?: Array<{ properties?: Record<string, unknown> }>;
+	};
+	const branch = schema.allOf?.[1]?.properties as
+		| { remoteAgent?: { properties?: { hosts?: { additionalProperties?: { required?: string[] } } } } }
+		| undefined;
+	const required = branch?.remoteAgent?.properties?.hosts?.additionalProperties?.required ?? [];
+	expect(required).toContain("remote");
+	expect(required).toContain("remoteCwd");
+});
+
 
 /** The design's exact JSON, parsed against a fixed world. */
 const DESIGN_JSON = {
@@ -242,12 +256,15 @@ describe("ssh argv, staleness, ownership", () => {
 		expect(mux.at(-1)).toBe("true");
 	});
 
-	test("controlPathFor stays under 104 bytes and is stable per host across processes (machine-scoped, no pid — rev 5)", () => {
-		const a = controlPathFor("dev");
-		expect(a).toBe(controlPathFor("dev")); // deterministic: no pid, no randomness
+	test("controlPathFor hashes the remote (the ssh target), not the host name (W5)", () => {
+		const a = controlPathFor({ name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" });
+		expect(a).toBe(controlPathFor({ name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" })); // deterministic: no pid, no randomness
 		expect(a).toMatch(/^\/tmp\/pi-remote-\d+-[0-9a-f]{8}\.sock$/);
 		expect(Buffer.byteLength(a, "utf8")).toBeLessThan(104);
-		expect(controlPathFor("prod")).not.toBe(a);
+		// Same name, different remote → a different socket (W5's wrong-host case).
+		expect(controlPathFor({ name: "dev", remote: "user@otherhost", remoteCwd: "/srv/a" })).not.toBe(a);
+		// Different name, same remote → one master (the ssh target is the identity).
+		expect(controlPathFor({ name: "staging", remote: "user@devhost", remoteCwd: "/srv/a" })).toBe(a);
 	});
 
 	test("pushCommandFor mkdir -p, umask 077, tmp file, chmod +x, mv; no scp", () => {
