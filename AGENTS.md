@@ -95,7 +95,7 @@ bun test agent/extensions/ralph-loop/lib.test.ts        # ralph-loop
 bun test agent/extensions/kanban/                       # kanban: reducer/replay/guard/layout/args/runs + publish (mocks node:fs process-wide)
 bun test agent/extensions/model-fallback/               # fallback-chain state machine + the footer
 find agent/extensions -name '*.test.ts'   # the live suite list (check.sh discovers, never lists)
-bash agent/extensions/pi-remote/e2e/run.sh          # the four-host Docker sshd e2e harness (ports 2222-2225; self-skips under check.sh without Docker)
+bash agent/extensions/pi-remote/e2e/run.sh          # the five-host Docker sshd e2e harness (ports 2222-2226, the last a password host; self-skips under check.sh without Docker)
 pi --mode rpc --no-session --offline </dev/null     # model-free pi invocation (session_start fires in RPC mode on both runtimes — probe note)
 PATH="$HOME/.cargo/bin:$PATH" cargo build --release --target x86_64-unknown-linux-musl   # rustup is --no-modify-path on this host (pi-remote/AGENTS.md)
 ```

@@ -17,22 +17,27 @@ That is the whole interface. The harness:
    sources are newer than it (the tunnel's build-if-stale rule; the build
    needs `PATH="$HOME/.cargo/bin:$PATH"` — rustup is installed
    `--no-modify-path` on this host, see `../AGENTS.md`);
-2. builds `sshd.Dockerfile` twice — `pi-remote-e2e-sshd:rg` (the ripgrep
-   host) and `pi-remote-e2e-sshd:norg` (ripgrep removed);
-3. starts **four** containers on `127.0.0.1:2222` (rg) / `:2223` (norg) /
-   `:2224` (dev) / `:2225` (prod) — the ports are pinned by the plan; a busy
-   port fails loudly rather than renumbering. dev/prod each get their own
-   `remoteCwd` (`/srv/e2e-dev`, `/srv/e2e-prod`), so "bash with host 'prod'
-   runs there: its pwd is prod's remoteCwd" is a real assertion, not a
-   shared-directory tautology;
-4. generates a throwaway ed25519 key and a throwaway ssh config (four
-   aliases), seeds `authorized_keys` (0600, owner `agent`) in all four;
-5. writes a temp project `.pi/settings.json` whose `remoteAgent.hosts` name
-   all four (`rg` → `agent@e2e-rg`, `norg` → `agent@e2e-norg`, both
-   `remoteCwd /srv/e2e`; `dev` → `agent@e2e-dev` `/srv/e2e-dev`; `prod` →
-   `agent@e2e-prod` `/srv/e2e-prod`), and exports `PI_REMOTE_E2E=1`,
-   `PI_CODING_AGENT_DIR=<temp agent dir>`, `PI_REMOTE_E2E_PROJECT`,
-   `PI_REMOTE_E2E_SSH_CONFIG`;
+2. builds `sshd.Dockerfile` three ways — `pi-remote-e2e-sshd:rg` (the ripgrep
+   host), `pi-remote-e2e-sshd:norg` (ripgrep removed) and
+   `pi-remote-e2e-sshd:pw` (the password variant: `PasswordAuthentication
+   yes`, `UsePAM yes`, no authorized_keys);
+3. starts **five** containers on `127.0.0.1:2222` (rg) / `:2223` (norg) /
+   `:2224` (dev) / `:2225` (prod) / `:2226` (pass) — the ports are pinned by
+   the plan; a busy port fails loudly rather than renumbering. The image
+   creates `/srv/e2e-dev` / `/srv/e2e-prod` on every host: the dynamic base
+   is per-host process memory now, so those dirs are the destinations the
+   cwd suites move a tunnel into, not configuration.
+4. generates a throwaway ed25519 key and a throwaway ssh config (five
+   aliases — the alias IS the host name, the list settings name each host by
+   its target's host part), seeds `authorized_keys` (0600, owner `agent`) in
+   the four key hosts — the pass container gets NONE, so its key attempt
+   fails 255 and ensureMaster's askpass retry is the only way in;
+5. writes a temp project `.pi/settings.json` as the LIST shape
+   (`["agent@rg", "agent@norg", "agent@dev", "agent@prod",
+   "agent:e2e-pass@pass"]` — the first element is the primary, the
+   `user:password@host` element is the password host), and exports
+   `PI_REMOTE_E2E=1`, `PI_CODING_AGENT_DIR=<temp agent dir>`,
+   `PI_REMOTE_E2E_PROJECT`, `PI_REMOTE_E2E_SSH_CONFIG`;
 6. runs `PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/`;
 7. tears everything down on **every** exit path (trap): containers, temp
    dirs, and the ControlPath sockets + master processes of the e2e hosts
@@ -42,21 +47,27 @@ That is the whole interface. The harness:
 ## Requirements
 
 - a running Docker daemon, `bun`, `ssh`/`ssh-keygen` clients;
-- free ports 2222–2225 on 127.0.0.1;
+- free ports 2222–2226 on 127.0.0.1;
 - cargo with the `x86_64-unknown-linux-musl` target — only consulted when the
   agent binary is missing or stale.
 
-## The four hosts
+## The five hosts
 
 - **`rg`** — ripgrep installed: the preference-order engine for `grep`/`find`.
 - **`norg`** — ripgrep removed: exercises the GNU `grep -rn` / `find(1)`
   fallbacks end-to-end, and the `no_search_binary` error (a `PI_REMOTE_SEARCH=rg`
   pin cannot be satisfied there).
-- **`dev` / `prod`** — Task 14's routing hosts: both from the rg image with
-  their own `remoteCwd`, so per-host routing, failure isolation, cross-host
-  undo and the subagent round-trip are asserted against distinct machines.
-  (`policy.test.ts`'s "ghost" host — a missing `remoteCwd` — is a settings
-  entry only, no container; its socket is still cleaned.)
+- **`dev` / `prod`** — Task 14's routing hosts: both from the rg image, so
+  per-host routing, failure isolation, cross-host undo and the subagent
+  round-trip are asserted against distinct machines. Their cwd is per-host
+  process memory (the dynamic base): `cwd.test.ts` moves each into its own
+  `/srv/e2e-*` dir and pins the replay.
+- **`pass`** — Task 9's password host: the pw image variant, no
+  authorized_keys. Every suite's `startAll` installs it, so the
+  key-then-password sequence (BatchMode 255 → the askpass retry) runs on
+  every e2e invocation, not just in a dedicated test.
+  (`policy.test.ts`'s "ghost" host — a seed cwd that does not exist — is a
+  settings entry only, no container; its socket is still cleaned.)
 
 ## The suites
 
@@ -68,18 +79,27 @@ That is the whole interface. The harness:
 - `policy.test.ts` — Review Focus 1 + 2 against a real remote: localCwd-mapped
   reads served from the REMOTE path (proved by a file differing locally and
   remotely), agent-dir and project `.pi` paths stay local, out-of-root paths
-  reject loudly (host, path, both cwds, both roots named) with no remote
-  syscall, and a host whose `remoteCwd` does not exist errors loudly.
+  reject loudly (host, path, the live cwd, the cd remedy, both roots named)
+  with no remote syscall, and a host whose seed cwd does not exist comes up
+  down with every call rejecting loudly.
 - `multi-host.test.ts` — Task 14: routing per `host`, the default host, an
   unknown host, failure isolation (dev down, prod serves), tunnel recovery,
   undo and hash anchors never crossing hosts, and the subagent round-trip
-  (two pi processes, one host, own tunnels, own wakes).
+  (two pi processes, one host, own tunnels, own wakes), and the dynamic base:
+  the mirror agrees with the agent's pwd, and a move on one host leaves the
+  other's untouched.
 - `better-edit.test.ts` — the vendored extension driven for real: remote
   anchors, stable anchors across an edit, stale-anchor refusal, `undo_last_edit`
   restoring remote bytes, and the unconfigured local path.
 - `halt-wake.test.ts` — remote `on_halt` watches: the wake names the host,
   timeout/kill classification, bounded capture, the down-host error, early
   sleep wake on a remote steer, cancel/kill.
+- `cwd.test.ts` — Task 11, the dynamic-cwd revision's behaviour as live
+  assertions: `opsFor(host).cwd()` after connect is the launch dir (and the
+  exec pwd agrees), a `cd` moves it (and a path op maps into the new base),
+  the reconnect replay restores a moved cwd after the agent dies, and a
+  descendant seeds its tunnel from `PI_REMOTE_CWD` (the connect replays
+  instead of adopting).
 - (zz-experiment.test.ts — deleted: it duplicated multi-host's assertions and
   hard-coded this checkout's paths; the keep-or-delete ruling it promised is
   the deletion itself.)

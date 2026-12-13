@@ -32,13 +32,39 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
 - **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel
   state transitions append to `agent/logs/pi-remote.log` through the lib's `appendLog`.
 
+## The wire ops (protocol 3) + the cwd lifetime rule
+
+The agent speaks eleven ops (`rust/src/codec.rs` `KNOWN_OPS`); the extension mirrors them in
+`lib/remote-protocol.ts` (`PROTOCOL_VERSION` 3, `AGENT_VERSION` 0.3.0 — the ping check and the
+version-line probe refuse a stale agent, so the musl rebuild + push is automatic).
+
+| op | answers | notes |
+|---|---|---|
+| `ping` | protocol, version, user, home, cwd, pid | the install's liveness + version probe; `home` feeds trackCwd's `~` fallback |
+| `cwd` | the cwd AFTER the request | no `set` = get (adopt); with `set` = move + confirm (replay). The answer is the canonical path, never the caller's text |
+| `exec` | exit code / signal / timeout / abort, streamed data frames | `.current_dir(cwd)` — a command's cd never moves the agent (the finding) |
+| `read_file` / `write_file` | bytes (chunked over `data` frames past the single-frame cap, C1) | atomic replace; `write_file` reports the bytes it wrote |
+| `mkdir` / `access` / `mime` / `stat` | the fs primitives | `stat` answers `isDir` in one round trip |
+| `grep` / `find` | matches / paths (both engines, `PI_REMOTE_SEARCH`) | `cancel` frame on abort (W11) |
+
+**The cwd lifetime rule:** the agent's cwd is process memory (`AgentCwd(Mutex<PathBuf>)`, seeded
+from `current_dir()` at spawn) — **it dies with the agent**. Nothing writes it to disk: a new pi
+session starts at the launch dir, and the extension's in-memory mirror (`HostTunnel.cwd`, the
+`remoteCwds()` family) is the only memory of a moved one — the reconnect **replays** it (a `cwd`
+set with the pre-drop value), and a descendant seeds its own tunnel from `PI_REMOTE_CWD`. The
+states file's `cwd` (schema v2) is a display mirror only; a v1 reader must not show a fixed
+config base as a live cwd. The extension decides the cwd from the command text (`trackCwd`):
+last cd wins, `cd -`/`$VAR`/subshell → untracked + a printed notice, never a guess.
+
 ## Subagent policy (rev 5)
 
 Children are separate pi processes loading the same extensions and settings:
 they inherit remote mode and hold their own tunnels; the machine-scoped
 ControlMaster (`/tmp/pi-remote-<uid>-<fnv1a8(remote)>.sock` — hashed on the ssh target, W5; `ControlPersist=1800`)
 means no per-child handshake. A child spawned elsewhere than the orchestrator's
-cwd hits the loud out-of-root error by policy. `remoteAgent` is configured
+cwd hits the loud out-of-root error by policy — unless it inherits: a descendant's tunnels seed
+from `PI_REMOTE_CWD` (decision 3), so the connect replays the orchestrator's cwd into the child's
+fresh agent instead of adopting the launch dir.
 **per project** (`.pi/settings.json`) — a global key would drag every session,
 including local-only ones, into remote mode. Agents needing local execution
 (Docker `verifier`, `git-hooks`, `changed-files`) belong in local-mode

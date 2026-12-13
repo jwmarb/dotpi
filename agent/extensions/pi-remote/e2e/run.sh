@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# pi-remote e2e harness (plan Tasks 13 + 14) — Docker sshd, four hosts.
+# pi-remote e2e harness (plan Tasks 13 + 14, and the dynamic-cwd revision's
+# Task 9) — Docker sshd, FIVE hosts.
 #
 #     bash agent/extensions/pi-remote/e2e/run.sh
 #
-# Builds the sshd image twice (ripgrep host + no-rg host), stands up FOUR
-# containers — 127.0.0.1:2222 (rg), :2223 (norg), and Task 14's two ROUTING
-# hosts :2224 (dev) / :2225 (prod), both from the rg image with their own
-# remoteCwd — wires a throwaway ed25519 key and a throwaway ssh config, writes
-# a temp project `.pi/settings.json` naming all four hosts, then runs the e2e
+# Builds the sshd image three ways (ripgrep host + no-rg host + the password
+# variant), stands up FIVE containers — 127.0.0.1:2222 (rg), :2223 (norg),
+# :2224 (dev) / :2225 (prod), and the password host :2226 (pass) — wires a
+# throwaway ed25519 key and a throwaway ssh config, writes a temp project
+# `.pi/settings.json` as the LIST shape naming all five, then runs the e2e
 # suites:
 #     PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/
 #
@@ -20,11 +21,16 @@
 # host (OpenSSH 10.6p2), ssh reads its per-user config from the *passwd*
 # home — a temporary `$HOME` is not picked up — and the user's real
 # `~/.ssh/config` is not the harness's to edit. The temp config carries the
-# mapped ports (2222–2225) and the host-key options
+# mapped ports (2222–2226) and the host-key options
 # (StrictHostKeyChecking=no, UserKnownHostsFile=/dev/null) for the e2e
 # aliases only.
 #
-# Requirements: a running Docker daemon, `bun`, free ports 2222–2225, and —
+# Why the aliases are short (`rg`, `dev`, `pass`, …): the list-shaped
+# settings name each host by its TARGET's host part (decision 4), so the
+# alias IS the host name the suites key on — `agent@dev` is the host "dev".
+# A prefixed alias would rename every host in six suites for nothing.
+#
+# Requirements: a running Docker daemon, `bun`, free ports 2222–2226, and —
 # only when the agent binary is missing or the crate sources are newer —
 # cargo with the musl target (`PATH="$HOME/.cargo/bin:$PATH"`: rustup is
 # installed --no-modify-path on this host, see pi-remote/AGENTS.md).
@@ -36,24 +42,29 @@ REPO="$(cd "$E2E_DIR/../../../.." && pwd)"
 RG_CONTAINER="pi-remote-e2e-rg"
 NORG_CONTAINER="pi-remote-e2e-norg"
 # Task 14's two ROUTING hosts: separate containers from the `rg` image (they
-# are not search hosts — the search-fallback pins stay on rg/norg), each with
-# its own remoteCwd so "bash with host 'prod' runs there: its pwd is prod's
-# remoteCwd" is a real assertion, not a shared-directory tautology.
+# are not search hosts — the search-fallback pins stay on rg/norg). Their
+# /srv/e2e-dev / /srv/e2e-prod dirs (created by the image) are what the cwd
+# suites move a tunnel into — the dynamic base is per-host process memory
+# now, so the dirs are the destinations, not configuration.
 DEV_CONTAINER="pi-remote-e2e-dev"
 PROD_CONTAINER="pi-remote-e2e-prod"
+# The password host (Task 9): the pw image variant, NO authorized_keys — the
+# key attempt fails 255 and ensureMaster's askpass retry is the only way in.
+PASS_CONTAINER="pi-remote-e2e-pass"
 IMAGE="pi-remote-e2e-sshd"
 RG_PORT=2222
 NORG_PORT=2223
 DEV_PORT=2224
 PROD_PORT=2225
-REMOTE_CWD="/srv/e2e"
-DEV_REMOTE_CWD="/srv/e2e-dev"
-PROD_REMOTE_CWD="/srv/e2e-prod"
+PASS_PORT=2226
+# The password the settings carry and run.sh sets on the pass container at
+# start (never baked into an image layer). Throwaway by construction.
+PASS_PASSWORD="e2e-pass"
 # Host names the settings name and the tests key on; the ControlPath sockets
 # are machine-scoped hashes of these (lib/remote-config.ts controlPathFor).
-# "ghost" is policy.test.ts's temporary host (missing remoteCwd), not a
-# container — its socket is still cleaned here.
-HOST_NAMES=("rg" "norg" "dev" "prod" "ghost")
+# "ghost" is policy.test.ts's temporary host (its seed cwd does not exist),
+# not a container — its socket is still cleaned here.
+HOST_NAMES=("rg" "norg" "dev" "prod" "pass" "ghost")
 
 TMP="$(mktemp -d /tmp/pi-remote-e2e.XXXXXX)"
 # Initialized before the trap so cleanup never iterates an unset array (an
@@ -61,7 +72,7 @@ TMP="$(mktemp -d /tmp/pi-remote-e2e.XXXXXX)"
 SOCKS=()
 
 cleanup() {
-	docker rm -f "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER" >/dev/null 2>&1 || true
+	docker rm -f "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER" "$PASS_CONTAINER" >/dev/null 2>&1 || true
 	local sock
 	for sock in "${SOCKS[@]}"; do
 		# The harness owns these masters (its own test processes are the only
@@ -88,8 +99,8 @@ fi
 mapfile -t SOCKS < <(
 	cd "$REPO" &&
 		bun -e 'import("./agent/extensions/lib/remote-config.ts").then((m) => {
-			for (const name of process.argv.slice(1)) console.log(m.controlPathFor({ name, remote: `agent@e2e-${name}`, remoteCwd: "/srv/e2e" }));
-		})' rg norg dev prod ghost
+			for (const name of process.argv.slice(1)) console.log(m.controlPathFor({ name, target: `agent@${name}` }));
+		})' rg norg dev prod pass ghost
 )
 if [ "${#SOCKS[@]}" -ne "${#HOST_NAMES[@]}" ]; then
 	echo "error: could not compute the e2e ControlPath sockets via bun" >&2
@@ -97,7 +108,7 @@ if [ "${#SOCKS[@]}" -ne "${#HOST_NAMES[@]}" ]; then
 fi
 
 # Clean any state a previous crashed run left: containers, sockets, masters.
-docker rm -f "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER" >/dev/null 2>&1 || true
+docker rm -f "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER" "$PASS_CONTAINER" >/dev/null 2>&1 || true
 for sock in "${SOCKS[@]}"; do
 	pkill -f "ControlPath=$sock" >/dev/null 2>&1 || true
 	rm -f "$sock"
@@ -106,10 +117,11 @@ done
 # ---------------------------------------------------------------------------
 # 1. Ports: the suites' ssh config names these mapped ports; fail loudly
 #    (and early) rather than silently renumber — the plan pins 2222/2223 for
-#    the search hosts; Task 14's routing hosts add 2224/2225.
+#    the search hosts; Task 14's routing hosts add 2224/2225; Task 9's
+#    password host adds 2226.
 # ---------------------------------------------------------------------------
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-for port in "$RG_PORT" "$NORG_PORT" "$DEV_PORT" "$PROD_PORT"; do
+for port in "$RG_PORT" "$NORG_PORT" "$DEV_PORT" "$PROD_PORT" "$PASS_PORT"; do
 	if port_busy "$port"; then
 		echo "error: 127.0.0.1:$port is already occupied — free it (ss -ltnp 'sport = :$port') and rerun" >&2
 		exit 1
@@ -134,24 +146,28 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Images: one Dockerfile, two tags — the no-rg host exercises the GNU
-#    grep / find(1) fallbacks and the no_search_binary error.
+# 3. Images: one Dockerfile, three tags — the no-rg host exercises the GNU
+#    grep / find(1) fallbacks and the no_search_binary error; the pw host is
+#    the key-then-password path's live proof.
 # ---------------------------------------------------------------------------
 echo "==> building $IMAGE:rg"
 docker build -f "$E2E_DIR/sshd.Dockerfile" --build-arg REMOVE_RIPGREP=false -t "$IMAGE:rg" "$E2E_DIR"
 echo "==> building $IMAGE:norg (ripgrep removed)"
 docker build -f "$E2E_DIR/sshd.Dockerfile" --build-arg REMOVE_RIPGREP=true -t "$IMAGE:norg" "$E2E_DIR"
+echo "==> building $IMAGE:pw (password auth, no authorized_keys)"
+docker build -f "$E2E_DIR/sshd.Dockerfile" --build-arg REMOVE_RIPGREP=false --build-arg PASSWORD_AUTH=true -t "$IMAGE:pw" "$E2E_DIR"
 
 # ---------------------------------------------------------------------------
-# 4. Throwaway key + ssh config (aliases e2e-rg/e2e-norg/e2e-dev/e2e-prod ->
-#    mapped ports).
+# 4. Throwaway key + ssh config (aliases rg/norg/dev/prod/pass -> mapped
+#    ports). The alias IS the host name: the list settings name each host by
+#    its target's host part.
 # ---------------------------------------------------------------------------
 ssh-keygen -t ed25519 -f "$TMP/key" -N "" -C "pi-remote-e2e" >/dev/null
 mkdir -p "$TMP/home/.ssh"
 cat >"$TMP/home/.ssh/config" <<EOF
 # Generated by e2e/run.sh — passed to every tunnel ssh via -F (the test
 # files' spawn wrapper). Aliases only; no real host matches these blocks.
-Host e2e-rg
+Host rg
   HostName 127.0.0.1
   Port $RG_PORT
   User agent
@@ -160,7 +176,7 @@ Host e2e-rg
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
 
-Host e2e-norg
+Host norg
   HostName 127.0.0.1
   Port $NORG_PORT
   User agent
@@ -169,7 +185,7 @@ Host e2e-norg
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
 
-Host e2e-dev
+Host dev
   HostName 127.0.0.1
   Port $DEV_PORT
   User agent
@@ -178,9 +194,18 @@ Host e2e-dev
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
 
-Host e2e-prod
+Host prod
   HostName 127.0.0.1
   Port $PROD_PORT
+  User agent
+  IdentityFile $TMP/key
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+
+Host pass
+  HostName 127.0.0.1
+  Port $PASS_PORT
   User agent
   IdentityFile $TMP/key
   IdentitiesOnly yes
@@ -192,13 +217,15 @@ SSH_CONFIG="$TMP/home/.ssh/config"
 
 # ---------------------------------------------------------------------------
 # 5. Containers + authorized_keys (0600, owner agent — sshd StrictModes).
+#    The pass container gets NO authorized_keys: its key attempt must fail.
 # ---------------------------------------------------------------------------
 docker run -d --name "$RG_CONTAINER" -p "127.0.0.1:$RG_PORT:22" "$IMAGE:rg" >/dev/null
 docker run -d --name "$NORG_CONTAINER" -p "127.0.0.1:$NORG_PORT:22" "$IMAGE:norg" >/dev/null
 # Task 14's routing hosts: the `rg` image (ripgrep present — they are not
-# search hosts), each with its own remoteCwd directory created below.
+# search hosts). The image creates their /srv/e2e-* cwd dirs.
 docker run -d --name "$DEV_CONTAINER" -p "127.0.0.1:$DEV_PORT:22" "$IMAGE:rg" >/dev/null
 docker run -d --name "$PROD_CONTAINER" -p "127.0.0.1:$PROD_PORT:22" "$IMAGE:rg" >/dev/null
+docker run -d --name "$PASS_CONTAINER" -p "127.0.0.1:$PASS_PORT:22" "$IMAGE:pw" >/dev/null
 
 for pair in "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER"; do
 	docker cp "$TMP/key.pub" "$pair:/home/agent/.ssh/authorized_keys"
@@ -210,13 +237,10 @@ for pair in "$RG_CONTAINER" "$NORG_CONTAINER" "$DEV_CONTAINER" "$PROD_CONTAINER"
 	'
 done
 
-# The routing hosts' remoteCwds: distinct directories so a host's pwd (and a
-# write that lands under it) proves which host served it. chown agent:agent —
-# the ssh session runs as agent.
-docker exec "$DEV_CONTAINER" mkdir -p "$DEV_REMOTE_CWD"
-docker exec "$DEV_CONTAINER" chown agent:agent "$DEV_REMOTE_CWD"
-docker exec "$PROD_CONTAINER" mkdir -p "$PROD_REMOTE_CWD"
-docker exec "$PROD_CONTAINER" chown agent:agent "$PROD_REMOTE_CWD"
+# The password host: set the real password at container start (the image's
+# dummy hash only unlocked the account). chpasswd writes the shadow entry;
+# sshd reads it at auth time — no reload needed.
+docker exec "$PASS_CONTAINER" sh -c "echo 'agent:$PASS_PASSWORD' | chpasswd"
 
 wait_for_ssh() { # $1 = alias, $2 = container name
 	local alias="$1" container="$2" i
@@ -230,28 +254,44 @@ wait_for_ssh() { # $1 = alias, $2 = container name
 	docker logs --tail 20 "$container" >&2 || true
 	return 1
 }
-wait_for_ssh "e2e-rg" "$RG_CONTAINER"
-wait_for_ssh "e2e-norg" "$NORG_CONTAINER"
-wait_for_ssh "e2e-dev" "$DEV_CONTAINER"
-wait_for_ssh "e2e-prod" "$PROD_CONTAINER"
-echo "==> all four sshd hosts up (127.0.0.1:$RG_PORT, :$NORG_PORT, :$DEV_PORT, :$PROD_PORT)"
+
+# The password host has no key to wait with — sshd listening on the port IS
+# the readiness signal (the suites' startAll is the real auth proof).
+wait_for_port() { # $1 = port, $2 = container name
+	local port="$1" container="$2" i
+	for i in $(seq 1 60); do
+		if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+			return 0
+		fi
+		sleep 0.5
+	done
+	echo "error: sshd in $container never opened 127.0.0.1:$port; last log lines:" >&2
+	docker logs --tail 20 "$container" >&2 || true
+	return 1
+}
+
+wait_for_ssh "rg" "$RG_CONTAINER"
+wait_for_ssh "norg" "$NORG_CONTAINER"
+wait_for_ssh "dev" "$DEV_CONTAINER"
+wait_for_ssh "prod" "$PROD_CONTAINER"
+wait_for_port "$PASS_PORT" "$PASS_CONTAINER"
+echo "==> all five sshd hosts up (127.0.0.1:$RG_PORT, :$NORG_PORT, :$DEV_PORT, :$PROD_PORT, :$PASS_PORT)"
 
 # ---------------------------------------------------------------------------
-# 6. Temp project: localCwd for the suites + the remoteAgent settings naming
-#    the mapped hosts. The suites point the tunnel's deps.cwd here.
+# 6. Temp project: localCwd for the suites + the remoteAgent settings as the
+#    LIST (Task 9): first element is the primary, `user:password@host` is the
+#    password host. The suites point the tunnel's deps.cwd here.
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/project/.pi" "$TMP/agent"
 cat >"$TMP/project/.pi/settings.json" <<EOF
 {
-  "remoteAgent": {
-    "default": "rg",
-    "hosts": {
-      "rg": { "remote": "agent@e2e-rg", "remoteCwd": "$REMOTE_CWD" },
-      "norg": { "remote": "agent@e2e-norg", "remoteCwd": "$REMOTE_CWD" },
-      "dev": { "remote": "agent@e2e-dev", "remoteCwd": "$DEV_REMOTE_CWD" },
-      "prod": { "remote": "agent@e2e-prod", "remoteCwd": "$PROD_REMOTE_CWD" }
-    }
-  }
+  "remoteAgent": [
+    "agent@rg",
+    "agent@norg",
+    "agent@dev",
+    "agent@prod",
+    "agent:$PASS_PASSWORD@pass"
+  ]
 }
 EOF
 

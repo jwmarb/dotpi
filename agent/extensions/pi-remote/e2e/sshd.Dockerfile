@@ -1,14 +1,21 @@
-# pi-remote e2e sshd host (plan Task 13).
+# pi-remote e2e sshd host (plan Task 13 + the dynamic-cwd revision's Task 9).
 #
-# One Dockerfile, two image tags, built by e2e/run.sh:
+# One Dockerfile, three image tags, built by e2e/run.sh:
 #
-#   --build-arg REMOVE_RIPGREP=false  ->  pi-remote-e2e-sshd:rg    (the ripgrep host)
-#   --build-arg REMOVE_RIPGREP=true   ->  pi-remote-e2e-sshd:norg  (the no-rg host)
+#   --build-arg REMOVE_RIPGREP=false                ->  pi-remote-e2e-sshd:rg    (the ripgrep host)
+#   --build-arg REMOVE_RIPGREP=true                 ->  pi-remote-e2e-sshd:norg  (the no-rg host)
+#   --build-arg REMOVE_RIPGREP=false PASSWORD_AUTH=true ->  pi-remote-e2e-sshd:pw  (the password host)
 #
 # The no-rg host is what exercises the GNU grep / find(1) fallbacks
 # end-to-end, and the `no_search_binary` error: with ripgrep absent, the
 # agent's preference order (rg -> grep/find) falls through, and a
 # PI_REMOTE_SEARCH=rg pin cannot be satisfied.
+#
+# The pw host is the key-then-password path's live proof (plan decision:
+# SSH_ASKPASS, not sshpass): PasswordAuthentication yes + UsePAM yes, the
+# agent account's password set by run.sh at container start (never baked
+# into a layer), and NO authorized_keys — the key attempt must fail with
+# 255 so ensureMaster's askpass retry is the only way in.
 #
 # Ruling (measured): `git` is installed beyond the plan's package list
 # (openssh-server ripgrep file procps) because the e2e known tree must be a
@@ -20,6 +27,7 @@
 FROM debian:bookworm-slim
 
 ARG REMOVE_RIPGREP=false
+ARG PASSWORD_AUTH=false
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends \
@@ -31,29 +39,37 @@ RUN apt-get update \
 	&& if [ "$REMOVE_RIPGREP" = "true" ]; then apt-get remove -y ripgrep; fi \
 	&& rm -rf /var/lib/apt/lists/*
 
-# The agent user (key-only login), the binary landing dir, the ssh dir at
-# 0700 (sshd StrictModes), and the remoteCwd the e2e settings name.
-# sshd refuses locked accounts even for pubkey auth ("account is locked" —
-# measured), and useradd without a password locks the account; a dummy hash
-# unlocks it. The password can never be used: PasswordAuthentication is off.
+# The agent user, the binary landing dir, the ssh dir at 0700 (sshd
+# StrictModes), and the cwd dirs the e2e moves tunnels into. sshd refuses
+# locked accounts even for pubkey auth ("account is locked" — measured),
+# and useradd without a password locks the account; a dummy hash unlocks
+# it. On the key-only images that password can never be used
+# (PasswordAuthentication is off); on the pw image run.sh replaces it with
+# the real one at container start.
 RUN useradd -m -s /bin/bash agent \
 	&& echo 'agent:e2e-dummy-password' | chpasswd \
-	&& mkdir -p /home/agent/.pi-remote/bin /home/agent/.ssh /srv/e2e \
-	&& chown -R agent:agent /home/agent/.pi-remote /home/agent/.ssh /srv/e2e \
+	&& mkdir -p /home/agent/.pi-remote/bin /home/agent/.ssh /srv/e2e /srv/e2e-dev /srv/e2e-prod \
+	&& chown -R agent:agent /home/agent/.pi-remote /home/agent/.ssh /srv/e2e /srv/e2e-dev /srv/e2e-prod \
 	&& chmod 700 /home/agent/.ssh /home/agent/.pi-remote/bin \
 	&& ssh-keygen -A \
 	&& mkdir -p /run/sshd
 
-# Pubkey-only, non-interactive sshd (Global Constraints: key-only SSH).
-# UsePAM no keeps the session path deterministic in a container with no
-# systemd; every auth path a test needs is pubkey, nothing else.
-RUN printf '%s\n' \
+# The key-only hosts: non-interactive sshd (Global Constraints: key-only
+# SSH). UsePAM no keeps the session path deterministic in a container with
+# no systemd; every auth path a test needs is pubkey, nothing else.
+# The pw host: PasswordAuthentication yes + UsePAM yes (pam_unix reads the
+# shadow hash run.sh sets) — the tunnel's password retry authenticates
+# through it with SSH_ASKPASS_REQUIRE=force. KbdInteractive stays off: the
+# wire asks for `password`, never keyboard-interactive.
+RUN set -eu; \
+	if [ "$PASSWORD_AUTH" = "true" ]; then pw_auth=yes; use_pam=yes; else pw_auth=no; use_pam=no; fi; \
+	printf '%s\n' \
 		'Port 22' \
 		'PermitRootLogin no' \
 		'PubkeyAuthentication yes' \
-		'PasswordAuthentication no' \
+		"PasswordAuthentication $pw_auth" \
 		'KbdInteractiveAuthentication no' \
-		'UsePAM no' \
+		"UsePAM $use_pam" \
 		'X11Forwarding no' \
 		'PrintMotd no' \
 		'AcceptEnv LANG LC_*' \
