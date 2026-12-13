@@ -97,11 +97,13 @@ import {
 	type Tone,
 	CHANGED_FILES_EVENT,
 	type ChangedFileInfo,
+	type HostInfo,
 	KANBAN_PANE_EVENT,
 	parseChangedFiles,
 } from "./lib.js";
 import { readRunInfos } from "./runs.js";
 import { RUN_TODOS_EVENT } from "../lib/todo.js";
+import { TUNNEL_STATE_EVENT, readMergedTunnelStates, tunnelStatesDir } from "../lib/tunnel-states.js";
 
 const WIDGET_KEY = "kanban";
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
@@ -110,6 +112,8 @@ const BOARD_SCRIPT = join(SELF_DIR, "board.ts");
 const LAUNCH_CHECK_MS = 1500;
 /** Patience for closing the pane on quit: pi's exit waits for this handler. */
 const QUIT_CLOSE_TIMEOUT_MS = 3000;
+/** How often the states files are re-read while a board is open. */
+const HOSTS_POLL_MS = 5000;
 /**
  * The label the board's pane gets at launch. Recovery metadata only: it is
  * never used to *find* a pane, only to confirm that a pane id remembered from
@@ -309,6 +313,11 @@ export default function kanban(pi: ExtensionAPI) {
 	let changedFiles: ChangedFileInfo[] = [];
 	/** Last pane-live value broadcast, so changed-files is told only on change. */
 	let lastPaneLive: boolean | undefined;
+	/** Merged hosts from the states files of every live pi process (the board's Hosts section). */
+	let hosts: HostInfo[] = [];
+	/** The last published rows, so an unchanged read costs no write. */
+	let hostsDigest = "";
+	let hostsTimer: ReturnType<typeof setInterval> | undefined;
 
 	const ownerPaneId = (): string | undefined =>
 		process.env.HERDR_ENV === "1" && process.env.HERDR_PANE_ID ? process.env.HERDR_PANE_ID : undefined;
@@ -330,6 +339,45 @@ export default function kanban(pi: ExtensionAPI) {
 		return ids.length > 0 ? readRunInfos(agentDir(), ids) : {};
 	};
 
+
+	/**
+	 * Re-read every live process's states file, merge, and republish only when the
+	 * rows changed: the board must not be rewritten every five seconds for a
+	 * tunnel that did nothing.
+	 */
+	function refreshHosts(ctx: ExtensionContext): void {
+		let next: HostInfo[];
+		try {
+			next = readMergedTunnelStates(tunnelStatesDir()).map((h) => ({ ...h }));
+		} catch {
+			return; // a missing or unreadable dir is "no hosts", not a failure
+		}
+		const digest = JSON.stringify(next);
+		if (digest === hostsDigest) return;
+		hostsDigest = digest;
+		hosts = next;
+		publish(ctx);
+	}
+
+	/** Idempotent: `openOrAdopt` runs on every session_start and /reload. */
+	function startHostsPolling(): void {
+		if (hostsTimer) return;
+		hostsTimer = setInterval(() => {
+			if (!current) return;
+			try {
+				refreshHosts(current);
+			} catch {
+				// a context from a replaced session; the next tick reads again
+			}
+		}, HOSTS_POLL_MS);
+		hostsTimer.unref?.();
+	}
+
+	function stopHostsPolling(): void {
+		if (!hostsTimer) return;
+		clearInterval(hostsTimer);
+		hostsTimer = undefined;
+	}
 	/** Write the projection the board renders. Synchronous, so writes cannot reorder. */
 	function publish(ctx: ExtensionContext): void {
 		const rec = record();
@@ -343,6 +391,7 @@ export default function kanban(pi: ExtensionAPI) {
 			leafId: ctx.sessionManager.getLeafId(),
 			state,
 			changedFiles,
+			hosts,
 		});
 		// One fixed temp name: a single synchronous writer cannot collide with
 		// itself, and a crash between write and rename leaves one file, not one per seq.
@@ -455,6 +504,10 @@ export default function kanban(pi: ExtensionAPI) {
 			rec.paneId = undefined;
 		}
 		publish(ctx);
+		// The Hosts section: read the states files now, then on a timer and on
+		// TUNNEL_STATE_EVENT. A read that changed nothing costs no write.
+		startHostsPolling();
+		refreshHosts(ctx);
 
 		if (rec.paneId) {
 			const alive = await paneExists(rec.paneId);
@@ -530,6 +583,8 @@ export default function kanban(pi: ExtensionAPI) {
 		rec.opened = true;
 		if (await isOurBoard(paneId)) await closePane(paneId);
 		refreshWidget(ctx);
+		refreshWidget(ctx);
+		stopHostsPolling();
 		return true;
 	}
 
@@ -688,6 +743,16 @@ export default function kanban(pi: ExtensionAPI) {
 	// Lifecycle
 	// -------------------------------------------------------------------------
 
+	// Another pi process's tunnel moved: re-read the states files and repaint.
+	// The payload is nothing — the file is the payload (pi.events carries no data).
+	pi.events?.on(TUNNEL_STATE_EVENT, () => {
+		if (!current) return;
+		try {
+			refreshHosts(current);
+		} catch {
+			// a context from a replaced session; the poll republishes
+		}
+	});
 	pi.events?.on(CHANGED_FILES_EVENT, (data) => {
 		changedFiles = parseChangedFiles(data) ?? [];
 		if (current) {
@@ -789,6 +854,7 @@ export default function kanban(pi: ExtensionAPI) {
 		// Not quitting: the next session_start in this process adopts the pane
 		// and the runtime dir (re-validated there), so keep both.
 		if (event.reason !== "quit") return;
+		stopHostsPolling();
 		const owner = ownerPaneId();
 		const rec = owner ? registry().get(owner) : undefined;
 		if (!rec) return;

@@ -55,6 +55,7 @@ import {
 import { Type } from "typebox";
 
 import { SENTINEL, type GrepMatch, type RemoteOps } from "../lib/remote-protocol.js";
+import { TUNNEL_STATE_EVENT } from "../lib/tunnel-states.js";
 import {
 	hostsPromptSection,
 	mapPath,
@@ -394,6 +395,10 @@ export default function (pi: ExtensionAPI): void {
 			// A refusal outranks every tunnel state: the REFUSED line stays put.
 			if (refusalReason() === undefined) setStatus();
 			appendLog(`host ${s.name} → ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
+			// The board in ANOTHER process re-reads the states file on this event:
+			// `stateListener` is a single slot, so the event is the cross-process
+			// channel (the file is the payload; the event only says "read it").
+			pi.events?.emit(TUNNEL_STATE_EVENT, undefined);
 		};
 		setStatus();
 		const hostList = Object.values(cfg.hosts)
