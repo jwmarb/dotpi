@@ -3,9 +3,8 @@
 Date: 2026-12-12 · Size: project · Status: **rev 5 — approved**
 (rev 2 folded in the builder check and the first four user decisions; rev 3
 added in-session multi-host; rev 4 added remote `on_halt` watches; rev 5
-settles subagent behavior — tunnel multiplication, a machine-scoped
-ControlMaster, and the local-execution-agent policy. Corrections marked
-inline.)
+settles subagent behavior. Rev 5 erratum: probe-measured tool-name collision
+semantics folded into Constraints — 2026-12-12.)
 
 ## Intent & why
 
@@ -130,10 +129,7 @@ local-mode sessions.
 
 ## Constraints (verified in source, 2026-12-12)
 
-- **First-wins tool merge**: `runner.js` `getAllRegisteredTools()` — "first
-  registration per name wins"; a losing registration is **silently ignored**.
-  A tool pi-remote depends on winning is therefore not guaranteed by
-  registration alone; ownership must be checked, not assumed.
+- **Tool-name collision semantics (rev 5 erratum — probe-measured 2026-12-12, `docs/superpowers/notes/2026-12-12-remote-ownership-probe.md`)**: three distinct behaviors. (a) **Built-in names** (`bash`, `write`, `grep`, `find`, `ls`): a local extension registration silently wins (first-wins, `runner.js`). (b) **Package-owned names** (`read`, `edit`, `undo_last_edit`, `ffgrep`, `fffind`): local co-registration is a **fatal load error** — pi exits 1 before `session_start` ("Two packages provide this tool…") — so the runtime self-check cannot catch it; registration must be **prevented at load** (remove the package first; one deployment). (c) `getAllTools()`'s `sourceInfo.path` + `description` is a sufficient self-check channel, and `getActiveTools`/`getAllTools`/`setActiveTools` live on `pi`, not `ctx`.
 - **pi-better-edit (npm 2.22.3) owns `read`/`edit` in this install** with its
   own implementations: `edit.ts` registers `name: "edit"` via its own
   `createEditTool()`; `read.ts` registers `name: "read"` and builds a *local*
@@ -150,7 +146,7 @@ local-mode sessions.
   **re-manages the active tool set at `session_start`** (`registerPendingTools`
   prunes stale names, #855) — any deactivation by pi-remote must re-prune
   after it. Which names are actually won in this install (including under the
-  Pi-Bolt overlay) is **unresolved — probe first** (see Verification).
+  Pi-Bolt overlay) is **resolved by the probe** (2026-12-12): `grep`/`find`/`ls` are built-ins (locally winnable); `ffgrep`/`fffind` are owned by opensec-pi-fff@0.11.1 under Pi-Bolt and @ff-labs/pi-fff@0.11.0 under bun; `fff-multi-grep`/`multi_grep` have no owner on either runtime.
 - **codemode is not a leak**: scripts "reach the outside world only through
   tools" (`docs/codemode.md`) and codemode dispatches via `ctx.executeTool`
   (`docs/extensions.md`) — i.e. through the *registered* tools. It follows
@@ -383,11 +379,7 @@ interleave safely:
 - The vendored copy carries provenance + local-modification notes in its
   `AGENTS.md`; upstream updates are re-applied by diffing (builder's call on
   cadence).
-- **Settings change (user-visible)**: `npm:pi-better-edit` is removed from the
-  global `settings.json` `packages` list as part of this deliverable (approved
-  via this design). The search family's package may also need toggling for
-  remote work depending on the ownership resolution — documented, applied
-  only with explicit confirmation.
+- **Settings change (user-visible)**: `npm:pi-better-edit` is removed from the global `settings.json` `packages` list as part of this deliverable (approved via this design). **Order (probe-measured)**: the npm copy is removed *before* the vendored copy registers `read`/`edit` — co-registration is a fatal load error — and both land in one deployment; the intervening no-owner window is harmless (built-in `read`/`edit` serve). The search family's package may also need toggling for remote work — documented, applied only with explicit confirmation.
 
 ### on_halt — remote watch; sleep's host-independence (rev 4)
 
@@ -429,6 +421,7 @@ remote mode. Candidates, in order of preference:
    the probe shows pi-remote loads before package extensions, this is
    deterministic; otherwise the conflicting package is toggled off for remote
    work (settings change, user-confirmed) and the self-check enforces.
+   **Probe verdict (2026-12-12)**: confirmed for the built-in names — `grep`/`find` are locally winnable unconditionally; `ffgrep`/`fffind` are package-owned (fatal to co-register) and are therefore *deactivated*, never registered by pi-remote.
 2. **Vendor the fff family locally with a seam** — the bigger hammer: pi-fff
    is an indexing search engine (frecency, cursors, home-dir scanning), so
    vendoring means replicating that machinery remotely. Prefer candidate 1
