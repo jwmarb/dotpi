@@ -17,6 +17,7 @@ import {
 	compactLines,
 	decideSplit,
 	describeOp,
+	effectiveCwd,
 	emptyState,
 	findOnPath,
 	paneCommand,
@@ -58,6 +59,7 @@ import {
 	unwrapFreeText,
 	unwrapQuotes,
 } from "./lib.js";
+import type { RemoteConfig } from "../lib/remote-config.js";
 import type { TunnelStateName } from "../lib/tunnel-states.js";
 import { EVIDENCE_TAIL_BYTES } from "../subagent-herdr/rundir.js";
 import { eofBoundary, memoDecision, readLadder, readRunInfo, readRunInfos, REGION_CHUNK_BYTES, scanRegion } from "./runs.js";
@@ -289,6 +291,41 @@ describe("projection", () => {
 	});
 });
 
+	test("cwd round-trips through JSON", () => {
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), cwd: "/srv/dev" });
+		expect(p.cwd).toBe("/srv/dev");
+		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+	});
+
+	test("no cwd: the projection carries no cwd key at all", () => {
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board() });
+		expect("cwd" in p).toBe(false);
+		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+	});
+
+	test("a cwd that is not a string rejects the projection", () => {
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), cwd: "/srv/dev" });
+		expect(parseProjection({ ...p, cwd: 7 })).toBeUndefined();
+	});
+
+
+const REMOTE_CFG: RemoteConfig = {
+	default: "dev",
+	hosts: { dev: { name: "dev", remote: "user@dev", remoteCwd: "/srv/dev" } },
+	localCwd: "/home/joe/pi",
+	agentDir: "/home/joe/.pi/agent",
+	projectPiDir: "/home/joe/pi/.pi",
+};
+
+describe("the effective cwd", () => {
+	test("a remote session's cwd is its default host's remoteCwd, not the local cwd", () => {
+		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi")).toBe("/srv/dev");
+	});
+
+	test("no remote configuration: the local cwd", () => {
+		expect(effectiveCwd(undefined, process.cwd())).toBe(process.cwd());
+	});
+});
 describe("hosts in the projection", () => {
 	test("hosts round-trip through JSON", () => {
 		const hosts: HostInfo[] = [
@@ -381,7 +418,9 @@ describe("hosts render", () => {
 		expect(text.indexOf("Changed Files")).toBeGreaterThan(hostsAt);
 		expect(text).toContain("**[heading]Hosts[/]**[dim] (2)[/]");
 		expect(text).toContain("dev  [success]ready[/] 0.2.0");
-		expect(text).toContain("prod  [error]down[/]: connection refused");
+		// `liveSessions` is rendered (×N over one): a count nothing draws is a claim
+		// nothing reads, so the pin is the drawing.
+		expect(text).toContain("prod  [error]down[/] ×2: connection refused");
 	});
 
 	test("no Hosts section without hosts — undefined and [] alike", () => {
@@ -422,6 +461,27 @@ describe("hosts render", () => {
 		const text = f.lines.join("\n");
 		expect(text).not.toContain("\u001b");
 		expect(text).toContain("dev [31m  down: a refused ]0;x");
+	});
+
+	test("a wire-supplied version is cleaned, and more than one live session renders ×N", () => {
+		const f = renderFrame(
+			{
+				state: board(),
+				runs: {},
+				width: 80,
+				height: 24,
+				scroll: 0,
+				hosts: [
+					{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "9.9\u0007", liveSessions: 1 },
+					{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "refused", liveSessions: 3 },
+				],
+			},
+			MARKED,
+		);
+		const text = f.lines.join("\n");
+		expect(text).not.toContain("\u001b");
+		expect(text).toContain("dev  [success]ready[/] 9.9");
+		expect(text).toContain("prod  [error]down[/] ×3");
 	});
 
 	test(`more than ${HOSTS_SHOWN} hosts collapse into a "+k more" line`, () => {
@@ -669,6 +729,27 @@ describe("layout", () => {
 		expect(out).not.toContain("\u001b");
 		expect(out).not.toContain("\u0007");
 		expect(out).toContain("HIJACKED"); // degraded to harmless visible text
+	});
+
+	test("the header carries the cwd after the session label, remote or local", () => {
+		// Wide: MARKED's `[dim]` tags are literal characters the width check counts.
+		const remote = renderFrame({ state: board(), runs: {}, width: 200, height: 24, scroll: 0, label: "my session", cwd: "/srv/dev" }, MARKED).lines[0]!;
+		expect(remote).toContain("[dim] · my session[/][dim] · cwd: /srv/dev[/]");
+		// A local session shows the local cwd in the same slot: `process.cwd()` when
+		// no remote configuration exists.
+		const local = renderFrame({ state: board(), runs: {}, width: 200, height: 24, scroll: 0, cwd: process.cwd() }, PLAIN_STYLE).lines[0]!;
+		expect(local).toContain(`· cwd: ${process.cwd()}`);
+		const none = renderFrame({ state: board(), runs: {}, width: 80, height: 24, scroll: 0, label: "my session" }, PLAIN_STYLE).lines[0]!;
+		expect(none).not.toContain("cwd");
+	});
+
+	test("a long or escape-bearing cwd stays one bounded line", () => {
+		const f = renderFrame({ state: emptyState(), runs: {}, width: 60, height: 24, scroll: 0, cwd: `/srv/${"x".repeat(200)}` }, PLAIN_STYLE);
+		for (const line of f.lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+		expect(f.lines[0]).toContain("cwd:");
+		const dirty = renderFrame({ state: board(), runs: {}, width: 80, height: 24, scroll: 0, cwd: "/srv/de\u001b[31m v\t2" }, PLAIN_STYLE).lines[0]!;
+		expect(dirty).not.toContain("\u001b");
+		expect(dirty).toContain("· cwd: /srv/de [31m v 2");
 	});
 
 	test("waiting and banner states render", () => {

@@ -30,6 +30,7 @@
  */
 
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { RemoteConfig } from "../lib/remote-config.js";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { TUNNEL_STATE_NAMES, type TunnelStateName } from "../lib/tunnel-states.js";
 
@@ -495,6 +496,11 @@ export interface KanbanProjection {
 	ownerPid: number;
 	sessionId: string;
 	sessionName?: string;
+	/**
+	 * The session's EFFECTIVE working directory: in remote mode the default host's
+	 * `remoteCwd` (a remote session works there), otherwise the local `process.cwd()`.
+	 */
+	cwd?: string;
 	leafId: string | null;
 	generatedAt: string;
 	state: KanbanState;
@@ -573,11 +579,23 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 }
 
 
+/**
+ * The cwd the board shows for a session. The choice, not the plumbing: the
+ * caller supplies the default host's `remoteCwd` (undefined when remote is not
+ * configured) and the local `process.cwd()`, and this decides which one the
+ * board draws — a remote session's files live on its host, so its cwd is not the
+ * directory pi was launched in.
+ */
+export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string): string {
+	return config ? (config.hosts[config.default]?.remoteCwd ?? localCwd) : localCwd;
+}
+
 export function buildProjection(args: {
 	seq: number;
 	ownerPid: number;
 	sessionId: string;
 	sessionName?: string;
+	cwd?: string;
 	leafId: string | null;
 	state: KanbanState;
 	generatedAt?: string;
@@ -594,6 +612,7 @@ export function buildProjection(args: {
 		state: cloneState(args.state),
 	};
 	if (args.sessionName) p.sessionName = args.sessionName;
+	if (args.cwd) p.cwd = args.cwd;
 	if (args.changedFiles && args.changedFiles.length > 0) p.changedFiles = args.changedFiles.map((f) => ({ ...f }));
 	if (args.hosts && args.hosts.length > 0) p.hosts = args.hosts.map((h) => ({ ...h }));
 	return p;
@@ -607,6 +626,7 @@ export function parseProjection(value: unknown): KanbanProjection | undefined {
 	if (typeof v.sessionId !== "string" || typeof v.generatedAt !== "string") return undefined;
 	if (v.leafId !== null && typeof v.leafId !== "string") return undefined;
 	if (v.sessionName !== undefined && typeof v.sessionName !== "string") return undefined;
+	if (v.cwd !== undefined && typeof v.cwd !== "string") return undefined;
 	const state = parseSnapshot(v.state);
 	if (!state) return undefined;
 	const p: KanbanProjection = {
@@ -619,6 +639,7 @@ export function parseProjection(value: unknown): KanbanProjection | undefined {
 		state,
 	};
 	if (v.sessionName) p.sessionName = v.sessionName as string;
+	if (v.cwd) p.cwd = v.cwd as string;
 	const files = parseChangedFiles(v.changedFiles);
 	if (files && files.length > 0) p.changedFiles = files;
 	const hosts = parseHosts(v.hosts);
@@ -1067,6 +1088,8 @@ export interface FrameInput {
 	banner?: string;
 	/** Shown in the title line (session name or id). */
 	label?: string;
+	/** Shown in the title line after the session label: the session's effective cwd. */
+	cwd?: string;
 	/** Rendered as a section under the cards. */
 	changedFiles?: readonly ChangedFileInfo[];
 	/** Rendered as a section ABOVE Changed Files: every live session's tunnels. */
@@ -1137,9 +1160,14 @@ export function hostsBody(hosts: readonly HostInfo[] | undefined, width: number,
 	const lines = ["", fit(style.bold(style.fg("heading", "Hosts")) + style.fg("dim", ` (${hosts.length})`), width)];
 	for (const h of shown) {
 		const tone = HOST_TONE[h.state];
-		const version = h.version ? ` ${h.version}` : "";
+		// The version is remote-supplied text (a control sequence reaches the
+		// terminal) like the detail below it — clean both.
+		const version = h.version ? ` ${cleanText(h.version)}` : "";
 		const detail = h.detail ? `: ${cleanText(h.detail)}` : "";
-		const row = `${style.fg(tone, HOST_GLYPH[h.state])} ${cleanText(h.name)}  ${style.fg(tone, h.state)}${version}${detail}`;
+		// `liveSessions` is computed and transported but never drawn: render it, or
+		// the count is a claim nothing reads.
+		const sessions = h.liveSessions > 1 ? ` ×${h.liveSessions}` : "";
+		const row = `${style.fg(tone, HOST_GLYPH[h.state])} ${cleanText(h.name)}  ${style.fg(tone, h.state)}${sessions}${version}${detail}`;
 		lines.push(fit(row, width));
 	}
 	if (hosts.length > shown.length) lines.push(fit(style.fg("dim", `  +${hosts.length - shown.length} more`), width));
@@ -1168,7 +1196,10 @@ export function renderFrame(input: FrameInput, style: Style = PLAIN_STYLE): Fram
 	// The session name is user-typed (`/name`) and pi strips only newlines from it.
 	const cleanLabel = input.label ? cleanText(input.label) : "";
 	const label = cleanLabel ? style.fg("dim", ` · ${cleanLabel}`) : "";
-	head.push(fit(title + stats + label, width));
+	// A path, so it is foreign text like any other: cleaned, and bounded by `fit`.
+	const cleanCwd = input.cwd ? cleanText(input.cwd) : "";
+	const cwdPart = cleanCwd ? style.fg("dim", ` · cwd: ${cleanCwd}`) : "";
+	head.push(fit(title + stats + label + cwdPart, width));
 	if (input.banner) head.push(fit(style.fg("warning", `⚠ ${input.banner}`), width));
 	head.push(style.fg("dim", "─".repeat(width)));
 

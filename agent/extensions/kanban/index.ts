@@ -71,6 +71,7 @@ import {
 	compactLines,
 	decideSplit,
 	describeOp,
+	effectiveCwd,
 	emptyState,
 	findOnPath,
 	formatCardList,
@@ -102,6 +103,7 @@ import {
 	parseChangedFiles,
 } from "./lib.js";
 import { readRunInfos } from "./runs.js";
+import { remoteConfig } from "../lib/remote-tunnel.js";
 import { RUN_TODOS_EVENT } from "../lib/todo.js";
 import { TUNNEL_STATE_EVENT, readMergedTunnelStates, tunnelStatesDir } from "../lib/tunnel-states.js";
 
@@ -357,6 +359,8 @@ export default function kanban(pi: ExtensionAPI) {
 		hostsDigest = digest;
 		hosts = next;
 		publish(ctx);
+		// The widget is the board where there is no pane: a hosts change must repaint it.
+		refreshWidget(ctx);
 	}
 
 	/** Idempotent: `openOrAdopt` runs on every session_start and /reload. */
@@ -388,6 +392,9 @@ export default function kanban(pi: ExtensionAPI) {
 			ownerPid: process.pid,
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionName: ctx.sessionManager.getSessionName(),
+			// The board draws the cwd the session actually works in: a remote session's
+			// default host, not the directory pi was launched in.
+			cwd: effectiveCwd(remoteConfig(), process.cwd()),
 			leafId: ctx.sessionManager.getLeafId(),
 			state,
 			changedFiles,
@@ -432,7 +439,9 @@ export default function kanban(pi: ExtensionAPI) {
 		ctx.ui.setWidget(
 			WIDGET_KEY,
 			// Every line leaves through cachedByWidth → fitLines: an over-wide line kills pi's TUI.
-			(_tui, theme) => cachedByWidth((width) => compactLines(snapshot, runs, width, themeStyle(theme))) as Component,
+			// `hosts` rides through: the widget is the board for a no-pane session, and
+			// a hosts line that never renders is the dead path the reviewer found.
+			(_tui, theme) => cachedByWidth((width) => compactLines(snapshot, runs, width, themeStyle(theme), 8, hosts)) as Component,
 			{ placement: "belowEditor" },
 		);
 	}
@@ -582,7 +591,6 @@ export default function kanban(pi: ExtensionAPI) {
 		rec.paneId = undefined;
 		rec.opened = true;
 		if (await isOurBoard(paneId)) await closePane(paneId);
-		refreshWidget(ctx);
 		refreshWidget(ctx);
 		stopHostsPolling();
 		return true;
@@ -743,8 +751,9 @@ export default function kanban(pi: ExtensionAPI) {
 	// Lifecycle
 	// -------------------------------------------------------------------------
 
-	// Another pi process's tunnel moved: re-read the states files and repaint.
-	// The payload is nothing — the file is the payload (pi.events carries no data).
+	// A tunnel moved in THIS process: re-read the states files and repaint.
+	// `pi.events` is a per-process EventEmitter, so another process's board
+	// arrives on the 5 s poll; the file is its only channel (the payload is nothing).
 	pi.events?.on(TUNNEL_STATE_EVENT, () => {
 		if (!current) return;
 		try {
@@ -800,6 +809,11 @@ export default function kanban(pi: ExtensionAPI) {
 		if (paneEligible(ctx)) {
 			// Fire and forget: herdr round-trips must not delay pi's first frame.
 			void ensureBoard(ctx, event.reason === "reload" ? "adopt" : "always").catch(() => fallBack(ctx, undefined));
+		} else {
+			// No pane to paint: the widget IS the board, so the hosts read starts here
+			// too — otherwise a no-pane session never reads the states files.
+			startHostsPolling();
+			refreshHosts(ctx);
 		}
 		refreshWidget(ctx);
 	});
@@ -851,10 +865,14 @@ export default function kanban(pi: ExtensionAPI) {
 		// the branch the user just left (on /fork, the one forked *from*); turn_end
 		// and agent_settled already persisted every mutation that ran.
 		if (event.reason === "quit" || event.reason === "reload") repair(ctx);
+		// Every shutdown stops the poll, not only quit: pi re-evaluates this module
+		// on /reload (loader.js `moduleCache: false`), so a surviving timer repaints
+		// from a pre-reload context, one interval per reload. The fresh instance
+		// restarts it at session_start.
+		stopHostsPolling();
 		// Not quitting: the next session_start in this process adopts the pane
 		// and the runtime dir (re-validated there), so keep both.
 		if (event.reason !== "quit") return;
-		stopHostsPolling();
 		const owner = ownerPaneId();
 		const rec = owner ? registry().get(owner) : undefined;
 		if (!rec) return;
