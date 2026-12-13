@@ -7,4 +7,4 @@ edition = "2021"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "process", "io-std", "time", "signal", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-std", "io-util", "time", "signal", "macros", "sync"] }
