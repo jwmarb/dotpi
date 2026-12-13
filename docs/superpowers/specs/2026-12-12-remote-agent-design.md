@@ -1,9 +1,10 @@
 # pi-remote — compiled remote execution tunnel (design)
 
-Date: 2026-12-12 · Size: project · Status: **rev 4 — approved**
+Date: 2026-12-12 · Size: project · Status: **rev 5 — approved**
 (rev 2 folded in the builder check and the first four user decisions; rev 3
-added in-session multi-host; rev 4 adds remote `on_halt` watches and records
-`sleep`'s host-independence, both per user request. Corrections marked
+added in-session multi-host; rev 4 added remote `on_halt` watches; rev 5
+settles subagent behavior — tunnel multiplication, a machine-scoped
+ControlMaster, and the local-execution-agent policy. Corrections marked
 inline.)
 
 ## Intent & why
@@ -48,6 +49,12 @@ configured host and the model picks the host per tool call.
 User addition (rev 4): *"tools like `on_halt` and `sleep` should also work
 with pi-remote"* — remote `on_halt` watches (new goal + section below); `sleep`
 is a pure local timer and stays host-independent by design.
+
+User question (rev 5): *"What about subagents with pi-remote?"* — settled in
+the Extension section: children inherit remote mode with their own tunnels;
+the ControlMaster socket is machine-scoped so children never re-handshake;
+local-execution agents (Docker verifier, git-hooks, changed-files) belong in
+local-mode sessions.
 
 ## Goals
 
@@ -287,8 +294,12 @@ interleave safely:
   map may omit it). No `remoteAgent.hosts` → inert.
 - **Install flow** (`session_start`, async, notified) — per host:
   1. One ControlMaster connection per host for the whole flow
-     (`ControlMaster=auto`, session-scoped `ControlPath`, `ControlPersist`) —
-     **one authentication per host** even on FIDO2/MFA hosts.
+     (`ControlMaster=auto`, `ControlPath` scoped by user+host and **shared
+     across pi processes on the machine**, bounded `ControlPersist`) —
+     **one authentication per host per machine** even on FIDO2/MFA hosts:
+     subagent children reuse the master instead of each re-handshaking
+     (rev 5 correction — a per-process socket multiplied handshakes; agents
+     remain channel-per-process, so none are orphaned).
   2. Local binary: build once when missing or stale (crate source newer than
      binary) for `x86_64-unknown-linux-musl`; cached under the extension dir;
      the same artifact is pushed to every host.
@@ -330,9 +341,29 @@ interleave safely:
   (sentinel in each tool's description/annotations); on conflict it **refuses
   remote mode with a clear error** and names the incumbent — never silently
   local.
-- **Subagent children**: herdr children load the same extensions and settings,
-  so they inherit the host set; a child whose cwd differs from the mapped
-  local root hits the loud out-of-root error by policy. Consequence, noted.
+- **Subagent children** (rev 5): herdr children are separate pi processes
+  that load the same extensions and settings, so they inherit remote mode
+  automatically — their `bash`/`write`/search/`read`/`edit`/`on_halt` route
+  through their own tunnels. Stated consequences:
+  - *Tunnel multiplication*: each child holds its own ssh children and its
+    own agent processes per host (N hosts × M children). Agents are small
+    and stdio-only, and children are crash-isolated — one child's tunnel
+    dying never touches another's. Consolidation behind a shared local
+    daemon is rejected-approach-2 territory — revisit only if it bites.
+  - *Authentication*: children reuse the machine-scoped ControlMaster —
+    no per-child handshakes.
+  - *cwd mapping*: children default to the orchestrator's cwd, so the
+    localCwd→remoteCwd mapping holds; a child spawned with a different cwd
+    hits the loud out-of-root error by policy — it can never quietly work
+    on the wrong machine.
+  - *Local-execution agents conflict*: the Docker-based `verifier`,
+    `git-hooks`, and `changed-files` need the local machine/tree; with
+    remote mode on their assumptions break loudly, not silently. Policy:
+    remote projects verify **tunnel-native** (the project's own test/build
+    commands run on the remote host via bash/`on_halt`); the Docker-based
+    verifier serves local projects. Configure `remoteAgent` **per project**
+    (`.pi/settings.json`) — a global key would drag every session, including
+    local-only ones, into remote mode.
 
 ### Vendored pi-better-edit (read/edit on remote I/O)
 
@@ -444,6 +475,13 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - **Shared tunnel module** lands in `agent/extensions/lib/remote-tunnel.ts`
   (rev 4 hint; builder confirms) — one pure implementation for pi-remote,
   the vendored better-edit, and on_halt.
+- **Machine-scoped ControlMaster** (rev 5): ControlPath by user+host,
+  shared across pi processes, bounded ControlPersist — one authentication
+  per host per machine; children reuse it; agents stay channel-per-process.
+- **Subagent policy** (rev 5): children inherit remote mode through their
+  own tunnels; remote projects verify tunnel-native (project checks run on
+  the remote); agents needing local execution belong in local-mode sessions;
+  `remoteAgent` is configured per project, not globally.
 - **ControlMaster shared socket per host** for install + serve: one
   authentication per host for the whole flow (MFA/FIDO-safe).
 - **Corrected cwd seam**: `systemPromptOptions.cwd` mutation, not string
@@ -513,4 +551,7 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
   container), confirm the `[on_halt]` wake carries the remote outcome and the
   host name; a down host errors the watch loudly (no silent local spawn); a
   sleep in progress wakes early on the remote watch's steer message.
+- **Subagent round-trip**: a child process in remote mode routes a bash call
+  through its own tunnel and receives its own on_halt wake; killing one
+  child's tunnel leaves another child's tunnel unaffected.
 - **Manual**: the user runs a real pi session against their hosts.
