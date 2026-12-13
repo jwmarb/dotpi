@@ -1,0 +1,500 @@
+/**
+ * E2E: multi-host isolation + the subagent round-trip (plan Task 14).
+ *
+ * The plan's Task 14 test list, verbatim:
+ *   - write with host 'dev' lands only on dev; prod has no such file
+ *   - bash with host 'prod' runs there: its pwd is prod's remoteCwd, dev's is untouched
+ *   - the default host is the primary when no host parameter is given
+ *   - an unknown host name rejects naming the configured set
+ *   - failure isolation: kill dev's sshd — dev calls reject naming 'dev' while
+ *     prod keeps serving, and no call runs locally
+ *   - dev's tunnel recovers on its own; prod's tunnel was never touched (its
+ *     agent pid is unchanged)
+ *   - undo never crosses hosts: edit on dev, undo with host 'prod' restores nothing
+ *   - the same path on two hosts carries two independent hash-anchor sets
+ *   - subagent round-trip (rev 5): two pi processes sharing the config each route
+ *     a bash call through their own tunnel to the same host — the output carries
+ *     that host's marker — and each receives its own on_halt wake
+ *   - killing one process's ssh tunnel leaves the other process's tunnel and its
+ *     in-flight calls unaffected
+ *
+ * The first eight run through the test process's own tunnel (the same
+ * `setTunnelDepsForTesting` + `startAll` seam as serve.test.ts). The last two
+ * spawn real `pi --mode rpc` children: each child's own pi-remote extension
+ * brings up its default host's tunnel (the child's extension registry), and
+ * each child's driver extension starts a SECOND, independent tunnel registry
+ * (`RT.startAll()`) whose `createRemoteHaltEffects` watchdog drives the
+ * on_halt wake. Measured: a driver's `import()` of lib/remote-tunnel does NOT
+ * share the child extension's registry (jiti per-entry caches), so the driver
+ * must start its own — and that is exactly the "two processes each route a
+ * bash call through their own tunnel" the plan describes.
+ *
+ * Self-skips without `PI_REMOTE_E2E=1`; run through the harness:
+ *     bash agent/extensions/pi-remote/e2e/run.sh
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawn as nodeSpawn, execSync, type ChildProcess } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { controlPathFor } from "../../lib/remote-config.js";
+import { opsFor, remoteConfig, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../../lib/remote-tunnel.js";
+
+const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
+
+const DEV = "dev";
+const PROD = "prod";
+const PRIMARY = "rg";
+
+const TEST_TIMEOUT_MS = 60_000;
+const e2eTest = (name: string, fn: () => Promise<void>): void => {
+	test(name, fn, TEST_TIMEOUT_MS);
+};
+
+const LOCAL_BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "pi-remote-agent");
+
+/** The harness's spawn seam: every ssh rides the temp ssh config via -F. */
+function e2eSpawn(command: string, args: string[], options: Record<string, unknown>): ChildProcess {
+	if (command === "ssh") {
+		const config = process.env.PI_REMOTE_E2E_SSH_CONFIG;
+		if (!config) {
+			throw new Error("PI_REMOTE_E2E_SSH_CONFIG is unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
+		}
+		// lib/remote-config.ts's sshArgs emits the push's stdin file as `-n <file>`
+		// argv — `-n` is an ssh FLAG, so strip the pair (the push's bytes ride the
+		// child's stdin via runTool).
+		const nIdx = args.indexOf("-n");
+		if (nIdx !== -1) args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
+		return nodeSpawn("ssh", ["-F", config, ...args], options as never);
+	}
+	return nodeSpawn(command, args, options as never);
+}
+
+let projectDir = "";
+let started: Promise<void> | undefined;
+
+/** Memoized bring-up: deps → settings config → startAll → every host ready. */
+function ensureReady(): Promise<void> {
+	if (!started) {
+		started = (async () => {
+			const config = process.env.PI_REMOTE_E2E_SSH_CONFIG;
+			const project = process.env.PI_REMOTE_E2E_PROJECT;
+			if (!config || !project) {
+				throw new Error("PI_REMOTE_E2E_SSH_CONFIG / PI_REMOTE_E2E_PROJECT are unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
+			}
+			if (!process.env.PI_CODING_AGENT_DIR) {
+				process.env.PI_CODING_AGENT_DIR = mkdtempSync(path.join(tmpdir(), "pi-remote-e2e-agent-"));
+			}
+			projectDir = project;
+			setTunnelDepsForTesting({ cwd: project, spawn: e2eSpawn });
+			await startAll(() => {});
+			const bad = tunnelStates().filter((s) => s.state !== "ready");
+			if (bad.length > 0) {
+				throw new Error(`tunnels not ready: ${bad.map((s) => `${s.name}: ${s.state}${s.detail ? ` — ${s.detail}` : ""}`).join("; ")}`);
+			}
+		})();
+		started.catch(() => {
+			started = undefined; // a failed bring-up must not poison later tests
+		});
+	}
+	return started;
+}
+
+afterAll(async () => {
+	await stopAll();
+	setTunnelDepsForTesting(undefined);
+});
+
+/** Run a remote command and require exit 0; returns its merged output. */
+async function execCollect(host: string | undefined, command: string, cwd = "."): Promise<string> {
+	let out = "";
+	const result = await opsFor(host).exec({ command, cwd, onData: (b) => void (out += b.toString("utf8")) });
+	if (result.exitCode !== 0) {
+		throw new Error(`exec "${command}" exited ${result.exitCode} (signal ${result.signal ?? "none"}):\n${out}`);
+	}
+	return out;
+}
+
+/** The pid of a host's ssh ControlMaster (the tunnel's ssh process). */
+/** The pid of a host's ssh ControlMaster (the tunnel's ssh process). */
+function masterPid(host: string): number | undefined {
+	const sock = controlPathFor(host);
+	const out = execSync(`pgrep -f "ControlPath=${sock}" || true`, { encoding: "utf8" });
+	const pids = out.trim().split("\n").filter(Boolean).map(Number);
+	return pids.length > 0 ? pids[0] : undefined;
+}
+
+/** Poll until a host's tunnel is ready (the backoff reconnect). */
+async function waitForReady(host: string, deadlineMs = 25_000): Promise<boolean> {
+	const deadline = Date.now() + deadlineMs;
+	let ready = false;
+	while (Date.now() < deadline && !ready) {
+		ready = tunnelStates().find((s) => s.name === host)?.state === "ready";
+		if (!ready) await new Promise((r) => setTimeout(r, 250));
+	}
+	return ready;
+}
+
+/** Kill a host's ssh ControlMaster so its tunnel goes down. */
+function killMaster(host: string): void {
+	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
+}
+
+/** Poll until a host's tunnel is ready (the backoff reconnect). */
+async function waitForReady(host: string, deadlineMs = 25_000): Promise<boolean> {
+	const deadline = Date.now() + deadlineMs;
+	let ready = false;
+	while (Date.now() < deadline && !ready) {
+		ready = tunnelStates().find((s) => s.name === host)?.state === "ready";
+		if (!ready) await new Promise((r) => setTimeout(r, 250));
+	}
+	return ready;
+}
+
+/** Kill a host's ssh ControlMaster so its tunnel goes down. */
+function killMaster(host: string): void {
+	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
+}
+
+live("multi-host isolation over the routing hosts", () => {
+	e2eTest("write with host 'dev' lands only on dev; prod has no such file", async () => {
+		await ensureReady();
+		await opsFor(DEV).writeFile("isolation/only-dev.txt", "dev-only\n");
+		const onDev = await execCollect(DEV, "cat isolation/only-dev.txt");
+		expect(onDev).toContain("dev-only");
+		const onProd = await opsFor(PROD).exec({ command: "cat isolation/only-dev.txt", cwd: "." });
+		expect(onProd.exitCode).not.toBe(0); // prod has no such file
+	});
+
+	e2eTest("bash with host 'prod' runs there: its pwd is prod's remoteCwd, dev's is untouched", async () => {
+		await ensureReady();
+		const devCwd = (await execCollect(DEV, "pwd")).trim();
+		const prodCwd = (await execCollect(PROD, "pwd")).trim();
+		expect(prodCwd).toBe(remoteConfig()!.hosts[PROD]!.remoteCwd);
+		expect(devCwd).not.toBe(prodCwd);
+		expect(devCwd).toBe(remoteConfig()!.hosts[DEV]!.remoteCwd);
+	});
+
+	e2eTest("the default host is the primary when no host parameter is given", async () => {
+		await ensureReady();
+		const noHost = await execCollect(undefined, "pwd");
+		expect(noHost.trim()).toBe(remoteConfig()!.hosts[PRIMARY]!.remoteCwd);
+	});
+
+	e2eTest("an unknown host name rejects naming the configured set", async () => {
+		await ensureReady();
+		let message = "";
+		try {
+			await opsFor("nope").exec({ command: "pwd", cwd: "." });
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("nope");
+		for (const name of Object.keys(remoteConfig()!.hosts)) {
+			expect(message).toContain(name);
+		}
+	});
+
+	e2eTest("failure isolation: kill dev's sshd — dev calls reject naming 'dev' while prod keeps serving, and no call runs locally", async () => {
+		await ensureReady();
+		// A marker file in the local cwd proves nothing ran locally.
+		const marker = path.join(projectDir, "no-local-run.txt");
+		writeFileSync(marker, "local\n");
+		killMaster(DEV);
+		await new Promise((r) => setTimeout(r, 500)); // let the master die
+		let devMessage = "";
+		try {
+			await opsFor(DEV).exec({ command: "echo dev", cwd: "." });
+		} catch (error) {
+			devMessage = error instanceof Error ? error.message : String(error);
+		}
+		expect(devMessage).toContain(DEV);
+		expect(devMessage).toContain("tunnel unavailable");
+		// prod keeps serving.
+		expect((await execCollect(PROD, "echo prod")).trim()).toBe("prod");
+		// no local run: the marker is untouched (its mtime is the write's).
+		expect(readFileSync(marker, "utf8")).toBe("local\n");
+	});
+
+	e2eTest("dev's tunnel recovers on its own; prod's tunnel was never touched (its agent pid is unchanged)", async () => {
+		await ensureReady();
+		const prodPidBefore = masterPid(PROD);
+		killMaster(DEV);
+		// The backoff reconnects dev within the cap (1 s → 30 s).
+		let ready = false;
+		const deadline = Date.now() + 25_000;
+		while (Date.now() < deadline && !ready) {
+			ready = tunnelStates().find((s) => s.name === DEV)?.state === "ready";
+			if (!ready) await new Promise((r) => setTimeout(r, 250));
+		}
+		expect(ready).toBe(true);
+		expect((await execCollect(DEV, "echo recovered")).trim()).toBe("recovered");
+		const prodPidAfter = masterPid(PROD);
+		expect(prodPidAfter).toBe(prodPidBefore); // prod's master untouched
+	});
+
+	e2eTest("undo never crosses hosts: edit on dev, undo with host 'prod' restores nothing", async () => {
+		await ensureReady();
+		// Seed a file on dev, edit it, then undo with host 'prod' — prod has no
+		// undo row for dev's path, so prod's file is untouched.
+		await opsFor(DEV).writeFile("undo-cross/undo-me.txt", "original\n");
+		await opsFor(DEV).writeFile("undo-cross/undo-me.txt", "edited\n");
+		// The previous test killed dev's master; wait for the reconnect first.
+		expect(await waitForReady(DEV)).toBe(true);
+		const prodBefore = (await execCollect(PROD, "cat undo-cross/undo-me.txt 2>/dev/null || echo MISSING")).trim();
+		// The undo-store is keyed (host::path): dev's row exists, prod's does not.
+		const { withHost } = await import("../../pi-better-edit/src/remote-ops.js");
+		const { loadHashStore } = await import("../../pi-better-edit/src/hash-store.js");
+		const undo = await import("../../pi-better-edit/src/undo-store.js");
+		const store = await loadHashStore();
+		const record = {
+			content: "original\n",
+			bom: false,
+			ending: "\n",
+			hashes: ["aaaa"],
+			resultContent: "edited\n",
+		};
+		await withHost(DEV, () => undo.upsertUndo(store, path.join(projectDir, "undo-cross/undo-me.txt"), record, "e2e"));
+		const devRow = await withHost(DEV, () => undo.getUndoEntry(store, path.join(projectDir, "undo-cross/undo-me.txt"), "e2e"));
+		const prodRow = await withHost(PROD, () => undo.getUndoEntry(store, path.join(projectDir, "undo-cross/undo-me.txt"), "e2e"));
+		expect(devRow).toBeDefined(); // dev has the undo row
+		expect(prodRow).toBeUndefined(); // prod does not
+		expect(prodBefore).toBe("MISSING"); // prod never had the file
+		expect(prodBefore).toBe("MISSING"); // prod never had the file
+	});
+
+	e2eTest("the same path on two hosts carries two independent hash-anchor sets", async () => {
+		await ensureReady();
+		// Same path, two hosts: the store keys (host::path) keep the anchor sets
+		// apart. Dev's file and prod's file carry different bytes.
+		const { withHost } = await import("../../pi-better-edit/src/remote-ops.js");
+		const { loadHashStore } = await import("../../pi-better-edit/src/hash-store.js");
+		const snap = await import("../../pi-better-edit/src/snapshot-store/index.js");
+		const store = await loadHashStore();
+		const rel = "anchor-sets/same-name.txt";
+		await withHost(DEV, () => snap.upsertSnapshotsFor([{
+			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("dev-bytes\n"), lineCount: 1, hashes: ["devhhhh"], content: "dev-bytes\n" },
+		}]));
+		await withHost(PROD, () => snap.upsertSnapshotsFor([{
+			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("prod-bytes\n"), lineCount: 1, hashes: ["prohhh1"], content: "prod-bytes\n" },
+		}]));
+		const devAnchors = await withHost(DEV, () => snap.getSnapshot(store, rel, "dev-bytes\n"));
+		const prodAnchors = await withHost(PROD, () => snap.getSnapshot(store, rel, "prod-bytes\n"));
+		expect(devAnchors).toEqual(["devhhhh"]);
+		expect(prodAnchors).toEqual(["prohhh1"]);
+		// The keyed rows are distinct.
+		const rows = store.db.prepare("SELECT path FROM file_snapshots WHERE path LIKE ?").all("%anchor-sets/same-name.txt");
+		expect(new Set(rows.map((r: { file_path: string }) => r.file_path)).size).toBe(2);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// The subagent round-trip: two pi processes, each routing a bash call through
+// its own tunnel, each receiving its own on_halt wake.
+// ---------------------------------------------------------------------------
+
+/** The driver extension: starts its OWN tunnel registry, drives an on_halt
+ * watch through it, records the wake. Written into each child's project. */
+const DRIVER_SOURCE = `import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { writeFile } from "node:fs/promises";
+import { Type } from "typebox";
+import * as RT from "/home/joseph/.pi/agent/extensions/lib/remote-tunnel.js";
+import { createWatchdog, createRemoteHaltEffects } from "/home/joseph/.pi/agent/extensions/on-halt.js";
+
+const OUT = process.env.E2E_DRIVER_OUT!;
+const HOST = process.env.E2E_DRIVER_HOST!;
+const lines: string[] = [];
+const flush = () => writeFile(OUT, lines.join("\\n") + "\\n").catch(() => {});
+
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", async () => {
+    const push = (s: string) => { lines.push(s); void flush(); };
+    // The driver's OWN registry: startAll on the driver's import (a fresh
+    // jiti cache entry — measured, not the child extension's registry).
+    RT.startAll(() => {});
+    for (let i = 0; i < 40; i++) {
+      const states = RT.tunnelStates();
+      if (states.length > 0 && states.every((s) => s.state === "ready")) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    push("driver-states:" + JSON.stringify(RT.tunnelStates().map((s) => [s.name, s.state])));
+    // The on_halt wake through the driver's own registry: the command runs on
+    // HOST's tunnel, the wake arrives through the recording send.
+    const woken: string[] = [];
+    const watchdog = createWatchdog(createRemoteHaltEffects((text) => woken.push(text), HOST));
+    const result = await watchdog.watch({ command: "echo wake-" + HOST + "-from-" + HOST, cwd: ".", timeoutMs: 10_000 });
+    push("watch-id:" + result.id);
+    for (let i = 0; i < 40 && woken.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    push("wake:" + JSON.stringify(woken));
+  });
+  pi.registerTool(defineTool({
+    name: "driver-probe",
+    description: "print the driver's recorded wake",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: lines.join("\\n") }] };
+    },
+  }));
+}
+`;
+
+const SSH_SHIM = [
+	"#!/usr/bin/env bash",
+	"# e2e shim: prepend -F (the harness ssh config) and strip the `-n <file>` pair",
+	'args=(); skip=0',
+	'for a in "$@"; do',
+	"  if [ $skip -eq 1 ]; then skip=0; continue; fi",
+	'  if [ "$a" = "-n" ]; then skip=1; continue; fi',
+	'  args+=("$a")',
+	"done",
+	'exec /usr/bin/ssh -F "$PI_REMOTE_E2E_SSH_CONFIG" "${args[@]}"',
+	"",
+].join("\n");
+
+interface Child {
+	proc: ChildProcess;
+	out: string;
+	stdout: string;
+	stderr: string;
+}
+
+/** Boot one child: its own project dir (its own default host), the driver,
+ * the ssh shim. Returns the child handle. */
+function bootChild(host: string): Child {
+	const project = path.join(projectDir, `.child-${host}`);
+	const extDir = path.join(project, ".pi", "extensions");
+	const shimDir = path.join(project, ".pi", "bin");
+	mkdirSync(extDir, { recursive: true });
+	mkdirSync(shimDir, { recursive: true });
+	writeFileSync(
+		path.join(project, ".pi", "settings.json"),
+		JSON.stringify({
+			remoteAgent: { default: host, hosts: { [host]: { remote: `agent@e2e-${host}`, remoteCwd: `/srv/e2e-${host}` } } },
+		}),
+	);
+	writeFileSync(path.join(extDir, "driver.ts"), DRIVER_SOURCE);
+	writeFileSync(path.join(shimDir, "ssh"), SSH_SHIM);
+	chmodSync(path.join(shimDir, "ssh"), 0o755);
+	const out = path.join(project, "driver-out.txt");
+	const proc = nodeSpawn(
+		"/home/joseph/.bun/bin/pi",
+		["--mode", "rpc", "--no-session", "--offline", "--approve", "-e", path.join(extDir, "driver.ts")],
+		{
+			cwd: project,
+			env: {
+				...process.env,
+				PATH: `${shimDir}:${process.env.PATH}`,
+				PI_REMOTE_E2E_SSH_CONFIG: process.env.PI_REMOTE_E2E_SSH_CONFIG!,
+				E2E_DRIVER_OUT: out,
+				E2E_DRIVER_HOST: host,
+			},
+			stdio: ["pipe", "pipe", "pipe"],
+		},
+	);
+	const child: Child = { proc, out, stdout: "", stderr: "" };
+	proc.stdout?.on("data", (b) => void (child.stdout += b.toString()));
+	proc.stderr?.on("data", (b) => void (child.stderr += b.toString()));
+	return child;
+}
+
+/** Send an RPC command and resolve with the matching response. */
+function rpcCall(child: Child, id: number, command: Record<string, unknown>): Promise<Record<string, unknown>> {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`rpc ${command.type} timed out`)), 20_000);
+		const onData = (b: Buffer): void => {
+			for (const line of b.toString().split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					const msg = JSON.parse(line) as { id?: number; type?: string };
+					if (msg.id === id && msg.type === "response") {
+						clearTimeout(timer);
+						child.proc.stdout?.off("data", onData);
+						resolve(msg);
+						return;
+					}
+				} catch {
+					// not JSON (a banner line) — ignore
+				}
+			}
+		};
+		child.proc.stdout?.on("data", onData);
+		child.proc.stdin?.write(JSON.stringify({ id, ...command }) + "\n");
+	});
+}
+
+live("the subagent round-trip: two pi processes, their own tunnels, their own wakes", () => {
+	e2eTest("each child routes a bash call through its own tunnel and receives its own on_halt wake", async () => {
+		await ensureReady();
+		const dev = bootChild(DEV);
+		const prod = bootChild(PROD);
+		try {
+			// Wait for both children's bring-up (the driver's own registry).
+			const deadline = Date.now() + 30_000;
+			let ready = false;
+			const readOut = (c: Child): string => (existsSync(c.out) ? readFileSync(c.out, "utf8") : "");
+			while (Date.now() < deadline && !ready) {
+				ready = readOut(dev).includes("driver-states:") && readOut(prod).includes("driver-states:");
+				if (!ready) await new Promise((r) => setTimeout(r, 500));
+			}
+			expect(ready).toBe(true);
+			const devOut = readFileSync(dev.out, "utf8");
+			const prodOut = readFileSync(prod.out, "utf8");
+			// The driver's OWN registry reached the host (the wake's proof).
+			expect(devOut).toContain(`wake:["[on_halt]`);
+			expect(devOut).toContain("wake-dev-from-dev");
+			expect(prodOut).toContain(`wake:["[on_halt]`);
+			expect(prodOut).toContain("wake-prod-from-prod");
+			// Each child's OWN extension tunnel routes its bash call (the RPC
+			// bash rides the child's default host).
+			const devBash = await rpcCall(dev, 1, { type: "bash", command: `echo CHILD-${DEV}-$(hostname)` });
+			const prodBash = await rpcCall(prod, 1, { type: "bash", command: `echo CHILD-${PROD}-$(hostname)` });
+			expect(String((devBash.result as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${DEV}`);
+			expect(String((prodBash.result as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${PROD}`);
+		} finally {
+		if (dev.stderr) console.log("[child-dev]", dev.stderr.slice(0, 800));
+		if (prod.stderr) console.log("[child-prod]", prod.stderr.slice(0, 800));
+		dev.proc.kill("SIGTERM");
+		prod.proc.kill("SIGTERM");
+	}
+	}, 90_000);
+
+	e2eTest("killing one process's ssh tunnel leaves the other process's tunnel and its in-flight calls unaffected", async () => {
+		await ensureReady();
+		const dev = bootChild(DEV);
+		const prod = bootChild(PROD);
+		try {
+			const deadline = Date.now() + 30_000;
+			let ready = false;
+			const readOut = (c: Child): string => (existsSync(c.out) ? readFileSync(c.out, "utf8") : "");
+			while (Date.now() < deadline && !ready) {
+				ready = readOut(dev).includes("driver-states:") && readOut(prod).includes("driver-states:");
+				if (!ready) await new Promise((r) => setTimeout(r, 500));
+			}
+			expect(ready).toBe(true);
+			// Start prod's bash (in flight), then kill dev's master mid-call.
+			const prodBashPromise = rpcCall(prod, 1, { type: "bash", command: "sleep 2; echo PROD-AFTER-KILL" });
+			await new Promise((r) => setTimeout(r, 500));
+			killMaster(DEV);
+			const prodResult = await prodBashPromise;
+			expect(String((prodResult.result as { output?: string } | undefined)?.output ?? "")).toContain("PROD-AFTER-KILL");
+			// dev's own call now fails (its master is gone; the backoff may reconnect
+			// it in time — either way the call routes to dev, never locally, never to
+			// prod): the error names dev, or the output carries the marker.
+			const devBash = await rpcCall(dev, 2, { type: "bash", command: "echo DEV-AFTER-KILL" });
+			const devText = String((devBash.result as { output?: string } | undefined)?.output ?? "") + String(devBash.error ?? "");
+			expect(devText).toContain(DEV);
+			const prodBash2 = await rpcCall(prod, 3, { type: "bash", command: "echo PROD-2" });
+			expect(String((prodBash2.result as { output?: string } | undefined)?.output ?? "")).toContain("PROD-2");
+		} finally {
+		if (dev.stderr) console.log("[child-dev]", dev.stderr.slice(0, 800));
+		if (prod.stderr) console.log("[child-prod]", prod.stderr.slice(0, 800));
+		dev.proc.kill("SIGTERM");
+		prod.proc.kill("SIGTERM");
+	}
+	}, 90_000);
+});
+

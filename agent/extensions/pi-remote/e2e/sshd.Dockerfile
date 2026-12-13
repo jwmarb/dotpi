@@ -63,4 +63,13 @@ EXPOSE 22
 
 # -e: logs to stderr, which is `docker logs` — the harness reads failures
 # from there when a readiness probe times out.
-CMD ["/usr/sbin/sshd", "-D", "-e"]
+#
+# The supervisor loop (Task 14): sshd is NOT pid 1, so a test can kill the
+# sshd daemon alone (`pkill -x sshd` inside the container) and the loop
+# restarts it within ~1 s — the container (and everything else in it,
+# including the pushed agent binary) survives. That is what the multi-host
+# failure-isolation test needs: "kill dev's sshd" must be a daemon kill the
+# tunnel's own backoff reconnect recovers from, not a container teardown.
+# With sshd healthy the loop is inert — one extra shell, no behaviour change
+# for the search-fallback hosts.
+CMD ["sh", "-c", "while :; do /usr/sbin/sshd -D -e; sleep 1; done"]

@@ -47,7 +47,9 @@ export {
 } from "./vacuum.js";
 import { reportDiagnostic, reportWarning } from "../diagnostics.js";
 // Task 11 seam: the (host,path) store key (Review Focus 6) — see src/remote-ops.ts.
-import { fileKey } from "../remote-ops.js";
+// Task 14 carried finding 1: unfileKey resolves a store key back to the path it
+// names, so pruneMissing stats the path instead of the key.
+import { fileKey, unfileKey } from "../remote-ops.js";
 
 interface SnapshotRef {
   snapshot_id: number;
@@ -974,7 +976,14 @@ async function statMissing(rows: { path: string }[]): Promise<string[]> {
     const results = await Promise.all(
       batch.map(async (row) => {
         try {
-          await stat(row.path);
+          // Task 14 carried finding 1: the row's `path` is a STORE KEY —
+          // `host::path` in remote mode — and stat-ing the key itself always
+          // fails (no such file), which would prune every remote-mode row at
+          // session_start. Resolve the key back to the path it names before
+          // the stat: unfileKey is the identity locally (byte-identical
+          // behaviour) and strips the host prefix in remote mode, where the
+          // keys embed the local paths the tools resolved against.
+          await stat(unfileKey(row.path));
           return undefined;
         } catch {
           return row.path;

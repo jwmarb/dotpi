@@ -1,0 +1,273 @@
+/**
+ * E2E: the vendored pi-better-edit driven over a real tunnel (plan Task 14,
+ * step 2's design — "Drive the vendored extension for real").
+ *
+ * The plan's mechanism, verbatim: "a stub `ExtensionAPI` (a `Proxy` recording
+ * `registerTool` and no-oping `on`/`registerCommand`), call the vendored
+ * `index.ts` default export, then call the captured `read`/`edit`/
+ * `undo_last_edit` definitions' `execute` with `{ cwd, sessionManager: {
+ * getSessionId: () => "e2e" } }`."
+ *
+ * The vendored tools carry the Task 11 seam: `withHost(host, ...)` wraps the
+ * whole execute, so every store key and every byte the tunnel serves is keyed
+ * and routed for THAT host. The read/edit/undo executes below exercise that
+ * seam end to end: the read serves the REMOTE file's bytes with 4-char
+ * anchors, an anchor from the first read edits the file on the second call, a
+ * stale anchor is refused (never fuzzy-matched), and undo restores the REMOTE
+ * file's prior bytes.
+ *
+ * The unconfigured case (test 5) loads the vendored entry a SECOND time with
+ * the settings cleared (a query-string specifier — a fresh module entry, the
+ * module-level `remoteEnabled()` re-evaluated) and asserts the tools' schema
+ * carries no `host` parameter and the read serves the LOCAL file.
+ *
+ * Self-skips without `PI_REMOTE_E2E=1`; run through the harness:
+ *     bash agent/extensions/pi-remote/e2e/run.sh
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { setTunnelDepsForTesting, startAll, stopAll, opsFor, tunnelStates } from "../../lib/remote-tunnel.js";
+
+const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
+
+const DEV = "dev";
+const PRIMARY = "rg";
+
+const TEST_TIMEOUT_MS = 60_000;
+const e2eTest = (name: string, fn: () => Promise<void>): void => {
+	test(name, fn, TEST_TIMEOUT_MS);
+};
+
+/** The stub ExtensionAPI: records registerTool, no-ops the rest. */
+function stubApi(): { api: Record<string, unknown>; tools: Record<string, unknown>[] } {
+	const tools: Record<string, unknown>[] = [];
+	const api = new Proxy({} as Record<string, unknown>, {
+		get(_target, prop: string) {
+			if (prop === "registerTool") {
+				return (tool: Record<string, unknown>): void => void tools.push(tool);
+			}
+			if (prop === "registerCommand" || prop === "registerToolRenderer" || prop === "registerShortcut") {
+				return (): void => {};
+			}
+			if (prop === "on") {
+				return () => {};
+			}
+			if (prop === "getFlag" || prop === "getSettings") {
+				return (): undefined => undefined;
+			}
+			return (): undefined => undefined;
+		},
+	});
+	return { api, tools };
+}
+
+/** Load the vendored entry through the stub and return the captured tools. */
+async function loadVendoredTools(cwd: string, specifier: string): Promise<Record<string, unknown>[]> {
+	const { api, tools } = stubApi();
+	const entry = (await import(specifier)).default as (a: Record<string, unknown>) => void;
+	entry(api);
+	// The tools are keyed by name; the store session attaches on session_start
+	// (a no-op through the stub), so the tools' executes run against the store
+	// the lazy loader opens (PI_BETTER_EDIT_CONFIG_DIR).
+	void cwd;
+	return tools;
+}
+
+function findTool(tools: Record<string, unknown>[], name: string): Record<string, unknown> {
+	const tool = tools.find((t) => t.name === name);
+	if (!tool) throw new Error(`tool "${name}" not registered (captured: ${tools.map((t) => String(t.name)).join(", ")})`);
+	return tool;
+}
+
+/** The read result's text (the served rows). */
+function readText(result: unknown): string {
+	const content = (result as { content?: { type: string; text?: string }[] }).content;
+	return (content ?? []).map((c) => c.text ?? "").join("\n");
+}
+
+/** Run a remote command, accumulating its output (RemoteExecResult carries no output). */
+async function execOut(host: string | undefined, command: string): Promise<string> {
+	let out = "";
+	const result = await opsFor(host).exec({ command, cwd: ".", onData: (b) => void (out += b.toString("utf8")) });
+	if (result.exitCode !== 0) {
+		throw new Error(`exec "${command}" exited ${result.exitCode}:\n${out}`);
+	}
+	return out;
+}
+live("the vendored pi-better-edit over a real tunnel", () => {
+	let projectDir = "";
+	let started: Promise<void> | undefined;
+
+	/** The harness's spawn seam: every ssh rides the temp ssh config via -F. */
+	function e2eSpawn(command: string, args: string[], options: Record<string, unknown>): ChildProcess {
+		if (command === "ssh") {
+			const config = process.env.PI_REMOTE_E2E_SSH_CONFIG;
+			if (!config) {
+				throw new Error("PI_REMOTE_E2E_SSH_CONFIG is unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
+			}
+			const nIdx = args.indexOf("-n");
+			if (nIdx !== -1) args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
+			return nodeSpawn("ssh", ["-F", config, ...args], options as never);
+		}
+		return nodeSpawn(command, args, options as never);
+	}
+
+	function ensureReady(): Promise<void> {
+		if (!started) {
+			started = (async () => {
+				const config = process.env.PI_REMOTE_E2E_SSH_CONFIG;
+				const project = process.env.PI_REMOTE_E2E_PROJECT;
+				if (!config || !project) {
+					throw new Error("PI_REMOTE_E2E_SSH_CONFIG / PI_REMOTE_E2E_PROJECT are unset — run the suite through agent/extensions/pi-remote/e2e/run.sh");
+				}
+				if (!process.env.PI_CODING_AGENT_DIR) {
+					process.env.PI_CODING_AGENT_DIR = mkdtempSync(path.join(tmpdir(), "pi-remote-e2e-agent-"));
+				}
+				projectDir = project;
+				setTunnelDepsForTesting({ cwd: project, spawn: e2eSpawn });
+				await startAll(() => {});
+				const bad = tunnelStates().filter((s) => s.state !== "ready");
+				if (bad.length > 0) {
+					throw new Error(`tunnels not ready: ${bad.map((s) => s.name).join(", ")}`);
+				}
+			})();
+			started.catch(() => {
+				started = undefined;
+			});
+		}
+		return started;
+	}
+
+	afterAll(async () => {
+		await stopAll();
+		setTunnelDepsForTesting(undefined);
+	});
+
+	e2eTest("read serves remote content with 4-char anchors over the tunnel", async () => {
+		await ensureReady();
+		const rel = "be-test/read-me.txt";
+		await opsFor(DEV).writeFile(rel, "alpha\nbeta\ngamma\n");
+		const tools = await loadVendoredTools(projectDir, "../../pi-better-edit/index.ts");
+		const read = findTool(tools, "read");
+		const result = await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV }, undefined, undefined, {
+			cwd: projectDir,
+			sessionManager: { getSessionId: () => "e2e" },
+		});
+		const text = readText(result);
+		// Every served row: a 4-char anchor, a bar, the content.
+		const rows = text.split("\n").filter((line) => /^[A-Za-z0-9]{4}│/.test(line));
+		expect(rows.length).toBe(3);
+		expect(text).toContain("alpha");
+		expect(text).toContain("beta");
+		expect(text).toContain("gamma");
+	});
+
+	e2eTest("anchors stay stable across a remote edit: an anchor from the first read edits the file on the second call", async () => {
+		await ensureReady();
+		const rel = "be-test/stable-anchor.txt";
+		await opsFor(DEV).writeFile(rel, "line one\nline two\nline three\n");
+		const tools = await loadVendoredTools(projectDir, "../../pi-better-edit/index.ts");
+		const read = findTool(tools, "read");
+		const edit = findTool(tools, "edit");
+		const ctx = { cwd: projectDir, sessionManager: { getSessionId: () => "e2e" } };
+		const first = readText(await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV }, undefined, undefined, ctx));
+		// The anchor of the "line two" row, copied from the served rows.
+		const anchor = /^[A-Za-z0-9]{4}│line two/.exec(first)?.[0].slice(0, 4);
+		expect(anchor).toBeDefined();
+		const second = await (edit.execute as (...args: unknown[]) => Promise<unknown>)(
+			"call-2",
+			{ file: rel, host: DEV, edits: [{ anchor_from: anchor, anchor_to: anchor, text: "LINE TWO EDITED" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect((second as { diff?: unknown }).diff).toBeDefined();
+		const onDisk = await execOut(DEV, `cat ${rel}`);
+		expect(onDisk).toContain("LINE TWO EDITED");
+		// The edit's diff served fresh rows — the anchors of the new content.
+		expect(readText(second)).toMatch(/^[A-Za-z0-9]{4}│/m);
+	});
+
+	e2eTest("a stale anchor is rejected, never fuzzy-matched (the vendored contract survives remote I/O)", async () => {
+		await ensureReady();
+		const rel = "be-test/stale-anchor.txt";
+		await opsFor(DEV).writeFile(rel, "alpha\nbeta\n");
+		const tools = await loadVendoredTools(projectDir, "../../pi-better-edit/index.ts");
+		const read = findTool(tools, "read");
+		const edit = findTool(tools, "edit");
+		const ctx = { cwd: projectDir, sessionManager: { getSessionId: () => "e2e" } };
+		// A bogus anchor: the first read never served a line whose hash is "zzzz".
+		let message = "";
+		try {
+			await (edit.execute as (...args: unknown[]) => Promise<unknown>)(
+				"call-1",
+				{ file: rel, host: DEV, edits: [{ anchor_from: "zzzz", anchor_to: "zzzz", text: "x" }] },
+				undefined,
+				undefined,
+				ctx,
+			);
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("zzzz");
+		// The file is unchanged (the refusal wrote nothing).
+		const onDisk = await execOut(DEV, `cat ${rel}`);
+		expect(onDisk).toBe("alpha\nbeta\n");
+	});
+
+	e2eTest("undo_last_edit restores the REMOTE file's prior bytes", async () => {
+		await ensureReady();
+		const rel = "be-test/undo-me.txt";
+		await opsFor(DEV).writeFile(rel, "original\nbytes\n");
+		const tools = await loadVendoredTools(projectDir, "../../pi-better-edit/index.ts");
+		const read = findTool(tools, "read");
+		const edit = findTool(tools, "edit");
+		const undo = findTool(tools, "undo_last_edit");
+		const ctx = { cwd: projectDir, sessionManager: { getSessionId: () => "e2e" } };
+		const first = readText(await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV }, undefined, undefined, ctx));
+		const anchor = /^[A-Za-z0-9]{4}│original/.exec(first)?.[0].slice(0, 4);
+		expect(anchor).toBeDefined();
+		await (edit.execute as (...args: unknown[]) => Promise<unknown>)(
+			"call-2",
+			{ file: rel, host: DEV, edits: [{ anchor_from: anchor, anchor_to: anchor, text: "CHANGED" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const edited = await execOut(DEV, `cat ${rel}`);
+		expect(edited).toContain("CHANGED");
+		await (undo.execute as (...args: unknown[]) => Promise<unknown>)("call-3", { path: rel, host: DEV }, undefined, undefined, ctx);
+		const restored = await execOut(DEV, `cat ${rel}`);
+		expect(restored).toBe("original\nbytes\n");
+	});
+
+	e2eTest("with remoteAgent unconfigured, read/edit are the untouched local path (no host parameter in the schema)", async () => {
+		await ensureReady();
+		// A project dir with NO settings: the fresh module entry re-evaluates the
+		// module-level remoteEnabled() — no host parameter in the schema.
+		const unconfigured = mkdtempSync(path.join(tmpdir(), "pir-be-unconfigured-"));
+		mkdirSync(path.join(unconfigured, ".pi"), { recursive: true });
+		writeFileSync(path.join(unconfigured, "local.txt"), "local bytes\n");
+		setTunnelDepsForTesting({ cwd: unconfigured });
+		const tools = await loadVendoredTools(unconfigured, "../../pi-better-edit/index.ts?unconfigured");
+		const read = findTool(tools, "read");
+		const schema = read.parameters as { properties?: Record<string, unknown> };
+		expect(schema.properties?.host).toBeUndefined();
+		const result = await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: "local.txt" }, undefined, undefined, {
+			cwd: unconfigured,
+			sessionManager: { getSessionId: () => "e2e" },
+		});
+		expect(readText(result)).toContain("local bytes");
+		// Restore the configured cwd for the next suite.
+		setTunnelDepsForTesting({ cwd: process.env.PI_REMOTE_E2E_PROJECT! });
+		await startAll(() => {});
+	}, TEST_TIMEOUT_MS);
+});
+
+// Keep the unused-import guard honest: PRIMARY is the default host the
+// configured suite's tests route through when no host parameter is given.
+void PRIMARY;

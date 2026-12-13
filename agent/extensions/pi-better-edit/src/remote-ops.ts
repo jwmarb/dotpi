@@ -20,18 +20,18 @@
  * host's tunnel instead of an injected one. An injected ops whose host does not match the
  * active one is never used silently — the mismatch falls through to the per-host gate.
  *
- * `withHost` sets the ambient host for the duration of `fn`, promises included: the restore
- * chains on the result, so a deep store operation that runs after an `await` still sees the
- * host the call named. Overlapping calls for different hosts share one ambient slot — the
- * last writer wins during an await; single-flight tool execution per session is the assumption.
+ * `withHost` sets the ambient host for the duration of `fn`, promises included: the slot is
+ * an `AsyncLocalStorage` (Task 14 carried finding 4), so a deep store operation that runs
+ * after an `await` still sees the host the call named — and two overlapping calls for
+ * different hosts never see each other's host.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Type, type TSchema } from "typebox";
 
 import { hostNames, opsFor, remoteConfig } from "../../lib/remote-tunnel.js";
 import type { RemoteOps } from "../../lib/remote-protocol.js";
 
 let injected: RemoteOps | undefined;
-let hostOverride: string | undefined;
 
 /** Install (or clear) the ops a host holder already resolved — the injection seam. */
 export function setRemoteOps(ops: RemoteOps | undefined): void {
@@ -56,39 +56,26 @@ export function remoteEnabled(): boolean {
 }
 
 /**
- * Run `fn` with `host` as the ambient host (undefined ⇒ the configured default), restoring
- * the previous one when `fn` returns or settles. Sync and async `fn` both restore correctly:
- * a promise result chains the restore on settlement.
+ * Run `fn` with `host` as the ambient host (undefined ⇒ the configured default).
+ *
+ * Task 14 carried finding 4: the ambient slot used to be a module-global
+ * (`hostOverride`) with a restore chained on settlement — two overlapping
+ * tool calls for DIFFERENT hosts were last-writer-wins during an await, so
+ * a deep store operation that ran after an `await` could see the other
+ * call's host. The slot is now an `AsyncLocalStorage`: each `withHost` run
+ * carries its own host through every await inside `fn` (and through nested
+ * runs), concurrent calls never see each other's host, and code outside the
+ * run falls back to the configured default exactly as the restore did.
  */
+const hostSlot = new AsyncLocalStorage<string | undefined>();
+
 export function withHost<T>(host: string | undefined, fn: () => T): T {
-  const previous = hostOverride;
-  hostOverride = host;
-  let result: T;
-  try {
-    result = fn();
-  } catch (error) {
-    hostOverride = previous;
-    throw error;
-  }
-  if (result instanceof Promise) {
-    return result.then(
-      (value) => {
-        hostOverride = previous;
-        return value;
-      },
-      (error: unknown) => {
-        hostOverride = previous;
-        throw error;
-      },
-    ) as T;
-  }
-  hostOverride = previous;
-  return result;
+  return hostSlot.run(host, fn);
 }
 
-/** The ambient host: the innermost `withHost`, else the configured default. */
+/** The ambient host: the innermost `withHost` run, else the configured default. */
 export function activeHost(): string | undefined {
-  return hostOverride ?? remoteConfig()?.default;
+  return hostSlot.getStore() ?? remoteConfig()?.default;
 }
 
 /** The store key for `path` (Review Focus 6): `host::path` in remote mode, `path` locally. */
