@@ -62,6 +62,12 @@ import {
 	type ToolInfoLike,
 } from "./remote-protocol.js";
 import {
+	TUNNEL_STATES_SCHEMA_VERSION,
+	tunnelStatesDir,
+	writeStatesFile,
+	type TunnelStateName,
+} from "./tunnel-states.js";
+import {
 	REMOTE_BINARY,
 	checkOwnership,
 	controlPathFor,
@@ -94,7 +100,7 @@ export interface TunnelState {
 	name: string;
 	remote: string;
 	remoteCwd: string;
-	state: "idle" | "building" | "installing" | "connecting" | "ready" | "down" | "refused";
+	state: TunnelStateName;
 	detail?: string;
 	version?: string;
 }
@@ -116,6 +122,8 @@ export interface TunnelDeps {
 	rustDir: string;
 	binFile: string;
 	logFile: string | undefined;
+	/** Where the cross-session states file goes; `undefined` (the default) publishes nothing, like `logFile`. */
+	statesDir: string | undefined;
 }
 
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -125,6 +133,7 @@ const DEFAULT_DEPS: TunnelDeps = {
 	rustDir: path.join(LIB_DIR, "..", "pi-remote", "rust"),
 	binFile: path.join(LIB_DIR, "..", "pi-remote", "bin", "pi-remote-agent"),
 	logFile: undefined,
+	statesDir: undefined,
 };
 
 let deps: TunnelDeps = DEFAULT_DEPS;
@@ -221,6 +230,32 @@ export function isRemoteActive(): boolean {
 
 function notify(t: HostTunnel): void {
 	stateListener?.({ ...t.current });
+	publishStates();
+}
+
+/**
+ * The cross-session states file: the whole registry, written on EVERY
+ * transition — the reader is another pi process (the kanban board), and the
+ * file is the only channel between them.
+ *
+ * `notify` is the funnel every transition passes through (`stateListener` is a
+ * single slot, so `pi-remote/index.ts`'s `onState` cannot be it). A publish
+ * failure is swallowed: a write that cannot land must not fail a tunnel — the
+ * board shows the last file it could read and the next transition tries again.
+ */
+function publishStates(): void {
+	const dir = deps.statesDir;
+	if (dir === undefined) return;
+	try {
+		writeStatesFile(dir, {
+			schemaVersion: TUNNEL_STATES_SCHEMA_VERSION,
+			pid: process.pid,
+			writtenAt: new Date().toISOString(),
+			states: tunnelStates(),
+		});
+	} catch {
+		// best effort, like `appendLog`
+	}
 }
 
 function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?: string; version?: string }): void {
@@ -664,6 +699,10 @@ export async function startAll(onState: (s: TunnelState) => void): Promise<void>
 	stateListener = onState;
 	const cfg = remoteConfig();
 	if (!cfg || refusal !== undefined) return;
+	// Resolve the target ONCE, here: a process that cannot publish must not
+	// re-resolve (and re-fail) on every transition, and a process with no
+	// configuration never gets here at all.
+	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
 	await Promise.all(Object.values(cfg.hosts).map((h) => installHost(h).catch(() => {})));
 }
 

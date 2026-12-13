@@ -15,7 +15,7 @@
  */
 import { describe, expect, test, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
@@ -50,7 +50,9 @@ import {
 	startAll,
 	stopAll,
 	tunnelStates,
+	type TunnelState,
 } from "./remote-tunnel.js";
+import { type StatesFile } from "./tunnel-states.js";
 
 interface FakeChild extends EventEmitter {
 	stdin: {
@@ -115,6 +117,8 @@ interface Env {
 	rustDir: string;
 	binFile: string;
 	cargo: FakeChild[];
+	/** Where the cross-session states file goes (`undefined` publishes nothing). */
+	statesDir: string;
 	bash: FakeChild[];
 	control: FakeChild[];
 	/** The serve children's ssh argv (W4: the master is the serve channel's ControlMaster=auto). */
@@ -141,6 +145,8 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 	const projDir = join(root, "proj");
 	const rustDir = join(root, "rust");
 	const binFile = join(root, "bin", "pi-remote-agent");
+	const statesDir = join(root, "states");
+	mkdirSync(statesDir, { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(projDir, { recursive: true });
 	mkdirSync(join(rustDir, "src"), { recursive: true });
@@ -182,6 +188,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		cargoFails: false,
 		probeOutputs: [EXPECTED_VERSION_LINE],
 		pingResult: null,
+		statesDir,
 		cleanup: () => {},
 	};
 
@@ -268,6 +275,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		rustDir,
 		binFile,
 		logFile: join(root, "pi-remote.log"),
+		statesDir,
 	});
 	env.cleanup = () => {
 		setTunnelDepsForTesting(undefined);
@@ -785,5 +793,35 @@ describe("log", () => {
 		expect(lines).toHaveLength(2);
 		expect(lines[0]).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z host dev → ready$/);
 		expect(lines[1]).toContain("host prod → down: ssh failed");
+	});
+});
+
+describe("cross-session states file", () => {
+	test("startAll publishes this process's whole registry under its own pid", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const files = readdirSync(env.statesDir);
+		expect(files).toEqual([`${process.pid}.json`]);
+		const parsed = JSON.parse(readFileSync(join(env.statesDir, files[0]!), "utf8")) as StatesFile;
+		expect(parsed.pid).toBe(process.pid);
+		expect(parsed.states).toEqual(tunnelStates());
+	});
+
+	test("every transition republishes: stopAll writes every host idle", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const file = join(env.statesDir, `${process.pid}.json`);
+		const before = readFileSync(file, "utf8");
+		expect((JSON.parse(before) as StatesFile).states.map((s) => s.state)).toEqual(["ready", "ready"]);
+		await stopAll();
+		const after = readFileSync(file, "utf8");
+		expect(after).not.toBe(before);
+		expect((JSON.parse(after) as StatesFile).states.map((s) => s.state)).toEqual(["idle", "idle"]);
+	});
+
+	test("no remoteAgent configuration publishes nothing", async () => {
+		env = makeEnv({ withConfig: "none" });
+		await startAll(() => {});
+		expect(readdirSync(env.statesDir)).toEqual([]);
 	});
 });
