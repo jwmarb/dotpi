@@ -1,4 +1,5 @@
 mod codec;
+mod cwd;
 mod dispatch;
 mod exec;
 mod fs;
@@ -12,6 +13,7 @@ use codec::{
     MAX_FRAME_BYTES, MAX_INFLIGHT,
 };
 use exec::{ActiveExecs, CancelRegistry, FrameSink};
+use cwd::AgentCwd;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,6 +90,7 @@ fn spawn_op(
     cancels: Arc<CancelRegistry>,
     active: Arc<ActiveExecs>,
     out: Arc<Mutex<std::io::Stdout>>,
+    cwd: Arc<AgentCwd>,
 ) {
     tasks.spawn(async move {
         if sem.acquire().await.is_err() {
@@ -96,7 +99,7 @@ fn spawn_op(
         let out_op = out.clone();
         let inner = tokio::spawn(async move {
             let mut sink = LineSink { out: out_op };
-            dispatch::handle(frame, &mut sink, &cancels, &active).await;
+            dispatch::handle(frame, &mut sink, &cancels, &active, &cwd).await;
         });
         if inner.await.is_err() {
             let mut sink = LineSink { out };
@@ -114,6 +117,7 @@ async fn serve() {
     let active = Arc::new(ActiveExecs::new());
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
+    let cwd = Arc::new(AgentCwd::seeded());
 
     // The blocking stdin reader lives off the runtime; it only decodes and
     // forwards. FrameReader enforces the 1 MiB cap: an over-long line is
@@ -199,7 +203,7 @@ async fn serve() {
                                 // A chunked write's request frame: register the
                                 // write (or answer an empty write now).
                                 if size.unwrap_or(0) == 0 {
-                                    spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                                    spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone(), cwd.clone());
                                 } else {
                                     // W6: the cancel registry knows the write's id,
                                     // so a cancel can evict the pending entry.
@@ -209,7 +213,7 @@ async fn serve() {
                                 continue;
                             }
                         }
-                        spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                        spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone(), cwd.clone());
                     }
                     Inbound::Data(id, bytes) => {
                         if let Some(w) = writes.feed(id, &bytes) {
@@ -224,7 +228,7 @@ async fn serve() {
                                 size: Some(w.bytes.len() as u64),
                                 mode: w.mode,
                             });
-                            spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                            spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone(), cwd.clone());
                         }
                     }
                     Inbound::BadLine(id) => {

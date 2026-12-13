@@ -8,6 +8,8 @@ use crate::codec::{
     MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::exec::{self, error_frame, ActiveExecs, CancelRegistry, ExecReq, FrameSink};
+use crate::cwd::AgentCwd;
+
 use crate::{fs, search};
 
 /// Handle one inbound frame: answer every request with exactly one terminal
@@ -17,9 +19,10 @@ pub async fn handle(
     sink: &mut dyn FrameSink,
     cancels: &CancelRegistry,
     active: &ActiveExecs,
+    cwd: &AgentCwd,
 ) {
     match frame {
-        Frame::Request(req) => request(req, sink, cancels, active).await,
+        Frame::Request(req) => request(req, sink, cancels, active, cwd).await,
         Frame::UnknownRequest { id, op } => {
             sink.send(error_frame(
                 id,
@@ -38,6 +41,7 @@ async fn request(
     sink: &mut dyn FrameSink,
     cancels: &CancelRegistry,
     active: &ActiveExecs,
+    cwd: &AgentCwd,
 ) {
     match req {
         Request::Ping { id } => {
@@ -55,6 +59,20 @@ async fn request(
                 },
             })));
         }
+        Request::Cwd { id, set } => match set {
+            Some(p) => match cwd.set(&p) {
+                Ok(new) => sink.send(Frame::Response(Response::Result(ResultFrame {
+                    id,
+                    body: ResultBody::Cwd { cwd: new.to_string_lossy().into_owned() },
+                }))),
+                Err((code, message)) => sink.send(error_frame(id, code, &message)),
+            },
+            None => sink.send(Frame::Response(Response::Result(ResultFrame {
+                id,
+                body: ResultBody::Cwd { cwd: cwd.get().to_string_lossy().into_owned() },
+            }))),
+        },
+
         Request::Exec {
             id,
             command,
@@ -241,11 +259,13 @@ mod tests {
     async fn ping_answers_with_protocol_version_and_pid() {
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
+        let cwd = AgentCwd::seeded();
         handle(
             decode_line(&encode_line(&Frame::Request(Request::Ping { id: 3 }))).unwrap(),
             &mut sink,
             &cancels,
             &active,
+            &cwd,
         )
         .await;
 
@@ -275,6 +295,7 @@ mod tests {
     async fn unknown_op_answers_with_an_unknown_op_error() {
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
+        let cwd = AgentCwd::seeded();
         handle(
             Frame::UnknownRequest {
                 id: 9,
@@ -283,6 +304,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
+            &cwd,
         )
         .await;
 
@@ -312,6 +334,7 @@ mod tests {
 
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
+        let cwd = AgentCwd::seeded();
         handle(
             decode_line(&encode_line(&Frame::Request(Request::ReadFile {
                 id: 5,
@@ -321,6 +344,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
+            &cwd,
         )
         .await;
         match &sink.0[0] {
@@ -335,6 +359,7 @@ mod tests {
         }
 
         let mut sink = Sink(vec![]);
+        let cwd = AgentCwd::seeded();
         handle(
             Frame::Request(Request::ReadFile {
                 id: 6,
@@ -343,6 +368,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
+            &cwd,
         )
         .await;
         match &sink.0[0] {
@@ -377,6 +403,7 @@ mod tests {
         let a = active.clone();
         let handle = tokio::spawn(async move {
             let mut sink = Sink(vec![]);
+            let cwd = AgentCwd::seeded();
             handle(
                 Frame::Request(Request::Grep {
                     id: 5,
@@ -391,6 +418,7 @@ mod tests {
                 &mut sink,
                 &c,
                 &a,
+                &cwd,
             )
             .await;
             sink.0
@@ -421,6 +449,7 @@ mod tests {
 
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
+        let cwd = AgentCwd::seeded();
         handle(
             Frame::Request(Request::ReadFile {
                 id: 11,
@@ -429,6 +458,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
+            &cwd,
         )
         .await;
 
@@ -456,4 +486,117 @@ mod tests {
 
         fs::remove_dir_all(&dir).ok();
     }
+    #[tokio::test]
+    async fn the_cwd_op_gets_and_sets_the_agent_state_and_the_ping_agrees() {
+        let dir = std::env::temp_dir().join(format!("pi-remote-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let cwd = AgentCwd::seeded();
+        let (cancels, active) = registries();
+
+        // get: answers the process's current dir — the seeded cwd.
+        let mut sink = Sink(vec![]);
+        let cwd = AgentCwd::seeded();
+        handle(
+            decode_line(&encode_line(&Frame::Request(Request::Cwd { id: 21, set: None }))).unwrap(),
+            &mut sink,
+            &cancels,
+            &active,
+            &cwd,
+        )
+        .await;
+        match &sink.0[0] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::Cwd { cwd: got } => assert_eq!(got, &dir.to_string_lossy().to_string()),
+                other => panic!("expected a cwd body, got {other:?}"),
+            },
+            other => panic!("expected a result frame, got {other:?}"),
+        }
+
+        // set: moves the agent, and the answer is the new cwd.
+        let target = dir.join("sub");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut sink = Sink(vec![]);
+        let cwd = AgentCwd::seeded();
+        handle(
+            decode_line(
+                &encode_line(&Frame::Request(Request::Cwd {
+                    id: 22,
+                    set: Some(target.to_string_lossy().into_owned()),
+                })),
+            )
+            .unwrap(),
+            &mut sink,
+            &cancels,
+            &active,
+            &cwd,
+        )
+        .await;
+        match &sink.0[0] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::Cwd { cwd: got } => assert_eq!(got, &target.to_string_lossy().to_string()),
+                other => panic!("expected a cwd body, got {other:?}"),
+            },
+            other => panic!("expected a result frame, got {other:?}"),
+        }
+
+        // The follow-up ping agrees with the moved cwd.
+        let mut sink = Sink(vec![]);
+        let cwd = AgentCwd::seeded();
+        handle(
+            decode_line(&encode_line(&Frame::Request(Request::Ping { id: 23 }))).unwrap(),
+            &mut sink,
+            &cancels,
+            &active,
+            &cwd,
+        )
+        .await;
+        match &sink.0[0] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::Ping { cwd, .. } => assert_eq!(cwd, &target.to_string_lossy().to_string()),
+                other => panic!("expected a ping body, got {other:?}"),
+            },
+            other => panic!("expected a result frame, got {other:?}"),
+        }
+        std::env::set_current_dir(saved).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_cwd_op_rejects_relative_missing_and_file_paths() {
+        let dir = std::env::temp_dir().join(format!("pi-remote-cwd-reject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a-file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let cwd = AgentCwd::seeded();
+        let (cancels, active) = registries();
+
+        let cases: Vec<(u64, String, ErrorCode)> = vec![
+            (31, "relative/path".to_string(), ErrorCode::BadRequest),
+            (32, dir.join("gone").to_string_lossy().into_owned(), ErrorCode::NotFound),
+            (33, file.to_string_lossy().into_owned(), ErrorCode::IsADirectory),
+        ];
+        for (id, path, want) in cases {
+            let mut sink = Sink(vec![]);
+            let cwd = AgentCwd::seeded();
+            handle(
+                decode_line(
+                    &encode_line(&Frame::Request(Request::Cwd { id, set: Some(path) })),
+                )
+                .unwrap(),
+                &mut sink,
+                &cancels,
+                &active,
+                &cwd,
+            )
+            .await;
+            match &sink.0[0] {
+                Frame::Response(Response::Error { code, .. }) => assert_eq!(*code, want, "for {id}"),
+                other => panic!("expected an error frame, got {other:?}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+
 }
