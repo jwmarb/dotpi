@@ -51,7 +51,7 @@ pub enum Frame {
 
 /// The ops this agent implements; `decode_line` routes anything else to
 /// [`Frame::UnknownRequest`] (keeping the id for the error reply).
-const KNOWN_OPS: [&str; 9] = [
+const KNOWN_OPS: [&str; 10] = [
     "ping",
     "exec",
     "read_file",
@@ -61,6 +61,7 @@ const KNOWN_OPS: [&str; 9] = [
     "mime",
     "grep",
     "find",
+    "stat",
 ];
 
 /// Inbound request, tagged by `op` (wire table, Task 2).
@@ -96,6 +97,8 @@ pub enum Request {
     Mkdir { id: u64, path: String },
     #[serde(rename = "access")]
     Access { id: u64, path: String },
+    #[serde(rename = "stat")]
+    Stat { id: u64, path: String },
     #[serde(rename = "mime")]
     Mime { id: u64, path: String },
     #[serde(rename = "grep")]
@@ -209,6 +212,20 @@ pub enum ResultBody {
     },
     Mime {
         mime: Option<String>,
+    },
+    /// `stat` answers the four numbers the file layer's snapshot identity
+    /// needs (ino, size, mtimeMs, ctimeMs) plus `isDir` — the whole point of
+    /// the op: the local `fsStat` on a remote path was the E_NOT_FOUND the
+    /// better-edit suite hit.
+    Stat {
+        ino: u64,
+        size: u64,
+        #[serde(rename = "mtimeMs")]
+        mtime_ms: f64,
+        #[serde(rename = "ctimeMs")]
+        ctime_ms: f64,
+        #[serde(rename = "isDir")]
+        is_dir: bool,
     },
     Grep {
         matches: Vec<MatchLine>,

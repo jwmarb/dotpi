@@ -86,6 +86,7 @@ async fn request(
         } => respond(sink, id, fs::write_file(id, &path, &data, mode)),
         Request::Mkdir { id, path } => respond(sink, id, fs::mkdir(&path)),
         Request::Access { id, path } => respond(sink, id, fs::access(&path)),
+        Request::Stat { id, path } => respond(sink, id, fs::stat(&path)),
         Request::Mime { id, path } => respond(sink, id, fs::mime(&path)),
         Request::Grep {
             id,

@@ -31,7 +31,7 @@
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
-import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -136,6 +136,7 @@ type RequestSpec =
 	| { op: "mkdir"; path: string }
 	| { op: "access"; path: string }
 	| { op: "mime"; path: string }
+	| { op: "stat"; path: string }
 	| { op: "grep"; pattern: string; path: string; glob?: string | null; ignoreCase: boolean; literal: boolean; context: number; limit: number }
 	| { op: "find"; pattern: string; path: string; limit: number };
 
@@ -848,7 +849,13 @@ async function tunnelExec(
 
 async function opFrame(t: HostTunnel, frame: RequestSpec): Promise<ResultFrame> {
 	const terminal = await request(t, frame);
-	if (terminal.type === "error") throw new Error((terminal as ErrorFrame).message);
+	if (terminal.type === "error") {
+		// The code rides the thrown error so callers can discriminate (the
+		// remote valAccess maps not_found/permission onto DomainError).
+		const error = new Error((terminal as ErrorFrame).message) as Error & { code?: string };
+		error.code = (terminal as ErrorFrame).code;
+		throw error;
+	}
 	if (terminal.type !== "result") throw new Error(`unexpected terminal frame for ${frame.op}: ${terminal.type}`);
 	return terminal as ResultFrame;
 }
@@ -1063,7 +1070,14 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 				await fsAccess(p);
 				return;
 			}
-			await opFrame(t, { op: "access", path: g.remote });
+			// `ok: false` is the agent's "exists but unreadable": surface it as a
+			// permission error so callers can map it (valAccess → E_ACCESS).
+			const r = await opFrame(t, { op: "access", path: g.remote });
+			if (r.ok === false) {
+				const error = new Error(`access denied: ${g.remote}`) as Error & { code?: string };
+				error.code = "permission";
+				throw error;
+			}
 		},
 		writeFile: async (p, content) => {
 			const g = gate(p);
@@ -1091,18 +1105,32 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			const r = await opFrame(t, { op: "mime", path: g.remote });
 			return r.mime ?? null;
 		},
+		stat: async (p) => {
+			const g = gate(p);
+			if ("local" in g) {
+				const meta = await fsStat(p);
+				return {
+					ino: meta.ino,
+					size: meta.size,
+					mtimeMs: meta.mtimeMs,
+					ctimeMs: meta.ctimeMs,
+					isDir: meta.isDirectory(),
+				};
+			}
+			const r = await opFrame(t, { op: "stat", path: g.remote });
+			return {
+				ino: r.ino ?? 0,
+				size: r.size ?? 0,
+				mtimeMs: r.mtimeMs ?? 0,
+				ctimeMs: r.ctimeMs ?? 0,
+				isDir: r.isDir ?? false,
+			};
+		},
 		isDirectory: async (p) => {
 			const g = gate(p);
 			if ("local" in g) return isDirectoryLocal(p);
-			// No stat op on the wire: `test -d` over exec is the agent's own tool.
-			const r = await tunnelExec(t, {
-				command: `test -d ${shellQuote(g.remote)} && exit 0 || exit 1`,
-				cwd: h.remoteCwd,
-				onData: () => {},
-			});
-			if (r.exitCode === 0) return true;
-			if (r.exitCode === 1) return false;
-			throw new Error(`isDirectory check failed on "${h.name}" (exit ${r.exitCode})`);
+			// The stat op answers the directory question with one round trip.
+			return (await opFrame(t, { op: "stat", path: g.remote })).isDir ?? false;
 		},
 		glob: async (pattern, cwd, opts) => {
 			const g = gate(cwd);

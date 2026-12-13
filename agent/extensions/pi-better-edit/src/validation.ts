@@ -3,12 +3,35 @@ import { access as fsAccess } from "node:fs/promises";
 import type { LFile } from "./file-kind.js";
 import { DomainError } from "./domain-errors.js";
 import { errCode } from "./utils.js";
+import { remoteEnabled, remoteOps } from "./remote-ops.js";
 
 export async function valAccess(
   absolutePath: string,
   path: string,
   accessMode: number = constants.R_OK,
 ): Promise<void> {
+  const remote = remoteEnabled() ? remoteOps() : undefined;
+  if (remote) {
+    // Task 11 seam: the access op is the remote valAccess — a missing path is
+    // a not_found error (E_NOT_FOUND), an unreadable one a permission error.
+    try {
+      await remote.access(absolutePath);
+      return;
+    } catch (error: unknown) {
+      const code = errCode(error);
+      if (code === "not_found") {
+        throw new DomainError("E_NOT_FOUND", { path });
+      }
+      if (code === "permission") {
+        throw new DomainError("E_ACCESS", {
+          path,
+          kind: "denied",
+          access: accessMode & constants.W_OK ? "write" : "read",
+        });
+      }
+      throw new DomainError("E_ACCESS", { path, kind: "unreachable" });
+    }
+  }
   try {
     await fsAccess(absolutePath, accessMode);
   } catch (error: unknown) {

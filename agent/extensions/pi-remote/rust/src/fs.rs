@@ -99,6 +99,23 @@ pub fn access(path: &str) -> OpResult {
         }),
     }
 }
+/// `stat`: the four numbers the file layer's snapshot identity needs, plus
+/// `isDir`. The local `fsStat` on a remote path was the E_NOT_FOUND the
+/// better-edit suite hit — this is the remote stat seam.
+///
+/// mtime/ctime are the `MetadataExt` seconds scaled to milliseconds (the
+/// TS `FileStats` uses ms); a missing path is a `not_found` error.
+pub fn stat(path: &str) -> OpResult {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).map_err(|e| io_error(path, &e))?;
+    Ok(ResultBody::Stat {
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime_ms: meta.mtime() as f64 * 1000.0,
+        ctime_ms: meta.ctime() as f64 * 1000.0,
+        is_dir: meta.is_dir(),
+    })
+}
 
 /// The image types pi accepts (mime.js `IMAGE_MIME_TYPES`) — anything else
 /// is `mime: null`.
@@ -184,6 +201,25 @@ mod tests {
         );
 
         let err = read_file(dir.join("missing").to_str().unwrap()).unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn stat_returns_ino_size_times_and_is_dir_and_not_found_for_missing() {
+        let dir = temp_dir("stat");
+        let path = dir.join("f.txt");
+        fs::write(&path, b"hello").unwrap();
+
+        let body = stat(path.to_str().unwrap()).expect("stat of an existing file");
+        let ResultBody::Stat { ino, size, mtime_ms, ctime_ms, is_dir } = body else {
+            panic!("expected a Stat body, got {body:?}");
+        };
+        assert_ne!(ino, 0);
+        assert_eq!(size, 5);
+        assert!(mtime_ms > 0.0 && ctime_ms > 0.0);
+        assert!(!is_dir);
+
+        let err = stat(dir.join("missing").to_str().unwrap()).unwrap_err();
         assert_eq!(err.0, ErrorCode::NotFound);
     }
 

@@ -16,10 +16,12 @@
  * stale anchor is refused (never fuzzy-matched), and undo restores the REMOTE
  * file's prior bytes.
  *
- * The unconfigured case (test 5) loads the vendored entry a SECOND time with
- * the settings cleared (a query-string specifier — a fresh module entry, the
- * module-level `remoteEnabled()` re-evaluated) and asserts the tools' schema
- * carries no `host` parameter and the read serves the LOCAL file.
+ * The unconfigured case (test 5) re-registers the three tool modules with
+ * queries on their OWN specifiers (measured: a query on the entry alone
+ * freshens only the top module — the nested tool modules are the cached
+ * instances), re-evaluating the module-level `remoteEnabled()` per tool
+ * module, and asserts the tools' schema carries no `host` parameter and the
+ * read serves the LOCAL file.
  *
  * Self-skips without `PI_REMOTE_E2E=1`; run through the harness:
  *     bash agent/extensions/pi-remote/e2e/run.sh
@@ -74,6 +76,24 @@ async function loadVendoredTools(cwd: string, specifier: string): Promise<Record
 	// (a no-op through the stub), so the tools' executes run against the store
 	// the lazy loader opens (PI_BETTER_EDIT_CONFIG_DIR).
 	void cwd;
+	return tools;
+}
+
+/**
+ * Register the tools of FRESH module instances. A query specifier freshens
+ * only the top module (measured: the `?unconfigured` entry's tool schema still
+ * carried the first import's `host` parameter — the nested tool modules are
+ * the cached instances), so the unconfigured check rides a query on EACH tool
+ * module's own specifier.
+ */
+async function loadFreshTools(specifiers: string[]): Promise<Record<string, unknown>[]> {
+	const { api, tools } = stubApi();
+	for (const specifier of specifiers) {
+		const mod = (await import(specifier)) as Record<string, (a: Record<string, unknown>) => void>;
+		for (const name of ["regRead", "regEdit", "regEditUndo"]) {
+			mod[name]?.(api);
+		}
+	}
 	return tools;
 }
 
@@ -176,7 +196,7 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 		const ctx = { cwd: projectDir, sessionManager: { getSessionId: () => "e2e" } };
 		const first = readText(await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV }, undefined, undefined, ctx));
 		// The anchor of the "line two" row, copied from the served rows.
-		const anchor = /^[A-Za-z0-9]{4}│line two/.exec(first)?.[0].slice(0, 4);
+		const anchor = /^[A-Za-z0-9]{4}│line two/m.exec(first)?.[0].slice(0, 4);
 		expect(anchor).toBeDefined();
 		const second = await (edit.execute as (...args: unknown[]) => Promise<unknown>)(
 			"call-2",
@@ -185,11 +205,16 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 			undefined,
 			ctx,
 		);
-		expect((second as { diff?: unknown }).diff).toBeDefined();
+		// The success path's toolResult carries the diff under `details`
+		// (the top-level result's `diff` is the apply outcome, not the tool
+		// result) — the test reads the tool result's own diff field.
+		expect((second as { details?: { diff?: string } }).details?.diff).toBeDefined();
+		// The diff's rows carry the markers (" ", "-", "+") — the fresh
+		// anchors live under them, so the regex allows the marker.
+		expect(readText(second)).toMatch(/^[-+ ]?[A-Za-z0-9]{4}│/m);
 		const onDisk = await execOut(DEV, `cat ${rel}`);
 		expect(onDisk).toContain("LINE TWO EDITED");
 		// The edit's diff served fresh rows — the anchors of the new content.
-		expect(readText(second)).toMatch(/^[A-Za-z0-9]{4}│/m);
 	});
 
 	e2eTest("a stale anchor is rejected, never fuzzy-matched (the vendored contract survives remote I/O)", async () => {
@@ -229,7 +254,7 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 		const undo = findTool(tools, "undo_last_edit");
 		const ctx = { cwd: projectDir, sessionManager: { getSessionId: () => "e2e" } };
 		const first = readText(await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV }, undefined, undefined, ctx));
-		const anchor = /^[A-Za-z0-9]{4}│original/.exec(first)?.[0].slice(0, 4);
+		const anchor = /^[A-Za-z0-9]{4}│original/m.exec(first)?.[0].slice(0, 4);
 		expect(anchor).toBeDefined();
 		await (edit.execute as (...args: unknown[]) => Promise<unknown>)(
 			"call-2",
@@ -247,13 +272,20 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 
 	e2eTest("with remoteAgent unconfigured, read/edit are the untouched local path (no host parameter in the schema)", async () => {
 		await ensureReady();
-		// A project dir with NO settings: the fresh module entry re-evaluates the
-		// module-level remoteEnabled() — no host parameter in the schema.
+		// A project dir with NO settings: the fresh tool module entries
+		// re-evaluate the module-level remoteEnabled() — no host parameter in
+		// the schema. The fresh modules' own specifiers carry the query
+		// (loadFreshTools): the top-module specifier alone freshens nothing
+		// below it (measured).
 		const unconfigured = mkdtempSync(path.join(tmpdir(), "pir-be-unconfigured-"));
 		mkdirSync(path.join(unconfigured, ".pi"), { recursive: true });
 		writeFileSync(path.join(unconfigured, "local.txt"), "local bytes\n");
 		setTunnelDepsForTesting({ cwd: unconfigured });
-		const tools = await loadVendoredTools(unconfigured, "../../pi-better-edit/index.ts?unconfigured");
+		const tools = await loadFreshTools([
+			"../../pi-better-edit/src/read.ts?unconfigured",
+			"../../pi-better-edit/src/edit.ts?unconfigured",
+			"../../pi-better-edit/src/edit-undo.ts?unconfigured",
+		]);
 		const read = findTool(tools, "read");
 		const schema = read.parameters as { properties?: Record<string, unknown> };
 		expect(schema.properties?.host).toBeUndefined();

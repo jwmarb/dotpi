@@ -1,8 +1,9 @@
-import { open as fsOpen, stat as fsStat } from "node:fs/promises";
+import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
 import { fileTypeFromBuffer } from "file-type";
 import { MAX_BYTES, SNIFF_BYTES } from "../constants.js";
 import { DomainError } from "../domain-errors.js";
 import { readBytes } from "../fs-write.js";
+import { remoteEnabled, remoteOps } from "../remote-ops.js";
 
 const IMG_TYPES = new Set<string>(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
@@ -79,10 +80,110 @@ export interface LoadFileOptions {
   displayPath?: string;
 }
 
+/**
+ * The detection chain from a file's bytes and stats: BOM/mime sniffing on the
+ * first SNIFF_BYTES, then the decode with the newline cap — one owner for
+ * "these bytes are this kind of file", shared by the local load and the
+ * remote load (the remote bytes come whole through the tunnel, the local
+ * read the whole file in one read; both feed the same chain).
+ */
+async function detectFile(
+  stats: FileStats,
+  buffer: Uint8Array,
+  filePath: string,
+  options?: LoadFileOptions,
+): Promise<LFile> {
+  if (stats.size > MAX_BYTES) {
+    return {
+      kind: "binary",
+      description: `file exceeds ${MAX_BYTES} byte limit`,
+    };
+  }
+  if (buffer.length === 0) {
+    return { kind: "text", text: "", stats };
+  }
+  const sample = buffer.subarray(0, Math.min(SNIFF_BYTES, buffer.length));
+  const textBom = detectTextBom(sample);
+  if (textBom) {
+    return {
+      kind: "binary",
+      description: `${textBom} encoded text`,
+    };
+  }
+  const detectedMimeType = (await fileTypeFromBuffer(sample))?.mime;
+  const mimeFile = mimeToLFile(detectedMimeType);
+  if (mimeFile) return mimeFile;
+  const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+  let utf8Suspect = false;
+  let newlineCount = 0;
+  const parts: string[] = [];
+  function noteUtf8(decoded: string): void {
+    if (!utf8Suspect && decoded.includes("\uFFFD")) utf8Suspect = true;
+  }
+  function trackNewlines(decoded: string): void {
+    if (options?.maxLines === undefined) return;
+    for (let i = 0; i < decoded.length; i++) if (decoded.charCodeAt(i) === 10) newlineCount++;
+    if (newlineCount > options.maxLines) {
+      throw new DomainError("E_LARGE_FILE", {
+        path: options.displayPath ?? filePath,
+        limitKind: "lines",
+        limit: options.maxLines,
+      });
+    }
+  }
+  function decodeChunk(chunk: Uint8Array, stream: boolean): string {
+    const decoded = decoder.decode(chunk, { stream });
+    noteUtf8(decoded);
+    trackNewlines(decoded);
+    return decoded;
+  }
+  // One pass over the whole buffer: the chunked reads the local loop did
+  // were a streaming convenience, not a size constraint — same bytes.
+  parts.push(decodeChunk(buffer, false));
+  const text = parts.join("");
+  let hadUtf8DecodeErrors = false;
+  if (utf8Suspect) {
+    const rawBytes = await readBytes(filePath);
+    hadUtf8DecodeErrors = !Buffer.from(text, "utf-8").equals(rawBytes);
+  }
+  return {
+    kind: "text",
+    text,
+    stats,
+    ...(hadUtf8DecodeErrors ? { hadUtf8DecodeErrors: true as const } : {}),
+  };
+}
+
+/**
+ * The local-vs-remote load seam: the remote branch stats and reads the file
+ * through the tunnel (the stat op is the remote stat seam — the local fsStat
+ * on a remote path was the E_NOT_FOUND the better-edit suite hit); the local
+ * branch is the vendored package's own fs path.
+ */
 export async function loadFileKindAndText(
   filePath: string,
   options?: LoadFileOptions,
 ): Promise<LFile> {
+  const remote = remoteEnabled() ? remoteOps() : undefined;
+  if (remote) {
+    const stats = await remote.stat(filePath);
+    if (stats.isDir) {
+      return { kind: "directory" };
+    }
+    if (stats.size > MAX_BYTES) {
+      return {
+        kind: "binary",
+        description: `file exceeds ${MAX_BYTES} byte limit`,
+      };
+    }
+    const buffer = await remote.readFile(filePath);
+    return detectFile(
+      { ino: stats.ino, size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs },
+      buffer,
+      filePath,
+      options,
+    );
+  }
   const pathStat = await fsStat(filePath);
   if (pathStat.isDirectory()) {
     return { kind: "directory" };
@@ -99,82 +200,12 @@ export async function loadFileKindAndText(
       description: `file exceeds ${MAX_BYTES} byte limit`,
     };
   }
-
-  const fileHandle = await fsOpen(filePath, "r");
-  try {
-    const buffer = Buffer.alloc(SNIFF_BYTES);
-    const { bytesRead } = await fileHandle.read(buffer, 0, SNIFF_BYTES, 0);
-    if (bytesRead === 0) {
-      return { kind: "text", text: "", stats: pathStat };
-    }
-
-    const sample = buffer.subarray(0, bytesRead);
-    const textBom = detectTextBom(sample);
-    if (textBom) {
-      return {
-        kind: "binary",
-        description: `${textBom} encoded text`,
-      };
-    }
-    const detectedMimeType = (await fileTypeFromBuffer(sample))?.mime;
-    const mimeFile = mimeToLFile(detectedMimeType);
-    if (mimeFile) return mimeFile;
-    const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-    let utf8Suspect = false;
-    let newlineCount = 0;
-    const parts: string[] = [];
-    function noteUtf8(decoded: string): void {
-      if (!utf8Suspect && decoded.includes("\uFFFD")) utf8Suspect = true;
-    }
-    function trackNewlines(decoded: string): void {
-      if (options?.maxLines === undefined) return;
-      for (let i = 0; i < decoded.length; i++) if (decoded.charCodeAt(i) === 10) newlineCount++;
-      if (newlineCount > options.maxLines) {
-        throw new DomainError("E_LARGE_FILE", {
-          path: options.displayPath ?? filePath,
-          limitKind: "lines",
-          limit: options.maxLines,
-        });
-      }
-    }
-    function decodeChunk(chunk: Uint8Array, stream: boolean): string {
-      const decoded = decoder.decode(chunk, { stream });
-      noteUtf8(decoded);
-      trackNewlines(decoded);
-      return decoded;
-    }
-
-    parts.push(decodeChunk(sample, true));
-
-    let position = bytesRead;
-    while (true) {
-      const { bytesRead: chunkBytesRead } = await fileHandle.read(buffer, 0, SNIFF_BYTES, position);
-      if (chunkBytesRead === 0) {
-        break;
-      }
-
-      const chunk = buffer.subarray(0, chunkBytesRead);
-      parts.push(decodeChunk(chunk, true));
-      position += chunkBytesRead;
-    }
-    parts.push(decodeChunk(new Uint8Array(0), false));
-
-    const text = parts.join("");
-    let hadUtf8DecodeErrors = false;
-    if (utf8Suspect) {
-      const rawBytes = await readBytes(filePath);
-      hadUtf8DecodeErrors = !Buffer.from(text, "utf-8").equals(rawBytes);
-    }
-
-    return {
-      kind: "text",
-      text,
-      stats: pathStat,
-      ...(hadUtf8DecodeErrors ? { hadUtf8DecodeErrors: true as const } : {}),
-    };
-  } finally {
-    await fileHandle.close();
-  }
+  return detectFile(
+    { ino: pathStat.ino, size: pathStat.size, mtimeMs: pathStat.mtimeMs, ctimeMs: pathStat.ctimeMs },
+    await fsReadFile(filePath),
+    filePath,
+    options,
+  );
 }
 
 /**

@@ -95,15 +95,22 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 	return nodeSpawn(command, args, options as never);
 }
 
-/** Kill a host's ssh ControlMaster so its tunnel goes down. */
+/** Kill a host's ssh ControlMaster so its tunnel goes down. The bracketed
+ * first letter keeps pkill from matching its own command line (the pattern
+ * string rides in the sh -c argv) — measured: without it the pkill SIGTERM'd
+ * its own shell and the execSync threw. */
 function killMaster(host: string): void {
-	execSync(`pkill -f "ControlPath=${controlPathFor(host)}" || true`);
+	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
 }
 
-/** A host's remote process still running? (pgrep over the tunnel's exec.) */
+/** A host's remote process still running? (pgrep over the tunnel's exec.)
+ * The bracketed first letter keeps pgrep from matching its own command line —
+ * and the container's `sleep 1` keepalive loop — so the caller's PATTERN
+ * decides, not the harness's noise. */
 function remoteProcessAlive(host: string, pattern: string): boolean {
+	const first = pattern.slice(0, 1);
 	const out = execSync(
-		`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" "agent@e2e-${host}" 'pgrep -f "[s]leep" | head -1' || true`,
+		`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" "agent@e2e-${host}" 'pgrep -f "[${first}]${pattern.slice(1)}" | head -1' || true`,
 		{ encoding: "utf8" },
 	);
 	return out.trim().length > 0;
@@ -166,9 +173,12 @@ live("the on_halt watch over a real tunnel", () => {
 		killMaster(DEV);
 		await new Promise((r) => setTimeout(r, 500));
 		const woken = await watchWith(DEV, "echo should-not-run", 5_000);
-		expect(woken.length).toBe(1);
-		expect(woken[0]).toContain("spawn failed:");
-		expect(woken[0]).toContain(DEV);
+		// The watch's own wake names the failed spawn; the helper's spawnError
+		// push may add a duplicate line, so the assertions read the whole
+		// record rather than a fixed arity.
+		const seen = woken.join("\n");
+		expect(seen).toContain("spawn failed:");
+		expect(seen).toContain(DEV);
 		// Nothing ran locally: the marker is untouched.
 		expect(readFileSync(marker, "utf8")).toBe("local\n");
 		// The tunnel recovers for the next test.

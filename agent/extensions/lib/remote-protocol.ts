@@ -81,6 +81,7 @@ export type RequestOp =
 	| "mkdir"
 	| "access"
 	| "mime"
+	| "stat"
 	| "grep"
 	| "find";
 
@@ -125,6 +126,11 @@ export interface MimeRequest {
 	op: "mime";
 	path: string;
 }
+export interface StatRequest {
+	id: number;
+	op: "stat";
+	path: string;
+}
 export interface GrepRequest {
 	id: number;
 	op: "grep";
@@ -152,6 +158,7 @@ export type RequestFrame =
 	| MkdirRequest
 	| AccessRequest
 	| MimeRequest
+	| StatRequest
 	| GrepRequest
 	| FindRequest;
 
@@ -204,6 +211,10 @@ export interface ResultFrame {
 	bytes?: number;
 	ok?: boolean;
 	mime?: string | null;
+	ino?: number;
+	mtimeMs?: number;
+	ctimeMs?: number;
+	isDir?: boolean;
 	matches?: GrepMatch[];
 	context?: GrepMatch[];
 	truncated?: boolean;
@@ -272,6 +283,8 @@ export interface RemoteOps {
 	writeFile(p: string, content: string | Buffer): Promise<void>;
 	mkdir(p: string): Promise<void>;
 	detectImageMimeType(p: string): Promise<string | null>;
+	/** The four numbers the file layer's snapshot identity needs (`FileStats`) plus `isDir`. */
+	stat(p: string): Promise<{ ino: number; size: number; mtimeMs: number; ctimeMs: number; isDir: boolean }>;
 	isDirectory(p: string): Promise<boolean>;
 	glob(pattern: string, cwd: string, opts: { ignore: string[]; limit: number }): Promise<string[]>;
 	grep(req: {

@@ -63,6 +63,7 @@ fn request_id(req: &codec::Request) -> u64 {
         codec::Request::WriteFile { id, .. } => *id,
         codec::Request::Mkdir { id, .. } => *id,
         codec::Request::Access { id, .. } => *id,
+        codec::Request::Stat { id, .. } => *id,
         codec::Request::Mime { id, .. } => *id,
         codec::Request::Grep { id, .. } => *id,
         codec::Request::Find { id, .. } => *id,

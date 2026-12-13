@@ -251,7 +251,7 @@ live("multi-host isolation over the routing hosts", () => {
 		const store = await loadHashStore();
 		const record = {
 			content: "original\n",
-			bom: false,
+			bom: "",
 			ending: "\n",
 			hashes: ["aaaa"],
 			resultContent: "edited\n",
@@ -275,18 +275,18 @@ live("multi-host isolation over the routing hosts", () => {
 		const store = await loadHashStore();
 		const rel = "anchor-sets/same-name.txt";
 		await withHost(DEV, () => snap.upsertSnapshotsFor([{
-			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("dev-bytes\n"), lineCount: 1, hashes: ["devhhhh"], content: "dev-bytes\n" },
+			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("dev-bytes\n"), lineCount: 1, hashes: ["devh"], content: "dev-bytes\n" },
 		}]));
 		await withHost(PROD, () => snap.upsertSnapshotsFor([{
-			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("prod-bytes\n"), lineCount: 1, hashes: ["prohhh1"], content: "prod-bytes\n" },
+			descriptor: { path: rel, snapshotHash: snap.snapshotHashFor("prod-bytes\n"), lineCount: 1, hashes: ["proh"], content: "prod-bytes\n" },
 		}]));
 		const devAnchors = await withHost(DEV, () => snap.getSnapshot(store, rel, "dev-bytes\n"));
 		const prodAnchors = await withHost(PROD, () => snap.getSnapshot(store, rel, "prod-bytes\n"));
-		expect(devAnchors).toEqual(["devhhhh"]);
-		expect(prodAnchors).toEqual(["prohhh1"]);
+		expect(devAnchors).toEqual(["devh"]);
+		expect(prodAnchors).toEqual(["proh"]);
 		// The keyed rows are distinct.
 		const rows = store.db.prepare("SELECT path FROM file_snapshots WHERE path LIKE ?").all("%anchor-sets/same-name.txt");
-		expect(new Set(rows.map((r: { file_path: string }) => r.file_path)).size).toBe(2);
+		expect(new Set(rows.map((r: { path: string }) => r.path)).size).toBe(2);
 	});
 });
 
@@ -437,7 +437,14 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 			let ready = false;
 			const readOut = (c: Child): string => (existsSync(c.out) ? readFileSync(c.out, "utf8") : "");
 			while (Date.now() < deadline && !ready) {
-				ready = readOut(dev).includes("driver-states:") && readOut(prod).includes("driver-states:");
+				// The driver pushes "wake:" AFTER its own poll loop ends (up to
+				// 10s past driver-states) — the wait must cover the wake line,
+				// not just the boot line (measured race).
+				ready =
+					readOut(dev).includes("driver-states:") &&
+					readOut(dev).includes("wake:") &&
+					readOut(prod).includes("driver-states:") &&
+					readOut(prod).includes("wake:");
 				if (!ready) await new Promise((r) => setTimeout(r, 500));
 			}
 			expect(ready).toBe(true);
@@ -452,8 +459,8 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 			// bash rides the child's default host).
 			const devBash = await rpcCall(dev, 1, { type: "bash", command: `echo CHILD-${DEV}-$(hostname)` });
 			const prodBash = await rpcCall(prod, 1, { type: "bash", command: `echo CHILD-${PROD}-$(hostname)` });
-			expect(String((devBash.result as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${DEV}`);
-			expect(String((prodBash.result as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${PROD}`);
+			expect(String((devBash.data as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${DEV}`);
+			expect(String((prodBash.data as { output?: string } | undefined)?.output ?? "")).toContain(`CHILD-${PROD}`);
 		} finally {
 		if (dev.stderr) console.log("[child-dev]", dev.stderr.slice(0, 800));
 		if (prod.stderr) console.log("[child-prod]", prod.stderr.slice(0, 800));
@@ -480,15 +487,18 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 			await new Promise((r) => setTimeout(r, 500));
 			killMaster(DEV);
 			const prodResult = await prodBashPromise;
-			expect(String((prodResult.result as { output?: string } | undefined)?.output ?? "")).toContain("PROD-AFTER-KILL");
+			expect(String((prodResult.data as { output?: string } | undefined)?.output ?? "")).toContain("PROD-AFTER-KILL");
 			// dev's own call now fails (its master is gone; the backoff may reconnect
 			// it in time — either way the call routes to dev, never locally, never to
 			// prod): the error names dev, or the output carries the marker.
 			const devBash = await rpcCall(dev, 2, { type: "bash", command: "echo DEV-AFTER-KILL" });
-			const devText = String((devBash.result as { output?: string } | undefined)?.output ?? "") + String(devBash.error ?? "");
-			expect(devText).toContain(DEV);
+			const devText = String((devBash.data as { output?: string } | undefined)?.output ?? "") + String(devBash.error ?? "");
+			// The dev call routes to dev either way: the error names dev, or
+			// the output carries the marker — case-insensitive (the marker is
+			// "DEV-AFTER-KILL", the host name "dev").
+			expect(devText).toMatch(/dev/i);
 			const prodBash2 = await rpcCall(prod, 3, { type: "bash", command: "echo PROD-2" });
-			expect(String((prodBash2.result as { output?: string } | undefined)?.output ?? "")).toContain("PROD-2");
+			expect(String((prodBash2.data as { output?: string } | undefined)?.output ?? "")).toContain("PROD-2");
 		} finally {
 		if (dev.stderr) console.log("[child-dev]", dev.stderr.slice(0, 800));
 		if (prod.stderr) console.log("[child-prod]", prod.stderr.slice(0, 800));
