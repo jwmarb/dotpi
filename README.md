@@ -205,6 +205,7 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 - **The agent binary builds once, for the remote's arch.** `x86_64-unknown-linux-musl`, statically linked; the extension builds it at `session_start` when the crate sources are newer than the artifact. This host's rustup is `--no-modify-path`, so builds need `PATH="$HOME/.cargo/bin:$PATH"` (measured ruling in [pi-remote/AGENTS.md](agent/extensions/pi-remote/AGENTS.md)).
 - **The fff search family deactivates automatically.** In remote mode `pi.setActiveTools` prunes `ffgrep`/`fffind` every run — no settings toggle; `grep`/`find` are re-registered remotely.
 - **E2E:** `bash agent/extensions/pi-remote/e2e/run.sh` — four Docker sshd hosts on ports 2222–2225 ([the harness README](agent/extensions/pi-remote/e2e/README.md) and the [design doc](docs/superpowers/specs/2026-12-12-remote-agent-design.md) own the details). The suites self-skip under `./scripts/check.sh` without Docker.
+- **Manual verification (the user's real session):** write the project's `remoteAgent` block (two hosts, one a throwaway), start pi interactively, and confirm the status line (`remote: dev … · prod …`), the `<remote_agents>` prompt section, `bash({ command: "pwd" })` on each host, a `!pwd`, an `on_halt` watch on a host, and `git status` proving the local tree was untouched (the plan's Task 15 Step 4).
 
 
 ## Subagents 🤖
