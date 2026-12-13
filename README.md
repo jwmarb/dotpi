@@ -180,7 +180,6 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | `init.ts`          | `/init` — regenerates the per-directory `AGENTS.md` knowledge base                                        |
 | `litellm.ts`       | `registerProvider("litellm")` — model catalog, per-token costs, thinking-level maps                       |
 | `sessions.ts`      | `/sessions` — resumable session list from pi's own session manager                                        |
-| `thinking-indicator.ts` | Live thinking spinner + transcript label for the collapsed thinking block                          |
 | `auto-update/`     | `/update` + `pi_update` tool — version check on session start, at most every 4 hours                       |
 | `ralph-loop/`      | `/ralph-loop`, `/ulw-loop`, `/loop-stop` — completion loop with `--verify` gates                           |
 | `subagent-herdr/`  | `subagent` / `subagent_tasks` tools — event-driven delegation into herdr tabs                              |

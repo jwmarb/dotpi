@@ -24,7 +24,6 @@ have their own AGENTS.md.
 | `sleep.ts` | `sleep` tool: bounded pause, edge-triggered wake. Minimal template (`:185` → `:186`) |
 | `sleep-guard.ts` | `tool_call` guard that refuses, before the shell sees them, a `sleep` in a `bash`/`powershell` command line (any duration, both shells; fails open, never a rewrite). The decision is the pure `guardShellSleep` in `lib/sleep-guard.ts`. Registers no tool. |
 | `startup-fetch.ts` | `/fetch`, `/builtin-header`: neofetch-style header. Reads `settings.json` `startupFetch` through `lib/settings.ts` (so a project `.pi/settings.json` overrides it) and writes it with `patchSettingsKey` (global file only) |
-| `thinking-indicator.ts` | alt+t spinner + `setHiddenThinkingLabel`. Most hooks of any single file |
 | `todo.ts` | `todo` tool + `/todos`. **Registered only in a subagent child** (`PI_SUBAGENT_RUN_ID`, `:166`) |
 | `auto-update/` | `/update` + `pi_update` tool. `index.ts` owns the check decision — `compareSemver` (semver prerelease order) and `planUpdateCheck`, tested in `lib/auto-update.test.ts`; a failed check is reported as an error, never as "up to date". `status.ts` owns the vocabulary shared by every update surface — `UpdateStatus`, `describeUpdate`, and the memoised check factory `createUpdateStatusMemo` (`CHECK_INTERVAL_MS`), tested in its own `lib/auto-update-status.test.ts` — the decision only: each surface writes its own sentence |
 | `trade-journal/` | `trade_journal` tool. `AGENTIC_TRADING_JOURNAL` overrides the journal dir |
@@ -38,7 +37,7 @@ have their own AGENTS.md.
 | `project-layer.ts` | `projectRoots` (pi's two facts) + `TrustRequiringSnapshot` as the entry points, `resourceRoots` the low-level form; project-first agents/skills dirs for a cwd (`cwd/.pi`, trust-bypass rationale in its header) · dynamic-prompt, subagent-herdr |
 | `agents.ts` | `agents/*.md` + SKILL.md list grammar, lineage · dynamic-prompt, ralph-loop, subagent-herdr |
 | `runtime.ts` | Pi-Bolt detection, `piExecutable()` · auto-update, kanban, ralph-loop, subagent-herdr, startup-fetch, pi-bolt-host |
-| `widget.ts` | `fitLines`/`fittedWidget`/`frame` · changed-files, kanban, model-fallback, sessions, thinking-indicator, todo |
+| `widget.ts` | `fitLines`/`fittedWidget`/`frame` · changed-files, kanban, model-fallback, sessions, todo |
 | `todo.ts` | Todo model, `RUN_TODOS_EVENT` (the kanban ↔ herdr progress channel), and the one newest-snapshot walk `latestTodoCounts`/`latestTodoCountsOfEntries` · todo, kanban, subagent-herdr |
 | `prompt-inputs.ts` | `derivePromptInputs`, the only prompt builder's inputs, plus the `QUESTIONNAIRE_TOOL`/`SUBAGENT_TOOL`/`KANBAN_TOOL` names · dynamic-prompt |
 | `mcp-config.ts` | `synthesizeMcpServersSection` + the `mcp.json` reader — the indirect-MCP-servers note a forced prompt cannot get from core · dynamic-prompt |

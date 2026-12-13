@@ -125,7 +125,7 @@ Per-key rows (pi core keys are pi's to document — the file's `$schema` points 
 
 - `defaultProvider` / `defaultModel` — the session's model. `"fallback"`/`"auto"` routes through the router; a real pair disables it (§1).
 - `defaultThinkingLevel` — the session's thinking level; chain pins override it while held (§3).
-- `hideThinkingBlock` — render thinking collapsed in the transcript; `true` is required for `thinking-indicator.ts`'s relabelling half.
+- `hideThinkingBlock` — render thinking collapsed in the transcript (`false` here, pi's default); `ctrl+t` toggles the collapsed blocks.
 - `steeringMode` — how queued steering messages are delivered (`"all"` here: every queued message at once; the other value is `"one-at-a-time"`).
 - `retry.enabled` / `retry.maxRetries` / `retry.baseDelayMs` — pi's physical retry policy; `maxRetries` is the budget the router must fit inside (§4).
 - `retry.provider.maxRetries` — **must stay 0**: provider-level retry re-issues the request inside pi, fighting the router's own advance, so a nonzero value double-retries and the router never sees the failure. pi reads it as a core setting (`settings.retry?.provider?.maxRetries` in its settings manager); `retry.provider.maxRetryDelayMs` bounds that backoff, and pi migrates the legacy `retry.maxDelayMs` into it.
