@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import {
+	type HostInfo,
 	actionableCards,
 	applyOp,
 	buildProjection,
@@ -55,6 +56,7 @@ import {
 	unwrapFreeText,
 	unwrapQuotes,
 } from "./lib.js";
+import type { TunnelStateName } from "../lib/tunnel-states.js";
 import { EVIDENCE_TAIL_BYTES } from "../subagent-herdr/rundir.js";
 import { eofBoundary, memoDecision, readLadder, readRunInfo, readRunInfos, REGION_CHUNK_BYTES, scanRegion } from "./runs.js";
 
@@ -282,6 +284,67 @@ describe("projection", () => {
 		expect(parseProjection({ ...p, state: { cards: [] } })).toBeUndefined();
 		expect(parseProjection({ ...p, sessionId: 3 })).toBeUndefined();
 		expect(parseProjection({ ...p, seq: 1.5 })).toBeUndefined();
+	});
+});
+
+describe("hosts in the projection", () => {
+	test("hosts round-trip through JSON", () => {
+		const hosts: HostInfo[] = [
+			{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
+			{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
+		];
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), hosts });
+		expect(p.hosts).toEqual(hosts);
+		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+	});
+
+	test("a malformed host row is dropped and the rest kept", () => {
+		const p = buildProjection({
+			seq: 1,
+			ownerPid: 1,
+			sessionId: "s",
+			leafId: null,
+			state: board(),
+			hosts: [
+				{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
+				// No remoteCwd: the row is not a row.
+				{ name: "half", remote: "user@half", state: "ready", liveSessions: 1 } as unknown as HostInfo,
+				// A state the grammar does not know.
+				{ name: "ghost", remote: "user@ghost", remoteCwd: "/srv/ghost", state: "exploded" as unknown as TunnelStateName, liveSessions: 1 },
+			],
+		});
+		const parsed = parseProjection(JSON.parse(JSON.stringify(p)))?.hosts;
+		expect(parsed).toEqual([{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 }]);
+	});
+
+	test("a liveSessions that is not an integer drops the row; an absent one defaults to 1", () => {
+		const p = buildProjection({
+			seq: 1,
+			ownerPid: 1,
+			sessionId: "s",
+			leafId: null,
+			state: board(),
+			hosts: [
+				{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
+				{ name: "counted", remote: "user@c", remoteCwd: "/srv/c", state: "ready", liveSessions: 1.5 },
+				{ name: "uncounted", remote: "user@u", remoteCwd: "/srv/u", state: "ready" } as unknown as HostInfo,
+			],
+		});
+		const raw = JSON.parse(JSON.stringify(p)) as { hosts?: Record<string, unknown>[] };
+		// The non-integer count drops its own row; the absent one survives with the default.
+		expect(parseProjection(raw)?.hosts).toEqual([
+			{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
+			{ name: "uncounted", remote: "user@u", remoteCwd: "/srv/u", state: "ready", liveSessions: 1 },
+		]);
+		expect(parseProjection({ ...raw, hosts: [{ name: "x", remote: "user@x", remoteCwd: "/srv/x", state: "ready" }] })?.hosts).toEqual([
+			{ name: "x", remote: "user@x", remoteCwd: "/srv/x", state: "ready", liveSessions: 1 },
+		]);
+	});
+
+	test("no hosts: the projection carries no hosts key at all", () => {
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board() });
+		expect("hosts" in p).toBe(false);
+		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
 	});
 });
 

@@ -31,6 +31,7 @@
 
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { TUNNEL_STATE_NAMES, type TunnelStateName } from "../lib/tunnel-states.js";
 
 import type { RunStatus } from "../subagent-herdr/rundir.js";
 
@@ -499,6 +500,8 @@ export interface KanbanProjection {
 	state: KanbanState;
 	/** Files changed this session, from `changed-files.ts` (via `pi.events`). */
 	changedFiles?: ChangedFileInfo[];
+	/** Hosts every live pi process has tunneled, merged (from `lib/tunnel-states.ts`). */
+	hosts?: HostInfo[];
 }
 
 /** One changed file as `changed-files.ts` broadcasts it on {@link CHANGED_FILES_EVENT}. */
@@ -534,6 +537,41 @@ export function parseChangedFiles(value: unknown): ChangedFileInfo[] | undefined
 	}
 	return out;
 }
+/** One host the board shows: the best state any live pi process reports for it. */
+export interface HostInfo {
+	name: string;
+	remote: string;
+	remoteCwd: string;
+	state: TunnelStateName;
+	detail?: string;
+	version?: string;
+	/** How many live sessions list this host; 1 when the publisher did not say. */
+	liveSessions: number;
+}
+
+/**
+ * Validate a host list from an untrusted source, dropping malformed rows: a
+ * name/remote/remoteCwd that is not a string, a state the grammar does not
+ * know, a `liveSessions` that is present and not an integer. An absent
+ * `liveSessions` defaults to 1 — the count is cosmetic, the row is not.
+ */
+export function parseHosts(value: unknown): HostInfo[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: HostInfo[] = [];
+	for (const h of value) {
+		if (typeof h !== "object" || h === null) continue;
+		const v = h as Record<string, unknown>;
+		if (typeof v.name !== "string" || typeof v.remote !== "string" || typeof v.remoteCwd !== "string") continue;
+		if (!TUNNEL_STATE_NAMES.includes(v.state as TunnelStateName)) continue;
+		if (v.liveSessions !== undefined && !Number.isInteger(v.liveSessions)) continue;
+		const host: HostInfo = { name: v.name, remote: v.remote, remoteCwd: v.remoteCwd, state: v.state as TunnelStateName, liveSessions: (v.liveSessions as number | undefined) ?? 1 };
+		if (typeof v.detail === "string") host.detail = v.detail;
+		if (typeof v.version === "string") host.version = v.version;
+		out.push(host);
+	}
+	return out;
+}
+
 
 export function buildProjection(args: {
 	seq: number;
@@ -544,6 +582,7 @@ export function buildProjection(args: {
 	state: KanbanState;
 	generatedAt?: string;
 	changedFiles?: readonly ChangedFileInfo[];
+	hosts?: readonly HostInfo[];
 }): KanbanProjection {
 	const p: KanbanProjection = {
 		schemaVersion: KANBAN_SCHEMA_VERSION,
@@ -556,6 +595,7 @@ export function buildProjection(args: {
 	};
 	if (args.sessionName) p.sessionName = args.sessionName;
 	if (args.changedFiles && args.changedFiles.length > 0) p.changedFiles = args.changedFiles.map((f) => ({ ...f }));
+	if (args.hosts && args.hosts.length > 0) p.hosts = args.hosts.map((h) => ({ ...h }));
 	return p;
 }
 
@@ -581,6 +621,8 @@ export function parseProjection(value: unknown): KanbanProjection | undefined {
 	if (v.sessionName) p.sessionName = v.sessionName as string;
 	const files = parseChangedFiles(v.changedFiles);
 	if (files && files.length > 0) p.changedFiles = files;
+	const hosts = parseHosts(v.hosts);
+	if (hosts && hosts.length > 0) p.hosts = hosts;
 	return p;
 }
 
