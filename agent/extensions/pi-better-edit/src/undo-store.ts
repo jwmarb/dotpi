@@ -348,7 +348,10 @@ export function writeCutIntent(
   targetPath: string,
   direction: CutIntentDirection = null,
 ): void {
-  undoStmts(store.db).intentUpsert(txnId, targetPath, direction, Date.now());
+  // Task 14 carried finding 3 (C2): the intent's target is keyed (host,path) —
+  // like every other store key — so a crash mid-cut on host B replays against
+  // B's tunnel even when the next edit's ambient host is another machine.
+  undoStmts(store.db).intentUpsert(txnId, fileKey(targetPath), direction, Date.now());
 }
 
 export function listCutIntents(store: HashStore): CutIntent[] {

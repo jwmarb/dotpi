@@ -16,7 +16,7 @@ import {
   parseEpoch,
 } from "./epoch.js";
 import { DomainError } from "../domain-errors.js";
-import { splitLines } from "../utils.js";
+import { errCode, splitLines } from "../utils.js";
 import { loadHashStore, onStoreOpen, ensureSnapshotTables, type HashStore } from "../hash-store.js";
 import { withStore, withBusyRetry, getCached } from "../store-kernel/index.js";
 import { deleteUndoForPath } from "../undo-store.js";
@@ -48,8 +48,9 @@ export {
 import { reportDiagnostic, reportWarning } from "../diagnostics.js";
 // Task 11 seam: the (host,path) store key (Review Focus 6) — see src/remote-ops.ts.
 // Task 14 carried finding 1: unfileKey resolves a store key back to the path it
-// names, so pruneMissing stats the path instead of the key.
-import { fileKey, unfileKey } from "../remote-ops.js";
+// names, and hostOfKey names the host the key embeds — pruneMissing stats the
+// path through the row's OWN host, so a local stat cannot drop a host's row.
+import { fileKey, hostOfKey, remoteOps, unfileKey, withHost } from "../remote-ops.js";
 
 interface SnapshotRef {
   snapshot_id: number;
@@ -975,18 +976,30 @@ async function statMissing(rows: { path: string }[]): Promise<string[]> {
     const batch = rows.slice(i, i + STAT_BATCH);
     const results = await Promise.all(
       batch.map(async (row) => {
+        // Task 14 carried finding 1 (and the reviewer's suggestion): the row's
+        // `path` is a STORE KEY — `host::path` in remote mode — and stat-ing the
+        // key itself always fails (no such file). Resolve the key back to the
+        // path it names, then stat through the row's OWN host: a local stat of
+        // a remote row reports it missing because the LOCAL tree lacks the
+        // path. A refused/down tunnel is not evidence of absence, so it keeps
+        // the row; only a definitive ENOENT/not_found prunes it.
         try {
-          // Task 14 carried finding 1: the row's `path` is a STORE KEY —
-          // `host::path` in remote mode — and stat-ing the key itself always
-          // fails (no such file), which would prune every remote-mode row at
-          // session_start. Resolve the key back to the path it names before
-          // the stat: unfileKey is the identity locally (byte-identical
-          // behaviour) and strips the host prefix in remote mode, where the
-          // keys embed the local paths the tools resolved against.
-          await stat(unfileKey(row.path));
+          const host = hostOfKey(row.path);
+          const path = unfileKey(row.path);
+          const ops = withHost(host, () => {
+            try {
+              return remoteOps();
+            } catch {
+              return undefined;
+            }
+          });
+          if (ops !== undefined) await ops.stat(path);
+          else await stat(path);
           return undefined;
-        } catch {
-          return row.path;
+        } catch (error) {
+          const code = errCode(error);
+          if (code === "ENOENT" || code === "not_found") return row.path;
+          return undefined;
         }
       }),
     );

@@ -37,8 +37,8 @@ import { setTunnelDepsForTesting, startAll, stopAll, opsFor, tunnelStates } from
 const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
 
 const DEV = "dev";
+const PROD = "prod";
 const PRIMARY = "rg";
-
 const TEST_TIMEOUT_MS = 60_000;
 const e2eTest = (name: string, fn: () => Promise<void>): void => {
 	test(name, fn, TEST_TIMEOUT_MS);
@@ -298,6 +298,102 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 		setTunnelDepsForTesting({ cwd: process.env.PI_REMOTE_E2E_PROJECT! });
 		await startAll(() => {});
 	}, TEST_TIMEOUT_MS);
+		// C2 (reviewer): a cut intent left by a crash mid-cut on dev must replay
+		// against DEV — the host the intent was keyed to — not the ambient default.
+		e2eTest("cross-host cut-repair: an intent keyed to dev replays against dev, not the ambient default host", async () => {
+			await ensureReady();
+			const relA = "be-test/cut-a.txt";
+			const relB = "be-test/cut-b.txt";
+			// The pipeline's keys are ABSOLUTE (toCwd → the key regex needs the
+			// `<host>::/…` shape) — mirror that here.
+			const absA = path.join(projectDir, relA);
+			const absB = path.join(projectDir, relB);
+			// dev's two members sit in the crash state: the target at POST, the
+			// foreign member at PRE. prod has its own bytes for the same paths.
+			await opsFor(DEV).writeFile(relA, "postA\n");
+			await opsFor(DEV).writeFile(relB, "preB\n");
+			await opsFor(PROD).writeFile(relA, "prodA\n");
+			await opsFor(PROD).writeFile(relB, "prodB\n");
+			const { withHost } = await import("../../pi-better-edit/src/remote-ops.js");
+			const { loadHashStore } = await import("../../pi-better-edit/src/hash-store.js");
+			const undo = await import("../../pi-better-edit/src/undo-store.js");
+			const { repairCutIntents } = await import("../../pi-better-edit/src/cut-repair.js");
+			const store = await loadHashStore();
+			// A per-run txn id: the store is SHARED across runs (the same
+			// state dir), and the transaction's rows are queried by id — a fixed
+			// id drags every previous run's rows (outside today's roots, so the
+			// mapPath refuses them) into this repair.
+			const txn = `e2e-cut-${process.pid}-${Date.now()}`;
+			const record = (pre: string, post: string) => ({
+				content: pre,
+				bom: "",
+				ending: "\n",
+				effectiveEnding: "\n",
+				hashes: ["aaaa"],
+				resultContent: post,
+				rawPre: pre,
+				// The correlated rows must belong to the transaction the intent names.
+				transactionId: txn,
+			});
+			// The rows and the intent are keyed to dev (the write-time ambient).
+			await withHost(DEV, () => undo.upsertUndo(store, absA, record("preA\n", "postA\n"), "e2e-cut"));
+			await withHost(DEV, () => undo.upsertUndo(store, absB, record("preB\n", "postB\n"), "e2e-cut"));
+			await withHost(DEV, () => undo.writeCutIntent(store, txn, absA, null));
+			// The repair runs under the DEFAULT host (rg): the intent must still
+			// replay against dev (its host), writing the PRE-state member its POST
+			// bytes — and nothing else.
+			await withHost(PROD, () => repairCutIntents(store));
+			const onDevB = await execOut(DEV, `cat ${relB}`);
+			const onDevA = await execOut(DEV, `cat ${relA}`);
+			const onProdA = await execOut(PROD, `cat ${relA}`);
+			expect(onDevB).toBe("postB\n");
+			expect(onDevA).toBe("postA\n");
+			expect(onProdA).toBe("prodA\n"); // prod's file is untouched
+			// The repair deletes THIS intent (the previous runs' stale intents are
+			// left in place — their paths are outside today's roots).
+			const own = store.db.prepare("SELECT txn_id FROM cut_intent WHERE txn_id = ?").all(txn);
+			expect(own).toHaveLength(0);
+		}, TEST_TIMEOUT_MS);
+
+		// W7 (reviewer): the served-session store is the third (host,path) store —
+		// the same path on two hosts must hold two served rows.
+		e2eTest("the served-session store keys the path: the same path on two hosts holds two served rows", async () => {
+			await ensureReady();
+			const rel = "be-test/served-cross.txt";
+			const { withHost } = await import("../../pi-better-edit/src/remote-ops.js");
+			const { loadHashStore } = await import("../../pi-better-edit/src/hash-store.js");
+			const session = await import("../../pi-better-edit/src/served-session/session.js");
+			const store = await loadHashStore();
+			const devRows = [{ position: 0, hash: "aaaa" }];
+			await withHost(DEV, () => session.createSessionHandle("e2e-served", rel).record(devRows));
+			await withHost(PROD, () => session.createSessionHandle("e2e-served", rel).record([{ position: 0, hash: "bbbb" }]));
+			const devSeen = await withHost(DEV, () => session.createSessionHandle("e2e-served", rel).load());
+			const prodSeen = await withHost(PROD, () => session.createSessionHandle("e2e-served", rel).load());
+			expect(devSeen).toEqual(["aaaa"]);
+			expect(prodSeen).toEqual(["bbbb"]);
+			const dbRows = store.db
+				.prepare("SELECT file_path FROM served_session_meta WHERE session_id = ? AND file_path LIKE ?")
+				.all("e2e-served", "%served-cross.txt") as { file_path: string }[];
+			expect(new Set(dbRows.map((r) => r.file_path)).size).toBe(2);
+		}, TEST_TIMEOUT_MS);
+
+		// W3 (reviewer): the span provider's fallback is a LOCAL read — in remote
+		// mode a host-only file's outline must survive by reading the host's bytes.
+		e2eTest("the span provider reads through the call's host: a host-only file's outline survives in remote mode", async () => {
+			await ensureReady();
+			const rel = "be-test/span-remote.ts";
+			await opsFor(DEV).writeFile(rel, "function a() {}\nfunction b() {}\n");
+			const tools = await loadVendoredTools(projectDir, "../../pi-better-edit/index.ts");
+			const read = findTool(tools, "read");
+			const result = await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: rel, host: DEV, mode: "outline" }, undefined, undefined, {
+				cwd: projectDir,
+				sessionManager: { getSessionId: () => "e2e" },
+			});
+			const text = readText(result);
+			expect(text).toContain("function a");
+			expect(text).toContain("function b");
+			expect(text).not.toContain("[No symbols found.]");
+		}, TEST_TIMEOUT_MS);
 });
 
 // Keep the unused-import guard honest: PRIMARY is the default host the

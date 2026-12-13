@@ -12,7 +12,7 @@ import {
   type UndoRecord,
 } from "./undo-store.js";
 import { reportDiagnostic } from "./diagnostics.js";
-
+import { hostOfKey, unfileKey, withHost } from "./remote-ops.js";
 /**
  * (ticket-04b section 2) Next-run repair for the foreign-cut transaction. NO filesystem atomicity is
  * claimed: the two renames leave a window, and a crash in it is resolved on the NEXT run from the
@@ -153,8 +153,15 @@ export async function repairCutIntents(store?: HashStore): Promise<void> {
     return;
   }
   for (const intent of intents) {
+    // Task 14 carried finding 3 (C2): the stored target is a (host,path) key —
+    // split it and run the repair under the intent's OWN host, so a crash
+    // mid-cut on host B replays against B's tunnel, never the ambient host of
+    // the edit that found it. A plain key (local mode, or a pre-keying row)
+    // replays under the ambient host exactly as before.
+    const host = hostOfKey(intent.targetPath);
+    const target = unfileKey(intent.targetPath);
     try {
-      await repairOne(resolved, intent.txnId, intent.targetPath, intent.direction);
+      await withHost(host, () => repairOne(resolved, intent.txnId, target, intent.direction));
     } catch (error) {
       reportDiagnostic("cut-repair", `[cut-repair] intent ${intent.txnId} left in place:`, error);
     }

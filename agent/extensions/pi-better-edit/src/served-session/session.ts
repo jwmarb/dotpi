@@ -19,6 +19,7 @@ import type { ServedRow } from "./serve-render.js";
 import type { OutlineFoldRange } from "../hashline/resolve.js";
 import type { ServeRecordPolicy, ServedEntry } from "./types.js";
 import { reportDiagnostic } from "../diagnostics.js";
+import { fileKey, unfileKey } from "../remote-ops.js";
 
 export function sessionKeyFor(ctx?: { sessionManager?: { getSessionId(): string } }): string {
   const fromSession = ctx?.sessionManager?.getSessionId();
@@ -857,7 +858,7 @@ export function loadOutlineFolds(
   sessionKey: string,
   path: string,
 ): OutlineFoldRange[] {
-  return getOutlineFoldsInner(store, sessionKey, path);
+  return getOutlineFoldsInner(store, sessionKey, fileKey(path));
 }
 
 /**
@@ -1025,16 +1026,20 @@ export function planServeRecording(input: {
 
 export function createSessionHandle(
   sessionKey: string,
-  path: string,
+  plainPath: string,
   storeOverride?: HashStore,
 ): import("./types.js").SessionHandle {
+  // Task 14 carried finding 3 (W7): the served store is the third (host,path)
+  // store — the DB path is keyed at the handle boundary, while `path` keeps the
+  // caller's plain path for file I/O.
+  const path = fileKey(plainPath);
   async function resolveStore(): Promise<HashStore> {
     if (storeOverride) return storeOverride;
     return loadHashStore();
   }
 
   return {
-    path,
+    path: plainPath,
     sessionKey,
     async load(): Promise<(string | null)[]> {
       const store = await resolveStore();
@@ -1207,7 +1212,7 @@ export async function wipeSession(sessionKey: string): Promise<void> {
 
 export async function loadBlockedHashes(sessionKey: string, path: string): Promise<Set<string>> {
   const store = await loadHashStore();
-  return getBlockedHashesInner(store, sessionKey, path);
+  return getBlockedHashesInner(store, sessionKey, fileKey(path));
 }
 
 export async function loadCanonDigests(
@@ -1215,12 +1220,12 @@ export async function loadCanonDigests(
   path: string,
 ): Promise<(string | null)[]> {
   const store = await loadHashStore();
-  return getCanonDigestsInner(store, sessionKey, path);
+  return getCanonDigestsInner(store, sessionKey, fileKey(path));
 }
 
 export async function loadEpochId(sessionKey: string, path: string): Promise<string | undefined> {
   const store = await loadHashStore();
-  return getEpochIdInner(store, sessionKey, path);
+  return getEpochIdInner(store, sessionKey, fileKey(path));
 }
 
 export function deleteServedByPath(store: HashStore, path: string): void {
@@ -1229,9 +1234,8 @@ export function deleteServedByPath(store: HashStore, path: string): void {
   stmts.leaseDeletePath(path);
 }
 
-/** Leases for one (session, path), ordered by served line. */
 export function loadLeases(store: HashStore, sessionKey: string, path: string): ServedLease[] {
-  return servedStmts(store.db).leaseList(sessionKey, path);
+  return servedStmts(store.db).leaseList(sessionKey, fileKey(path));
 }
 
 /** The lease for one served anchor, if this session holds one. */
@@ -1241,29 +1245,28 @@ export function loadLease(
   path: string,
   anchor: string,
 ): ServedLease | undefined {
-  return servedStmts(store.db).leaseGet(sessionKey, path, anchor);
+  return servedStmts(store.db).leaseGet(sessionKey, fileKey(path), anchor);
 }
 
 /** Every file this session served one anchor for, ordered for stable output. */
 export function loadAnchorHomes(store: HashStore, sessionKey: string, anchor: string): string[] {
-  return servedStmts(store.db).leaseHomes(sessionKey, anchor);
+  return servedStmts(store.db).leaseHomes(sessionKey, anchor).map((home) => unfileKey(home));
 }
 
 export function getServed(store: HashStore, sessionKey: string, path: string): (string | null)[] {
-  return getServedInner(store, sessionKey, path);
+  return getServedInner(store, sessionKey, fileKey(path));
 }
-
 export function upsertServed(
   store: HashStore,
   sessionKey: string,
   path: string,
   entries: Array<{ position: number; hash: string | null }>,
 ): void {
-  upsertServedInner(store, sessionKey, path, entries);
+  upsertServedInner(store, sessionKey, fileKey(path), entries);
 }
 
 export function getReported(store: HashStore, sessionKey: string, path: string): Set<string> {
-  return getReportedInner(store, sessionKey, path);
+  return getReportedInner(store, sessionKey, fileKey(path));
 }
 
 export function addReported(
@@ -1272,15 +1275,15 @@ export function addReported(
   path: string,
   hashes: string[],
 ): void {
-  addReportedInner(store, sessionKey, path, hashes);
+  addReportedInner(store, sessionKey, fileKey(path), hashes);
 }
 
 export function clearReported(store: HashStore, sessionKey: string, path: string): void {
-  clearReportedInner(store, sessionKey, path);
+  clearReportedInner(store, sessionKey, fileKey(path));
 }
 
 export function deleteServed(store: HashStore, sessionKey: string, path: string): void {
-  dropServedState(store, sessionKey, path);
+  dropServedState(store, sessionKey, fileKey(path));
 }
 
 export function wipeServed(store: HashStore, sessionKey: string): void {
@@ -1295,7 +1298,7 @@ export function recordServes(
   path: string,
   rows: ServedEntry[],
 ): void {
-  recordServesInner(store, sessionKey, path, rows);
+  recordServesInner(store, sessionKey, fileKey(path), rows);
 }
 
 export function recordServesTruncated(
@@ -1307,5 +1310,5 @@ export function recordServesTruncated(
   clearFrom?: number,
   contentHash?: string,
 ): void {
-  recordServesTruncatedInner(store, sessionKey, path, rows, lineCount, clearFrom, contentHash);
+  recordServesTruncatedInner(store, sessionKey, fileKey(path), rows, lineCount, clearFrom, contentHash);
 }

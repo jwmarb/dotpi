@@ -95,6 +95,17 @@ export function unfileKey(path: string): string {
   return path.replace(/^[^/]*?::(?=\/)/, "");
 }
 
+/**
+ * The host a stored key embeds (`host::path`), or `undefined` when the key carries
+ * none — the repair-side inverse of `fileKey` for the one store whose key must
+ * survive a host change: a cut intent left by a crash on host B must replay
+ * against B, never the ambient host of the edit that found it.
+ */
+export function hostOfKey(path: string): string | undefined {
+  const prefix = path.match(/^[^/]*?::(?=\/)/)?.[0];
+  return prefix === undefined ? undefined : prefix.slice(0, -2);
+}
+
 /** The `host` tool parameter: one literal per configured host. Called only when enabled. */
 export function hostParamSchema(): TSchema {
   return Type.Optional(Type.Union(hostNames().map((name) => Type.Literal(name))));

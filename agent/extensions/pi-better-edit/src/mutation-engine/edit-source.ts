@@ -19,7 +19,7 @@ import {
   type ServedLease,
 } from "../served-session/session.js";
 import { snapshotHashFor, positionsByIdentity, isCurrentSnapshotEpoch } from "../snapshot-store";
-import { fileKey, unfileKey } from "../remote-ops.js";
+import { unfileKey } from "../remote-ops.js";
 import { DomainError } from "../domain-errors.js";
 import { identityPositions } from "./batch-span-gate.js";
 import { reportDiagnostic } from "../diagnostics.js";
@@ -185,10 +185,10 @@ export function leaseSpanSource(input: {
   const byAnchor = new Map<string, ServedLease>();
   // Ref: docs/.archive_adrs/0045-ttl-ends-lease-resolution.md
   const now = Date.now();
-  // The store keys rows by (host, path): the lease write goes through fileKey, so
-  // the read-side lease lookup must use the same key — a plain path misses the
-  // row and the anchor is refused as foreign.
-  for (const lease of loadLeases(input.store, input.sessionKey, fileKey(input.absolutePath))) {
+  // The store keys rows by (host, path): `loadLeases` applies the fileKey at
+  // its boundary, so the read-side lease lookup passes the plain path — a
+  // keyed path would miss the row and the anchor would be refused as foreign.
+  for (const lease of loadLeases(input.store, input.sessionKey, input.absolutePath)) {
     if (!isCurrentSnapshotEpoch(lease.served_snapshot_hash)) continue;
     if (isExpiredActiveLease(lease, now)) continue;
     byAnchor.set(lease.anchor, lease);
@@ -214,9 +214,10 @@ export function leaseSpanSource(input: {
     },
     rebasedLineOf: (lineId) => positions.get(lineId),
     anchorHomes: (anchor) =>
-      // The homes are store keys (host::path): compare the unfiled path so
-      // this file's own lease is not reported as foreign to itself.
-      loadAnchorHomes(store, sessionKey, anchor).filter((home) => unfileKey(home) !== absolutePath),
+      // The homes are store keys (host::path) unfiled at the boundary:
+      // compare the plain path so this file's own lease is not reported as
+      // foreign to itself.
+      loadAnchorHomes(store, sessionKey, anchor).filter((home) => home !== absolutePath),
     ...(outlineFolds.length > 0 ? { outlineFolds } : {}),
   };
 }
