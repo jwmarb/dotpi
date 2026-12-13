@@ -505,6 +505,10 @@ export default function kanban(pi: ExtensionAPI) {
 				rec.projectionFile = join(rec.runtimeDir, "projection.json");
 			} catch (err) {
 				fallBack(ctx, `no runtime directory (${(err as Error).message})`);
+				// The widget is the board here, so it must get hosts like the pane
+				// path: start the poll and read once now, not on the next timer tick.
+				startHostsPolling();
+				refreshHosts(ctx);
 				return;
 			}
 			// A board left in a pane reads the old dir: it has exited (its dir is

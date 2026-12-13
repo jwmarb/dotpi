@@ -145,7 +145,11 @@ export function writeStatesFile(dir: string, snapshot: StatesFile): void {
 		writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 });
 		try {
 			renameSync(tmp, target);
-		} catch {
+		} catch (err) {
+			// The retry fixes only EPERM (target exists, Windows): another failure
+			// (EACCES, ENOENT, EXDEV) is not an unlink away, so rethrow it and
+			// leave the old file in place.
+			if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
 			try {
 				unlinkSync(target);
 			} catch {

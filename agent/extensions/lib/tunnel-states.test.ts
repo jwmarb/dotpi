@@ -39,8 +39,9 @@ import {
  * exist, so a second write over one fails EPERM — the measurement
  * `kanban/publish.test.ts` documents, and the reason `writeStatesFile` retries
  * after an unlink. Installed for this whole file (mock.module is process-wide
- * and retroactive), so EVERY write below walks the retry path; a write that
- * cannot land would leave this file's expectations stale rather than red.
+ * and retroactive), so every write over an existing target walks the retry path
+ * (a first write to a fresh target lands directly); a write that cannot land
+ * would leave this file's expectations stale rather than red.
  */
 const REAL_FS = await import("node:fs");
 // Captured before the mock: `mock.module` rewrites the namespace object itself,
@@ -55,6 +56,15 @@ const winRenameSync = (from: string, to: string): void => {
 	realRenameSync(from, to);
 };
 mock.module("node:fs", () => ({ ...REAL_FS, renameSync: winRenameSync }));
+
+const eaccesRenameSync = (from: string, to: string): void => {
+	if (REAL_FS.existsSync(to)) {
+		const err = new Error(`EACCES: permission denied, rename '${from}' -> '${to}'`) as NodeJS.ErrnoException;
+		err.code = "EACCES";
+		throw err;
+	}
+	realRenameSync(from, to);
+};
 
 const envBefore = process.env[ENV_AGENT_DIR];
 const made: string[] = [];
@@ -143,6 +153,22 @@ describe("writeStatesFile: the file's shape on disk", () => {
 		expect(written.states.map((s) => s.state)).toEqual(["connecting"]);
 		// And the retry leaves no temp file behind.
 		expect(readdirSync(dir)).toEqual([statesFileName(4242)]);
+	});
+
+	test("a non-EPERM rename failure is not retried: the old file stays", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(4242, "2026-12-13T00:00:00.000Z", [host("dev", "ready")]));
+		const before = readFileSync(join(dir, statesFileName(4242)), "utf8");
+		// Swap the rename for EACCES: the failure the retry cannot fix.
+		mock.module("node:fs", () => ({ ...REAL_FS, renameSync: eaccesRenameSync }));
+		try {
+			writeStatesFile(dir, snapshot(4242, "2026-12-13T00:01:00.000Z", [host("dev", "connecting")]));
+		} finally {
+			mock.module("node:fs", () => ({ ...REAL_FS, renameSync: winRenameSync }));
+		}
+		// The old file stands, and the tmp is left — not retried, not cleaned.
+		expect(readFileSync(join(dir, statesFileName(4242)), "utf8")).toBe(before);
+		expect(readdirSync(dir).some((n) => n.endsWith(".tmp"))).toBe(true);
 	});
 });
 

@@ -501,7 +501,7 @@ describe("hosts render", () => {
 	test("compactLines summarises the hosts after its title", () => {
 		const lines = compactLines(board(), {}, 80, MARKED, 8, TWO_HOSTS);
 		expect(lines[0]).toContain("Kanban");
-		expect(lines[1]).toContain("hosts: dev ready · prod down");
+		expect(lines[1]).toContain("hosts: dev ready 0.2.0 · prod down ×2");
 		expect(compactLines(board(), {}, 80, MARKED, 8)).not.toContain("hosts:");
 	});
 });

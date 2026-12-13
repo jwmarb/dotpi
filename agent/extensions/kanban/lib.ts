@@ -1226,12 +1226,18 @@ export function renderFrame(input: FrameInput, style: Style = PLAIN_STYLE): Fram
  * The compact fallback shown below pi's editor when there is no side pane
  * (plain terminal, narrow pane, no bun). Open cards first, done collapsed.
  */
+/** One compact host label: the same fields hostsBody draws — name, state, ×N live sessions, version. */
+const compactHostLabel = (h: HostInfo): string =>
+	`${cleanText(h.name)} ${h.state}${h.liveSessions > 1 ? ` ×${h.liveSessions}` : ""}${h.version ? ` ${cleanText(h.version)}` : ""}`;
+
 export function compactLines(state: KanbanState, runs: RunInfos, width: number, style: Style, maxCards = 8, hosts?: readonly HostInfo[]): string[] {
 	if (state.cards.length === 0 || width <= 0) return [];
 	const lines = [fit(style.bold(style.fg("heading", " Kanban")) + style.fg("dim", ` ${summarize(state)}`), width)];
 	// The hosts summary the side pane shows, in one line: the widget has no room
 	// for a section, and a user without a pane still needs to see the tunnels.
-	const hostSummary = hosts && hosts.length > 0 ? hosts.map((h) => `${cleanText(h.name)} ${h.state}`).join(" · ") : "";
+	// The same fields hostsBody draws — name, state, ×N live sessions, version —
+	// so the compact line is not less true than the pane.
+	const hostSummary = hosts && hosts.length > 0 ? hosts.map((h) => compactHostLabel(h)).join(" · ") : "";
 	if (hostSummary) lines.push(fit(style.fg("dim", ` hosts: ${hostSummary}`), width));
 	const order: KanbanColumn[] = ["in_progress", "review", "blocked", "backlog"];
 	const open = order.flatMap((col) => state.cards.filter((c) => c.column === col));
