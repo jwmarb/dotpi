@@ -75,7 +75,7 @@ if [ "$staged" -eq 1 ]; then
 			mkdir -p "$TMP/$(dirname "$rel")"
 			ln -s "$nm" "$TMP/$rel"
 		fi
-	done < <(find agent -name node_modules -type d -not -path 'agent/git/*' -not -path '*/node_modules/*' -print0)
+	done < <(find "$REPO/agent" -name node_modules -type d -not -path "$REPO/agent/git/*" -not -path '*/node_modules/*' -print0)
 	cd "$TMP" || exit 1
 else
 	cd "$REPO" || exit 1
