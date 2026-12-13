@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SpawnOptions } from "node:child_process";
+import { EXPECTED_VERSION_LINE, encodeB64 } from "./remote-protocol.js";
+import { REMOTE_BINARY } from "./remote-config.js";
+import { setTunnelDepsForTesting, startAll, stopAll } from "./remote-tunnel.js";
 import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
 	MAX_CAPTURED_CHARS,
@@ -13,10 +20,13 @@ import onHaltDefault, {
 	formatWakeMessage,
 	createWatchdog,
 	createSpawnEffects,
+	createRemoteHaltEffects,
 	onHaltTool,
 	setWatchdog,
+	setWatchdogFor,
 	type ChildHandle,
 	type HaltEffects,
+	type Watchdog,
 } from "../on-halt.js";
 
 test("caps and constants match the spec", () => {
@@ -817,4 +827,352 @@ test("the default export registers on_halt", () => {
 	const tools: any[] = [];
 	onHaltDefault({ registerTool: (t: any) => tools.push(t) } as any);
 	expect(tools.map((t) => t.name)).toEqual(["on_halt"]);
+});
+
+// ---------------------------------------------------------------------------
+// Remote watches (plan Task 10): the same watchdog behind tunnel-backed
+// effects. The fake `spawn` seam (lib/remote-tunnel.ts's setTunnelDepsForTesting)
+// runs the real install flow without ssh: a prebuilt "binary" newer than any
+// source skips cargo, the mux probe answers the version line, and the serve
+// channel is a fake child the test answers frame by frame — so what is under
+// test is the real opsFor → tunnelExec → handle → watchdog → wake path, from
+// the exec frame on the wire to the wake message the model receives.
+// ---------------------------------------------------------------------------
+
+const DEV_REMOTE = "user@devhost";
+
+interface FakeSshChild extends EventEmitter {
+	stdin: { written: Buffer[]; write(b: string | Uint8Array): boolean; end(b?: string | Uint8Array): void };
+	stdout: EventEmitter;
+	stderr: EventEmitter;
+	pid: number;
+	kills: string[];
+	kill(signal?: string): boolean;
+}
+
+let sshPidCounter = 1;
+
+function fakeSshChild(): FakeSshChild {
+	const child = new EventEmitter() as FakeSshChild;
+	child.stdin = {
+		written: [],
+		write(b: string | Uint8Array): boolean {
+			child.stdin.written.push(Buffer.from(b as Uint8Array));
+			return true;
+		},
+		end(): void {
+			// Real ssh: stdin EOF closes the channel and the child exits.
+			setTimeout(() => child.emit("exit", 0, null), 1);
+		},
+	};
+	child.stdout = new EventEmitter();
+	child.stderr = new EventEmitter();
+	child.pid = 500_000 + sshPidCounter++;
+	child.kills = [];
+	child.kill = (signal?: string) => {
+		child.kills.push(signal ?? "SIGTERM");
+		return true;
+	};
+	return child;
+}
+
+interface WireFrame {
+	id: number;
+	op?: string;
+	type?: string;
+	command?: string;
+	cwd?: string;
+	timeoutSec?: number;
+}
+
+function framesWrittenBy(child: FakeSshChild): WireFrame[] {
+	return Buffer.concat(child.stdin.written)
+		.toString("utf8")
+		.split("\n")
+		.filter((l) => l.length > 0)
+		.map((l) => JSON.parse(l) as WireFrame);
+}
+
+function replyTo(child: FakeSshChild, frame: Record<string, unknown>): void {
+	child.stdout.emit("data", Buffer.from(`${JSON.stringify(frame)}\n`, "utf8"));
+}
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Poll until `pred` holds; fail loudly after the deadline. */
+async function until(pred: () => boolean, what: string): Promise<void> {
+	const deadline = Date.now() + 2_000;
+	while (!pred()) {
+		if (Date.now() > deadline) throw new Error(`no ${what} within 2 s`);
+		await pause(5);
+	}
+}
+
+interface RemoteEnv {
+	projDir: string;
+	/** The newest serve child for one host's remote target. */
+	serveFor(remote: string): FakeSshChild;
+	cleanup(): Promise<void>;
+}
+
+/**
+ * A configured two-host environment (dev primary) with the tunnel's deps
+ * injected: the settings live in a temp agent dir, so no test depends on the
+ * machine's own settings.json.
+ */
+function remoteTestEnv(): RemoteEnv {
+	const root = mkdtempSync(join(tmpdir(), "on-halt-remote-"));
+	const agentDir = join(root, "agent");
+	const projDir = join(root, "proj");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(projDir, { recursive: true });
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({
+			remoteAgent: {
+				default: "dev",
+				hosts: {
+					dev: { remote: DEV_REMOTE, remoteCwd: "/srv/a" },
+					prod: { remote: "user@prodhost", remoteCwd: "/opt/a" },
+				},
+			},
+		}),
+	);
+	const binFile = join(root, "bin", "pi-remote-agent");
+	mkdirSync(join(root, "bin"), { recursive: true });
+	// Prebuilt, and the only "source" there is: buildIfStale sees a binary
+	// newer than any crate source and skips cargo, so the fake spawn never
+	// sees a build command.
+	writeFileSync(binFile, "PREBUILT-BIN");
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const serveByRemote = new Map<string, FakeSshChild[]>();
+	const spawn = (command: string, args: string[], _options: SpawnOptions): FakeSshChild => {
+		if (command !== "ssh") throw new Error(`fake spawn: unexpected command ${command}`);
+		const child = fakeSshChild();
+		if (args.includes("-N")) return child; // the ControlMaster: joined, never spoken to
+		const commandLine = args.at(-1)!;
+		if (commandLine === `${REMOTE_BINARY} --version`) {
+			setTimeout(() => {
+				child.stdout.emit("data", Buffer.from(`${EXPECTED_VERSION_LINE}\n`, "utf8"));
+				child.emit("exit", 0, null);
+			}, 1);
+			return child;
+		}
+		if (commandLine === `${REMOTE_BINARY} serve`) {
+			const remote = args.at(-2)!;
+			const list = serveByRemote.get(remote) ?? [];
+			list.push(child);
+			serveByRemote.set(remote, list);
+			const write = child.stdin.write.bind(child.stdin);
+			child.stdin.write = (b: string | Uint8Array): boolean => {
+				for (const line of Buffer.from(b as Uint8Array).toString("utf8").split("\n")) {
+					if (!line) continue;
+					const frame = JSON.parse(line) as { id: number; op?: string };
+					if (frame.op === "ping") {
+						replyTo(child, { id: frame.id, type: "result", protocol: 1, version: "0.1.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
+					}
+				}
+				return write(b);
+			};
+			return child;
+		}
+		// The binary push: unreachable while the version probe matches.
+		setTimeout(() => child.emit("exit", 0, null), 1);
+		return child;
+	};
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	setTunnelDepsForTesting({
+		spawn: spawn as unknown as (c: string, a: string[], o: SpawnOptions) => never,
+		cwd: projDir,
+		rustDir: join(root, "rust"),
+		binFile,
+		logFile: join(root, "pi-remote.log"),
+	});
+	return {
+		projDir,
+		serveFor: (remote: string): FakeSshChild => {
+			const list = serveByRemote.get(remote);
+			expect(list, `expected a serve child for ${remote}`).toBeTruthy();
+			return list![list!.length - 1]!;
+		},
+		cleanup: async () => {
+			await stopAll().catch(() => {});
+			setTunnelDepsForTesting(undefined);
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+			rmSync(root, { recursive: true, force: true });
+		},
+	};
+}
+
+describe("remote watches (plan Task 10)", () => {
+	test("local watch wake message is byte-identical to today's (no host clause when hostLabel is unset)", () => {
+		const msg = formatWakeMessage({ ...base, outcome: "success", exitCode: 0, signal: null, killPhase: null });
+		// The literal is today's message, frozen: any drift in the no-host path —
+		// a stray clause, a reordered line — fails here, not in a downstream
+		// containment check.
+		expect(msg).toBe(`[on_halt] watch halt-7 — success
+command: python3 ./long.py
+cwd: /work
+exit code: 0
+elapsed: 42s
+output (5 chars):
+\`\`\`
+done
+
+\`\`\`
+End of [on_halt] watch halt-7.`);
+	});
+
+	test("remote wake message reads '[on_halt] watch w1 on host dev — success' with the marker line first", () => {
+		const msg = formatWakeMessage({ ...base, id: "w1", host: "dev", outcome: "success", exitCode: 0, signal: null, killPhase: null });
+		const lines = msg.split("\n");
+		expect(lines[0]).toBe("[on_halt] watch w1 on host dev — success");
+		expect(msg).toContain("command: python3 ./long.py");
+		expect(msg).toContain("End of [on_halt] watch w1.");
+	});
+
+	test("a down host surfaces the existing 'spawn failed:' grammar naming the host and never spawns locally", async () => {
+		const env = remoteTestEnv();
+		try {
+			// No startAll: the tunnel was never installed, so the host is down by
+			// the registry's definition — opsFor refuses with its unavailable grammar.
+			const marker = join(env.projDir, "halt-remote-marker");
+			const sent: string[] = [];
+			const wd = createWatchdog(createRemoteHaltEffects((text) => { sent.push(text); }, "dev"));
+			const r = wd.watch({ command: `touch ${marker}`, cwd: env.projDir, timeoutMs: 30_000 });
+			expect(r.pid).toBeUndefined();
+			expect(r.spawnError).toContain(`tunnel unavailable for host "dev"`);
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toContain("spawn failed:");
+			expect(sent[0]).toContain(`tunnel unavailable for host "dev"`);
+			// Never spawned locally: the wake is the tunnel's error grammar, not a
+			// run report — and the watched command left no trace anywhere.
+			expect(sent[0]).not.toContain("exit code");
+			expect(existsSync(marker)).toBe(false);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	test("a remote timeout classifies as 'timed out after Ns' with killPhase from the local escalation", async () => {
+		const env = remoteTestEnv();
+		try {
+			await startAll(() => {});
+			const sent: string[] = [];
+			const wd = createWatchdog(createRemoteHaltEffects((text) => { sent.push(text); }, "dev", 50));
+			const r = wd.watch({ command: "sleep 30", cwd: env.projDir, timeoutMs: 100 });
+			const child = env.serveFor(DEV_REMOTE);
+			await until(() => framesWrittenBy(child).some((f) => f.op === "exec"), "the exec frame");
+			const exec = framesWrittenBy(child).find((f) => f.op === "exec")!;
+			expect(exec.command).toBe("sleep 30");
+			// The timeout rides the tunnel: ceil(100 ms / 1000) = 1 s.
+			expect(exec.timeoutSec).toBe(1);
+			// The local escalation belt: the watch timer fires at 100 ms and sends
+			// the cancel (SIGTERM); the 50 ms grace then fires SIGKILL — an
+			// idempotent re-send the wire collapses into the one abort.
+			await until(() => framesWrittenBy(child).some((f) => f.type === "cancel"), "the cancel frame");
+			await pause(100); // past the 50 ms grace
+			replyTo(child, { id: exec.id, type: "error", code: "aborted", message: "command aborted" });
+			await until(() => sent.length > 0, "the wake");
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toContain(`[on_halt] watch ${r.id} on host dev — timeout`);
+			expect(sent[0]).toContain("timed out after 0.1s (SIGTERM+SIGKILL)");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	test("a remote SIGKILL (exitCode 137) classifies as killed with signal SIGKILL", async () => {
+		const env = remoteTestEnv();
+		try {
+			await startAll(() => {});
+			const sent: string[] = [];
+			const wd = createWatchdog(createRemoteHaltEffects((text) => { sent.push(text); }, "dev"));
+			const r = wd.watch({ command: "make -j", cwd: env.projDir, timeoutMs: 30_000 });
+			const child = env.serveFor(DEV_REMOTE);
+			await until(() => framesWrittenBy(child).some((f) => f.op === "exec"), "the exec frame");
+			const exec = framesWrittenBy(child).find((f) => f.op === "exec")!;
+			// The agent reports a signal death as 128 + signum; the terminal frame
+			// carries no name, so the result is normalized through
+			// signalNameFromNumber(137 - 128) = SIGKILL.
+			replyTo(child, { id: exec.id, type: "done", exitCode: 137, signal: null, pid: 4242, timedOut: false, stdoutBytes: 0 });
+			await until(() => sent.length > 0, "the wake");
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toContain(`[on_halt] watch ${r.id} on host dev — error`);
+			expect(sent[0]).toContain("signal: SIGKILL");
+			expect(sent[0]).not.toContain("exit code");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	test("head+tail capture stays bounded at MAX_CAPTURED_CHARS from streamed data frames", async () => {
+		const env = remoteTestEnv();
+		try {
+			await startAll(() => {});
+			const sent: string[] = [];
+			const wd = createWatchdog(createRemoteHaltEffects((text) => { sent.push(text); }, "dev"));
+			const r = wd.watch({ command: "yes", cwd: env.projDir, timeoutMs: 30_000 });
+			const child = env.serveFor(DEV_REMOTE);
+			await until(() => framesWrittenBy(child).some((f) => f.op === "exec"), "the exec frame");
+			const exec = framesWrittenBy(child).find((f) => f.op === "exec")!;
+			// 100 data frames × 1000 bytes = 100 000 chars: the accumulator keeps
+			// MAX_CAPTURED_CHARS and counts every dropped char; the formatter then
+			// caps the message body at MAX_OUTPUT_CHARS.
+			for (let i = 0; i < 100; i++) {
+				replyTo(child, { id: exec.id, type: "data", stream: "stdout", data: encodeB64("x".repeat(1000)) });
+			}
+			replyTo(child, { id: exec.id, type: "done", exitCode: 0, signal: null, pid: 4242, timedOut: false, stdoutBytes: 100_000 });
+			await until(() => sent.length > 0, "the wake");
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toContain(`[on_halt] watch ${r.id} on host dev — success`);
+			expect(sent[0]).toContain("output (100000 chars):");
+			expect(sent[0]).toContain("[…truncated 84000 chars…]");
+			expect(sent[0].length).toBeLessThan(20_000);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	test("execute resolves the per-host watchdog: the requested host, else the primary, else the local one", async () => {
+		const calls: (string | null)[] = [];
+		const fakeWd = (host: string | null): Watchdog => ({
+			watch: () => {
+				calls.push(host);
+				return { id: `halt-${calls.length}`, pid: 1 };
+			},
+		});
+		const env = remoteTestEnv();
+		try {
+			setWatchdogFor("dev", fakeWd("dev"));
+			setWatchdogFor("prod", fakeWd("prod"));
+			setWatchdog(fakeWd(null));
+			// Configured: no host param → the primary's (dev); host "prod" → prod's.
+			await onHaltTool.execute("call-r1", { command: "a", timeout: 30 }, undefined, undefined, { cwd: env.projDir } as any);
+			await onHaltTool.execute("call-r2", { command: "b", timeout: 30, host: "prod" } as any, undefined, undefined, { cwd: env.projDir } as any);
+			expect(calls).toEqual(["dev", "prod"]);
+		} finally {
+			await env.cleanup();
+		}
+		// Unconfigured: the local (null-keyed) watchdog serves.
+		calls.length = 0;
+		setWatchdog(fakeWd(null));
+		await onHaltTool.execute("call-r3", { command: "c", timeout: 30 }, undefined, undefined, {} as any);
+		expect(calls).toEqual([null]);
+	});
+
+	test("with remoteAgent configured, the tool schema gains the host parameter", async () => {
+		const env = remoteTestEnv();
+		try {
+			// The schema is computed at module load; a query-string import
+			// re-evaluates the module against the injected (configured) environment.
+			const fresh = await import(`../on-halt.js?configured=${Date.now()}`);
+			const s = fresh.onHaltTool.parameters as { properties: Record<string, unknown>; required?: string[] };
+			expect(s.properties.host).toBeDefined();
+			expect(s.required).not.toContain("host");
+		} finally {
+			await env.cleanup();
+		}
+	});
 });

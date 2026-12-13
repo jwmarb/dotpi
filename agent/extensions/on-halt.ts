@@ -20,14 +20,24 @@
  * and an uncaught throw from a timer/process-exit callback reaches pi's
  * uncaughtException handler and kills pi itself.
  *
+ * Remote mode (pi-remote): when `settings.json` configures `remoteAgent.hosts`,
+ * the watched command runs on the target host through its tunnel's `exec` op
+ * instead of a local `bash -c` spawn, and the wake message names the host. A
+ * down host or an active refusal errors the watch loudly — it never spawns
+ * locally. Without configuration this file is exactly the local watcher it
+ * always was.
+ *
  * Install location: ~/.pi/agent/extensions/on-halt.ts
  * (auto-discovered; hot-reload with /reload)
  */
 
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { signalNameFromNumber, type RemoteExecResult } from "./lib/remote-protocol.js";
+import { hostNames, opsFor, primaryHostName, remoteConfig } from "./lib/remote-tunnel.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
 
 // ---------------------------------------------------------------------------
@@ -190,6 +200,8 @@ export interface WakeMessageInput {
 	output: string;
 	/** The command's true output total, including chars the accumulator dropped. */
 	totalChars: number;
+	/** Set in remote mode: the host the watch ran on. The wake's marker line names it. */
+	host?: string;
 }
 
 /**
@@ -199,10 +211,11 @@ export interface WakeMessageInput {
  * elapsed, and a fenced body of `truncateOutput(output)` — applied here, inside
  * the formatter, so no caller can leak a 64 000-char body. Empty output says
  * `(no output)` rather than printing an empty fence.
+ * In remote mode the marker line names the host: `[on_halt] watch halt-1 on host dev — success`.
  */
 export function formatWakeMessage(input: WakeMessageInput): string {
 	const lines: string[] = [];
-	lines.push(`${WAKE_MARKER} watch ${input.id} — ${input.outcome}`);
+	lines.push(`${WAKE_MARKER} watch ${input.id}${input.host ? ` on host ${input.host}` : ""} — ${input.outcome}`);
 	lines.push(`command: ${input.command}`);
 	lines.push(`cwd: ${input.cwd}`);
 	if (input.spawnError !== undefined) {
@@ -247,7 +260,8 @@ export interface ChildHandle {
 
 /** Everything the watcher needs from outside. */
 export interface HaltEffects {
-	spawn(input: { command: string; cwd: string }): ChildHandle;
+	/** `timeoutMs` rides through for the remote effects (the tunnel-riding timeout); the local effects ignore it. */
+	spawn(input: { command: string; cwd: string; timeoutMs?: number }): ChildHandle;
 	/** Wrapped by the caller; never throws. */
 	send(text: string): void;
 	/** Returns a cancel fn. */
@@ -261,6 +275,8 @@ export interface HaltEffects {
 	 * open past the child's exit; the grace guarantees the wake arrives with
 	 * whatever output was retained. */
 	drainMs?: number;
+	/** Set in remote mode: the host label every wake names (the watchdog forwards it, read once). */
+	hostLabel?: string;
 }
 
 export interface Watchdog {
@@ -310,6 +326,9 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 
 	function watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string } {
 		const id = effects.nextId();
+		// Read once: the effects bag is stable for the watch's life, and both
+		// wake inputs below carry it as the one `host` field.
+		const hostLabel = effects.hostLabel;
 		const start = Date.now();
 		const acc = createOutputAccumulator();
 		let timedOut = false;
@@ -325,7 +344,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 
 		let handle: ChildHandle;
 		try {
-			handle = effects.spawn({ command: input.command, cwd: input.cwd });
+			handle = effects.spawn({ command: input.command, cwd: input.cwd, timeoutMs: input.timeoutMs });
 		} catch (err) {
 			// A spawn that throws synchronously must not throw into the tool
 			// call: report it as a wake and return without a pid. The cause
@@ -343,6 +362,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 				elapsedMs: Date.now() - start,
 				output: "",
 				totalChars: 0,
+				...(hostLabel !== undefined ? { host: hostLabel } : {}),
 			}));
 			return { id, pid: undefined, spawnError: message };
 		}
@@ -394,6 +414,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 					timeoutMs: input.timeoutMs,
 					output: snap.text,
 					totalChars: snap.totalChars,
+					...(hostLabel !== undefined ? { host: hostLabel } : {}),
 				}));
 			};
 			const drainGrace = setTimeout(settle, effects.drainMs ?? KILL_GRACE_MS);
@@ -504,6 +525,113 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 }
 
 // ---------------------------------------------------------------------------
+// The remote effects: the same watchdog behind a tunnel. The watched command
+// runs on the target host through its tunnel's `exec` op instead of a local
+// `bash -c` spawn (plan Task 10); outcome classification, the watch-id grammar,
+// the bounded capture and the timeout ceiling all stay the watchdog's —
+// unchanged. A down host, an active refusal or an out-of-root path errors the
+// watch loudly through the tunnel's grammar, naming the host; there is no
+// branch that falls back to a local spawn.
+// ---------------------------------------------------------------------------
+
+export function createRemoteHaltEffects(send: (text: string) => void, hostName: string, graceMs?: number): HaltEffects {
+	return {
+		hostLabel: hostName,
+		spawn(input: { command: string; cwd: string; timeoutMs?: number }): ChildHandle {
+			// The single policy gate (lib/remote-tunnel.ts): refused, down,
+			// unconfigured or unknown all throw here — the watchdog's existing
+			// synchronous spawn-failure path turns that into the "spawn failed:"
+			// wake naming the host, and the tool acks spawn-failed. Never local.
+			const ops = opsFor(hostName);
+			const stdout = new PassThrough();
+			// Decode in the stream layer, exactly as the local effects do: the
+			// agent's data frames split at raw-byte boundaries, so a multi-byte
+			// char can straddle two frames — a stateful decoder reassembles it.
+			stdout.setEncoding("utf8");
+			const cancel = new AbortController();
+			let pid: number | undefined;
+			let exitReport: { code: number | null; signal: string | null } | undefined;
+			let errorReport: Error | undefined;
+			const exitCbs: ((code: number | null, signal: string | null) => void)[] = [];
+			const errorCbs: ((err: Error) => void)[] = [];
+			const fireExit = (result: RemoteExecResult): void => {
+				pid = result.pid;
+				// The terminal frame ends the stream: the watchdog's settle waits
+				// for the pumps, and a PassThrough nobody ends would hold every
+				// remote wake to the drain grace.
+				stdout.end();
+				const report = {
+					code: result.exitCode,
+					// The tunnel reports the signal name; derive it from the
+					// 128+signum exit code when the terminal frame carries none.
+					signal: result.signal ?? (result.exitCode > 128 ? signalNameFromNumber(result.exitCode - 128) : null),
+				};
+				exitReport = report;
+				for (const cb of exitCbs.splice(0)) cb(report.code, report.signal);
+			};
+			const fireError = (err: unknown): void => {
+				stdout.end();
+				errorReport = err instanceof Error ? err : new Error(String(err));
+				for (const cb of errorCbs.splice(0)) cb(errorReport);
+			};
+			void ops.exec({
+				command: input.command,
+				cwd: input.cwd,
+				// The timeout rides the tunnel: the agent enforces it (TERM, then
+				// SIGKILL past its 5 s grace), so a suspended laptop's local timer
+				// is not authoritative. The local watchdog timer stays as the escalation
+				// belt — its killPhase grammar is unchanged.
+				...(input.timeoutMs !== undefined ? { timeoutSec: Math.ceil(input.timeoutMs / 1000) } : {}),
+				signal: cancel.signal,
+				onData: (b: Buffer) => {
+					// One terminal frame per id: a settled watch never sees another
+					// data frame, and a write after end() would emit a stream error.
+					if (stdout.writable) stdout.write(b);
+				},
+			}).then(fireExit, fireError);
+			return {
+				get pid(): number | undefined {
+					// The remote pid arrives with the terminal frame; until then
+					// it stays undefined — the ack must not read that as a failure.
+					return pid;
+				},
+				stdout,
+				// The tunnel's exec merges stdout and stderr into the one data
+				// stream, exactly as pi's bash does — one accumulator, no second pump.
+				stderr: null,
+				once(event: "exit" | "error", cb: (...args: never[]) => void): void {
+					// The exec resolution is a microtask, so the watchdog's
+					// registration (synchronous, right after spawn returns) always
+					// precedes a report — no replay needed.
+					if (event === "exit") {
+						exitCbs.push(cb as (code: number | null, signal: string | null) => void);
+					} else {
+						errorCbs.push(cb as (err: Error) => void);
+					}
+				},
+				kill(_signal: "SIGTERM" | "SIGKILL"): void {
+					// The cancel frame is the only kill channel the wire has: the
+					// agent kills the whole process tree on it (its own TERM→KILL
+					// discipline runs on its timeout). Re-sending is idempotent — a
+					// settled id has no cancel registered — so SIGKILL after SIGTERM
+					// is safe, and one abort covers both.
+					cancel.abort();
+				},
+			};
+		},
+		send,
+		setTimer(cb: () => void, ms: number): () => void {
+			const timer = setTimeout(cb, ms);
+			return () => clearTimeout(timer);
+		},
+		nextId(): string {
+			return watchIdFor(++spawnSeq);
+		},
+		...(graceMs !== undefined ? { graceMs } : {}),
+	};
+}
+
+// ---------------------------------------------------------------------------
 // Tool
 // ---------------------------------------------------------------------------
 
@@ -512,11 +640,26 @@ interface HaltToolContext {
 	cwd?: string;
 }
 
-let boundWatchdog: Watchdog | undefined;
+/**
+ * The per-host watchdog registry: a configured host name, or null for the
+ * local (unconfigured) watchdog. `execute` resolves the requested — or the
+ * primary — host's watchdog; the local one is the fallback only when remote
+ * mode is not configured.
+ */
+const watchdogs = new Map<string | null, Watchdog>();
 
 /** @internal — test seam: the default export binds the real watchdog; tests bind a fake one. */
 export function setWatchdog(w: Watchdog): void {
-	boundWatchdog = w;
+	setWatchdogFor(null, w);
+}
+
+/**
+ * @internal — bind one host's watchdog. The default export binds the local
+ * watchdog through `setWatchdog` and, in remote mode, one
+ * `createRemoteHaltEffects` watchdog per configured host.
+ */
+export function setWatchdogFor(host: string | null, w: Watchdog): void {
+	watchdogs.set(host, w);
 }
 
 export const onHaltTool = defineTool({
@@ -548,6 +691,9 @@ export const onHaltTool = defineTool({
 			exclusiveMinimum: 0,
 			maximum: MAX_TIMEOUT_SECONDS,
 		}),
+		// Remote mode only, and inert without configuration: the optional host
+		// selector — the same literal-union shape pi-remote's routed tools carry.
+		...(remoteConfig() !== undefined ? { host: Type.Optional(Type.Union(hostNames().map((name) => Type.Literal(name)))) } : {}),
 	}),
 	// No executionMode: parallel is right — a batch of on_halt calls must
 	// launch concurrently, which is the point.
@@ -560,13 +706,24 @@ export const onHaltTool = defineTool({
 			throw new Error("command must be a non-empty shell command");
 		}
 		const timeout = validateTimeout(params.timeout, MAX_TIMEOUT_SECONDS);
-		if (!boundWatchdog) {
+		const hostParam = typeof params.host === "string" ? params.host : undefined;
+		// The per-host registry: the requested host's watchdog, else the primary's.
+		// Unconfigured, `primaryHostName()` is "" and the lookup misses — the
+		// local watchdog (bound under null) serves, exactly as before remote mode.
+		const watchdog = watchdogs.get(hostParam ?? primaryHostName()) ?? watchdogs.get(null);
+		if (!watchdog) {
 			throw new Error("on_halt: no watchdog bound (the extension was not registered)");
 		}
 		// Narrowed to the one field used, so tests can pass a bare stub.
 		const cwd = (ctx as HaltToolContext | undefined)?.cwd ?? process.cwd();
-		const { id, pid, spawnError } = boundWatchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
-		if (pid === undefined) {
+		const { id, pid, spawnError } = watchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
+		// The spawn-failed ack fires when the spawn threw. A remote watch's pid
+		// arrives with the tunnel's terminal frame, so an undefined pid alone is
+		// not a failure signal once remote mode is configured; locally it keeps
+		// today's meaning — a spawn that could not start at all (e.g. bash
+		// missing from PATH).
+		const remoteConfigured = remoteConfig() !== undefined;
+		if (spawnError !== undefined || (pid === undefined && !remoteConfigured)) {
 			// The spawn failed: the watchdog has sent its error wake, but the
 			// tool result must not ack a watch that is not watching — a green
 			// "Watching …" here would tell the model to end its turn waiting for
@@ -582,8 +739,9 @@ export const onHaltTool = defineTool({
 				isError: true,
 			};
 		}
+		const pidClause = pid !== undefined ? `pid ${pid}, ` : "";
 		const text =
-			`Watching "${command}" as ${id} (pid ${pid}, timeout ${timeout}s). This runs in the background — do not poll, sleep, or re-run it. ` +
+			`Watching "${command}" as ${id} (${pidClause}timeout ${timeout}s). This runs in the background — do not poll, sleep, or re-run it. ` +
 			`End your turn now: an [on_halt] message arrives with the outcome (success, error, or timed out) and the captured output when the process finishes.`;
 		return {
 			content: [{ type: "text", text }],
@@ -632,5 +790,15 @@ export default function (pi: ExtensionAPI): void {
 		} catch {}
 	};
 	setWatchdog(createWatchdog(createSpawnEffects(send)));
+	// Remote mode: one watchdog per configured host, each watching through that
+	// host's tunnel — `opsFor` runs at watch time, so a tunnel that is not up
+	// yet errors the watch loudly instead of falling back to local. Inert
+	// without configuration: nothing registers here, and the local watchdog
+	// bound above serves every watch.
+	if (remoteConfig() !== undefined) {
+		for (const host of hostNames()) {
+			setWatchdogFor(host, createWatchdog(createRemoteHaltEffects(send, host)));
+		}
+	}
 	pi.registerTool(onHaltTool);
 }
