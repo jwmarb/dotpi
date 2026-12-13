@@ -54,6 +54,7 @@ have their own AGENTS.md.
 | `trade-journal-store.ts` | The journal grammar, kept here rather than inside the extension · trade-journal |
 | `run-identity.ts` | The run record's identity grammar — `RUN_ID_PATTERN` (joined into a path, so strict) and `CARD_ID_PATTERN` — and nothing else · kanban, subagent-herdr |
 | `wait-budget.ts` | The wait rules two tools share — `validateTimeout(timeout, limitSeconds)`, whose limit is a parameter because one exported name used to mean two numbers, and the 0.1 s-resolution elapsed pair `elapsedSeconds`/`formatElapsed`. Imports nothing, owns no timer · on-halt, sleep |
+| `remote-protocol.ts` | the wire contract both sides of pi-remote share — frame constants (`MAX_DATA_BYTES`, `PROTOCOL_VERSION`), NDJSON reader, `SENTINEL`, `RemoteOps`, pi's exec exit contract; tested in `lib/remote-protocol.test.ts`; the three consumers named in the plan (pi-remote, pi-better-edit, on-halt) gain this row's consumer list as Tasks 9–11 add the imports — a lib-internal importer is not a consumer, so the list is empty on purpose · |
 
 The lib graph has no cycles, and neither that claim nor this table is kept by hand:
 `lib/module-graph.test.ts` re-derives both from the live tree (modules from
