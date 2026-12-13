@@ -229,7 +229,6 @@ function fnv1a8(text: string): string {
 }
 
 /**
-/**
  * The machine-scoped ControlPath (rev 5): `/tmp/pi-remote-<uid>-<fnv1a8(remote)>.sock`
  * — the hash input is the ssh TARGET, not the host name: a project-level
  * `.pi/settings.json` (whole-object replace) may define the same host name
@@ -244,17 +243,16 @@ export function controlPathFor(host: RemoteHostConfig): string {
 	return `/tmp/pi-remote-${uid}-${fnv1a8(host.remote)}.sock`;
 }
 
-export type SshMode = "control" | "mux" | "serve";
+export type SshMode = "mux" | "serve";
 
 /**
  * The ssh argv (the Builder's Calls row verbatim), without the `ssh`
- * program name. `control` opens the master (`-N`, no command); `mux` runs
- * one command over it — a stdin-consuming command (the binary push) gets
- * its bytes from the caller piping the child's stdin, never an ssh flag:
- * `-n` takes no argument, and a bare file path would parse as the ssh
- * destination; `serve` opens the framed tunnel channel. `-T` on command
- * modes: a pty would corrupt the byte stream. `BatchMode=yes` means a
- * passphrase prompt can never hang a session.
+ * program name. `mux` runs one command over the shared master (the probe,
+ * the push — a stdin-consuming command gets its bytes from the caller
+ * piping the child's stdin, never an ssh flag: `-n` takes no argument, and a
+ * bare file path would parse as the ssh destination); `serve` opens the
+ * framed tunnel channel. `-T` on command modes: a pty would corrupt the byte
+ * stream. `BatchMode=yes` means a passphrase prompt can never hang a session.
  */
 export function sshArgs(
 	host: RemoteHostConfig,
@@ -269,9 +267,6 @@ export function sshArgs(
 		"-o", "ServerAliveInterval=30",
 		"-o", "ServerAliveCountMax=3",
 	];
-	if (mode === "control") {
-		return [...args, "-N", host.remote];
-	}
 	args.push("-T");
 	if (o.remoteCommand === undefined) {
 		throw new Error(`sshArgs: mode "${mode}" requires a remoteCommand`);

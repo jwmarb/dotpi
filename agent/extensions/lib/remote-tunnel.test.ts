@@ -21,6 +21,7 @@ import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
 import {
+	AGENT_VERSION,
 	EXEC_RESULT_CODES,
 	EXPECTED_VERSION_LINE,
 	MAX_DATA_BYTES,
@@ -233,8 +234,8 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 							(env.pingResult ?? {
 								id: frame.id,
 								type: "result",
-								protocol: 1,
-								version: "0.1.0",
+								protocol: 2,
+								version: "0.2.0",
 								user: "u",
 								home: "/home/u",
 								cwd: "/srv/a",
@@ -333,7 +334,7 @@ describe("install flow", () => {
 			["dev", "ready"],
 			["prod", "ready"],
 		]);
-		expect(states[0]!.version).toBe("0.1.0");
+		expect(states[0]!.version).toBe("0.2.0");
 		expect(isRemoteActive()).toBe(true);
 		expect(hostNames()).toEqual(["dev", "prod"]);
 		expect(primaryHostName()).toBe("dev");
@@ -355,6 +356,40 @@ describe("install flow", () => {
 		expect(Buffer.concat(devMux[1]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
 		expect(devMux[2]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(tunnelStates()[0]!.state).toBe("ready");
+	});
+
+	test("a stale-version agent is detected loudly, never silently accepted (C1)", async () => {
+		// The probe answers the OLD version line for EVERY probe: the push runs,
+		// the re-probe still mismatches → the install fails loudly instead of
+		// serving an agent that never got replaced.
+		env = makeEnv();
+		env.probeOutputs = ["pi-remote-agent 0.1.0 (protocol 1)"];
+		await startReady(env);
+		const states = tunnelStates();
+		expect(states.every((s) => s.state === "down")).toBe(true);
+		expect(states[0]!.detail).toContain("version mismatch");
+		expect(states[0]!.detail).toContain(AGENT_VERSION);
+	});
+
+	test("a chunked write verifies the agent's reported bytes: a stale agent answering bytes:0 throws (C1)", async () => {
+		// The stale agent ignores the `size` field and writes nothing: its
+		// `{bytes: 0}` answer must be DETECTED, not resolved silently.
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const blob = Buffer.alloc(MAX_SINGLE_FRAME_BYTES + 100);
+		const p = ops.writeFile(join(env.projDir, "big.bin"), blob);
+		await tick();
+		const wf = writtenFrames(serve).find((f) => f.op === "write_file") as { id: number; op: "write_file" };
+		reply(serve, { id: wf.id, type: "result", bytes: 0 }); // the stale agent's answer
+		await expect(p).rejects.toThrow(/bytes/);
+		// The happy path: the correct bytes resolve.
+		const p2 = ops.writeFile(join(env.projDir, "ok.bin"), blob);
+		await tick();
+		const wf2 = writtenFrames(serve).filter((f) => f.op === "write_file")[1] as { id: number };
+		reply(serve, { id: wf2.id, type: "result", bytes: blob.length });
+		await expect(p2).resolves.toBeUndefined();
 	});
 
 	test("a failed build marks every host down with the first cargo error, and spawns no ssh", async () => {
@@ -379,12 +414,12 @@ describe("install flow", () => {
 	});
 	test("a protocol mismatch in the ping result is a loud down naming both versions", async () => {
 		env = makeEnv();
-		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
+		env.pingResult = { id: 1, type: "result", protocol: 3, version: "9.9.9" };
 		await startReady(env);
 		const states = tunnelStates();
 		expect(states.every((s) => s.state === "down")).toBe(true);
+		expect(states[0]!.detail).toContain("protocol 3");
 		expect(states[0]!.detail).toContain("protocol 2");
-		expect(states[0]!.detail).toContain("protocol 1");
 	});
 
 	test("stopAll ends every serve channel; the master is the serve children's ControlMaster=auto, never an `ssh -N` (W4)", async () => {
@@ -469,7 +504,9 @@ describe("request pump", () => {
 		await startReady(env);
 		const serve = serveOf(env, "user@devhost");
 		const ops = opsFor("dev");
-		const blob = Buffer.alloc(MAX_SINGLE_FRAME_BYTES + 1); // one byte past the single-frame cap
+		// Past the single-frame cap: the frame's envelope carries the path, so
+		// the boundary is the ENCODED line (C1) — this blob needs 13 data frames.
+		const blob = Buffer.alloc(MAX_SINGLE_FRAME_BYTES + 100);
 		for (let i = 0; i < blob.length; i++) blob[i] = i & 0xff;
 		const p = ops.writeFile(join(env.projDir, "big.bin"), blob);
 		await tick();

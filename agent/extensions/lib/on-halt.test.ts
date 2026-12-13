@@ -949,7 +949,6 @@ function remoteTestEnv(): RemoteEnv {
 	const spawn = (command: string, args: string[], _options: SpawnOptions): FakeSshChild => {
 		if (command !== "ssh") throw new Error(`fake spawn: unexpected command ${command}`);
 		const child = fakeSshChild();
-		if (args.includes("-N")) return child; // the ControlMaster: joined, never spoken to
 		const commandLine = args.at(-1)!;
 		if (commandLine === `${REMOTE_BINARY} --version`) {
 			setTimeout(() => {
@@ -969,7 +968,7 @@ function remoteTestEnv(): RemoteEnv {
 					if (!line) continue;
 					const frame = JSON.parse(line) as { id: number; op?: string };
 					if (frame.op === "ping") {
-						replyTo(child, { id: frame.id, type: "result", protocol: 1, version: "0.1.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
+						replyTo(child, { id: frame.id, type: "result", protocol: 2, version: "0.2.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
 					}
 				}
 				return write(b);

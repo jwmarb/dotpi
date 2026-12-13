@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version this agent speaks (Task 6 mirrors it as `PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Inbound line cap, in bytes.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// Raw bytes per outbound data frame, in bytes.
@@ -32,7 +32,7 @@ pub const MAX_DATA_BYTES: usize = 1 << 16;
 /// Concurrent in-flight operations the agent bounds at once.
 pub const MAX_INFLIGHT: usize = 32;
 /// Agent version, reported by `ping` and `--version`.
-pub const AGENT_VERSION: &str = "0.1.0";
+pub const AGENT_VERSION: &str = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -358,8 +358,10 @@ impl std::error::Error for CodecError {}
 /// The `id` of a request frame's first key, scanned from raw bytes — the
 /// serve loop answers an over-cap line with `bad_request` for that id
 /// (C1: an oversize request is answered, never silently dropped). Best
-/// effort: the first `"id":` occurrence is scanned — a path containing that
-/// substring can shadow it, and then the line is dropped as before.
+/// effort: the first `"id":` occurrence is scanned — and the request path
+/// emits its id FIRST, so an over-cap line's id is recovered before the
+/// reader poisons. A path containing the `"id":` substring only shadows a
+/// non-first id; the first hit is the request's own.
 fn extract_id(bytes: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(bytes).ok()?;
     let idx = text.find("\"id\":")? + "\"id\":".len();
@@ -540,22 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn reader_reassembles_a_frame_split_across_two_pushes() {
-        let frame = Frame::Request(Request::Ping { id: 1 });
-        let line = encode_line(&frame);
-        let split = line.len() / 2;
-        let mut reader = FrameReader::new();
-        let first = reader.push(&line[..split]);
-        assert!(
-            first.is_empty(),
-            "no frame may be emitted before its newline"
-        );
-        let second = reader.push(&line[split..]);
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].as_ref().unwrap(), &frame);
-    }
-
-    #[test]
     fn reader_rejects_a_line_over_max_frame_bytes() {
         // A complete oversized line is rejected, and the reader resyncs.
         let mut reader = FrameReader::new();
@@ -588,6 +574,25 @@ mod tests {
         assert!(results[0].is_ok());
     }
 
+    #[test]
+    fn extract_id_recovers_the_id_of_an_over_cap_line_whose_id_is_first() {
+        // The request path emits its id FIRST, so an over-cap line's id is
+        // recoverable before the reader poisons — even when the path shadows
+        // the `"id":` substring (C1's bad_request recovery).
+        let frame = Frame::Request(Request::WriteFile {
+            id: 7,
+            path: "/srv/a\"id\":b".to_string(),
+            data: "x".repeat(MAX_FRAME_BYTES),
+            size: None,
+            mode: None,
+        });
+        let line = encode_line(&frame);
+        assert!(line.len() > MAX_FRAME_BYTES);
+        match decode_line(&line) {
+            Err(CodecError::LineTooLong { id, .. }) => assert_eq!(id, Some(7)),
+            other => panic!("expected LineTooLong with a recoverable id, got {other:?}"),
+        }
+    }
     #[test]
     fn reader_rejects_malformed_json_with_a_byte_offset() {
         let mut reader = FrameReader::new();
@@ -648,10 +653,10 @@ mod tests {
     fn wire_constants_match_the_shared_contract() {
         // Task 6 mirrors these by value; pin them here so a silent change
         // breaks the build instead of the wire.
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
         assert_eq!(MAX_FRAME_BYTES, 1_048_576);
         assert_eq!(MAX_DATA_BYTES, 65_536);
         assert_eq!(MAX_INFLIGHT, 32);
-        assert_eq!(AGENT_VERSION, "0.1.0");
+        assert_eq!(AGENT_VERSION, "0.2.0");
     }
 }

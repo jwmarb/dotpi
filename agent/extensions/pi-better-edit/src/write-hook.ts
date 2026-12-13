@@ -22,6 +22,7 @@ import {
 } from "./served-session/serve-render.js";
 import { reportDiagnostic } from "./diagnostics.js";
 import { inStoreScope } from "./store-lifecycle.js";
+import { withHost } from "./remote-ops.js";
 
 export { findServedHashEcho };
 
@@ -123,5 +124,9 @@ async function writeGuardUnscoped(
  * plugin never breaks an otherwise valid write.
  */
 export function registerWriteHook(pi: ExtensionAPI): void {
-  pi.on("tool_call", (event, ctx) => inStoreScope(() => writeGuardUnscoped(event, ctx)));
+  // W3: the write's `host` parameter routes the guard's store + fs work through
+  // the named host's tunnel (the ambient default otherwise).
+  pi.on("tool_call", (event, ctx) =>
+    inStoreScope(() => withHost((event.input as { host?: string } | undefined)?.host, () => writeGuardUnscoped(event, ctx))),
+  );
 }

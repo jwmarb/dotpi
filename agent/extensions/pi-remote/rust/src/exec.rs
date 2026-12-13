@@ -57,6 +57,7 @@ pub fn inflight() -> &'static Semaphore {
 
 /// Abort handle for one in-flight request. Sticky: a cancel that lands
 /// before the op starts polling is still observed (the watch value is sticky).
+#[derive(Clone)]
 pub struct Cancel {
     rx: watch::Receiver<bool>,
 }
@@ -85,7 +86,23 @@ impl Cancel {
             }
         }
     }
+
+    /// Has the cancel fired? A synchronous peek — the spawn_blocking ops and
+    /// their kill threads cannot await the watch channel, so they poll this
+    /// (W4).
+    pub fn is_fired(&self) -> bool {
+        *self.rx.borrow()
+    }
 }
+
+/// SIGKILL one pid — the search ops' kill thread (W4). A search child is not
+/// a process-group leader, so the pid is the target.
+pub fn kill_pid(pid: u32, sig: i32) {
+    let _ = unsafe { raw::kill(pid as i32, sig) };
+}
+
+/// The signal the search ops' kill thread uses (W4).
+pub const SIGKILL: i32 = raw::SIGKILL;
 
 /// Maps live request ids to their cancel senders. `serve` fires these from
 /// `cancel` frames and from the session-shutdown path.

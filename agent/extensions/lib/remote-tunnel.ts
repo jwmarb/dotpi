@@ -42,6 +42,7 @@ import {
 	PROTOCOL_VERSION,
 	EXPECTED_VERSION_LINE,
 	MAX_DATA_BYTES,
+	MAX_FRAME_BYTES,
 	MAX_SINGLE_FRAME_BYTES,
 	createFrameReader,
 	decodeB64,
@@ -473,10 +474,6 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 /**
  * Send one request, resolve on its single terminal frame. Data frames
  * stream to the pending entry's `onData` before the terminal settles it.
- */
-/**
- * Send one request, resolve on its single terminal frame. Data frames
- * stream to the pending entry's `onData` before the terminal settles it.
  * `afterWrite` runs after the request frame is written — the chunked-write
  * payload rides `data` frames there (C1).
  */
@@ -502,7 +499,9 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 			onData,
 		});
 		try {
-			t.child!.stdin!.write(encodeFrame({ ...frame, id } as RequestFrame));
+			// The id rides FIRST: an over-cap line's id is recovered by the
+			// agent's extract_id before its reader poisons (C1 bad_request).
+			t.child!.stdin!.write(encodeFrame({ id, ...frame } as RequestFrame));
 			afterWrite?.(id);
 		} catch (err) {
 			t.pending.delete(id);
@@ -743,9 +742,9 @@ export async function restartHost(name: string): Promise<void> {
 /**
  * The ownership self-check over `pi.getAllTools()` winner rows (Task 9's
  * seam). `ownedNames` defaults to the whole family; a caller checks a subset
- * when only part of it has landed — Task 9 registers the routed four, the
- * edit trio is Task 11's vendored copy, and checking the trio before it
- * lands would refuse every session (the probe measured them package-owned).
+ * when only part of it has landed. The edit trio IS checked: the vendored
+ * copy carries the sentinel, so an incumbent winning one of them refuses the
+ * mode (the e2e pins the winner map).
  */
 export function selfCheck(
 	tools: ToolInfoLike[],
@@ -1120,19 +1119,29 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 				return;
 			}
 			const raw = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
-			if (raw.length <= MAX_SINGLE_FRAME_BYTES) {
-				await opFrame(t, { op: "write_file", path: g.remote, data: encodeB64(raw), size: raw.length });
+			// The single-frame boundary (the Rust RESULT_FRAME_OVERHEAD mirror) is
+			// the frame's envelope — it ignores the path, and the request frame
+			// carries it. Decide from the ENCODED length (a 20-digit id is the
+			// cap): a long path pushes a near-cap write over 1 MiB → the agent
+			// poisons the line → a 120 s hang. Chunk earlier instead.
+			const probe = encodeFrame({ id: 0, op: "write_file", path: g.remote, data: encodeB64(raw), size: raw.length });
+			if (probe.length + 20 <= MAX_FRAME_BYTES) {
+				const r = await opFrame(t, { op: "write_file", path: g.remote, data: encodeB64(raw), size: raw.length });
+				verifyWriteBytes(r, raw.length);
 				return;
 			}
 			// Over the single-frame cap: the request declares the raw size and
 			// the payload rides `data` frames (C1).
 			const chunks: string[] = [];
 			for (let off = 0; off < raw.length; off += MAX_DATA_BYTES) chunks.push(encodeB64(raw.subarray(off, off + MAX_DATA_BYTES)));
-			await opFrame(t, { op: "write_file", path: g.remote, data: "", size: raw.length }, {
+			const r = await opFrame(t, { op: "write_file", path: g.remote, data: "", size: raw.length }, {
 				afterWrite: (id) => {
 					for (const c of chunks) t.child!.stdin!.write(encodeFrame({ id, type: "data", stream: "file", data: c }));
 				},
 			});
+			// The stale agent's answer: `bytes: 0` for a chunked write it did not
+			// understand — detect, do not resolve silently (C1).
+			verifyWriteBytes(r, raw.length);
 		},
 		mkdir: async (p) => {
 			const g = gate(p);
@@ -1208,6 +1217,14 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
 		},
 	};
+}
+
+/** The agent's reported bytes against the declared size: a stale agent that
+ * writes nothing answers 0, and the client must not resolve silently (C1). */
+function verifyWriteBytes(result: ResultFrame, expected: number): void {
+	if (result.bytes !== undefined && result.bytes !== expected) {
+		throw new Error(`write_file reported ${String(result.bytes)} bytes, expected ${expected}`);
+	}
 }
 
 // Local-exception fs helpers (the paths are local, so node:fs is the tool).

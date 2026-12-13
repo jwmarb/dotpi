@@ -50,7 +50,7 @@ function spanProviderOptions(): ReadSpanProviderOptions {
 }
 
 export default function (pi: ExtensionAPI): void {
-regRead(pi, { spanProvider: createReadSpanProvider(spanProviderOptions()) });
+  regRead(pi, { spanProvider: createReadSpanProvider(spanProviderOptions()) });
 
   regEdit(pi);
   regEditUndo(pi);

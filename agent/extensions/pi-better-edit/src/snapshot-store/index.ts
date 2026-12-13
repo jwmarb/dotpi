@@ -970,7 +970,7 @@ export async function upsertSnapshotFor(
 
 const STAT_BATCH = 64;
 
-async function statMissing(rows: { path: string }[]): Promise<string[]> {
+export async function statMissing(rows: { path: string }[]): Promise<string[]> {
   const missing: string[] = [];
   for (let i = 0; i < rows.length; i += STAT_BATCH) {
     const batch = rows.slice(i, i + STAT_BATCH);
@@ -981,20 +981,26 @@ async function statMissing(rows: { path: string }[]): Promise<string[]> {
         // key itself always fails (no such file). Resolve the key back to the
         // path it names, then stat through the row's OWN host: a local stat of
         // a remote row reports it missing because the LOCAL tree lacks the
-        // path. A refused/down tunnel is not evidence of absence, so it keeps
-        // the row; only a definitive ENOENT/not_found prunes it.
+        // path. C2: a PLAIN (host-less) key is the LOCAL tree's call — the
+        // default remote's stat is not evidence of absence for a plain row;
+        // a keyed row with ops unavailable is kept — only a definitive
+        // ENOENT/not_found prunes.
         try {
           const host = hostOfKey(row.path);
           const path = unfileKey(row.path);
-          const ops = withHost(host, () => {
-            try {
-              return remoteOps();
-            } catch {
-              return undefined;
-            }
-          });
-          if (ops !== undefined) await ops.stat(path);
-          else await stat(path);
+          if (host === undefined) {
+            await stat(path);
+          } else {
+            const ops = withHost(host, () => {
+              try {
+                return remoteOps();
+              } catch {
+                return undefined;
+              }
+            });
+            if (ops === undefined) return undefined; // no evidence of absence: keep
+            await ops.stat(path);
+          }
           return undefined;
         } catch (error) {
           const code = errCode(error);

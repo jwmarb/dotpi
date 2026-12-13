@@ -241,10 +241,6 @@ describe("ssh argv, staleness, ownership", () => {
 		expect(joined).toContain("-o ServerAliveCountMax=3");
 		expect(args.at(-2)).toBe("user@devhost");
 		expect(args.at(-1)).toBe(`${REMOTE_BINARY} serve`);
-		// control mode: master only, no command.
-		const control = sshArgs(DEV, "control", { controlPath });
-		expect(control).toContain("-N");
-		expect(control.at(-1)).toBe("user@devhost");
 		// mux mode: one-shot command, and no stdin-file argv pair: `-n` is an
 		// ssh FLAG (stdin from /dev/null, takes no argument), so a bare file
 		// path there parses as the destination hostname. The push's bytes ride

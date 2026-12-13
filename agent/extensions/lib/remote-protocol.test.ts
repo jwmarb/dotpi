@@ -179,10 +179,10 @@ describe("shared constants", () => {
 	});
 
 	test("the wire constants match Task 2 by value", () => {
-		expect(PROTOCOL_VERSION).toBe(1);
+		expect(PROTOCOL_VERSION).toBe(2);
+		expect(AGENT_VERSION).toBe("0.2.0");
 		expect(MAX_FRAME_BYTES).toBe(1048576);
 		expect(MAX_DATA_BYTES).toBe(65536);
-		expect(MAX_INFLIGHT).toBe(32);
 		expect(MAX_INFLIGHT).toBe(32);
 		expect(MAX_SINGLE_FRAME_BYTES).toBe(786336); // (1 MiB - 128) * 3/4 — the C1 single-frame boundary
 	});

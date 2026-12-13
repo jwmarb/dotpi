@@ -45,10 +45,6 @@ function e2eSpawn(command: string, args: string[], options: SpawnOptions): Child
 		}
 		// Same defensive `-n <file>` strip as serve.test.ts — the lib fix
 		// landed (83c5f76); the strip stays until the lib is the only writer.
-		const nIdx = args.indexOf("-n");
-		if (nIdx !== -1) {
-			args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
-		}
 		return nodeSpawn("ssh", ["-F", config, ...args], options);
 	}
 	return nodeSpawn(command, args, options);

@@ -22,7 +22,7 @@
  */
 
 /** Frame protocol version — mirrors `PROTOCOL_VERSION` in `rust/src/codec.rs`. */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** Inbound line cap, bytes — mirrors `MAX_FRAME_BYTES` in `rust/src/codec.rs`. */
 export const MAX_FRAME_BYTES = 1 << 20;
@@ -44,7 +44,7 @@ export const MAX_SINGLE_FRAME_BYTES = Math.floor(((MAX_FRAME_BYTES - 128) * 3) /
 export const MAX_INFLIGHT = 32;
 
 /** Agent binary version — mirrors `AGENT_VERSION` in `rust/src/codec.rs`. */
-export const AGENT_VERSION = "0.1.0";
+export const AGENT_VERSION = "0.2.0";
 
 /** The `--version` line `rust/src/main.rs` prints — what a probe must return. */
 export const EXPECTED_VERSION_LINE = `pi-remote-agent ${AGENT_VERSION} (protocol ${PROTOCOL_VERSION})`;

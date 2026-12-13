@@ -5,8 +5,9 @@
 //! missing yields `no_search_binary` — never a silent download.
 
 use crate::codec::{ErrorCode, MatchLine, ResultBody, SearchEngine};
+use crate::exec::{kill_pid, Cancel, SIGKILL};
 use crate::fs::{binary_present, OpResult};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// One `grep` request's search parameters (wire table, Task 2).
 pub struct GrepParams<'a> {
@@ -71,42 +72,51 @@ fn no_search_binary(what: String, path_env: &str) -> (ErrorCode, String) {
 }
 
 /// `grep`: ripgrep's JSON stream when rg is chosen, GNU `grep -rn` otherwise.
-pub fn grep(params: &GrepParams, pinned: Option<&str>, path_env: &str) -> OpResult {
+pub fn grep(
+    params: &GrepParams,
+    pinned: Option<&str>,
+    path_env: &str,
+    cancel: Option<&Cancel>,
+) -> OpResult {
     let engine = pick(pinned, &["rg", "grep"], path_env, "grep")?;
     match engine {
-        SearchEngine::Rg => grep_rg(params),
-        _ => grep_gnu(params),
+        SearchEngine::Rg => grep_rg(params, cancel),
+        _ => grep_gnu(params, cancel),
     }
 }
 
-/// `find`: `rg --files --glob` when rg is chosen, `find(1)` otherwise.
-pub fn find(
-    pattern: &str,
-    path: &str,
-    limit: u32,
-    pinned: Option<&str>,
-    path_env: &str,
-) -> OpResult {
-    let engine = pick(pinned, &["rg", "find"], path_env, "find")?;
-    let (paths, truncated) = match engine {
-        SearchEngine::Rg => find_rg(pattern, path, limit)?,
-        _ => find_find1(pattern, path, limit)?,
-    };
-    Ok(ResultBody::Find {
-        paths,
-        truncated,
-        engine,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// grep engines
-// ---------------------------------------------------------------------------
-
-fn run_search(cmd: &mut Command, what: &str) -> Result<std::process::Output, (ErrorCode, String)> {
-    let out = cmd
-        .output()
+fn run_search(
+    cmd: &mut Command,
+    what: &str,
+    cancel: Option<&Cancel>,
+) -> Result<std::process::Output, (ErrorCode, String)> {
+    if let Some(c) = cancel {
+        if c.is_fired() {
+            // The abort landed before the op started: answer without running.
+            return Err((ErrorCode::Aborted, format!("{what} aborted")));
+        }
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| (ErrorCode::Internal, format!("failed to run {what}: {e}")))?;
+    if let Some(c) = cancel {
+        // The kill thread: the client's abort must stop the child, not just be
+        // noticed after it runs to completion (W4). A search child is not a
+        // process-group leader, so the pid is the target.
+        let mut cancel = c.clone();
+        let pid = child.id();
+        std::thread::spawn(move || kill_on_cancel(&mut cancel, pid));
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| (ErrorCode::Internal, format!("failed to run {what}: {e}")))?;
+    if out.status.code().is_none() {
+        // Only the kill thread signals a search child: a signal death means
+        // the abort won the race (W4).
+        return Err((ErrorCode::Aborted, format!("{what} aborted")));
+    }
     // Exit 1 is "no matches" for both rg and GNU grep — not an error.
     let code = out.status.code().unwrap_or(-1);
     if code != 0 && code != 1 {
@@ -123,7 +133,13 @@ fn run_search(cmd: &mut Command, what: &str) -> Result<std::process::Output, (Er
     Ok(out)
 }
 
-fn grep_rg(params: &GrepParams) -> OpResult {
+fn kill_on_cancel(cancel: &mut Cancel, pid: u32) {
+    while !cancel.is_fired() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    kill_pid(pid, SIGKILL);
+}
+fn grep_rg(params: &GrepParams, cancel: Option<&Cancel>) -> OpResult {
     let mut cmd = Command::new("rg");
     // pi's own built-in args (grep.js), plus --no-config so a stray
     // ~/.ripgreprc cannot change the contract on the remote.
@@ -152,7 +168,7 @@ fn grep_rg(params: &GrepParams) -> OpResult {
         cmd.args(["--max-count", &params.limit.to_string()]);
     }
     cmd.args([params.pattern, params.path]);
-    let out = run_search(&mut cmd, "rg")?;
+    let out = run_search(&mut cmd, "rg", cancel)?;
 
     let limit = params.limit.max(1);
     let mut matches: Vec<MatchLine> = Vec::new();
@@ -209,7 +225,7 @@ fn grep_rg(params: &GrepParams) -> OpResult {
     })
 }
 
-fn grep_gnu(params: &GrepParams) -> OpResult {
+fn grep_gnu(params: &GrepParams, cancel: Option<&Cancel>) -> OpResult {
     let mut cmd = Command::new("grep");
     cmd.arg("-r").arg("-n");
     if params.literal {
@@ -224,7 +240,7 @@ fn grep_gnu(params: &GrepParams) -> OpResult {
         cmd.args(["--include", glob]);
     }
     cmd.args([params.pattern, params.path]);
-    let out = run_search(&mut cmd, "grep")?;
+    let out = run_search(&mut cmd, "grep", cancel)?;
 
     let limit = params.limit.max(1);
     let mut matches: Vec<MatchLine> = Vec::new();
@@ -259,6 +275,26 @@ fn grep_gnu(params: &GrepParams) -> OpResult {
         engine: SearchEngine::Grep,
     })
 }
+/// `find`: `rg --files --glob` when rg is chosen, `find(1)` otherwise.
+pub fn find(
+    pattern: &str,
+    path: &str,
+    limit: u32,
+    pinned: Option<&str>,
+    path_env: &str,
+    cancel: Option<&Cancel>,
+) -> OpResult {
+    let engine = pick(pinned, &["rg", "find"], path_env, "find")?;
+    let (paths, truncated) = match engine {
+        SearchEngine::Rg => find_rg(pattern, path, limit, cancel)?,
+        _ => find_find1(pattern, path, limit, cancel)?,
+    };
+    Ok(ResultBody::Find {
+        paths,
+        truncated,
+        engine,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // find engines
@@ -281,10 +317,11 @@ fn find_rg(
     pattern: &str,
     path: &str,
     limit: u32,
+    cancel: Option<&Cancel>,
 ) -> Result<(Vec<String>, bool), (ErrorCode, String)> {
     let mut cmd = Command::new("rg");
     cmd.args(["--no-config", "--files", "--glob", pattern, path]);
-    let out = run_search(&mut cmd, "rg")?;
+    let out = run_search(&mut cmd, "rg", cancel)?;
     Ok(collect_paths(out, limit))
 }
 
@@ -292,6 +329,7 @@ fn find_find1(
     pattern: &str,
     path: &str,
     limit: u32,
+    cancel: Option<&Cancel>,
 ) -> Result<(Vec<String>, bool), (ErrorCode, String)> {
     let mut cmd = Command::new("find");
     cmd.arg(path).arg("-type").arg("f");
@@ -301,9 +339,31 @@ fn find_find1(
     } else {
         cmd.args(["-name", pattern]);
     }
-    let out = cmd
-        .output()
+    if let Some(c) = cancel {
+        if c.is_fired() {
+            return Err((ErrorCode::Aborted, "find aborted".to_string()));
+        }
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| (ErrorCode::Internal, format!("failed to run find: {e}")))?;
+    if let Some(c) = cancel {
+        // The kill thread: the abort must stop the child, not just be noticed
+        // after it runs to completion (W4).
+        let mut cancel = c.clone();
+        let pid = child.id();
+        std::thread::spawn(move || kill_on_cancel(&mut cancel, pid));
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| (ErrorCode::Internal, format!("failed to run find: {e}")))?;
+    if out.status.code().is_none() {
+        // Only the kill thread signals the child: a signal death means the
+        // abort won the race (W4).
+        return Err((ErrorCode::Aborted, "find aborted".to_string()));
+    }
     // find(1) exits 1 on partial errors (e.g. an unreadable subdirectory)
     // but still prints what it found — keep those results; >= 2 is a real error.
     let code = out.status.code().unwrap_or(-1);
@@ -411,6 +471,7 @@ mod tests {
             &params("needle", path, None, false, false, 1, 100),
             None,
             &real_path(),
+            None,
         ));
 
         assert_eq!(engine, SearchEngine::Rg);
@@ -447,6 +508,7 @@ mod tests {
             &params("NEEDLE", path, Some("*.ts"), true, true, 0, 2),
             None,
             &real_path(),
+            None,
         ));
 
         assert_eq!(engine, SearchEngine::Rg);
@@ -463,6 +525,7 @@ mod tests {
             &params("needle", path, None, false, false, 0, 100),
             None,
             &real_path(),
+            None,
         ));
 
         assert!(!matches.iter().any(|m| m.path.contains("skip.txt")));
@@ -478,6 +541,7 @@ mod tests {
             &params("needle", path, None, false, false, 0, 100),
             Some("grep"),
             &real_path(),
+            None,
         ));
 
         assert_eq!(engine, SearchEngine::Grep);
@@ -496,7 +560,7 @@ mod tests {
     fn find_maps_globs_to_rg_files_and_relativizes_nothing_paths_are_absolute() {
         let tree = temp_tree();
         let path = tree.to_str().unwrap();
-        match find("*.ts", path, 100, None, &real_path()).expect("find ok") {
+        match find("*.ts", path, 100, None, &real_path(), None).expect("find ok") {
             ResultBody::Find {
                 paths,
                 truncated,
@@ -524,7 +588,7 @@ mod tests {
         let tree = temp_tree();
         let path = tree.to_str().unwrap();
         // PI_REMOTE_SEARCH=find pins find(1) even though rg is present.
-        match find("*", path, 100, Some("find"), &real_path()).expect("find ok") {
+        match find("*", path, 100, Some("find"), &real_path(), None).expect("find ok") {
             ResultBody::Find {
                 paths,
                 truncated,
@@ -549,11 +613,12 @@ mod tests {
             &params("needle", path, None, false, false, 0, 100),
             Some("rg"),
             "",
+            None,
         )
         .unwrap_err();
         assert_eq!(err.0, ErrorCode::NoSearchBinary);
 
-        let err = find("*", path, 100, Some("rg"), "").unwrap_err();
+        let err = find("*", path, 100, Some("rg"), "", None).unwrap_err();
         assert_eq!(err.0, ErrorCode::NoSearchBinary);
     }
 }

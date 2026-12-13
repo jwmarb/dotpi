@@ -187,7 +187,11 @@ async fn serve() {
                 // The reader thread ended (EOF): drain below.
                 let Some(inbound) = inbound else { break };
                 match inbound {
-                    Inbound::Cancel(id) => cancels.cancel(id),
+                    Inbound::Cancel(id) => {
+                        cancels.cancel(id);
+                        // W6: an aborted chunked write leaves no entry behind.
+                        writes.remove(id);
+                    }
                     Inbound::Op(id, frame) => {
                         if let Frame::Request(Request::WriteFile { path, mode, data, size, .. }) = &frame {
                             if data.is_empty() {
@@ -196,7 +200,10 @@ async fn serve() {
                                 if size.unwrap_or(0) == 0 {
                                     spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
                                 } else {
+                                    // W6: the cancel registry knows the write's id,
+                                    // so a cancel can evict the pending entry.
                                     writes.expect(id, path.clone(), *mode, size.unwrap());
+                                    cancels.register(id);
                                 }
                                 continue;
                             }
@@ -205,6 +212,8 @@ async fn serve() {
                     }
                     Inbound::Data(id, bytes) => {
                         if let Some(w) = writes.feed(id, &bytes) {
+                            // The write completed: drop its cancel registration (W6).
+                            cancels.remove(id);
                             // The last chunk landed: run the write as a normal
                             // request (the full payload rides one frame).
                             let frame = Frame::Request(Request::WriteFile {
@@ -237,8 +246,9 @@ async fn serve() {
         }
     }
 
-    // stdin EOF: drain the in-flight ops so every request keeps its terminal
-    // frame, then exit 0.
+    // stdin EOF: the client is gone — evict the pending writes, then drain the
+    // in-flight ops so every request keeps its terminal frame, and exit 0.
+    writes.drain();
     while tasks.join_next().await.is_some() {}
     cancels.cancel_all();
     active.kill_all();

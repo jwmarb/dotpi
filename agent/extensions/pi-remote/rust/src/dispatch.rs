@@ -125,26 +125,38 @@ async fn request(
             context,
             limit,
         } => {
+            // W4: the cancel registry must know a search's id — the blocking op
+            // consults it (the kill thread stops the child), and the answer is
+            // `aborted` when the abort won the race.
+            let cancel = cancels.register(id);
+            let mut cancel_for_op = cancel.clone();
+            let result = blocking(move || {
+                let (pinned, path_env) = search_env();
+                search::grep(
+                    &search::GrepParams {
+                        pattern: &pattern,
+                        path: &path,
+                        glob: glob.as_deref(),
+                        ignore_case,
+                        literal,
+                        context,
+                        limit,
+                    },
+                    pinned.as_deref(),
+                    &path_env,
+                    Some(&cancel_for_op),
+                )
+            })
+            .await;
+            cancels.remove(id);
             respond(
                 sink,
                 id,
-                blocking(move || {
-                    let (pinned, path_env) = search_env();
-                    search::grep(
-                        &search::GrepParams {
-                            pattern: &pattern,
-                            path: &path,
-                            glob: glob.as_deref(),
-                            ignore_case,
-                            literal,
-                            context,
-                            limit,
-                        },
-                        pinned.as_deref(),
-                        &path_env,
-                    )
-                })
-                .await,
+                if cancel.is_fired() {
+                    Err((ErrorCode::Aborted, "command aborted".to_string()))
+                } else {
+                    result
+                },
             );
         }
         Request::Find {
@@ -153,14 +165,30 @@ async fn request(
             path,
             limit,
         } => {
+            // W4: the same registry consult as grep — the abort stops the child.
+            let cancel = cancels.register(id);
+            let mut cancel_for_op = cancel.clone();
+            let result = blocking(move || {
+                let (pinned, path_env) = search_env();
+                search::find(
+                    &pattern,
+                    &path,
+                    limit,
+                    pinned.as_deref(),
+                    &path_env,
+                    Some(&cancel_for_op),
+                )
+            })
+            .await;
+            cancels.remove(id);
             respond(
                 sink,
                 id,
-                blocking(move || {
-                    let (pinned, path_env) = search_env();
-                    search::find(&pattern, &path, limit, pinned.as_deref(), &path_env)
-                })
-                .await,
+                if cancel.is_fired() {
+                    Err((ErrorCode::Aborted, "command aborted".to_string()))
+                } else {
+                    result
+                },
             );
         }
     }
@@ -194,6 +222,7 @@ mod tests {
     use super::*;
     use crate::codec::{decode_line, encode_line};
     use std::fs;
+    use std::sync::Arc;
 
     /// Collects frames; the routing tests assert on what they hold.
     struct Sink(Vec<Frame>);
@@ -324,6 +353,58 @@ mod tests {
             other => panic!("expected an error frame, got {other:?}"),
         }
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_aborted_grep_answers_aborted_and_the_kill_thread_stops_the_child() {
+        // W4: the cancel registry must know a search's id — the kill thread
+        // stops the child, and the terminal frame is `aborted` (not the
+        // result the client aborted past).
+        let dir =
+            std::env::temp_dir().join(format!("pi-remote-dispatch-grep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A tree big enough that the child outlives the 5 ms cancel: the kill
+        // thread must land while the child runs, not after it.
+        for i in 0..200 {
+            fs::write(dir.join(format!("f{i:03}.txt")), b"needle\n").unwrap();
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let (cancels, active) = registries();
+        let cancels = Arc::new(cancels);
+        let active = Arc::new(active);
+        let c = cancels.clone();
+        let a = active.clone();
+        let handle = tokio::spawn(async move {
+            let mut sink = Sink(vec![]);
+            handle(
+                Frame::Request(Request::Grep {
+                    id: 5,
+                    pattern: "needle".to_string(),
+                    path: dir_str.clone(),
+                    glob: None,
+                    ignore_case: false,
+                    literal: false,
+                    context: 0,
+                    limit: 10,
+                }),
+                &mut sink,
+                &c,
+                &a,
+            )
+            .await;
+            sink.0
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        cancels.cancel(5);
+        let frames = handle.await.unwrap();
+        match frames.last() {
+            Some(Frame::Response(Response::Error { id, code, .. })) => {
+                assert_eq!(*id, 5);
+                assert_eq!(*code, ErrorCode::Aborted);
+            }
+            other => panic!("expected an aborted error, got {other:?}"),
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

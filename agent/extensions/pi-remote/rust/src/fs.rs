@@ -43,8 +43,13 @@ pub fn read_file_frames(id: u64, path: &str) -> (Vec<Frame>, OpResult) {
         Ok(b) => b,
         Err(e) => return (vec![], Err(io_error(path, &e))),
     };
-    let b64 = encode_b64(&bytes);
-    if b64.len() + RESULT_FRAME_OVERHEAD <= MAX_FRAME_BYTES {
+    // Decide on the RAW length: base64 inflates 4/3, so a raw size at or
+    // below (MAX_FRAME_BYTES - RESULT_FRAME_OVERHEAD) * 3 / 4 always fits one
+    // frame — the boundary the TS mirror (MAX_SINGLE_FRAME_BYTES) pins. The
+    // full base64 is NOT computed before the decision: a large read holds the
+    // raw bytes plus one per-chunk base64 only (W5).
+    if bytes.len() <= ((MAX_FRAME_BYTES - RESULT_FRAME_OVERHEAD) * 3) / 4 {
+        let b64 = encode_b64(&bytes);
         return (
             vec![],
             Ok(ResultBody::ReadFile {
@@ -104,7 +109,9 @@ pub fn write_file(id: u64, path: &str, data_b64: &str, mode: Option<u32>) -> OpR
         Ok(())
     })();
     if let Err(e) = result {
-        // Never leave the temp behind on a failed write.
+        // Never leave the temp behind on a failed write: the create_new
+        // refusal (and every other failure) removes the entry, so the name
+        // self-heals — a retry of the same id is not refused again (W6).
         let _ = fs::remove_file(&tmp);
         return Err(io_error(path, &e));
     }
@@ -173,6 +180,24 @@ impl WriteAccumulator {
             mode: w.mode,
             bytes,
         })
+    }
+
+    /// Evict one pending write — a cancel (client timeout/abort) leaves no
+    /// entry behind: the write never lands, and its entry never grows the map
+    /// for the process's lifetime (W6).
+    pub fn remove(&mut self, id: u64) {
+        self.pending.remove(&id);
+    }
+
+    /// Evict every pending write — stdin EOF (the client is gone) empties the
+    /// accumulator (W6).
+    pub fn drain(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Whether an entry is pending — the test seam for the eviction above.
+    pub fn is_pending(&self, id: u64) -> bool {
+        self.pending.contains_key(&id)
     }
 }
 
@@ -336,6 +361,26 @@ mod tests {
         }
         assert_eq!(joined, blob);
 
+        // The boundary itself (W5): exactly the cap rides one frame, one byte
+        // over it streams — the arithmetic the TS mirror (MAX_SINGLE_FRAME_BYTES)
+        // pins, decided on the raw length before any base64 is computed.
+        let cap = ((MAX_FRAME_BYTES - RESULT_FRAME_OVERHEAD) * 3) / 4;
+        let exact = dir.join("exact.bin");
+        fs::write(&exact, vec![0u8; cap]).unwrap();
+        let (frames, body) = read_file_frames(8, exact.to_str().unwrap());
+        assert!(frames.is_empty(), "the exact-cap file rides one frame");
+        assert!(matches!(
+            body,
+            Ok(ResultBody::ReadFile { data: Some(_), .. })
+        ));
+        let over = dir.join("over.bin");
+        fs::write(&over, vec![0u8; cap + 1]).unwrap();
+        let (frames, body) = read_file_frames(9, over.to_str().unwrap());
+        assert!(
+            !frames.is_empty(),
+            "one byte over the cap streams data frames"
+        );
+        assert!(matches!(body, Ok(ResultBody::ReadFile { data: None, .. })));
         let err = read_file_frames(7, dir.join("missing").to_str().unwrap())
             .1
             .unwrap_err();
@@ -391,7 +436,6 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o640);
     }
-
     #[test]
     fn write_file_refuses_a_pre_created_temp_name_instead_of_following_it() {
         let dir = temp_dir("creat_new");
@@ -402,6 +446,27 @@ mod tests {
         fs::write(dir.join(".pi-remote-7.tmp"), b"stale").unwrap();
         let err = write_file(7, path.to_str().unwrap(), &encode_b64(b"new"), None).unwrap_err();
         assert_eq!(err.0, ErrorCode::Internal);
+        // The failed write removed the pre-existing temp: the name self-heals,
+        // so a retry of the same id is not refused again (W6).
+        assert!(fs::metadata(dir.join(".pi-remote-7.tmp")).is_err());
+    }
+    #[test]
+    fn write_accumulator_evicts_on_remove_and_drain() {
+        // W6: a cancel (client timeout/abort) or a drained channel leaves no
+        // entry — the map must not grow for the process's lifetime.
+        let mut acc = WriteAccumulator::new();
+        acc.expect(3, "/srv/a/f".to_string(), None, 6);
+        assert!(acc.is_pending(3));
+        assert!(acc.feed(3, b"abc").is_none()); // partial: no completion
+        acc.remove(3);
+        assert!(!acc.is_pending(3), "a removed write holds no entry");
+        assert!(
+            acc.feed(3, b"def").is_none(),
+            "a removed id's late frame changes nothing"
+        );
+        acc.expect(4, "/srv/b/f".to_string(), None, 2);
+        acc.drain();
+        assert!(!acc.is_pending(4), "a drain evicts every pending write");
     }
 
     #[test]

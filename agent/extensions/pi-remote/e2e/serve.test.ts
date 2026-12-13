@@ -102,10 +102,6 @@ function e2eSpawn(command: string, args: string[], options: SpawnOptions): Child
 		// push's bytes ride the child's stdin (runTool). The strip stays
 		// DEFENSIVE (remote-config.test.ts pins `not.toContain("-n")`); it is
 		// kept until the lib is the only writer.
-		const nIdx = args.indexOf("-n");
-		if (nIdx !== -1) {
-			args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
-		}
 		return nodeSpawn("ssh", ["-F", config, ...args], options);
 	}
 	return nodeSpawn(command, args, options);

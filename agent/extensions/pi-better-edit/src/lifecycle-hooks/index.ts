@@ -57,6 +57,7 @@ import { finalizeToolResult as defaultFinalizeToolResult } from "../edit-respons
 import { reportDiagnostic, reportInfo, reportWarning } from "../diagnostics.js";
 import { DomainError } from "../domain-errors.js";
 import { inStoreScope } from "../store-lifecycle.js";
+import { withHost } from "../remote-ops.js";
 import {
   AUTO_READ_MAX,
   BASH_SEARCH_MAX_FILES,
@@ -1624,7 +1625,11 @@ export function createLifecycleHooks(overrides: Partial<LifecycleDeps> = {}): {
     event: ToolResultEvent,
     ctx: ToolContext,
   ): Promise<{ content: Array<{ type: string; text: string }>; details?: unknown } | undefined> {
-    return inStoreScope(() => handleToolResultUnscoped(event, ctx));
+    // W3: the tool's `host` parameter routes the store + fs work through the
+    // named host's tunnel (the ambient default otherwise).
+    return inStoreScope(() =>
+      withHost((event.input as { host?: string } | undefined)?.host, () => handleToolResultUnscoped(event, ctx)),
+    );
   }
 
   async function handleToolResultUnscoped(

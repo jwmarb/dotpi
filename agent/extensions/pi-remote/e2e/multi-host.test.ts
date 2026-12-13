@@ -79,8 +79,6 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 		// The lib fix landed (83c5f76: sshArgs emits no `-n <file>` pair), so the
 		// strip is now defensive only — remote-config.test.ts pins
 		// `not.toContain("-n")`; keep the strip until the lib is the only writer.
-		const nIdx = args.indexOf("-n");
-		if (nIdx !== -1) args = [...args.slice(0, nIdx), ...args.slice(nIdx + 2)];
 		return nodeSpawn("ssh", ["-F", config, ...args], options as never);
 	}
 	return nodeSpawn(command, args, options as never);
