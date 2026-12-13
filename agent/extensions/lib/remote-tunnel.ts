@@ -1,0 +1,1113 @@
+/**
+ * The shared per-host tunnel registry: install, tunnels, reconnect, ops.
+ *
+ * One pi process holds one tunnel per configured host (N hosts = N ssh
+ * children = N independent agents); every piece of pi-remote reaches a host
+ * through {@link opsFor}, which is the single policy gate: refusal and
+ * down-tunnel checks first, then `mapPath` on every path argument — remote
+ * paths ride the tunnel, agent-dir/project-`.pi` paths run on local
+ * `node:fs`, anything else throws the loud mapPath error. There is no code
+ * path that falls back to local when the remote is unreachable (Global
+ * Constraint: no silent local fallback, ever).
+ *
+ * The ControlMaster is machine-scoped (rev 5): `ControlMaster=auto` joins
+ * the master another pi process (or a subagent child) already opened, and
+ * **no process ever `ssh -O exit`s it** — `stopAll` sends stdin EOF to its
+ * own serve children and stops; idle masters expire on `ControlPersist=1800`
+ * (a sibling may still be riding the same master).
+ *
+ * Failure isolation (Review Focus 3): a serve channel dying rejects only
+ * that host's in-flight requests with the exact
+ * `tunnel unavailable for host "<h>": <detail>` grammar, marks that host
+ * down, and respawns it with exponential backoff (1 s doubling, 30 s cap);
+ * other hosts and the untouched local tools keep working.
+ *
+ * `lib/` imports no pi package: `spawn` is injected (the on-halt
+ * `HaltEffects` pattern), which is also what makes this module testable
+ * without ssh, cargo, or a network.
+ *
+ * @module extensions/lib/remote-tunnel
+ */
+
+import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, writeFile as fsWriteFile } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { agentDir } from "./layout.js";
+import {
+	AGENT_VERSION,
+	PROTOCOL_VERSION,
+	EXPECTED_VERSION_LINE,
+	createFrameReader,
+	decodeB64,
+	encodeB64,
+	encodeFrame,
+exitCodeForSignal,
+	type DoneFrame,
+	type ErrorFrame,
+	type FindResult,
+	type Frame,
+	type GrepResult,
+	type RemoteExecResult,
+	type RemoteOps,
+	type RequestFrame,
+	type ResponseFrame,
+	type ResultFrame,
+	type ToolInfoLike,
+} from "./remote-protocol.js";
+import {
+	REMOTE_BINARY,
+	checkOwnership,
+	controlPathFor,
+	isLocalBinaryStale,
+	mapPath,
+	pushCommandFor,
+	readRemoteConfig,
+	resolveHost,
+	sshArgs,
+	versionLineMatches,
+	type ConfigProblem,
+	type OwnershipReport,
+	type RemoteConfig,
+	type RemoteHostConfig,
+} from "./remote-config.js";
+
+/** The names remote mode must own (Task 9 registers them, Task 11 owns the edit trio). */
+export const OWNED_NAMES: readonly string[] = [
+	"bash",
+	"write",
+	"grep",
+	"find",
+	"read",
+	"edit",
+	"undo_last_edit",
+];
+
+/** The per-host state a status line renders. */
+export interface TunnelState {
+	name: string;
+	remote: string;
+	remoteCwd: string;
+	state: "idle" | "building" | "installing" | "connecting" | "ready" | "down" | "refused";
+	detail?: string;
+	version?: string;
+}
+
+const TARGET_TRIPLE = "x86_64-unknown-linux-musl";
+const PING_TIMEOUT_MS = 30_000;
+const BUILD_TIMEOUT_MS = 900_000;
+/** Local-exception walks are bounded — pi's own config dirs are small. */
+const MAX_LOCAL_WALK_FILES = 20_000;
+
+type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+/** Injected effects (the test seam; production wires node:child_process + paths). */
+export interface TunnelDeps {
+	spawn: SpawnFn;
+	cwd: string;
+	rustDir: string;
+	binFile: string;
+	logFile: string | undefined;
+}
+
+const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_DEPS: TunnelDeps = {
+	spawn: (command, args, options) => nodeSpawn(command, args, options),
+	cwd: process.cwd(),
+	rustDir: path.join(LIB_DIR, "..", "pi-remote", "rust"),
+	binFile: path.join(LIB_DIR, "..", "pi-remote", "bin", "pi-remote-agent"),
+	logFile: undefined,
+};
+
+let deps: TunnelDeps = DEFAULT_DEPS;
+let configCache: ConfigProblem | undefined;
+let refusal: string | undefined;
+let stateListener: ((s: TunnelState) => void) | undefined;
+
+/** A request without its id — the shape `request()` stamps and writes. */
+type RequestSpec =
+	| { op: "ping" }
+	| { op: "exec"; command: string; cwd: string; timeoutSec?: number }
+	| { op: "read_file"; path: string }
+	| { op: "write_file"; path: string; data: string; mode?: number }
+	| { op: "mkdir"; path: string }
+	| { op: "access"; path: string }
+	| { op: "mime"; path: string }
+	| { op: "grep"; pattern: string; path: string; glob?: string | null; ignoreCase: boolean; literal: boolean; context: number; limit: number }
+	| { op: "find"; pattern: string; path: string; limit: number };
+
+interface Pending {
+	resolve: (frame: ResponseFrame) => void;
+	reject: (err: Error) => void;
+	onData?: (b: Buffer) => void;
+}
+
+interface HostTunnel {
+	host: RemoteHostConfig;
+	current: TunnelState;
+	child?: ChildProcess;
+	control?: ChildProcess;
+	reader: (chunk: Buffer) => Frame[];
+	nextId: number;
+	pending: Map<number, Pending>;
+	attempt: number;
+	timer?: ReturnType<typeof setTimeout>;
+	stopping: boolean;
+	installing?: Promise<void>;
+}
+
+const tunnels = new Map<string, HostTunnel>();
+
+/**
+ * Replace injected deps (paths, cwd, spawn) — the test seam named in
+ * `lib/remote-tunnel.test.ts`. Passing `undefined` restores the defaults.
+ * Resets the cached config, the registry, and any in-flight state. Not for
+ * production use.
+ */
+export function setTunnelDepsForTesting(next: Partial<TunnelDeps> | undefined): void {
+	deps = next ? { ...deps, ...next } : DEFAULT_DEPS;
+	configCache = undefined;
+	refusal = undefined;
+	buildPromise = undefined;
+	stateListener = undefined;
+	for (const t of tunnels.values()) {
+		t.stopping = true;
+		if (t.timer) clearTimeout(t.timer);
+	}
+	tunnels.clear();
+}
+
+function cachedConfig(): ConfigProblem {
+	if (!configCache) configCache = readRemoteConfig(deps.cwd);
+	return configCache;
+}
+
+/** The parsed config; `undefined` ⇒ every piece of pi-remote is inert. */
+export function remoteConfig(): RemoteConfig | undefined {
+	return cachedConfig().config;
+}
+
+/** The config problem, if the `remoteAgent` key is malformed. */
+export function configProblem(): string | undefined {
+	return cachedConfig().problem;
+}
+
+export function hostNames(): string[] {
+	const cfg = remoteConfig();
+	return cfg ? Object.keys(cfg.hosts) : [];
+}
+
+/** The primary host name; "" when unconfigured (on-halt composes this without a config check). */
+export function primaryHostName(): string {
+	return remoteConfig()?.default ?? "";
+}
+
+export function refusalReason(): string | undefined {
+	return refusal;
+}
+
+/** Configured and not refused — the gate Task 9 checks before routing. */
+export function isRemoteActive(): boolean {
+	return remoteConfig() !== undefined && refusal === undefined;
+}
+
+function notify(t: HostTunnel): void {
+	stateListener?.({ ...t.current });
+}
+
+function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?: string; version?: string }): void {
+	t.current = { ...t.current, state, ...extra };
+	if (state === "ready") t.current.detail = undefined;
+	notify(t);
+}
+
+/** A snapshot of every configured host's tunnel state. */
+export function tunnelStates(): TunnelState[] {
+	const cfg = remoteConfig();
+	if (!cfg) return [];
+	return Object.values(cfg.hosts).map((h) => ({ ...(tunnels.get(h.name)?.current ?? idleState(h)) }));
+}
+
+function idleState(h: RemoteHostConfig): TunnelState {
+	return { name: h.name, remote: h.remote, remoteCwd: h.remoteCwd, state: "idle" };
+}
+
+function ensureTunnel(h: RemoteHostConfig): HostTunnel {
+	let t = tunnels.get(h.name);
+	if (!t) {
+		t = {
+			host: h,
+			current: idleState(h),
+			reader: createFrameReader(),
+			nextId: 0,
+			pending: new Map(),
+			attempt: 0,
+			stopping: false,
+		};
+		tunnels.set(h.name, t);
+	}
+	return t;
+}
+
+/**
+ * Record the ownership refusal (Task 9's self-check). While set,
+ * `opsFor` throws for every host — a partial remote mode is the failure
+ * the probe note calls fatal, so the refusal outranks even a ready tunnel.
+ */
+export function setRefusal(reason: string | undefined): void {
+	refusal = reason;
+	const cfg = remoteConfig();
+	if (cfg && reason !== undefined) {
+		for (const h of Object.values(cfg.hosts)) {
+			const t = ensureTunnel(h);
+			setState(t, "refused", { detail: reason });
+		}
+	}
+}
+
+/** The exact failure-isolation grammar (Review Focus 3). */
+export function tunnelUnavailable(hostName: string, detail: string): string {
+	return `tunnel unavailable for host "${hostName}": ${detail}`;
+}
+
+function errMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+function appendLog(line: string): void {
+	try {
+		const file = deps.logFile ?? path.join(agentDir(), "logs", "pi-remote.log");
+		mkdirSync(path.dirname(file), { recursive: true });
+		appendFileSync(file, `${new Date().toISOString()} ${line}\n`);
+	} catch {
+		// A log write is never worth a louder failure.
+	}
+}
+
+function firstLine(text: string, pattern?: RegExp): string {
+	const lines = text.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+	const hit = pattern ? lines.find((l) => pattern.test(l)) : undefined;
+	return (hit ?? lines[0] ?? "(no output)").slice(0, 300);
+}
+
+/** newest mtime among `rust/src/**.rs` + `Cargo.toml`; 0 when the crate is absent. */
+function newestSourceMtime(rustDir: string): number {
+	let newest = 0;
+	const consider = (file: string): void => {
+		try {
+			newest = Math.max(newest, statSync(file).mtimeMs);
+		} catch {
+			// absent contributes nothing
+		}
+	};
+	consider(path.join(rustDir, "Cargo.toml"));
+	const srcDir = path.join(rustDir, "src");
+	try {
+		for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+			if (entry.isFile() && entry.name.endsWith(".rs")) consider(path.join(srcDir, entry.name));
+		}
+	} catch {
+		// absent src dir: the crate is not built, staleness is moot below
+	}
+	return newest;
+}
+
+function fileMtime(file: string): number {
+	try {
+		return statSync(file).mtimeMs;
+	} catch {
+		return 0;
+	}
+}
+
+/** Run one child to completion, collecting stdout/stderr; never throws. */
+function runTool(
+	command: string,
+	args: string[],
+	opts: { cwd?: string; stdinFile?: string; timeoutMs?: number } = {},
+): Promise<{ stdout: string; stderr: string; code: number }> {
+	return new Promise((resolve, reject) => {
+		let child: ChildProcess;
+		try {
+			child = deps.spawn(command, args, {
+				cwd: opts.cwd,
+				stdio: [opts.stdinFile !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+			});
+		} catch (err) {
+			reject(err instanceof Error ? err : new Error(String(err)));
+			return;
+		}
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+		const timer =
+			opts.timeoutMs !== undefined
+				? setTimeout(() => {
+						if (settled) return;
+						settled = true;
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// dead is dead
+						}
+						reject(new Error(`${command} timed out after ${Math.round(opts.timeoutMs! / 1000)}s`));
+					}, opts.timeoutMs)
+				: undefined;
+		const settle = (fn: () => void): void => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			fn();
+		};
+		child.stdout?.on("data", (d: Buffer) => {
+			stdout += d.toString("utf8");
+		});
+		child.stderr?.on("data", (d: Buffer) => {
+			stderr += d.toString("utf8");
+		});
+		child.on("error", (err) => settle(() => reject(err)));
+		child.on("exit", (code) => settle(() => resolve({ stdout, stderr, code: code ?? -1 })));
+		if (opts.stdinFile !== undefined) {
+			let bytes: Buffer;
+			try {
+				bytes = readFileSync(opts.stdinFile);
+			} catch (err) {
+				settle(() => reject(err instanceof Error ? err : new Error(String(err))));
+				return;
+			}
+			child.stdin?.on?.("error", () => {
+				// EPIPE after the remote command exits early surfaces via exit code.
+			});
+			child.stdin?.end(bytes);
+		}
+	});
+}
+
+/** Install step 1: build the static artifact when the crate sources are newer. */
+async function buildIfStale(t: HostTunnel): Promise<void> {
+	const srcMtime = newestSourceMtime(deps.rustDir);
+	const binMtime = fileMtime(deps.binFile);
+	if (binMtime > 0 && !isLocalBinaryStale(srcMtime, binMtime)) return;
+	setState(t, "building");
+	await runSharedBuild();
+}
+
+/**
+ * The artifact is shared by every host, so the cargo run is a module-level
+ * shared promise: one build per process (parallel hosts join it), retried
+ * after a failure — a failed build must not poison later installs.
+ */
+let buildPromise: Promise<void> | undefined;
+
+function runSharedBuild(): Promise<void> {
+	if (!buildPromise) {
+		buildPromise = (async () => {
+			const artifact = path.join(deps.rustDir, "target", TARGET_TRIPLE, "release", "pi-remote-agent");
+			const run = await runTool(
+				"cargo",
+				["build", "--release", "--target", TARGET_TRIPLE],
+				{ cwd: deps.rustDir, timeoutMs: BUILD_TIMEOUT_MS },
+			);
+			if (run.code !== 0) {
+				throw new Error(firstLine(run.stderr, /error/));
+			}
+			if (!existsSync(artifact)) {
+				throw new Error(`cargo build exited 0 but produced no ${path.basename(artifact)}`);
+			}
+			mkdirSync(path.dirname(deps.binFile), { recursive: true });
+			copyFileSync(artifact, deps.binFile);
+		})();
+		buildPromise.catch(() => {
+			buildPromise = undefined;
+		});
+	}
+	return buildPromise;
+}
+
+/** Install step 2: the machine-scoped ControlMaster (`-N`, joined not replaced). */
+function openControlMaster(t: HostTunnel): void {
+	const controlPath = controlPathFor(t.host.name);
+	try {
+		t.control = deps.spawn("ssh", sshArgs(t.host, "control", { controlPath }), { stdio: "ignore" });
+		t.control.on("error", (err) => appendLog(`${t.host.name}: control master: ${errMessage(err)}`));
+	} catch (err) {
+		appendLog(`${t.host.name}: control master spawn failed: ${errMessage(err)}`);
+	}
+}
+
+/** Install step 3: probe `--version` over the mux; on mismatch push the binary and re-probe. */
+async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
+	const controlPath = controlPathFor(t.host.name);
+	const probe = async (): Promise<string> => {
+		const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version` }), {
+			timeoutMs: 60_000,
+		});
+		return run.stdout;
+	};
+	setState(t, "connecting");
+	let out = await probe();
+	if (!versionLineMatches(out, EXPECTED_VERSION_LINE)) {
+		setState(t, "installing");
+		const push = await runTool(
+			"ssh",
+			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY), stdinFile: deps.binFile }),
+			{ stdinFile: deps.binFile, timeoutMs: 300_000 },
+		);
+		if (push.code !== 0) {
+			throw new Error(`push to ${t.host.name} failed (exit ${push.code}): ${firstLine(push.stderr)}`);
+		}
+		out = await probe();
+		if (!versionLineMatches(out, EXPECTED_VERSION_LINE)) {
+			throw new Error(
+				`remote agent version mismatch — expected "${EXPECTED_VERSION_LINE}" (AGENT_VERSION ${AGENT_VERSION}), got "${firstLine(out)}"`,
+			);
+		}
+	}
+}
+
+/**
+ * Send one request, resolve on its single terminal frame. Data frames
+ * stream to the pending entry's `onData` before the terminal settles it.
+ */
+function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number): Promise<ResponseFrame> {
+	return new Promise<ResponseFrame>((resolve, reject) => {
+		const id = ++t.nextId; // monotonic per tunnel
+		const timer =
+			timeoutMs !== undefined
+				? setTimeout(() => {
+						t.pending.delete(id);
+						reject(new Error(`request "${frame.op}" timed out after ${Math.round(timeoutMs / 1000)}s`));
+					}, timeoutMs)
+				: undefined;
+		t.pending.set(id, {
+			resolve: (f) => {
+				if (timer) clearTimeout(timer);
+				resolve(f);
+			},
+			reject: (e) => {
+				if (timer) clearTimeout(timer);
+				reject(e);
+			},
+		});
+		try {
+			t.child!.stdin!.write(encodeFrame({ ...frame, id } as RequestFrame));
+		} catch (err) {
+			t.pending.delete(id);
+			if (timer) clearTimeout(timer);
+			reject(new Error(tunnelUnavailable(t.host.name, errMessage(err))));
+		}
+	});
+}
+
+function dispatch(t: HostTunnel, frame: Frame): void {
+	if ("op" in frame) return; // our own requests echoed back are not a thing; ignore defensively
+	const pending = t.pending.get(frame.id);
+	if (!pending) return; // a late frame for a settled/timed-out request
+	if (frame.type === "data") {
+		pending.onData?.(decodeB64(frame.data));
+		return;
+	}
+	if (frame.type === "result" || frame.type === "done" || frame.type === "error") {
+		t.pending.delete(frame.id);
+		pending.resolve(frame);
+	}
+	// `cancel` is our own control tag; the agent never sends it.
+}
+
+function failTunnel(t: HostTunnel, detail: string): void {
+	const err = new Error(tunnelUnavailable(t.host.name, detail));
+	for (const p of t.pending.values()) p.reject(err);
+	t.pending.clear();
+	setState(t, "down", { detail });
+}
+
+/** Exponential backoff: 1 s, doubling, capped at 30 s (plan Task 8 Step 2). */
+export function backoffDelayMs(attempt: number): number {
+	return Math.min(1000 * 2 ** Math.max(0, attempt), 30_000);
+}
+
+function scheduleReconnect(t: HostTunnel): void {
+	if (t.stopping || t.timer) return;
+	const delay = backoffDelayMs(t.attempt++);
+	appendLog(`${t.host.name}: reconnect in ${delay}ms (attempt ${t.attempt})`);
+	t.timer = setTimeout(() => {
+		t.timer = undefined;
+		void installHost(t.host).catch(() => {
+			// failTunnel already recorded the state
+		});
+	}, delay);
+	t.timer.unref?.();
+}
+
+/** Install step 4: the serve channel — spawn, frame reader, ping, ready. */
+async function openServeChannel(t: HostTunnel): Promise<void> {
+	setState(t, "connecting");
+	const child = deps.spawn(
+		"ssh",
+		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host.name), remoteCommand: `${REMOTE_BINARY} serve` }),
+		{ stdio: ["pipe", "pipe", "pipe"] },
+	);
+	t.child = child;
+	t.reader = createFrameReader();
+	child.stdout!.on("data", (d: Buffer) => {
+		let frames: Frame[];
+		try {
+			frames = t.reader(d);
+		} catch (err) {
+			failTunnel(t, `frame decode failed: ${errMessage(err)}`);
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// dying already
+			}
+			return;
+		}
+		for (const f of frames) dispatch(t, f);
+	});
+	child.stderr!.on("data", (d: Buffer) => {
+		appendLog(`${t.host.name}: ${d.toString("utf8").trimEnd()}`);
+	});
+	child.on("error", (err) => {
+		if (t.child === child) failTunnel(t, errMessage(err));
+	});
+	child.on("exit", (code, signal) => {
+		if (t.child !== child) return; // a stale channel from a restart
+		t.child = undefined;
+		const detail = t.stopping
+			? "stopped"
+			: `agent channel closed (exit ${code ?? `signal ${signal ?? "unknown"}`})`;
+		failTunnel(t, detail);
+		if (t.stopping) {
+			setState(t, "idle");
+			return;
+		}
+		scheduleReconnect(t);
+	});
+	const ping = await request(t, { op: "ping" }, PING_TIMEOUT_MS);
+	if (!("type" in ping) || ping.type !== "result") {
+		const message =
+			"type" in ping && ping.type === "error"
+				? ping.message
+				: `unexpected ping response: ${"type" in ping ? ping.type : "request frame"}`;
+		throw new Error(message);
+	}
+	const result = ping;
+	if (result.protocol !== PROTOCOL_VERSION) {
+		throw new Error(
+			`agent speaks protocol ${String(result.protocol)}, extension speaks protocol ${PROTOCOL_VERSION} — rebuild the agent`,
+		);
+	}
+	t.attempt = 0;
+	setState(t, "ready", { version: result.version });
+}
+
+/** The per-host install flow, run once per host, isolated: one failure marks one host down. */
+async function installHost(h: RemoteHostConfig): Promise<void> {
+	const t = ensureTunnel(h);
+	if (t.installing) return t.installing;
+	t.stopping = false;
+	t.installing = (async () => {
+		try {
+			await buildIfStale(t);
+			openControlMaster(t);
+			await ensureRemoteBinary(t);
+			await openServeChannel(t);
+		} catch (err) {
+			if (t.child) {
+				try {
+					t.child.stdin?.end();
+				} catch {
+					// dying already
+				}
+				t.child = undefined;
+			}
+			failTunnel(t, errMessage(err));
+		} finally {
+			t.installing = undefined;
+		}
+	})();
+	return t.installing;
+}
+
+/**
+ * Install every host (parallel, isolated): build-if-stale, ControlMaster,
+ * version probe, push, serve + ping. Never rejects — a host that fails is
+ * marked down with the reason in its state, and calls aimed at it error
+ * naming it (Review Focus 3).
+ */
+export async function startAll(onState: (s: TunnelState) => void): Promise<void> {
+	stateListener = onState;
+	const cfg = remoteConfig();
+	if (!cfg || refusal !== undefined) return;
+	await Promise.all(Object.values(cfg.hosts).map((h) => installHost(h).catch(() => {})));
+}
+
+/**
+ * Stop every serve channel with stdin EOF (the agent exits 0 on its own
+ * channel) and stop reconnect timers. The ControlMaster sockets are
+ * machine-scoped and shared (rev 5): this function never kills a master and
+ * never runs `ssh -O exit` — idle masters expire via ControlPersist=1800.
+ */
+export async function stopAll(): Promise<void> {
+	const exits: Promise<void>[] = [];
+	for (const t of tunnels.values()) {
+		t.stopping = true;
+		if (t.timer) {
+			clearTimeout(t.timer);
+			t.timer = undefined;
+		}
+		if (t.child) {
+			const child = t.child;
+			t.child = undefined;
+			exits.push(
+				new Promise<void>((resolve) => {
+					child.once("exit", () => resolve());
+					try {
+						child.stdin?.end();
+					} catch {
+						// EPIPE: the channel already closed; the exit (if any) already fired
+						resolve();
+					}
+				}),
+			);
+		}
+		const err = new Error(tunnelUnavailable(t.host.name, "stopped"));
+		for (const p of t.pending.values()) p.reject(err);
+		t.pending.clear();
+		setState(t, "idle");
+	}
+	await Promise.all(exits);
+}
+
+/** Bring one host down and up again with a fresh channel, backoff reset. */
+export async function restartHost(name: string): Promise<void> {
+	const cfg = remoteConfig();
+	const h = cfg?.hosts[name];
+	if (!h) throw new Error(`unknown host "${name}" — configured hosts: ${hostNames().join(", ")}`);
+	const t = tunnels.get(name);
+	if (t) {
+		t.stopping = true;
+		if (t.timer) {
+			clearTimeout(t.timer);
+			t.timer = undefined;
+		}
+		if (t.child) {
+			const child = t.child;
+			t.child = undefined;
+			await new Promise<void>((resolve) => {
+				child.once("exit", () => resolve());
+				try {
+					child.stdin?.end();
+				} catch {
+					resolve();
+				}
+			});
+		}
+		const err = new Error(tunnelUnavailable(t.host.name, "restarting"));
+		for (const p of t.pending.values()) p.reject(err);
+		t.pending.clear();
+		t.attempt = 0;
+		setState(t, "idle");
+	}
+	await installHost(h).catch(() => {
+		// state carries the failure
+	});
+}
+
+/** The ownership self-check over `pi.getAllTools()` winner rows (Task 9's seam). */
+export function selfCheck(tools: ToolInfoLike[]): OwnershipReport {
+	return checkOwnership(tools, [...OWNED_NAMES]);
+}
+
+/**
+ * The single policy gate. Checks arrive in order: configured, not refused,
+ * host name resolves, that host's tunnel is ready — every check **before**
+ * any path is touched, and no branch falls back to local. The returned
+ * `RemoteOps` maps every path argument through `mapPath` at call time
+ * (remote → the mapped path over the tunnel; local exception → node:fs;
+ * out-of-root → the loud error).
+ */
+export function opsFor(host?: string): RemoteOps {
+	const cfg = remoteConfig();
+	if (!cfg) {
+		const problem = configProblem();
+		throw new Error(
+			problem
+				? `remote mode is not configured — settings problem: ${problem}`
+				: "remote mode is not configured (settings.json has no remoteAgent.hosts)",
+		);
+	}
+	if (refusal !== undefined) throw new Error(`remote mode refused: ${refusal}`);
+	const resolved = resolveHost(cfg, host ?? cfg.default);
+	if ("error" in resolved) throw new Error(resolved.error);
+	const h = resolved.host;
+	const t = tunnels.get(h.name);
+	if (!t || t.current.state !== "ready" || !t.child) {
+		throw new Error(tunnelUnavailable(h.name, t?.current.detail ?? "not started — pi-remote installs tunnels at session_start"));
+	}
+	return buildOps(cfg, h, t);
+}
+
+/** Quote one constant-ish path for a remote `bash -c` (single-quote style). */
+function shellQuote(p: string): string {
+	return `'${p.replace(/'/g, `'\\''`)}'`;
+}
+
+async function tunnelExec(
+	t: HostTunnel,
+	req: { command: string; cwd: string; timeoutSec?: number; signal?: AbortSignal; onData: (b: Buffer) => void },
+): Promise<RemoteExecResult> {
+	const id = ++t.nextId;
+	const terminal = new Promise<ResponseFrame>((resolve, reject) => {
+		t.pending.set(id, { resolve, reject, onData: req.onData });
+	});
+	try {
+		t.child!.stdin!.write(
+			encodeFrame({
+				id,
+				op: "exec",
+				command: req.command,
+				cwd: req.cwd,
+				...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
+			}),
+		);
+	} catch (err) {
+		t.pending.delete(id);
+		throw new Error(tunnelUnavailable(t.host.name, errMessage(err)));
+	}
+	const onAbort = (): void => {
+		try {
+			t.child?.stdin?.write(encodeFrame({ id, type: "cancel" }));
+		} catch {
+			// the channel is already gone; the exit path rejects
+		}
+	};
+	if (req.signal) {
+		if (req.signal.aborted) onAbort();
+		else req.signal.addEventListener("abort", onAbort, { once: true });
+	}
+	let frame: ResponseFrame;
+	try {
+		frame = await terminal;
+	} finally {
+		req.signal?.removeEventListener("abort", onAbort);
+	}
+	if (frame.type === "done") {
+		const done = frame;
+		return {
+			exitCode: done.exitCode,
+			signal: done.signal,
+			timedOut: done.timedOut,
+			aborted: false,
+			pid: done.pid,
+			stdoutBytes: done.stdoutBytes,
+		};
+	}
+	if (frame.type === "error") {
+		const ef = frame;
+		// pi's bash contract: timeout and abort are outcomes the adapter
+		// throws on; every other code is a hard failure.
+		if (ef.code === "timeout") return { exitCode: 1, signal: null, timedOut: true, aborted: false, stdoutBytes: 0 };
+		if (ef.code === "aborted") return { exitCode: 1, signal: null, timedOut: false, aborted: true, stdoutBytes: 0 };
+		throw new Error(ef.message);
+	}
+	throw new Error(`unexpected terminal frame for exec: ${frame.type}`);
+}
+
+async function opFrame(t: HostTunnel, frame: RequestSpec): Promise<ResultFrame> {
+	const terminal = await request(t, frame);
+	if (terminal.type === "error") throw new Error((terminal as ErrorFrame).message);
+	if (terminal.type !== "result") throw new Error(`unexpected terminal frame for ${frame.op}: ${terminal.type}`);
+	return terminal as ResultFrame;
+}
+
+/** Local exec: the same `RemoteExecResult` contract on a local bash. */
+function localExec(req: {
+	command: string;
+	cwd: string;
+	timeoutSec?: number;
+	signal?: AbortSignal;
+	onData: (b: Buffer) => void;
+}): Promise<RemoteExecResult> {
+	return new Promise<RemoteExecResult>((resolve, reject) => {
+		let child: ChildProcess;
+		try {
+			child = deps.spawn("bash", ["-c", req.command], { cwd: req.cwd, stdio: ["ignore", "pipe", "pipe"] });
+		} catch (err) {
+			reject(err instanceof Error ? err : new Error(String(err)));
+			return;
+		}
+		let timedOut = false;
+		let aborted = false;
+		let stdoutBytes = 0;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		const termTimer =
+			req.timeoutSec !== undefined
+				? setTimeout(() => {
+						timedOut = true;
+						child.kill("SIGTERM");
+						killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+						killTimer.unref?.();
+					}, req.timeoutSec * 1000)
+				: undefined;
+		termTimer?.unref?.();
+		const onAbort = (): void => {
+			aborted = true;
+			child.kill("SIGTERM");
+		};
+		if (req.signal) {
+			if (req.signal.aborted) onAbort();
+			else req.signal.addEventListener("abort", onAbort, { once: true });
+		}
+		child.stdout?.on("data", (d: Buffer) => {
+			stdoutBytes += d.length;
+			req.onData(d);
+		});
+		child.stderr?.on("data", (d: Buffer) => req.onData(d));
+		child.on("error", reject);
+		child.on("exit", (code, signal) => {
+			if (termTimer) clearTimeout(termTimer);
+			if (killTimer) clearTimeout(killTimer);
+			req.signal?.removeEventListener("abort", onAbort);
+			const signum = signal ? (osConstants.signals as Record<string, number | undefined>)[signal] : undefined;
+			resolve({
+				exitCode: code ?? (signum !== undefined ? exitCodeForSignal(signum) : 1),
+				signal: signal ?? null,
+				timedOut,
+				aborted,
+				pid: child.pid,
+				stdoutBytes,
+			});
+		});
+	});
+}
+
+/** pi's `detectImageMimeType` mirror over magic bytes (PNG/JPEG/GIF/WebP). */
+function detectImageMagic(head: Buffer): string | null {
+	if (head.length >= 8 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return "image/png";
+	if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "image/jpeg";
+	const tag = head.subarray(0, 4).toString("latin1");
+	if (tag === "GIF8") return "image/gif";
+	if (tag === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+	return null;
+}
+
+interface WalkStats {
+	files: number;
+	truncated: boolean;
+}
+
+function globToRegExp(pattern: string): RegExp {
+	let re = "";
+	for (let i = 0; i < pattern.length; i++) {
+		const c = pattern[i]!;
+		if (c === "*") {
+			if (pattern[i + 1] === "*") {
+				re += ".*";
+				i++;
+			} else re += "[^/]*";
+		} else if (c === "?") re += "[^/]";
+		else re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
+	return new RegExp(`^${re}$`);
+}
+
+/** Walk a local tree for the local-exception ops; bounded, symlink-safe. */
+function walkFiles(root: string, ignore: Set<string>, limit: number, visit: (abs: string, rel: string) => boolean): WalkStats {
+	const stats: WalkStats = { files: 0, truncated: false };
+	const walk = (dir: string, relDir: string): boolean => {
+		let entries: Dirent[] = [];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return true;
+		}
+		for (const entry of entries) {
+			if (stats.files >= limit) {
+				stats.truncated = true;
+				return false;
+			}
+			const abs = path.join(dir, entry.name);
+			const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
+			if (entry.isDirectory()) {
+				if (ignore.has(entry.name) || entry.name === ".git" || entry.name === "node_modules") continue;
+				if (!walk(abs, rel)) return false;
+			} else if (entry.isFile()) {
+				stats.files++;
+				if (!visit(abs, rel)) return false;
+			}
+		}
+		return true;
+	};
+	walk(root, "");
+	return stats;
+}
+
+function localGrep(req: {
+	pattern: string;
+	path: string;
+	glob?: string | null;
+	ignoreCase: boolean;
+	literal: boolean;
+	context: number;
+	limit: number;
+}): GrepResult {
+	const matches: GrepResult["matches"] = [];
+	const context: GrepResult["context"] = [];
+	const re = req.literal
+		? new RegExp(req.pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), req.ignoreCase ? "i" : "")
+		: new RegExp(req.pattern, req.ignoreCase ? "i" : "");
+	const globRe = req.glob ? globToRegExp(req.glob) : undefined;
+	let truncated = false;
+	const isMatchFile = (abs: string): boolean => {
+		if (!globRe) return true;
+		return globRe.test(path.basename(abs)) || globRe.test(path.relative(req.path, abs));
+	};
+	const stats = walkFiles(req.path, new Set(), MAX_LOCAL_WALK_FILES, (abs) => {
+		if (!isMatchFile(abs)) return true;
+		let lines: string[];
+		try {
+			lines = readFileSync(abs, "utf8").split("\n");
+		} catch {
+			return true; // binary/unreadable: grep's answer for that file is "no match"
+		}
+		for (let i = 0; i < lines.length && matches.length < req.limit; i++) {
+			if (!re.test(lines[i]!)) continue;
+			matches.push({ path: abs, line: i + 1, text: lines[i]! });
+			for (let c = Math.max(0, i - req.context); c < Math.min(lines.length, i + 1 + req.context); c++) {
+				if (c === i) continue;
+				context.push({ path: abs, line: c + 1, text: lines[c]! });
+			}
+		}
+		return matches.length < req.limit;
+	});
+	truncated = stats.truncated;
+	return { matches, context, truncated, limitReached: matches.length >= req.limit, engine: "grep" };
+}
+
+function localFind(req: { pattern: string; path: string; limit: number }): FindResult {
+	const re = globToRegExp(req.pattern);
+	const paths: string[] = [];
+	const stats = walkFiles(req.path, new Set(), MAX_LOCAL_WALK_FILES, (abs, rel) => {
+		if (re.test(path.basename(abs)) || re.test(rel)) paths.push(abs);
+		return paths.length < req.limit;
+	});
+	return { paths, truncated: stats.truncated, engine: "find" };
+}
+
+function localGlob(pattern: string, cwd: string, opts: { ignore: string[]; limit: number }): string[] {
+	const re = globToRegExp(pattern);
+	const out: string[] = [];
+	walkFiles(cwd, new Set(opts.ignore), Math.max(opts.limit, 1), (abs, rel) => {
+		if (re.test(path.basename(abs)) || re.test(rel)) out.push(abs);
+		return out.length < opts.limit;
+	});
+	return out.slice(0, opts.limit);
+}
+
+/** Assemble the gated ops for one ready tunnel. */
+function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
+	const gate = (p: string): { remote: string } | { local: true } => {
+		const d = mapPath(cfg, h, p);
+		if (d.kind === "error") throw new Error(d.message);
+		return d.kind === "remote" ? { remote: d.path } : { local: true };
+	};
+	return {
+		host: h.name,
+		exec: async (req) => {
+			const g = gate(req.cwd);
+			if ("local" in g) return localExec(req);
+			return tunnelExec(t, { ...req, cwd: g.remote });
+		},
+		readFile: async (p) => {
+			const g = gate(p);
+			if ("local" in g) return await fsReadFile(p);
+			const r = await opFrame(t, { op: "read_file", path: g.remote });
+			return decodeB64(r.data ?? "");
+		},
+		access: async (p) => {
+			const g = gate(p);
+			if ("local" in g) {
+				await fsAccess(p);
+				return;
+			}
+			await opFrame(t, { op: "access", path: g.remote });
+		},
+		writeFile: async (p, content) => {
+			const g = gate(p);
+			if ("local" in g) {
+				await fsWriteFile(p, content);
+				return;
+			}
+			const data = encodeB64(typeof content === "string" ? Buffer.from(content, "utf8") : content);
+			await opFrame(t, { op: "write_file", path: g.remote, data });
+		},
+		mkdir: async (p) => {
+			const g = gate(p);
+			if ("local" in g) {
+				await fsMkdir(p, { recursive: true });
+				return;
+			}
+			await opFrame(t, { op: "mkdir", path: g.remote });
+		},
+		detectImageMimeType: async (p) => {
+			const g = gate(p);
+			if ("local" in g) {
+				const head = (await fsReadFile(p)).subarray(0, 16);
+				return detectImageMagic(head);
+			}
+			const r = await opFrame(t, { op: "mime", path: g.remote });
+			return r.mime ?? null;
+		},
+		isDirectory: async (p) => {
+			const g = gate(p);
+			if ("local" in g) return isDirectoryLocal(p);
+			// No stat op on the wire: `test -d` over exec is the agent's own tool.
+			const r = await tunnelExec(t, {
+				command: `test -d ${shellQuote(g.remote)} && exit 0 || exit 1`,
+				cwd: h.remoteCwd,
+				onData: () => {},
+			});
+			if (r.exitCode === 0) return true;
+			if (r.exitCode === 1) return false;
+			throw new Error(`isDirectory check failed on "${h.name}" (exit ${r.exitCode})`);
+		},
+		glob: async (pattern, cwd, opts) => {
+			const g = gate(cwd);
+			if ("local" in g) return localGlob(pattern, cwd, opts);
+			const r = await opFrame(t, { op: "find", pattern, path: g.remote, limit: Math.max(opts.limit, 1) * 4 });
+			const filtered = (r.paths ?? []).filter((p) => !opts.ignore.some((seg) => p.includes(`/${seg}/`)));
+			return filtered.slice(0, opts.limit);
+		},
+		grep: async (req) => {
+			const g = gate(req.path);
+			if ("local" in g) return localGrep(req);
+			const r = await opFrame(t, { op: "grep", ...req, path: g.remote });
+			return {
+				matches: r.matches ?? [],
+				context: r.context ?? [],
+				truncated: r.truncated ?? false,
+				limitReached: r.limitReached ?? false,
+				engine: r.engine === "grep" ? "grep" : "rg",
+			};
+		},
+		find: async (req) => {
+			const g = gate(req.path);
+			if ("local" in g) return localFind(req);
+			const r = await opFrame(t, { op: "find", ...req });
+			return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
+		},
+	};
+}
+
+// Local-exception fs helpers (the paths are local, so node:fs is the tool).
+function isDirectoryLocal(p: string): boolean {
+	try {
+		return statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+}

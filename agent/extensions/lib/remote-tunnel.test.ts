@@ -1,0 +1,588 @@
+/**
+ * The shared per-host tunnel registry.
+ *
+ * Tests run the registry against a fake `spawn` — the child_process seam is
+ * injected (the on-halt `HaltEffects` pattern), so the install flow, the
+ * request pump, per-host failure isolation, the `opsFor` policy gate and
+ * `stopAll`'s stdin-EOF discipline are all exercised without ssh, cargo or
+ * a network. The pinned behaviours are the plan's mandates:
+ * Review Focus 3 (a down host errors naming it, others keep working, never
+ * a local fallback), the exact `tunnel unavailable for host "<h>": <detail>`
+ * grammar, refusal-before-down-before-mapPath ordering, machine-scoped
+ * ControlMaster (stopAll never touches the master), and monotonic ids.
+ *
+ * Run from the repo root: `bun test agent/extensions/lib/remote-tunnel.test.ts`
+ */
+import { describe, expect, test, afterEach } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SpawnOptions } from "node:child_process";
+
+import {
+	EXEC_RESULT_CODES,
+	EXPECTED_VERSION_LINE,
+	REMOTE_ERROR_CODES,
+	encodeB64,
+	type Frame,
+	type ToolInfoLike,
+} from "./remote-protocol.js";
+import { REMOTE_BINARY, pushCommandFor, SENTINEL } from "./remote-config.js";
+import {
+	OWNED_NAMES,
+	backoffDelayMs,
+	configProblem,
+	hostNames,
+	isRemoteActive,
+	opsFor,
+	primaryHostName,
+	remoteConfig,
+	restartHost,
+	selfCheck,
+	setRefusal,
+	setTunnelDepsForTesting,
+	startAll,
+	stopAll,
+	tunnelStates,
+} from "./remote-tunnel.js";
+
+interface FakeChild extends EventEmitter {
+	stdin: {
+		written: Buffer[];
+		write(b: string | Uint8Array): boolean;
+		end(b?: string | Uint8Array): void;
+	};
+	stdout: EventEmitter;
+	stderr: EventEmitter;
+	pid: number;
+	kills: string[];
+	kill(signal?: string): boolean;
+	stdinEnded: boolean;
+}
+
+function fakeChild(): FakeChild {
+	const child = new EventEmitter() as FakeChild;
+	child.stdin = {
+		written: [],
+		write(b: string | Uint8Array): boolean {
+			child.stdin.written.push(Buffer.from(b as Uint8Array));
+			return true;
+		},
+		end(b?: string | Uint8Array): void {
+			if (b) child.stdin.written.push(Buffer.from(b as Uint8Array));
+			child.stdinEnded = true;
+			// Real ssh: stdin EOF closes the channel, the agent exits 0, ssh exits.
+			setTimeout(() => child.emit("exit", 0, null), 1);
+		},
+	};
+	child.stdout = new EventEmitter();
+	child.stderr = new EventEmitter();
+	child.pid = 400_000 + pidCounter++;
+	child.kills = [];
+	child.kill = (signal?: string) => {
+		child.kills.push(signal ?? "SIGTERM");
+		return true;
+	};
+	child.stdinEnded = false;
+	return child;
+}
+let pidCounter = 1;
+function writtenFrames(child: FakeChild): Frame[] {
+	return Buffer.concat(child.stdin.written)
+		.toString("utf8")
+		.split("\n")
+		.filter((l) => l.length > 0)
+		.map((l) => JSON.parse(l) as Frame);
+}
+
+function reply(child: FakeChild, frame: Frame): void {
+	child.stdout.emit("data", Buffer.from(JSON.stringify(frame) + "\n", "utf8"));
+}
+
+/** Let queued setTimeout(…, 1) fake events land. */
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+interface Env {
+	root: string;
+	agentDir: string;
+	projDir: string;
+	rustDir: string;
+	binFile: string;
+	cargo: FakeChild[];
+	bash: FakeChild[];
+	control: FakeChild[];
+	mux: { args: string[]; child: FakeChild }[];
+	serve: Map<string, FakeChild[]>;
+	cargoFails: boolean;
+	probeOutputs: string[];
+	pingResult: Record<string, unknown> | null;
+	cleanup(): void;
+}
+
+const DESIGN = {
+	default: "dev",
+	hosts: {
+		dev: { remote: "user@devhost", remoteCwd: "/srv/a" },
+		prod: { remote: "user@prodhost", remoteCwd: "/opt/a" },
+	},
+};
+
+function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: boolean } = {}): Env {
+	const root = mkdtempSync(join(tmpdir(), "remote-tunnel-"));
+	const agentDir = join(root, "agent");
+	const projDir = join(root, "proj");
+	const rustDir = join(root, "rust");
+	const binFile = join(root, "bin", "pi-remote-agent");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(projDir, { recursive: true });
+	mkdirSync(join(rustDir, "src"), { recursive: true });
+	mkdirSync(join(root, "bin"), { recursive: true });
+	const settings =
+		opts.withConfig === "none"
+			? {}
+			: opts.withConfig === "broken"
+				? { remoteAgent: { hosts: { dev: { remote: "u@d", remoteCwd: "relative/path" } } } }
+				: { remoteAgent: DESIGN };
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+	writeFileSync(join(rustDir, "Cargo.toml"), "[package]\n");
+	writeFileSync(join(rustDir, "src", "main.rs"), "fn main() {}\n");
+	writeFileSync(binFile, "PREBUILT-BIN");
+	if (opts.stale === true) {
+		// Stale: sources a minute newer than the artifact.
+		const fresh = new Date(Date.now() + 60_000);
+		utimesSync(join(rustDir, "Cargo.toml"), fresh, fresh);
+		utimesSync(join(rustDir, "src", "main.rs"), fresh, fresh);
+	} else {
+		// Not stale: make the sources a day older than the artifact.
+		const old = new Date(Date.now() - 86_400_000);
+		utimesSync(join(rustDir, "Cargo.toml"), old, old);
+		utimesSync(join(rustDir, "src", "main.rs"), old, old);
+	}
+
+	const env: Env = {
+		root,
+		agentDir,
+		projDir,
+		rustDir,
+		binFile,
+		cargo: [],
+		bash: [],
+		control: [],
+		mux: [],
+		serve: new Map(),
+		cargoFails: false,
+		probeOutputs: [EXPECTED_VERSION_LINE],
+		pingResult: null,
+		cleanup: () => {},
+	};
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+	const spawn = (command: string, args: string[], _options: SpawnOptions): FakeChild => {
+		const child = fakeChild();
+		if (command === "cargo") {
+			env.cargo.push(child);
+			setTimeout(() => {
+				if (env.cargoFails) {
+					child.stderr.emit("data", Buffer.from("error[E0433]: failed to resolve\n"));
+					child.emit("exit", 1, null);
+					return;
+				}
+				const out = join(rustDir, "target", "x86_64-unknown-linux-musl", "release");
+				mkdirSync(out, { recursive: true });
+				writeFileSync(join(out, "pi-remote-agent"), "FAKE-ARTIFACT");
+				child.emit("exit", 0, null);
+			}, 1);
+			return child as unknown as FakeChild;
+		}
+		if (command === "bash") {
+			env.bash.push(child);
+			setTimeout(() => {
+				child.stdout.emit("data", Buffer.from("hi\n"));
+				child.emit("exit", 0, null);
+			}, 1);
+			return child as unknown as FakeChild;
+		}
+		if (command !== "ssh") throw new Error(`fake spawn: unexpected command ${command}`);
+		if (args.includes("-N")) {
+			env.control.push(child);
+			return child as unknown as FakeChild;
+		}
+		const remote = args.at(-2)!;
+		const commandLine = args.at(-1)!;
+		if (commandLine === `${REMOTE_BINARY} serve`) {
+			const list = env.serve.get(remote) ?? [];
+			list.push(child);
+			env.serve.set(remote, list);
+			// Auto-answer the install ping; ops frames are answered per test.
+			const write = child.stdin.write.bind(child.stdin);
+			child.stdin.write = (b: string | Uint8Array): boolean => {
+				for (const line of Buffer.from(b as Uint8Array).toString("utf8").split("\n")) {
+					if (!line) continue;
+					const frame = JSON.parse(line) as { id: number; op?: string };
+					if (frame.op === "ping") {
+						reply(
+							child,
+							(env.pingResult ?? {
+								id: frame.id,
+								type: "result",
+								protocol: 1,
+								version: "0.1.0",
+								user: "u",
+								home: "/home/u",
+								cwd: "/srv/a",
+								pid: 77,
+							}) as Frame,
+						);
+					}
+				}
+				return write(b);
+			};
+			return child as unknown as FakeChild;
+		}
+		env.mux.push({ args, child });
+		setTimeout(() => {
+			if (commandLine === `${REMOTE_BINARY} --version`) {
+				const out = env.probeOutputs.length > 1 ? env.probeOutputs.shift()! : env.probeOutputs[0]!;
+				child.stdout.emit("data", Buffer.from(`${out}\n`));
+			}
+			child.emit("exit", 0, null);
+		}, 1);
+		return child as unknown as FakeChild;
+	};
+
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	setTunnelDepsForTesting({
+		spawn: spawn as unknown as (c: string, a: string[], o: SpawnOptions) => never,
+		cwd: projDir,
+		rustDir,
+		binFile,
+		logFile: join(root, "pi-remote.log"),
+	});
+	env.cleanup = () => {
+		setTunnelDepsForTesting(undefined);
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	};
+	return env;
+}
+
+let env: Env | undefined;
+
+afterEach(async () => {
+	if (env) {
+		await stopAll().catch(() => {});
+		env.cleanup();
+		env = undefined;
+	}
+});
+
+const serveOf = (e: Env, remote: string): FakeChild => {
+	const list = e.serve.get(remote);
+	expect(list, `expected a serve child for ${remote}`).toBeTruthy();
+	return list![list!.length - 1]!;
+};
+
+async function startReady(e: Env): Promise<void> {
+	await startAll(() => {});
+}
+
+describe("inert without configuration", () => {
+	test("no remoteAgent: every exported door says inert, nothing spawns", async () => {
+		env = makeEnv({ withConfig: "none" });
+		expect(remoteConfig()).toBeUndefined();
+		expect(configProblem()).toBeUndefined();
+		expect(hostNames()).toEqual([]);
+		expect(primaryHostName()).toBe("");
+		expect(isRemoteActive()).toBe(false);
+		expect(tunnelStates()).toEqual([]);
+		await startAll(() => {});
+		expect(env.cargo.length + env.control.length + env.mux.length + env.serve.size).toBe(0);
+		expect(() => opsFor()).toThrow(/not configured/);
+		await expect(stopAll()).resolves.toBeUndefined();
+	});
+
+	test("a broken remoteAgent surfaces as configProblem, config stays undefined", () => {
+		env = makeEnv({ withConfig: "broken" });
+		expect(remoteConfig()).toBeUndefined();
+		expect(configProblem()).toContain("remoteCwd");
+		expect(isRemoteActive()).toBe(false);
+		expect(() => opsFor()).toThrow(/not configured/);
+	});
+});
+
+describe("install flow", () => {
+	test("stale sources build first; probe, ping, ready", async () => {
+		env = makeEnv({ stale: true });
+		await startReady(env);
+		expect(env.cargo).toHaveLength(1);
+		expect(env.cargo[0]!.pid).toBeGreaterThan(0);
+		expect(readFileSync(env.binFile, "utf8")).toBe("FAKE-ARTIFACT");
+		const states = tunnelStates();
+		expect(states.map((s) => [s.name, s.state])).toEqual([
+			["dev", "ready"],
+			["prod", "ready"],
+		]);
+		expect(states[0]!.version).toBe("0.1.0");
+		expect(isRemoteActive()).toBe(true);
+		expect(hostNames()).toEqual(["dev", "prod"]);
+		expect(primaryHostName()).toBe("dev");
+	});
+
+	test("a stale remote binary is pushed over the mux, then re-probed", async () => {
+		env = makeEnv();
+		env.probeOutputs = ["pi-remote-agent 0.0.9 (protocol 1)", EXPECTED_VERSION_LINE];
+		await startReady(env);
+		// Per host: probe, push (stdin = the artifact), re-probe.
+		const devMux = env.mux.filter((m) => m.args.includes("user@devhost"));
+		expect(devMux[0]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
+		expect(devMux[1]!.args.at(-1)).toBe(pushCommandFor(REMOTE_BINARY));
+		expect(devMux[1]!.args).toContain("-n"); // binary rides stdin from the local file
+		expect(Buffer.concat(devMux[1]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
+		expect(devMux[2]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+	});
+
+	test("a failed build marks every host down with the first cargo error, and spawns no ssh", async () => {
+		env = makeEnv({ stale: true });
+		env.cargoFails = true;
+		await startReady(env);
+		const states = tunnelStates();
+		expect(states.every((s) => s.state === "down")).toBe(true);
+		expect(states[0]!.detail).toContain("error[E0433]");
+		expect(env.control.length).toBe(0);
+		expect(() => opsFor("dev")).toThrow(/tunnel unavailable for host "dev"/);
+	});
+
+	test("a protocol mismatch in the ping result is a loud down naming both versions", async () => {
+		env = makeEnv();
+		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
+		await startReady(env);
+		const states = tunnelStates();
+		expect(states.every((s) => s.state === "down")).toBe(true);
+		expect(states[0]!.detail).toContain("protocol 2");
+		expect(states[0]!.detail).toContain("protocol 1");
+	});
+
+	test("stopAll ends every serve channel and never kills the shared master (rev 5)", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serves = [...env.serve.values()].flat();
+		expect(serves.length).toBe(2);
+		await stopAll();
+		expect(serves.every((c) => c.stdinEnded)).toBe(true);
+		expect(env.control.length).toBe(2);
+		expect(env.control.every((c) => c.kills.length === 0)).toBe(true); // no `ssh -O exit`, no kill
+		await tick();
+		expect(tunnelStates().every((s) => s.state === "idle")).toBe(true);
+	});
+});
+
+describe("request pump", () => {
+	test("exec streams data frames, carries the mapped cwd, ids ascend, done resolves the exec result", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		expect(ops.host).toBe("dev");
+		const chunks: Buffer[] = [];
+		const p = ops.exec({ command: "echo hi", cwd: join(env.projDir, "sub"), onData: (b) => chunks.push(b) });
+		await tick();
+		const frames = writtenFrames(serve);
+		const execFrame = frames.find((f) => f.op === "exec") as {
+			id: number;
+			op: "exec";
+			command: string;
+			cwd: string;
+		};
+		expect(execFrame, "exec frame was written").toBeDefined();
+		expect(execFrame.command).toBe("echo hi");
+		expect(execFrame.cwd).toBe("/srv/a/sub"); // localCwd-relative into the host's remoteCwd
+		const ids = frames.map((f) => f.id);
+		expect(ids).toEqual([...ids].sort((a, b) => a - b)); // monotonic
+		reply(serve, { id: execFrame.id, type: "data", stream: "stdout", data: encodeB64("hi\n") });
+		reply(serve, {
+			id: execFrame.id,
+			type: "done",
+			exitCode: 0,
+			signal: null,
+			pid: 9,
+			timedOut: false,
+			stdoutBytes: 3,
+		});
+		const r = await p;
+		expect(Buffer.concat(chunks).toString("utf8")).toBe("hi\n");
+		expect(r).toEqual({ exitCode: 0, signal: null, timedOut: false, aborted: false, pid: 9, stdoutBytes: 3 });
+	});
+
+	test("an AbortSignal sends a cancel frame for that request id", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ac = new AbortController();
+		const p = opsFor("dev").exec({ command: "sleep 5", cwd: env.projDir, onData: () => {}, signal: ac.signal });
+		await tick();
+		const execFrame = writtenFrames(serve).find((f) => f.op === "exec") as { id: number };
+		ac.abort();
+		await tick();
+		expect(writtenFrames(serve)).toContainEqual({ id: execFrame.id, type: "cancel" });
+		reply(serve, {
+			id: execFrame.id,
+			type: "done",
+			exitCode: 143,
+			signal: "SIGTERM",
+			pid: 9,
+			timedOut: false,
+			stdoutBytes: 0,
+		});
+		expect((await p).exitCode).toBe(143);
+	});
+
+	test("every REMOTE_ERROR_CODES member is handled: timeout/aborted resolve the exec, the rest reject", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		for (const code of REMOTE_ERROR_CODES) {
+			const p = ops.exec({ command: "x", cwd: env.projDir, onData: () => {} });
+			await tick();
+			const frame = writtenFrames(serve).filter((f) => f.op === "exec").at(-1)! as { id: number };
+			reply(serve, { id: frame.id, type: "error", code, message: `boom ${code}`, timeoutSec: 5 });
+			if ((EXEC_RESULT_CODES as readonly string[]).includes(code)) {
+				const r = await p;
+				expect(r.timedOut || r.aborted, `${code} resolves as a terminal result`).toBe(true);
+			} else {
+				await expect(p, code).rejects.toThrow(`boom ${code}`);
+			}
+		}
+	});
+
+	test("read_file/write_file/access/map ops ride the tunnel; out-of-root and agent-dir paths obey the gate", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+
+		const rp = ops.readFile(join(env.projDir, "a.txt"));
+		await tick();
+		const rf = writtenFrames(serve).find((f) => f.op === "read_file") as { id: number; path: string };
+		expect(rf.path).toBe("/srv/a/a.txt");
+		reply(serve, { id: rf.id, type: "result", data: encodeB64("bytes"), size: 5 });
+		expect((await rp).toString("utf8")).toBe("bytes");
+
+		// Local-exception paths: no frame, node:fs bytes.
+		const localFile = join(env.agentDir, "local.txt");
+		writeFileSync(localFile, "local bytes");
+		expect((await ops.readFile(localFile)).toString("utf8")).toBe("local bytes");
+		await ops.writeFile(localFile, "rewritten");
+		expect(readFileSync(localFile, "utf8")).toBe("rewritten");
+		expect(writtenFrames(serve).some((f) => f.op === "read_file" && (f as { path: string }).path.includes("local.txt"))).toBe(false);
+
+		// Out-of-root: the loud mapPath error, nothing written.
+		await expect(ops.readFile("/etc/hosts")).rejects.toThrow(/outside the roots/);
+
+		// mkdir remote: frame + result.
+		const mp = ops.mkdir(join(env.projDir, "d"));
+		await tick();
+		const mf = writtenFrames(serve).find((f) => f.op === "mkdir") as { id: number; path: string };
+		expect(mf.path).toBe("/srv/a/d");
+		reply(serve, { id: mf.id, type: "result" });
+		await expect(mp).resolves.toBeUndefined();
+	});
+});
+
+describe("failure isolation and the policy gate", () => {
+	test("a serve child exit rejects only that host, with the exact grammar; the other host keeps working", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const devServe = serveOf(env, "user@devhost");
+		const prodServe = serveOf(env, "user@prodhost");
+		const devP = opsFor("dev").exec({ command: "x", cwd: env.projDir, onData: () => {} });
+		const prodP = opsFor("prod").exec({ command: "y", cwd: env.projDir, onData: () => {} });
+		await tick();
+		const prodFrame = writtenFrames(prodServe).find((f) => f.op === "exec") as { id: number };
+		devServe.emit("exit", 255, null);
+		await expect(devP).rejects.toThrow(/^tunnel unavailable for host "dev": /);
+		reply(prodServe, {
+			id: prodFrame.id,
+			type: "done",
+			exitCode: 0,
+			signal: null,
+			pid: 1,
+			timedOut: false,
+			stdoutBytes: 0,
+		});
+		expect((await prodP).exitCode).toBe(0); // prod untouched
+		await tick();
+		expect(tunnelStates().find((s) => s.name === "dev")!.state).toBe("down");
+		expect(tunnelStates().find((s) => s.name === "prod")!.state).toBe("ready");
+	});
+
+	test("refusal beats everything: opsFor throws the refusal even on a ready host; clearing restores", async () => {
+		env = makeEnv();
+		await startReady(env);
+		expect(isRemoteActive()).toBe(true);
+		setRefusal('tool "write" is owned by /npm/pi-better-edit/dist/index.js');
+		expect(isRemoteActive()).toBe(false);
+		expect(() => opsFor("dev")).toThrow(/remote mode refused.*write/m);
+		expect(() => opsFor("dev")).toThrow(/pi-better-edit/);
+		setRefusal(undefined);
+		expect(isRemoteActive()).toBe(true);
+		// The refusal string is cleared; the state stays refused until the
+		// documented recovery, restartHost (Task 9's clear path).
+		expect(() => opsFor("dev")).toThrow(/tunnel unavailable/); // the state is refused until restart
+		await restartHost("dev");
+		expect(() => opsFor("dev")).not.toThrow();
+	});
+
+	test("opsFor names an unstarted host as unavailable — no local fallback for a local-exception path either", async () => {
+		env = makeEnv();
+		expect(() => opsFor("dev")).toThrow(/^tunnel unavailable for host "dev"/);
+		// Checks come first: opsFor throws before any path is mapped, so the
+		// agent-dir path (a local read once ready) is unreachable while down.
+		expect(() => opsFor("dev").readFile(join(env.agentDir, "x"))).toThrow(/^tunnel unavailable for host "dev"/);
+	});
+
+	test("an unknown host name names the configured names", () => {
+		env = makeEnv();
+		expect(() => opsFor("staging")).toThrow(/unknown host "staging".*dev, prod/s);
+	});
+
+	test("restartHost ends the old channel and brings a new one up", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const old = serveOf(env, "user@devhost");
+		await restartHost("dev");
+		expect(old.stdinEnded).toBe(true);
+		expect(env.serve.get("user@devhost")).toHaveLength(2);
+		const fresh = serveOf(env, "user@devhost");
+		expect(fresh).not.toBe(old);
+		expect(tunnelStates().find((s) => s.name === "dev")!.state).toBe("ready");
+	});
+
+	test("backoffDelayMs: 1 s doubling, capped at 30 s", () => {
+		expect(backoffDelayMs(0)).toBe(1000);
+		expect(backoffDelayMs(1)).toBe(2000);
+		expect(backoffDelayMs(2)).toBe(4000);
+		expect(backoffDelayMs(4)).toBe(16000);
+		expect(backoffDelayMs(5)).toBe(30000);
+		expect(backoffDelayMs(50)).toBe(30000);
+	});
+});
+
+describe("self-check", () => {
+	test("OWNED_NAMES covers the routed seven; selfCheck passes only when every winner carries SENTINEL", () => {
+		env = makeEnv();
+		expect(OWNED_NAMES).toEqual(["bash", "write", "grep", "find", "read", "edit", "undo_last_edit"]);
+		const tools: ToolInfoLike[] = OWNED_NAMES.map((n) => ({
+			name: n,
+			description: `x ${SENTINEL}`,
+			sourceInfo: { path: "/ext/pi-remote/index.ts" },
+		}));
+		expect(selfCheck(tools).ok).toBe(true);
+		const lost = selfCheck(tools.map((t) => (t.name === "read" ? { ...t, description: "npm read" } : t)));
+		expect(lost.ok).toBe(false);
+		expect(lost.missing).toEqual([{ name: "read", winner: "/ext/pi-remote/index.ts" }]);
+	});
+});
