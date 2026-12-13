@@ -944,6 +944,18 @@ describe("the cwd client (Task 5)", () => {
 		expect(existsSync(pass)).toBe(false);
 	});
 
+	test("the askpass writer owns its directory: a missing states dir does not down the password host", async () => {
+		env = makeEnv({ withConfig: "pw" });
+		env.muxExits = [255, 0];
+		// The e2e's first suite caught this: installs run in parallel and the
+		// first publishStates to create the states dir can lose the race with
+		// ensureMaster's askpass write — ENOENT downed the password host.
+		rmSync(env.statesDir, { recursive: true, force: true });
+		await startReady(env);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		expect(existsSync(join(env.statesDir, "askpass-pw.sh"))).toBe(true);
+	});
+
 	test("a descendant seeds its cwd from PI_REMOTE_CWD: the connect replays it", async () => {
 		const saved = process.env.PI_REMOTE_CWD;
 		process.env.PI_REMOTE_CWD = JSON.stringify({ d: "/srv/inherited" });

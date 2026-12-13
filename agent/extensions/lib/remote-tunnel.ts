@@ -552,7 +552,12 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 	if (first.code === 0) return;
 	if (first.code === 255 && t.host.password !== undefined) {
 		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
-		const ap = askpassEnv(t.host, statesDir());
+		// The states dir may not exist yet — installs run in parallel and the
+		// first publishStates to create it can lose this race — so the writer
+		// owns its directory's existence, exactly like writeStatesFile does.
+		const dir = statesDir();
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const ap = askpassEnv(t.host, dir);
 		writeFileSync(ap.script, `#!/bin/sh\ncat ${ap.passFile}\n`, { mode: 0o700 });
 		writeFileSync(ap.passFile, `${t.host.password}\n`, { mode: 0o600 });
 		const second = await probe("password");
