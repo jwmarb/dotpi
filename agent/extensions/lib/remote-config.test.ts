@@ -231,10 +231,14 @@ describe("ssh argv, staleness, ownership", () => {
 		const control = sshArgs(DEV, "control", { controlPath });
 		expect(control).toContain("-N");
 		expect(control.at(-1)).toBe("user@devhost");
-		// mux mode: one-shot command, optional stdin file for the binary push.
-		const mux = sshArgs(DEV, "mux", { controlPath, remoteCommand: "true", stdinFile: "/tmp/bin" });
-		expect(mux).toContain("-n");
-		expect(mux).toContain("/tmp/bin");
+		// mux mode: one-shot command, and no stdin-file argv pair: `-n` is an
+		// ssh FLAG (stdin from /dev/null, takes no argument), so a bare file
+		// path there parses as the destination hostname. The push's bytes ride
+		// stdin — the tunnel's runTool pipes them — so sshArgs never sees the
+		// file and emits no `-n`; the host stays the destination.
+		const mux = sshArgs(DEV, "mux", { controlPath, remoteCommand: "true" });
+		expect(mux).not.toContain("-n");
+		expect(mux.at(-2)).toBe("user@devhost");
 		expect(mux.at(-1)).toBe("true");
 	});
 

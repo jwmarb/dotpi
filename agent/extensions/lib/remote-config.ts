@@ -244,15 +244,17 @@ export type SshMode = "control" | "mux" | "serve";
 /**
  * The ssh argv (the Builder's Calls row verbatim), without the `ssh`
  * program name. `control` opens the master (`-N`, no command); `mux` runs
- * one command over it (optionally feeding a local file to stdin — the
- * binary push); `serve` opens the framed tunnel channel. `-T` on command
+ * one command over it — a stdin-consuming command (the binary push) gets
+ * its bytes from the caller piping the child's stdin, never an ssh flag:
+ * `-n` takes no argument, and a bare file path would parse as the ssh
+ * destination; `serve` opens the framed tunnel channel. `-T` on command
  * modes: a pty would corrupt the byte stream. `BatchMode=yes` means a
  * passphrase prompt can never hang a session.
  */
 export function sshArgs(
 	host: RemoteHostConfig,
 	mode: SshMode,
-	o: { controlPath: string; remoteCommand?: string; stdinFile?: string },
+	o: { controlPath: string; remoteCommand?: string },
 ): string[] {
 	const args = [
 		"-o", "ControlMaster=auto",
@@ -266,7 +268,6 @@ export function sshArgs(
 		return [...args, "-N", host.remote];
 	}
 	args.push("-T");
-	if (o.stdinFile !== undefined) args.push("-n", o.stdinFile);
 	if (o.remoteCommand === undefined) {
 		throw new Error(`sshArgs: mode "${mode}" requires a remoteCommand`);
 	}

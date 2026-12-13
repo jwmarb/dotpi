@@ -339,7 +339,11 @@ describe("install flow", () => {
 		const devMux = env.mux.filter((m) => m.args.includes("user@devhost"));
 		expect(devMux[0]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(devMux[1]!.args.at(-1)).toBe(pushCommandFor(REMOTE_BINARY));
-		expect(devMux[1]!.args).toContain("-n"); // binary rides stdin from the local file
+		// No `-n <file>` argv pair: `-n` is an ssh flag (stdin from /dev/null,
+		// no argument) — a bare path there parses as the destination. The
+		// artifact's bytes ride stdin (asserted below).
+		expect(devMux[1]!.args).not.toContain("-n");
+		expect(devMux[1]!.args).not.toContain(env.binFile);
 		expect(Buffer.concat(devMux[1]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
 		expect(devMux[2]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(tunnelStates()[0]!.state).toBe("ready");
@@ -377,6 +381,24 @@ describe("install flow", () => {
 		expect(env.control.every((c) => c.kills.length === 0)).toBe(true); // no `ssh -O exit`, no kill
 		await tick();
 		expect(tunnelStates().every((s) => s.state === "idle")).toBe(true);
+	});
+
+	test("a second startAll on a ready tunnel ends the previous serve channel instead of stranding its agent", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const first = serveOf(env, "user@devhost");
+		await startAll(() => {});
+		const serves = env.serve.get("user@devhost")!;
+		expect(serves).toHaveLength(2);
+		const second = serves[1]!;
+		expect(second).not.toBe(first);
+		// The stale channel got the stopAll/restartHost EOF discipline: its
+		// agent exits 0 instead of lingering until teardown.
+		expect(first.stdinEnded).toBe(true);
+		expect(second.stdinEnded).toBe(false);
+		await tick(); // the stale channel's exit lands
+		// Its exit is guarded stale: the tunnel stays ready on the new channel.
+		expect(tunnelStates().find((s) => s.name === "dev")!.state).toBe("ready");
 	});
 });
 
@@ -490,6 +512,32 @@ describe("request pump", () => {
 		expect(mf.path).toBe("/srv/a/d");
 		reply(serve, { id: mf.id, type: "result" });
 		await expect(mp).resolves.toBeUndefined();
+	});
+
+	test("the find frame carries the mapped remote path, not the caller's raw path", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+
+		// Relative: resolves against localCwd, maps under the host's remoteCwd.
+		const rel = ops.find({ pattern: "*.ts", path: "known-tree", limit: 10 });
+		await tick();
+		const relFrame = writtenFrames(serve).filter((f) => f.op === "find").at(-1)! as { id: number; path: string };
+		expect(relFrame.path).toBe("/srv/a/known-tree");
+		reply(serve, { id: relFrame.id, type: "result", paths: ["/srv/a/known-tree/a/x.ts"], truncated: false, engine: "rg" });
+		expect(await rel).toEqual({ paths: ["/srv/a/known-tree/a/x.ts"], truncated: false, engine: "rg" });
+
+		// Absolute under localCwd: the same mapped path — the raw local path
+		// never rides the frame (the e2e find contract: results come back
+		// under the remote cwd).
+		const abs = ops.find({ pattern: "*.ts", path: join(env.projDir, "known-tree"), limit: 10 });
+		await tick();
+		const absFrame = writtenFrames(serve).filter((f) => f.op === "find").at(-1)! as { id: number; path: string };
+		expect(absFrame.path).toBe("/srv/a/known-tree");
+		expect(JSON.stringify(absFrame)).not.toContain(env.projDir);
+		reply(serve, { id: absFrame.id, type: "result", paths: [], truncated: false, engine: "find" });
+		expect(await abs).toEqual({ paths: [], truncated: false, engine: "find" });
 	});
 });
 

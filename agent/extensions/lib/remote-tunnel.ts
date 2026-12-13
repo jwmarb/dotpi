@@ -459,7 +459,7 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 		setState(t, "installing");
 		const push = await runTool(
 			"ssh",
-			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY), stdinFile: deps.binFile }),
+			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY) }),
 			{ stdinFile: deps.binFile, timeoutMs: 300_000 },
 		);
 		if (push.code !== 0) {
@@ -551,6 +551,20 @@ function scheduleReconnect(t: HostTunnel): void {
 /** Install step 4: the serve channel — spawn, frame reader, ping, ready. */
 async function openServeChannel(t: HostTunnel): Promise<void> {
 	setState(t, "connecting");
+	// A replacement channel (a second startAll on a ready tunnel) inherits
+	// nothing: the previous channel's stdin gets the same EOF discipline
+	// stopAll/restartHost use, so the previous agent exits 0 instead of
+	// lingering until teardown. Its exit is guarded stale in the handler
+	// below and cannot touch the new channel's state.
+	const stale = t.child;
+	if (stale) {
+		t.child = undefined;
+		try {
+			stale.stdin?.end();
+		} catch {
+			// EPIPE: the channel already closed; its exit (if any) already fired
+		}
+	}
 	const child = deps.spawn(
 		"ssh",
 		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host.name), remoteCommand: `${REMOTE_BINARY} serve` }),
@@ -1112,7 +1126,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		find: async (req) => {
 			const g = gate(req.path);
 			if ("local" in g) return localFind(req);
-			const r = await opFrame(t, { op: "find", ...req });
+			const r = await opFrame(t, { op: "find", ...req, path: g.remote });
 			return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
 		},
 	};
