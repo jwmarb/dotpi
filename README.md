@@ -183,7 +183,29 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | `auto-update/`     | `/update` + `pi_update` tool — version check on session start, at most every 4 hours                       |
 | `ralph-loop/`      | `/ralph-loop`, `/ulw-loop`, `/loop-stop` — completion loop with `--verify` gates                           |
 | `subagent-herdr/`  | `subagent` / `subagent_tasks` tools — event-driven delegation into herdr tabs                              |
+| `pi-remote/`      | `bash`/`write`/`grep`/`find` with an optional `host` parameter, routed over per-host SSH tunnels with no local fallback; remote `on_halt` watches; inert without `remoteAgent` — [its AGENTS.md](agent/extensions/pi-remote/AGENTS.md) carries the rulings |
+| `pi-better-edit/` | `read`/`edit`/`undo_last_edit` — vendored upstream with a remote-I/O seam and `(host, path)` store keying; inert without `remoteAgent` |
 | `lib/`             | Shared pi-free helpers: the `.env` parser, the layout resolver, the agent parser, widget measuring         |
+
+### Remote hosts (`remoteAgent`) 🌐
+
+[agent/extensions/pi-remote/](agent/extensions/pi-remote/) routes `bash`, `write`, `grep`, `find` (plus the vendored `read`/`edit`/`undo_last_edit` and remote `on_halt` watches) over persistent SSH tunnels: a static Rust agent on each host, one tunnel per host, an optional `host` parameter per call, and no silent local fallback. It is inert until `remoteAgent` is configured — **per project** (`.pi/settings.json`), since a global key would drag every local-only session into remote mode.
+
+```json
+"remoteAgent": {
+  "default": "dev",
+  "hosts": {
+    "dev":  { "remote": "user@devhost",  "remoteCwd": "/srv/a" },
+    "prod": { "remote": "user@prodhost", "remoteCwd": "/opt/a" }
+  }
+}
+```
+
+- **One authentication per host per machine.** Each host gets a machine-scoped ControlMaster (`ControlPath=/tmp/pi-remote-<uid>-<fnv1a8(host)>.sock`, `ControlPersist=1800`): shared across pi processes, so subagent children join the existing master instead of re-handshaking (FIDO2/MFA hosts included). No process ever exits a shared master; idle masters expire on their own.
+- **The agent binary builds once, for the remote's arch.** `x86_64-unknown-linux-musl`, statically linked; the extension builds it at `session_start` when the crate sources are newer than the artifact. This host's rustup is `--no-modify-path`, so builds need `PATH="$HOME/.cargo/bin:$PATH"` (measured ruling in [pi-remote/AGENTS.md](agent/extensions/pi-remote/AGENTS.md)).
+- **The fff search family deactivates automatically.** In remote mode `pi.setActiveTools` prunes `ffgrep`/`fffind` every run — no settings toggle; `grep`/`find` are re-registered remotely.
+- **E2E:** `bash agent/extensions/pi-remote/e2e/run.sh` — four Docker sshd hosts on ports 2222–2225 ([the harness README](agent/extensions/pi-remote/e2e/README.md) and the [design doc](docs/superpowers/specs/2026-12-12-remote-agent-design.md) own the details). The suites self-skip under `./scripts/check.sh` without Docker.
+
 
 ## Subagents 🤖
 
@@ -356,6 +378,10 @@ Two things are genuinely Linux/macOS-only and degrade on Windows: the `--verify`
 - **Test/host version skew.** `bun test` resolves the packages pi normally injects by walking up to `~/node_modules`, which lags the running pi (0.75.4 vs 0.85.1 today). A test that passes here can still disagree with the live host.
 - **Runtime verification needs Docker.** Without a working daemon the `--verify` gate returns `inconclusive` and the loop stops rather than assuming success — "I could not run it" never reads as "it works".
 - **Tests are not type-checked.** Every tsconfig scope excludes `*.test.ts`, so no scope typechecks the test suites. bun runs them and `check.sh` discovers them, but a type slip in a test surfaces at `bun test` runtime, not at `typecheck`.
+- **Image reads delegate to the local tree.** In remote mode `read` delegates image blocks to the built-in read, which reads the local filesystem — an image "on" a remote host is served from the local tree (probe residual finding 3; documented, not fixed).
+- **`grep` does not surface the engine or its own truncation flag.** The agent reports which engine ran (`rg`/`grep`) and a `truncated` flag; the extension surfaces the match-limit and byte-cap truncations in `details`, but not those two.
+- **`!` commands ride the primary tunnel.** `user_bash` carries no `host` parameter (v1; noted, not fixed).
+- **Host routing is per-call, not last-writer-wins.** The ambient host slot is an `AsyncLocalStorage` (probe finding 4, fixed in 544b6a3): two overlapping calls for different hosts never see each other's host.
 
 ## Credits 🙏
 

@@ -647,3 +647,16 @@ Captured from `pi.getAllTools()` at `session_start` with `PI_PROBE_ARMED=skip-pa
 2. **Tasks 11/12** (vendored `read`/`edit`/`undo_last_edit` vs `npm:pi-better-edit`): the plan's ordering — "the local copy must own the names **before** the npm copy leaves, so there is never a window with no owner" — is **refuted by the probe**: with both registered, pi exits 1 (the exact `read`/`edit`/`undo_last_edit` conflicts above). The safe ordering is the opposite: **remove `npm:pi-better-edit` from settings first (Task 12), then let the vendored copy register** — and land both in one deployment, because the "no owner" window that the plan fears is harmless (pi's built-in `read`/`edit` are replaceable and come back) while the "both owners" window is a machine-wide boot failure.
 3. **Task 7** (`checkOwnership`): the incumbent is readable per the sentinel channel; also note a co-registration conflict is not survivable at runtime — the refusal must prevent registration, not report after it.
 4. **Search deactivation** (plan's `batt` row): the active fff names to deactivate are exactly `ffgrep` + `fffind` on both runtimes; `fff-multi-grep`/`multi_grep` do not exist as registered tools on this install and need no deactivation.
+
+## Facts measured post-probe (Task 15)
+
+- **Model-free pi invocation** — recorded above under "e2e invocation":
+  `pi --mode rpc --no-session --offline </dev/null` fires `session_start` on
+  both runtimes; the plan's `pi -p "ping" --no-session --offline` fallback
+  was not needed and not used.
+- **Musl target install path (Task 5, this host):** `rustup target add
+  x86_64-unknown-linux-musl` through `~/.cargo/bin/rustup` — rustup is
+  installed `--no-modify-path`, so `~/.cargo/bin` is not on PATH and builds
+  need `PATH="$HOME/.cargo/bin:$PATH"`. The musl-tools + `.cargo/config.toml`
+  linker fallback was not needed (same ruling in
+  `agent/extensions/pi-remote/AGENTS.md`).

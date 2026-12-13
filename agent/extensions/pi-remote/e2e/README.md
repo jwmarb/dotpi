@@ -1,4 +1,4 @@
-# pi-remote e2e — single-host Docker sshd harness (plan Task 13)
+# pi-remote e2e — Docker sshd harness (plan Tasks 13 + 14)
 
 End-to-end tests for the pi-remote tunnel stack: the TypeScript side
 (`agent/extensions/lib/remote-{protocol,config,tunnel}.ts`) against the real
@@ -19,32 +19,44 @@ That is the whole interface. The harness:
    `--no-modify-path` on this host, see `../AGENTS.md`);
 2. builds `sshd.Dockerfile` twice — `pi-remote-e2e-sshd:rg` (the ripgrep
    host) and `pi-remote-e2e-sshd:norg` (ripgrep removed);
-3. starts both containers on `127.0.0.1:2222` / `127.0.0.1:2223` (the ports
-   are pinned by the plan; a busy port fails loudly rather than renumbering);
-4. generates a throwaway ed25519 key and a throwaway ssh config, seeds
-   `authorized_keys` (0600, owner `agent`) in both containers;
+3. starts **four** containers on `127.0.0.1:2222` (rg) / `:2223` (norg) /
+   `:2224` (dev) / `:2225` (prod) — the ports are pinned by the plan; a busy
+   port fails loudly rather than renumbering. dev/prod each get their own
+   `remoteCwd` (`/srv/e2e-dev`, `/srv/e2e-prod`), so "bash with host 'prod'
+   runs there: its pwd is prod's remoteCwd" is a real assertion, not a
+   shared-directory tautology;
+4. generates a throwaway ed25519 key and a throwaway ssh config (four
+   aliases), seeds `authorized_keys` (0600, owner `agent`) in all four;
 5. writes a temp project `.pi/settings.json` whose `remoteAgent.hosts` name
-   the two hosts (`rg` → `agent@e2e-rg`, `norg` → `agent@e2e-norg`,
-   `remoteCwd /srv/e2e`), and exports `PI_REMOTE_E2E=1`,
+   all four (`rg` → `agent@e2e-rg`, `norg` → `agent@e2e-norg`, both
+   `remoteCwd /srv/e2e`; `dev` → `agent@e2e-dev` `/srv/e2e-dev`; `prod` →
+   `agent@e2e-prod` `/srv/e2e-prod`), and exports `PI_REMOTE_E2E=1`,
    `PI_CODING_AGENT_DIR=<temp agent dir>`, `PI_REMOTE_E2E_PROJECT`,
    `PI_REMOTE_E2E_SSH_CONFIG`;
 6. runs `PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/`;
 7. tears everything down on **every** exit path (trap): containers, temp
-   dirs, and the ControlPath sockets + master processes of the e2e hosts.
+   dirs, and the ControlPath sockets + master processes of the e2e hosts
+   (the harness owns those masters — the production "never `-O exit` a
+   shared master" rule is about live pi sessions).
 
 ## Requirements
 
 - a running Docker daemon, `bun`, `ssh`/`ssh-keygen` clients;
-- free ports 2222 and 2223 on 127.0.0.1;
+- free ports 2222–2225 on 127.0.0.1;
 - cargo with the `x86_64-unknown-linux-musl` target — only consulted when the
   agent binary is missing or stale.
 
-## The two hosts
+## The four hosts
 
 - **`rg`** — ripgrep installed: the preference-order engine for `grep`/`find`.
 - **`norg`** — ripgrep removed: exercises the GNU `grep -rn` / `find(1)`
   fallbacks end-to-end, and the `no_search_binary` error (a `PI_REMOTE_SEARCH=rg`
   pin cannot be satisfied there).
+- **`dev` / `prod`** — Task 14's routing hosts: both from the rg image with
+  their own `remoteCwd`, so per-host routing, failure isolation, cross-host
+  undo and the subagent round-trip are asserted against distinct machines.
+  (`policy.test.ts`'s "ghost" host — a missing `remoteCwd` — is a settings
+  entry only, no container; its socket is still cleaned.)
 
 ## The suites
 
@@ -58,24 +70,39 @@ That is the whole interface. The harness:
   remotely), agent-dir and project `.pi` paths stay local, out-of-root paths
   reject loudly (host, path, both cwds, both roots named) with no remote
   syscall, and a host whose `remoteCwd` does not exist errors loudly.
+- `multi-host.test.ts` — Task 14: routing per `host`, the default host, an
+  unknown host, failure isolation (dev down, prod serves), tunnel recovery,
+  undo and hash anchors never crossing hosts, and the subagent round-trip
+  (two pi processes, one host, own tunnels, own wakes).
+- `better-edit.test.ts` — the vendored extension driven for real: remote
+  anchors, stable anchors across an edit, stale-anchor refusal, `undo_last_edit`
+  restoring remote bytes, and the unconfigured local path.
+- `halt-wake.test.ts` — remote `on_halt` watches: the wake names the host,
+  timeout/kill classification, bounded capture, the down-host error, early
+  sleep wake on a remote steer, cancel/kill.
+- `zz-experiment.test.ts` — a committed throwaway measurement (proves a
+  driver's import does not share the child extension's jiti cache); its
+  keep-or-delete ruling is recorded in its run's receipt.
 
-Both specs start with `const live = process.env.PI_REMOTE_E2E === "1" ?
+All suites start with `const live = process.env.PI_REMOTE_E2E === "1" ?
 describe : describe.skip;` — without the env var they self-skip, so
 `./scripts/check.sh` stays green on machines without Docker.
 
 ## Rulings (measured while building this, not guessed)
-- **Measured lib bug, worked around in the spawn seam (reported, not fixed):
-  `lib/remote-config.ts`'s `sshArgs` emits the binary push's stdin file as
-  `-n <file>` argv — but `-n` is an ssh FLAG (stdin from /dev/null), not a
-  valued option. Measured on the first harness run: the binary path parses as
-  the destination hostname and `agent@<host>` becomes the remote command's
+
+- **Measured lib bug — reported by the first harness run, fixed in
+  `lib/remote-config.ts` (83c5f76):
+  `sshArgs` used to emit the binary push's stdin file as `-n <file>` argv —
+  `sshArgs` used to emit the binary push's stdin file as `-n <file>` argv —
+  but `-n` is an ssh FLAG (stdin from /dev/null), not a valued option.
+  Measured on the first harness run: the binary path parses as the
+  destination hostname and `agent@<host>` becomes the remote command's
   first word — `bash: agent@e2e-rg: command not found`, exit 127 (the fixed
   ControlPath master masked it into a remote bash error instead of a
-  resolution failure). `runTool` already pipes the file's bytes into the
-  child's stdin, so the e2e spawn wrapper strips the `-n <file>` pair,
-  making the push invocation ssh-correct. `lib/` is out of this task's
-  scope; the fix belongs in `sshArgs` (drop the `-n` emission) and its unit
-  test (`remote-config.test.ts` pins the pair).
+  resolution failure). The fix: `sshArgs` no longer emits the pair (the
+  tunnel pipes the file's bytes into the child's stdin, as `runTool`
+  already did). The e2e spawn wrappers still strip a `-n <file>` pair
+  defensively; `remote-config.test.ts` pins `not.toContain("-n")`.
 
 - **The ssh config rides `-F` through the tunnel's injected spawn seam**, not
   `$HOME/.ssh/config`: OpenSSH 10.6p2 on this host reads its per-user config
@@ -85,23 +112,27 @@ describe : describe.skip;` — without the env var they self-skip, so
   `StrictHostKeyChecking=no` / `UserKnownHostsFile=/dev/null` for the e2e
   aliases only; the test files wrap the tunnel's `spawn` to prepend `-F`.
   The user's real `~/.ssh/config` is never touched.
+
 - **`git` is installed in the image** beyond the plan's package list: the
   known tree must be a real git repository for ripgrep 16 to apply
   `.gitignore` at all — an empty `.git` directory does not trigger the rules
   (measured), and the agent's search args are fixed (`--no-config`, no
   `--no-require-git`).
+
 - **`no_search_binary` is driven directly over `exec`** on the `norg` host
   (`PI_REMOTE_SEARCH=rg <agent> serve` fed a grep frame): the serve
   channel's agent env is fixed at spawn and the tunnel carries no per-host
   env, so the pin is applied to the very binary the tunnel serves. The
   asserted contract is the agent's: pinned-but-missing → `no_search_binary`
   naming the remote PATH, no silent fallback, no silent install.
+
 - **`find` + `.gitignore`:** rg 16 applies `.gitignore` to `--files` only
   *without* an explicit `--glob` (an explicit glob overrides the ignore
   rules — measured). The agent's find passes `--glob`, so a matching glob
   lists gitignored files; the gitignore contract is pinned by the grep test
   (rg's *search* skips gitignored paths inside a repo), and the find test
   pins the measured behaviour instead of the plan's aspirational wording.
+
 - **Timeout/cancel grammar:** the e2e mirrors `pi-remote/index.ts`'s
   `bashOperations.exec` throws (`timeout:<secs>`, `aborted`) over
   `opsFor().exec` — the tunnel maps the agent's `timeout`/`aborted` error

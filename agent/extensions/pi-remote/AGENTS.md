@@ -24,6 +24,19 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
 - **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel
   state transitions append to `agent/logs/pi-remote.log` through the lib's `appendLog`.
 
+## Subagent policy (rev 5)
+
+Children are separate pi processes loading the same extensions and settings:
+they inherit remote mode and hold their own tunnels; the machine-scoped
+ControlMaster (`/tmp/pi-remote-<uid>-<fnv1a8(host)>.sock`, `ControlPersist=1800`)
+means no per-child handshake. A child spawned elsewhere than the orchestrator's
+cwd hits the loud out-of-root error by policy. `remoteAgent` is configured
+**per project** (`.pi/settings.json`) — a global key would drag every session,
+including local-only ones, into remote mode. Agents needing local execution
+(Docker `verifier`, `git-hooks`, `changed-files`) belong in local-mode
+sessions; remote projects verify tunnel-native (the project's own test/build
+commands run on the remote host via bash/`on_halt`).
+
 Measured rulings baked into the code: pi's bash `timeout` parameter is in SECONDS (pi's own
 schema and the built-in local ops agree — `resolveTimeoutMs` multiplies by 1000), so the wire's
 `timeoutSec` is `Math.ceil(timeout)` and the throw is `timeout:${timeout}` with that same value;

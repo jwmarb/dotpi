@@ -10,6 +10,7 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 - `agent/` — everything pi loads at runtime (extensions, agents, skills, prompts, themes, settings, machine state). Authoring grammars: `agent/AGENTS.md`
 
 - `agent/extensions/` — local pi extensions; **every top-level `*.ts` is auto-loaded at startup** (a subdir is entered only via its `index.ts`). Per-file inventory: `agent/extensions/AGENTS.md`. Count with `ls agent/extensions/*.ts | wc -l`.
+- `agent/extensions/pi-remote/rust/` — the pi-remote agent crate (Rust/cargo; static `x86_64-unknown-linux-musl` build). Its built binary lands gitignored at `agent/extensions/pi-remote/bin/pi-remote-agent` — the same artifact is pushed to every configured host.
 
 - `agent/agents/` — subagent definitions (Markdown + YAML frontmatter). `agent/skills/` — skills library grouped by category, `skills/<category>/<skill>/SKILL.md`; `agent/prompts/` — prompt templates (`git-commit.md`: Conventional Commits); `agent/themes/` — `tokyo-night.json`
 
@@ -94,6 +95,9 @@ bun test agent/extensions/ralph-loop/lib.test.ts        # ralph-loop
 bun test agent/extensions/kanban/                       # kanban: reducer/replay/guard/layout/args/runs + publish (mocks node:fs process-wide)
 bun test agent/extensions/model-fallback/               # fallback-chain state machine + the footer
 find agent/extensions -name '*.test.ts'   # the live suite list (check.sh discovers, never lists)
+bash agent/extensions/pi-remote/e2e/run.sh          # the four-host Docker sshd e2e harness (ports 2222-2225; self-skips under check.sh without Docker)
+pi --mode rpc --no-session --offline </dev/null     # model-free pi invocation (session_start fires in RPC mode on both runtimes — probe note)
+PATH="$HOME/.cargo/bin:$PATH" cargo build --release --target x86_64-unknown-linux-musl   # rustup is --no-modify-path on this host (pi-remote/AGENTS.md)
 ```
 
 In-session slash commands (typed into pi's TUI, not a shell): `/update`, `/mcp`, `/reload`, `/kanban` (`/kanban help`).
