@@ -62,7 +62,10 @@ pub struct Cancel {
 }
 
 impl Cancel {
-    /// A cancel that can never fire (sender already dropped).
+    /// A cancel that can never fire (sender already dropped). The serve loop
+    /// always registers a real cancel; this is the API for callers (and the
+    /// tests) that want none.
+    #[allow(dead_code)]
     pub fn none() -> Self {
         let (tx, rx) = watch::channel(false);
         drop(tx);

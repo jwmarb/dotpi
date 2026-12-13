@@ -4,6 +4,194 @@ mod exec;
 mod fs;
 mod search;
 
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use codec::{Control, ErrorCode, Frame, FrameReader, MAX_INFLIGHT};
+use exec::{ActiveExecs, CancelRegistry, FrameSink};
+
 fn main() {
-    // Task 3 wires the `serve` / `--version` subcommands here.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!(
+                "pi-remote-agent {} (protocol {})",
+                codec::AGENT_VERSION,
+                codec::PROTOCOL_VERSION
+            );
+        }
+        Some("serve") => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio multi-thread runtime");
+            runtime.block_on(serve());
+        }
+        _ => {
+            eprintln!("usage: pi-remote-agent <--version|serve>");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// stdout behind a mutex, one flush per frame — frames never interleave.
+struct LineSink {
+    out: Arc<Mutex<std::io::Stdout>>,
+}
+
+impl FrameSink for LineSink {
+    fn send(&mut self, frame: Frame) {
+        let bytes = codec::encode_line(&frame);
+        if let Ok(mut handle) = self.out.lock() {
+            let _ = handle.write_all(&bytes);
+            let _ = handle.flush();
+        }
+    }
+}
+
+/// What the stdin reader forwards to the serve loop.
+enum Inbound {
+    Cancel(u64),
+    Op(u64, Frame),
+}
+
+fn request_id(req: &codec::Request) -> u64 {
+    match req {
+        codec::Request::Ping { id } => *id,
+        codec::Request::Exec { id, .. } => *id,
+        codec::Request::ReadFile { id, .. } => *id,
+        codec::Request::WriteFile { id, .. } => *id,
+        codec::Request::Mkdir { id, .. } => *id,
+        codec::Request::Access { id, .. } => *id,
+        codec::Request::Mime { id, .. } => *id,
+        codec::Request::Grep { id, .. } => *id,
+        codec::Request::Find { id, .. } => *id,
+    }
+}
+
+/// The serve loop: stdin frames in, exactly one terminal frame per request
+/// id out. stdin EOF drains the in-flight ops — every request keeps its
+/// terminal frame — and exits 0; SIGTERM/SIGINT cancel every op, kill every
+/// child, and exit 0.
+async fn serve() {
+    let cancels = Arc::new(CancelRegistry::new());
+    let active = Arc::new(ActiveExecs::new());
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
+
+    // The blocking stdin reader lives off the runtime; it only decodes and
+    // forwards. FrameReader enforces the 1 MiB cap: an over-long line is
+    // rejected and its remainder swallowed until the next newline.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Inbound>();
+    std::thread::spawn({
+        let tx = tx.clone();
+        move || {
+            let forward = |decoded: Result<Frame, codec::CodecError>| match decoded {
+                Ok(Frame::Control(Control::Cancel { id })) => {
+                    let _ = tx.send(Inbound::Cancel(id));
+                }
+                Ok(Frame::Request(req)) => {
+                    let id = request_id(&req);
+                    let _ = tx.send(Inbound::Op(id, Frame::Request(req)));
+                }
+                Ok(Frame::UnknownRequest { id, op }) => {
+                    let _ = tx.send(Inbound::Op(id, Frame::UnknownRequest { id, op }));
+                }
+                // Responses are never inbound; bad lines are logged, not
+                // answered (they carry no trustworthy id).
+                Ok(Frame::Response(_)) => {}
+                Err(e) => eprintln!("pi-remote-agent: dropping bad frame: {e}"),
+            };
+            let mut reader = FrameReader::new();
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let mut chunk = [0u8; 8192];
+            let mut last_was_newline = true;
+            loop {
+                let n = match lock.read(&mut chunk) {
+                    Ok(0) => break, // EOF
+                    Ok(n) => n,
+                    Err(_) => break, // closed pipe
+                };
+                last_was_newline = chunk[n - 1] == b'\n';
+                for decoded in reader.push(&chunk[..n]) {
+                    forward(decoded);
+                }
+            }
+            // A final line without its newline still counts as a frame.
+            if !last_was_newline {
+                for decoded in reader.push(b"\n") {
+                    forward(decoded);
+                }
+            }
+        }
+    });
+    // The reader thread holds the only remaining sender: when it ends (EOF),
+    // rx.recv() yields None and the loop drains.
+    drop(tx);
+
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            inbound = rx.recv() => {
+                // The reader thread ended (EOF): drain below.
+                let Some(inbound) = inbound else { break };
+                match inbound {
+                    Inbound::Cancel(id) => cancels.cancel(id),
+                    Inbound::Op(id, frame) => {
+                        let sem = sem.clone();
+                        let cancels = cancels.clone();
+                        let active = active.clone();
+                        let out = out.clone();
+                        tasks.spawn(async move {
+                            if sem.acquire().await.is_err() {
+                                return; // semaphore closed — nothing left to serve
+                            }
+                            let out_op = out.clone();
+                            let inner = tokio::spawn(async move {
+                                let mut sink = LineSink { out: out_op };
+                                dispatch::handle(frame, &mut sink, &cancels, &active).await;
+                            });
+                            if inner.await.is_err() {
+                                // A panic in one op becomes an internal error
+                                // for that id; the loop survives.
+                                let mut sink = LineSink { out };
+                                sink.send(exec::error_frame(
+                                    id,
+                                    ErrorCode::Internal,
+                                    "internal error",
+                                ));
+                            }
+                        });
+                    }
+                }
+            }
+            _ = shutdown(cancels.clone(), active.clone()) => {
+                // shutdown() already cancelled every op and killed every
+                // child; leave without draining.
+                std::process::exit(0);
+            }
+        }
+    }
+
+    // stdin EOF: drain the in-flight ops so every request keeps its terminal
+    // frame, then exit 0.
+    while tasks.join_next().await.is_some() {}
+    cancels.cancel_all();
+    active.kill_all();
+}
+
+/// Resolve on SIGTERM or SIGINT, after cancelling every in-flight op and
+/// killing every child, so the process can exit 0 leaving nothing behind.
+async fn shutdown(cancels: Arc<CancelRegistry>, active: Arc<ActiveExecs>) {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    let mut intr = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = intr.recv() => {}
+    }
+    cancels.cancel_all();
+    active.kill_all();
 }

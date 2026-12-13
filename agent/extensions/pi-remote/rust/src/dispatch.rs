@@ -73,6 +73,9 @@ async fn request(
                 active,
             )
             .await;
+            // The request is answered: drop its cancel registration so the
+            // registry does not grow with every exec.
+            cancels.remove(id);
         }
         Request::ReadFile { id, path } => respond(sink, id, fs::read_file(&path)),
         Request::WriteFile {
