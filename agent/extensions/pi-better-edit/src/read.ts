@@ -1,0 +1,844 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createReadTool, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TruncationResult } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { Type, type Static } from "typebox";
+import { SENTINEL } from "../../lib/remote-protocol.js";
+import { hostParamSchema, remoteEnabled, withHost } from "./remote-ops.js";
+import { MAX_READ_WINDOWS, SERVED_MAX_LINES } from "./constants.js";
+import { HASH_LEN } from "./hashline/alphabet.js";
+import type { ServedRow } from "./served-session/serve-render.js";
+import { loadHashStore, type HashStore } from "./hash-store.js";
+import { scopedTool } from "./store-lifecycle.js";
+import { sessionFromContext, sessionKeyFor } from "./served-session/index.js";
+import { contentChecksum } from "./hashline/hasher.js";
+import { abortIf } from "./utils.js";
+import { loadP, loadGuide } from "./prompts.js";
+import {
+  decodeNormText,
+  loadFileKindAndText,
+  prepareFile,
+  type LFile,
+  type NormText,
+  type PrepareResult,
+} from "./file-content/index.js";
+import {
+  DEFAULT_ANCHOR_RADIUS,
+  DEFAULT_WINDOW_LIMIT,
+  OUTLINE_IGNORED_WINDOWS_WARNING,
+  admitReadRequest,
+  guardWindowsArray,
+  normalizeReadPayload,
+  planWindows,
+  type AdmittedRequest,
+  type AnchorResolver,
+  type RawReadParams,
+  type RenderMode,
+  type WindowPlan,
+} from "./file-content/admission.js";
+import { formatPageHeader } from "./file-content/served-header.js";
+import { toCwd } from "./paths.js";
+import { DomainError, withPayloadSubject } from "./domain-errors.js";
+import { notifyServedSpans, servedRowsToSpans } from "./served-spans.js";
+import { fileSnap } from "./file-reader.js";
+import {
+  adoptStatSnapshotFor,
+  snapshotHashFor,
+  snapshotIOFor,
+  upsertSnapshotsFor,
+} from "./snapshot-store";
+import { lineHashes } from "./hashline/hash-identity.js";
+import { reportDiagnostic, reportWarning } from "./diagnostics.js";
+import { endingName, resolveEffectiveEolFromCounts, terminatorKindsUsed } from "./eol-config.js";
+import { formatReadWarning } from "./domain-errors.js";
+import type { LineEndingCounts } from "./edit-diff.js";
+import { visibleLineTotal, walkLines } from "./file-content/line-walker.js";
+import type { SpanProvider } from "./read-expansion/provider-contract.js";
+import type { OutlineFoldRange } from "./hashline/resolve.js";
+
+/**
+ * Gaps between served single-line outline windows: the 1-based closed line intervals no outline
+ * row covers. The edit seam refuses a multi-line replacement whose strict interior covers one of
+ * these lines while it is still unserved (tranche 3 fold-gate), so an outline fold can never be
+ * silently erased. Sorted ascending; empty when every served line is adjacent.
+ */
+function outlineFoldRanges(servedLines: readonly number[]): OutlineFoldRange[] {
+  const folds: OutlineFoldRange[] = [];
+  for (let i = 1; i < servedLines.length; i++) {
+    const startLine = servedLines[i - 1]! + 1;
+    const endLine = servedLines[i]! - 1;
+    if (startLine <= endLine) folds.push({ startLine, endLine });
+  }
+  return folds;
+}
+import type { OutlineSymbol } from "./read-expansion/ast-provider.js";
+import { selectionRangeNote } from "./read-expansion/selection-range-note.js";
+import { recordProviderFailure } from "./read-expansion/audit.js";
+import {
+  resolveSelectionRangeMode,
+  resolveSelectionRangeModeWithSource,
+} from "./selection-range-config.js";
+/** Re-exported so callers that import the preview formatter through this module keep working. */
+export { fmtReadPreview } from "./file-content/preview.js";
+
+const R_DESC = loadP("../prompts/read.md");
+const R_SNIPPET = loadP("../prompts/read-snippet.md");
+
+function readGuide(): string[] {
+  return loadGuide("../prompts/read-guidelines.md");
+}
+
+const OUTLINE_MODE_DESCRIPTION = `Render mode: "served" (default) returns each line as a ${HASH_LEN}-char anchor plus content; "verbatim" returns plain text with no anchor prefix; "outline" serves only symbol declaration lines as anchors for orientation in a large file, then read the target window (caller windows are ignored).`;
+const readOffsetWindowSchema = Type.Object(
+  {
+    offset: Type.Optional(
+      Type.Integer({ minimum: 1, description: "Start line number (1-indexed). Defaults to 1." }),
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        description: `Number of lines to read. Defaults to ${DEFAULT_WINDOW_LIMIT} when \`offset\` is given.`,
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+const readAnchorWindowSchema = Type.Object(
+  {
+    around_anchor: Type.String({
+      minLength: HASH_LEN,
+      maxLength: HASH_LEN,
+      description: `A ${HASH_LEN}-character anchor this session served: the window centres on its line.`,
+    }),
+    radius: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        default: DEFAULT_ANCHOR_RADIUS,
+        description: `Lines before and after the anchor (default ${DEFAULT_ANCHOR_RADIUS}).`,
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+/**
+ * The union's two members must stay disjoint: both offset properties are optional, so an
+ * `{ around_anchor }` window would satisfy the offset member and skip the anchor's length check.
+ */
+const readWindowSchema = Type.Union([readAnchorWindowSchema, readOffsetWindowSchema]);
+
+// Ref: docs/.archive_adrs/0041-read-payload-flat-file-target-with-windows-and-top-level-mode.md
+export const readToolSchema = Type.Object(
+  {
+    file: Type.String({ description: "Path to the file to read (relative or absolute)." }),
+    windows: Type.Optional(
+      Type.Array(readWindowSchema, {
+        description: `One or more line ranges in this file, each either { offset, limit } or { around_anchor, radius }; at most ${MAX_READ_WINDOWS} in the default \`served\` mode, where every window's rows are served so anchors from all of them work in a single \`edit\`; ignored in outline mode, which serves only symbol declaration lines`,
+      }),
+    ),
+    mode: Type.Optional(
+      Type.Union([Type.Literal("served"), Type.Literal("verbatim"), Type.Literal("outline")], {
+        description: OUTLINE_MODE_DESCRIPTION,
+      }),
+    ),
+    // Task 11 seam: the `host` routing parameter exists only in remote mode (inert otherwise).
+    ...(remoteEnabled() ? { host: hostParamSchema() } : {}),
+  },
+  { description: OUTLINE_MODE_DESCRIPTION },
+);
+
+// Ref: docs/.archive_adrs/0041-read-payload-flat-file-target-with-windows-and-top-level-mode.md
+// Ref: docs/.archive_adrs/0040-read-payload-single-shape.md
+type ReadRenderWindowTarget = {
+  offset?: number;
+  limit?: number;
+  around_anchor?: string;
+  radius?: number;
+};
+type ReadRenderArgs = {
+  file?: string;
+  path?: string;
+  windows?: ReadonlyArray<ReadRenderWindowTarget>;
+  mode?: string;
+  /** Retired outer shape (docs/.archive_adrs/0040-read-payload-single-shape.md): history tolerance only, never produced anymore. */
+  files?: ReadonlyArray<{ file?: string }>;
+};
+/** Project the flat single-file payload onto the builtin renderer's keys (docs/.archive_adrs/0041-read-payload-flat-file-target-with-windows-and-top-level-mode.md D4/D5).
+ * Path is the call's own `file`, falling back through recorded-history shapes for rendering
+ * only. A range is derived only from exactly one simple `{ offset, limit }` window; anything
+ * else (multi-window, `around_anchor`) leaves the range absent rather than fabricating one.
+ * A multi-window call additionally reports its window count, which the caller appends to the
+ * call line. The result is a new object — `context.args` is never mutated. */
+function projectReadRenderArgs(args: ReadRenderArgs | undefined): {
+  path: string | undefined;
+  offset?: number;
+  limit?: number;
+  windowsCount?: number;
+} {
+  const windowCount = args?.windows?.length ?? 0;
+  const only = windowCount === 1 ? args!.windows![0] : undefined;
+  const ranged =
+    typeof only?.offset === "number" && typeof only?.limit === "number" ? only : undefined;
+  return {
+    path: args?.file ?? args?.path ?? args?.files?.[0]?.file,
+    ...(ranged !== undefined ? { offset: ranged.offset, limit: ranged.limit } : {}),
+    ...(windowCount >= 2 ? { windowsCount: windowCount } : {}),
+  };
+}
+
+interface PreparedTarget {
+  /** The path the caller named: the page header is the only chrome, and it names the file with this. */
+  file: string;
+  mode: RenderMode;
+  plan: WindowPlan;
+  prepared: PrepareResult;
+  /** The page's truncation, or `undefined` when the file rendered no page at all. */
+  truncation?: TruncationResult;
+  nextOffset?: number;
+  snapshotId?: string | undefined;
+  /** The finished selection-range clause this page's header carries, absent when it has none. */
+  noteClause?: string;
+  /**
+   * The trailing read warning this page discloses: the file's mixed-EOL counts and the EOL the next
+   * write will apply. Chrome, never a served row, not counted in `N lines total`.
+   */
+  readWarning?: string;
+}
+
+/** The `E_UNSUPPORTED_FILE` a non-text file owes, shaped exactly like the single-file read's. */
+function unsupportedFile(target: AdmittedRequest, prepared: PrepareResult): DomainError {
+  if (prepared.kind === "directory") {
+    return new DomainError("E_UNSUPPORTED_FILE", { path: target.file, kind: "directory" });
+  }
+  if (prepared.kind === "binary") {
+    return new DomainError("E_UNSUPPORTED_FILE", {
+      path: target.file,
+      kind: "binary",
+      ...(prepared.description !== undefined ? { description: prepared.description } : {}),
+    });
+  }
+  return new DomainError("E_UNSUPPORTED_FILE", { path: target.file, kind: "image" });
+}
+
+/** A file the read could not prepare at all (missing, unreadable, over budget, not text). */
+interface FailedTarget {
+  file: string;
+  /** The refusal text: a `DomainError`'s own message, or `file: message` for a foreign throw. */
+  message: string;
+}
+
+/** One entry of the result, in request order: a rendered file, or the failure that replaced it. */
+type FileResult = PreparedTarget | FailedTarget;
+
+function isPrepared(result: FileResult): result is PreparedTarget {
+  return "prepared" in result;
+}
+
+/** An image block the builtin read owns: this repo routes it, never decodes it. */
+interface DelegatedImageBlock {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+/** One entry of the call's `content` array: rendered text, or a routed image block. */
+type RoutedContent = { type: "text"; text: string } | DelegatedImageBlock;
+
+/**
+ * What a programmatic caller such as a codemode script receives, mirroring the builtin read: the
+ * text for a text read, or the image block with the text that accompanies it as `note`. The host
+ * hands a script `structuredContent` only for a tool that declares `outputSchema`, and the text
+ * blocks otherwise, which loses the image.
+ * The shape mirrors the builtin read; re-check it whenever the pi dev host moves.
+ */
+const readOutputSchema = Type.Union([
+  Type.String(),
+  Type.Object({
+    type: Type.Literal("image"),
+    data: Type.String(),
+    mimeType: Type.String(),
+    note: Type.String(),
+  }),
+]);
+
+/**
+ * Spread into the definition: the pinned pi dev host predates the typed field. Drop the
+ * indirection once the devDependency moves to a host that declares `outputSchema`.
+ */
+const readOutputContract = { outputSchema: readOutputSchema };
+
+function withReadOutput<T extends { content: readonly RoutedContent[] }>(
+  result: T,
+): T & { structuredContent: Static<typeof readOutputSchema> } {
+  const text = result.content.find((block) => block.type === "text")?.text ?? "";
+  const image = result.content.find((block) => block.type === "image");
+  return {
+    ...result,
+    structuredContent: image
+      ? { type: "image", data: image.data, mimeType: image.mimeType, note: text }
+      : text,
+  };
+}
+
+/** One target's outcome in request order: a rendered file (or its refusal), or routed image blocks. */
+type OrderedOutcome =
+  | { kind: "file"; entry: FileResult }
+  | { kind: "image"; blocks: RoutedContent[] };
+/**
+ * The page header names the range this read actually rendered (#149, read-chrome): the shown
+ * range, the file's total, and — when the byte budget cut the page — where it stopped. A page
+ * covering the whole file states the count alone, because a range would only restate it.
+ */
+function fileHeader(entry: PreparedTarget): string {
+  const shown = entry.prepared.shownRange;
+  return formatPageHeader({
+    file: entry.file,
+    totalLines: entry.prepared.lineTotals.visible,
+    ...(shown !== undefined ? { shownRange: shown } : {}),
+    ...(entry.mode === "verbatim" ? { verbatim: true } : {}),
+    ...(entry.truncation?.truncatedBy === "bytes" && shown !== undefined
+      ? { stoppedAtBytes: entry.truncation.maxBytes }
+      : {}),
+    ...(entry.noteClause !== undefined ? { clause: entry.noteClause } : {}),
+  });
+}
+
+/**
+ * The trailing warning a mixed-EOL page owes, or `undefined` when the raw bytes spell one kind or
+ * none. It resolves the same effective EOL the next write will use, so the disclosure and the write
+ * cannot disagree.
+ */
+function readWarningFor(counts: LineEndingCounts | undefined, cwd: string): string | undefined {
+  if (counts === undefined || terminatorKindsUsed(counts) < 2) return undefined;
+  const effective = resolveEffectiveEolFromCounts(counts, cwd, (reason) =>
+    reportWarning("read", reason),
+  );
+  return formatReadWarning("W_MIXED_EOL", {
+    ...counts,
+    target: endingName(effective.value),
+    source: effective.source,
+  });
+}
+
+/** One prepared file's section: its header, inline warnings, then its rows, then any read warning. */
+function preparedSection(entry: PreparedTarget): string {
+  const lead = fileHeader(entry);
+  const tail = entry.readWarning === undefined ? "" : `\n\n${entry.readWarning}`;
+  if (entry.plan.omittedAll) return `${lead}\n${entry.plan.warnings.join("\n")}${tail}`;
+  if (entry.plan.warnings.length === 0) return `${lead}\n${entry.prepared.preview}${tail}`;
+  return `${lead}\n${entry.plan.warnings.join("\n")}\n\n${entry.prepared.preview}${tail}`;
+}
+
+/** One file's section: its rows when it prepared, its refusal when it did not. */
+function sectionText(entry: FileResult): string {
+  return isPrepared(entry) ? preparedSection(entry) : entry.message;
+}
+
+/**
+ * The call's `content` array when an image is present: consecutive text sections stay joined as
+ * one text block, and the builtin's own note-plus-image blocks land in request order between them.
+ */
+function routedContent(ordered: OrderedOutcome[]): RoutedContent[] {
+  const blocks: RoutedContent[] = [];
+  let pending: string[] = [];
+  const flush = (): void => {
+    if (pending.length > 0) {
+      blocks.push({ type: "text", text: pending.join("\n\n") });
+      pending = [];
+    }
+  };
+  for (const outcome of ordered) {
+    if (outcome.kind === "image") {
+      flush();
+      blocks.push(...outcome.blocks);
+      continue;
+    }
+    pending.push(sectionText(outcome.entry));
+  }
+  flush();
+  return blocks;
+}
+/** One file's rows for the served-state channels: nothing when the file rendered no page. */
+function servedRowsOf(entry: PreparedTarget): ServedRow[] {
+  return entry.plan.omittedAll ? [] : entry.prepared.served;
+}
+
+/**
+ * The whole file's anchors for a content-hash materialization (docs/.archive_adrs/0043-unchanged-file-adopts-on-stat-identity.md).
+ *
+ * A stat-adopted page resolved only the anchors it served, so an entry that must fall back to content
+ * hashing re-derives the rest through the usual cache path. That is the rare race — its snapshot lost
+ * to a concurrent vacuum or re-stamp between the lookup and the adoption — never the common read.
+ */
+async function fullHashesFor(
+  entry: PreparedTarget,
+  store: HashStore | undefined,
+): Promise<string[]> {
+  const prepared = entry.prepared;
+  if (prepared.fileHashes.length === prepared.lineTotals.split) return prepared.fileHashes;
+  const hashStore = store ?? (await loadHashStore());
+  return lineHashes(
+    prepared.normalized,
+    prepared.absolutePath,
+    undefined,
+    snapshotIOFor(hashStore),
+    false,
+  );
+}
+
+/**
+ * The span provider is optional: without one no expansion happens, and a provider that answers
+ * `null` leaves the read exactly as it would be without it.
+ */
+export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvider }): void {
+  const spanProvider = options?.spanProvider;
+  pi.on?.("session_start", (_event, ctx) => {
+    if (ctx.cwd === undefined || resolveSelectionRangeMode(ctx.cwd) === "off") return;
+    void spanProvider?.prefetch?.(ctx.cwd);
+  });
+  const readCallBases = new WeakMap<Component, Component>();
+  const builtinReadDef = createReadToolDefinition("");
+  const builtinRenderCall = builtinReadDef.renderCall as any;
+  const builtinRenderResult = builtinReadDef.renderResult as any;
+  pi.registerTool(
+    scopedTool({
+      name: "read",
+      label: "Read",
+      description: remoteEnabled() ? `${R_DESC} ${SENTINEL}` : R_DESC,
+      promptSnippet: R_SNIPPET,
+      promptGuidelines: readGuide(),
+      renderCall: (args: ReadRenderArgs, theme, context) => {
+        const projected = projectReadRenderArgs(args);
+        const lastComponent = context.lastComponent;
+        const call: Component = builtinRenderCall({ ...args, ...projected }, theme, {
+          ...context,
+          lastComponent: lastComponent
+            ? (readCallBases.get(lastComponent) ?? lastComponent)
+            : lastComponent,
+        });
+        // Ref: docs/.archive_adrs/0041-read-payload-flat-file-target-with-windows-and-top-level-mode.md
+        if (projected.windowsCount === undefined) return call;
+        const suffix = ` (${projected.windowsCount} windows)`;
+        const suffixWidth = visibleWidth(suffix);
+        const wrapped: Component = {
+          invalidate: () => call.invalidate(),
+          render: (width: number): string[] => {
+            if (width <= 0) return [];
+            if (width <= suffixWidth) return [truncateToWidth(suffix.trimStart(), width)];
+            const budget = width - suffixWidth;
+            return call
+              .render(budget)
+              .map((line, index) => truncateToWidth(line, budget) + (index === 0 ? suffix : ""));
+          },
+        };
+        readCallBases.set(wrapped, call);
+        return wrapped;
+      },
+      renderResult: (result, options, theme, context) => {
+        // SAFETY: renderers receive raw call args, not the validated payload, so `context.args` may
+        // SAFETY: carry a retired shape that `Static<TParams>` does not model; the projection keys on
+        // SAFETY: `file`/`path`/`windows`/`files`, so history still renders (docs/.archive_adrs/0041-read-payload-flat-file-target-with-windows-and-top-level-mode.md D5).
+        const args = context.args as ReadRenderArgs;
+        return builtinRenderResult(result, options, theme, {
+          ...context,
+          args: { ...args, ...projectReadRenderArgs(args) },
+        });
+      },
+      parameters: readToolSchema,
+      ...readOutputContract,
+      prepareArguments: (args: unknown) => {
+        try {
+          const prepared = normalizeReadPayload(args as RawReadParams);
+          guardWindowsArray(prepared);
+          // Task 11 seam: the normalizer rebuilds the payload, so the `host` routing
+          // parameter is lifted out and handed back for execute to route with.
+          const host =
+            args !== null && typeof args === "object"
+              ? (args as { host?: unknown }).host
+              : undefined;
+          // SAFETY: `normalizeReadPayload` emits the admitted schema shape (legacy aliases folded, windows guarded).
+          // SAFETY: TypeScript cannot express that relation; pi validates the returned value against `readToolSchema` next.
+          return {
+            ...prepared,
+            ...(host !== undefined ? { host } : {}),
+          } as unknown as Static<typeof readToolSchema>;
+        } catch (error) {
+          throw withPayloadSubject(error, "read");
+        }
+      },
+
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        // Task 11 seam: the whole execute runs under the call's host, so every store key
+        // and every byte the tunnel serves is keyed/routed for THAT host (Review Focus 6).
+        return withHost((params as { host?: string }).host, async () => {
+        try {
+          const request = admitReadRequest(params as RawReadParams);
+          const cwd = ctx.cwd as string;
+          const sessionCtx = ctx as { sessionManager?: { getSessionId(): string } };
+          abortIf(signal);
+          // Ref: docs/spec/search-and-read-evolution.md
+          const needsStore =
+            request.mode !== "verbatim" ||
+            request.windows?.some((window) => window.kind === "anchor") === true;
+          const store = needsStore ? await loadHashStore() : undefined;
+          const ordered: OrderedOutcome[] = [];
+          let builtinImageRead: ReturnType<typeof createReadTool> | undefined;
+          const readImageViaBuiltin = async (absolutePath: string) => {
+            builtinImageRead ??= createReadTool(cwd);
+            return builtinImageRead.execute(_toolCallId, { path: absolutePath }, signal);
+          };
+          let remainingServedLines = SERVED_MAX_LINES;
+
+          {
+            const target = request;
+            abortIf(signal);
+            const mode = request.mode;
+            // Ref: docs/adr/0016-outline-mode-point-anchors.md
+            let outlineOffsets:
+              | Array<{ kind: "offset"; offset: number; limit: number }>
+              | undefined;
+            if (mode === "outline") {
+              const outlineOf = (
+                spanProvider as
+                  | { outline?: (file: string) => Promise<readonly OutlineSymbol[]> }
+                  | undefined
+              )?.outline;
+              const symbols = (await outlineOf?.(toCwd(target.file, cwd))) ?? [];
+              const lines = [
+                ...new Set(
+                  symbols
+                    .map((symbol) => symbol.line)
+                    .filter((line) => Number.isInteger(line) && line >= 1),
+                ),
+              ].sort((a, b) => a - b);
+              outlineOffsets = lines.map((line) => ({
+                kind: "offset" as const,
+                offset: line,
+                limit: 1,
+              }));
+            }
+            const requested = outlineOffsets ?? target.windows;
+            const cap = mode !== "verbatim" ? { maxLines: remainingServedLines } : {};
+            const wantsAnchor =
+              outlineOffsets === undefined &&
+              target.windows?.some((window) => window.kind === "anchor") === true;
+            let preloaded: LFile | undefined = wantsAnchor
+              ? await loadFileKindAndText(toCwd(target.file, cwd), {
+                  ...cap,
+                  displayPath: target.file,
+                })
+              : undefined;
+            let resolvedText: NormText | undefined;
+            if (preloaded !== undefined && preloaded.kind === "text") {
+              resolvedText = await decodeNormText(target.file, cwd, {
+                ...(signal !== undefined ? { signal } : {}),
+                ...cap,
+                preloadedFile: preloaded,
+              });
+            }
+            let resolver: AnchorResolver | undefined;
+            if (store !== undefined && resolvedText !== undefined) {
+              resolver = {
+                sessionKey: sessionFromContext(sessionCtx, resolvedText.absolutePath).sessionKey,
+                absolutePath: resolvedText.absolutePath,
+                normalized: resolvedText.normalized,
+                store,
+              };
+            }
+            const plan: WindowPlan =
+              outlineOffsets !== undefined
+                ? {
+                    windows: outlineOffsets.map(({ offset, limit }) => ({ offset, limit })),
+                    warnings: [
+                      ...(target.windows !== undefined && target.windows.length > 0
+                        ? [OUTLINE_IGNORED_WINDOWS_WARNING]
+                        : []),
+                      ...(outlineOffsets.length === 0 ? ["[No symbols found.]"] : []),
+                    ],
+                    omittedAll: outlineOffsets.length === 0,
+                  }
+                : planWindows(target, resolver);
+            const noteMode =
+              spanProvider !== undefined && plan.windows !== undefined && plan.windows.length > 0
+                ? resolveSelectionRangeModeWithSource(cwd, (reason) =>
+                    reportWarning("read-expansion", reason),
+                  )
+                : undefined;
+            const singlePage =
+              requested?.length === 1 && requested[0]?.kind === "offset"
+                ? { offset: requested[0].offset, limit: requested[0].limit }
+                : undefined;
+            const noteWanted =
+              noteMode?.value === "on" &&
+              spanProvider !== undefined &&
+              plan.windows !== undefined &&
+              plan.windows.length > 0;
+            if (noteWanted) {
+              preloaded ??= await loadFileKindAndText(toCwd(target.file, cwd), {
+                ...cap,
+                displayPath: target.file,
+              });
+              if (preloaded.kind === "text") {
+                resolvedText ??= await decodeNormText(target.file, cwd, {
+                  ...(signal !== undefined ? { signal } : {}),
+                  ...cap,
+                  preloadedFile: preloaded,
+                });
+              }
+            }
+            const note =
+              noteWanted && resolvedText !== undefined
+                ? await selectionRangeNote({
+                    file: toCwd(target.file, cwd),
+                    windows: plan.windows,
+                    totalLines: visibleLineTotal(
+                      resolvedText.normalized,
+                      walkLines(resolvedText.normalized).total,
+                    ),
+                    provider: spanProvider,
+                    enabled: true,
+                  })
+                : undefined;
+            if (note?.failure !== undefined && noteMode !== undefined) {
+              recordProviderFailure(
+                {
+                  file: target.file,
+                  mode,
+                  source: note.failure.source,
+                  reason: note.failure.reason,
+                  ...(plan.windows === undefined
+                    ? {}
+                    : {
+                        requested: plan.windows.map((window) => ({
+                          startLine: window.offset,
+                          endLine: window.offset + window.limit - 1,
+                        })),
+                      }),
+                },
+                sessionKeyFor(sessionCtx),
+                noteMode.source,
+              );
+            }
+            const prepared = await prepareFile(target.file, cwd, {
+              ...(signal !== undefined ? { signal } : {}),
+              ...(singlePage !== undefined
+                ? { offset: singlePage.offset, limit: singlePage.limit }
+                : plan.windows !== undefined
+                  ? { windows: plan.windows }
+                  : {}),
+              maxLines: remainingServedLines,
+              ...(plan.windows !== undefined && plan.windows.length > 1 && note !== undefined
+                ? { noteClauses: note.clauses }
+                : {}),
+              ...(mode !== "verbatim" && store !== undefined ? { store } : {}),
+              noPersist: true,
+              render: mode === "verbatim" ? "verbatim" : "served",
+              ...(outlineOffsets !== undefined ? { derivedWindows: true } : {}),
+            });
+            if (prepared.kind === "image") {
+              const imageResult = await readImageViaBuiltin(prepared.absolutePath);
+              return "structuredContent" in imageResult &&
+                imageResult.structuredContent !== undefined
+                ? imageResult
+                : withReadOutput(imageResult);
+            }
+            if (prepared.kind !== "text") throw unsupportedFile(target, prepared);
+            const readWarning = readWarningFor(prepared.endingCounts, cwd);
+            ordered.push({
+              kind: "file",
+              entry: {
+                file: target.file,
+                mode,
+                plan,
+                ...(plan.windows?.length === 1 && note?.clauses[0] !== undefined
+                  ? { noteClause: note.clauses[0] }
+                  : {}),
+                prepared,
+                ...(readWarning !== undefined ? { readWarning } : {}),
+                ...(plan.omittedAll
+                  ? {}
+                  : {
+                      ...(prepared.truncation !== undefined
+                        ? { truncation: prepared.truncation }
+                        : {}),
+                      ...(prepared.nextOffset !== undefined
+                        ? { nextOffset: prepared.nextOffset }
+                        : {}),
+                    }),
+              },
+            });
+            if (mode !== "verbatim") remainingServedLines -= prepared.lineTotals.split;
+          }
+          const results: FileResult[] = ordered.flatMap((outcome) =>
+            outcome.kind === "file" ? [outcome.entry] : [],
+          );
+          const preparedFiles = results.filter(isPrepared);
+          for (const entry of preparedFiles) {
+            if (entry.mode === "verbatim" || entry.plan.omittedAll) continue;
+            const adopted = entry.prepared.statAdoption;
+            if (adopted !== undefined) {
+              // Ref: docs/.archive_adrs/0043-unchanged-file-adopts-on-stat-identity.md
+              entry.snapshotId = adopted.snapshotId;
+              continue;
+            }
+            try {
+              entry.snapshotId = (
+                await fileSnap(
+                  entry.prepared.absolutePath,
+                  contentChecksum(entry.prepared.normalized),
+                  entry.prepared.stats,
+                )
+              ).snapshotId;
+            } catch {
+              entry.snapshotId = undefined;
+            }
+          }
+
+          const single = results.length === 1 ? preparedFiles[0] : undefined;
+          const firstTruncation = preparedFiles.find(
+            (entry) => entry.truncation !== undefined,
+          )?.truncation;
+          const anyTruncated = firstTruncation !== undefined;
+          const content: RoutedContent[] = ordered.every((outcome) => outcome.kind === "file")
+            ? [{ type: "text", text: results.map(sectionText).join("\n\n") }]
+            : routedContent(ordered);
+          const metrics = {
+            truncated: anyTruncated,
+            ...(single?.nextOffset !== undefined ? { next_offset: single.nextOffset } : {}),
+          };
+
+          const servedEntries = preparedFiles.filter(
+            (entry) => entry.mode !== "verbatim" && !entry.plan.omittedAll,
+          );
+          if (servedEntries.length === 0) {
+            const emptyOutline = preparedFiles.find(
+              (entry) => entry.mode === "outline" && entry.plan.omittedAll,
+            );
+            if (emptyOutline !== undefined) {
+              try {
+                await sessionFromContext(
+                  sessionCtx,
+                  emptyOutline.prepared.absolutePath,
+                ).recordOutlineFolds([]);
+              } catch (error) {
+                reportDiagnostic("read", "Failed to clear outline fold record:", error);
+              }
+            }
+            return withReadOutput({
+              content,
+              details:
+                single?.mode === "verbatim"
+                  ? {
+                      ...(single.truncation !== undefined ? { truncation: single.truncation } : {}),
+                      ...(single.nextOffset !== undefined ? { nextOffset: single.nextOffset } : {}),
+                      metrics,
+                    }
+                  : {
+                      ...(firstTruncation !== undefined ? { truncation: firstTruncation } : {}),
+                      metrics,
+                    },
+            });
+          }
+
+          const sessionKey = sessionFromContext(
+            sessionCtx,
+            servedEntries[0]!.prepared.absolutePath,
+          ).sessionKey;
+          // Ref: docs/spec/content-addressed-line-identity-mvcc.md
+          try {
+            // Ref: docs/.archive_adrs/0043-unchanged-file-adopts-on-stat-identity.md
+            const unmatched: PreparedTarget[] = [];
+            for (const entry of servedEntries) {
+              const adopted = entry.prepared.statAdoption;
+              const statKey = entry.prepared.statKey;
+              if (adopted === undefined || statKey === undefined) {
+                unmatched.push(entry);
+                continue;
+              }
+              const committed = await adoptStatSnapshotFor(
+                {
+                  path: entry.prepared.absolutePath,
+                  statKey,
+                  snapshotHash: adopted.snapshotHash,
+                },
+                { retireLeases: true, leases: { sessionKey, rows: servedRowsOf(entry) } },
+              );
+              if (!committed) unmatched.push(entry);
+            }
+            if (unmatched.length > 0) {
+              const enrollments = await Promise.all(
+                unmatched.map(async (entry) => ({
+                  descriptor: {
+                    path: entry.prepared.absolutePath,
+                    snapshotHash: snapshotHashFor(entry.prepared.normalized),
+                    lineCount: entry.prepared.lineTotals.split,
+                    hashes: await fullHashesFor(entry, store),
+                    content: entry.prepared.normalized,
+                  },
+                  options: {
+                    retireLeases: true,
+                    leases: { sessionKey, rows: servedRowsOf(entry) },
+                    ...(entry.prepared.statKey !== undefined
+                      ? { statKey: entry.prepared.statKey }
+                      : {}),
+                  },
+                })),
+              );
+              await upsertSnapshotsFor(enrollments);
+            }
+          } catch (error) {
+            reportDiagnostic("read", "Failed to commit read-path snapshot materialization:", error);
+          }
+          for (const entry of servedEntries) {
+            const session = sessionFromContext(sessionCtx, entry.prepared.absolutePath);
+            const isFullRead = entry.plan.windows === undefined && entry.truncation === undefined;
+            await session.recordEpoch({
+              rows: servedRowsOf(entry),
+              lineCount: entry.prepared.lineTotals.visible,
+              // Ref: docs/.archive_adrs/0043-unchanged-file-adopts-on-stat-identity.md
+              ...(isFullRead ? { fullReadHashes: entry.prepared.fileHashes } : {}),
+              ...(isFullRead && entry.snapshotId !== undefined
+                ? { snapshotId: entry.snapshotId }
+                : {}),
+              isFullRead,
+              ...(entry.prepared.retiredHashes !== undefined
+                ? { blockedHashes: entry.prepared.retiredHashes }
+                : {}),
+            });
+            if (isFullRead) await session.clearDrift();
+            if (entry.mode === "outline") {
+              const servedLines = servedRowsOf(entry)
+                .map((row) => row.position + 1)
+                .sort((a, b) => a - b);
+              await session.recordOutlineFolds(outlineFoldRanges(servedLines));
+            }
+            notifyServedSpans({
+              filePath: entry.prepared.absolutePath,
+              spans: servedRowsToSpans(entry.prepared.served),
+              source: "read",
+              content: entry.prepared.normalized,
+            });
+          }
+          return withReadOutput({
+            content,
+            details: single
+              ? {
+                  ...(single.truncation !== undefined ? { truncation: single.truncation } : {}),
+                  ...(single.snapshotId !== undefined ? { snapshotId: single.snapshotId } : {}),
+                  ...(single.nextOffset !== undefined ? { nextOffset: single.nextOffset } : {}),
+                  metrics,
+                }
+              : {
+                  ...(firstTruncation !== undefined ? { truncation: firstTruncation } : {}),
+                  metrics,
+                },
+          });
+        } catch (error) {
+          throw withPayloadSubject(error, "read");
+        }
+        });
+      },
+    }),
+  );
+}

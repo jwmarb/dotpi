@@ -1,0 +1,21 @@
+{
+  "name": "pi-better-edit",
+  "version": "2.22.3",
+  "description": "Hash-anchored read/edit/undo tools for pi-coding-agent. Every line gets a unique 4-char hash (A-Za-z0-9) that stays stable across edits; stale or ambiguous anchors are rejected, never fuzzy-matched. Undo persists across restarts.",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "dependencies": {
+    "diff": "^8.0.2",
+    "file-type": "^21.3.0",
+    "unbash": "5.0.0",
+    "xxhash-wasm": "^1.1.0"
+  },
+  "optionalDependencies": {
+    "web-tree-sitter": "0.27.1"
+  }
+}

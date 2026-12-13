@@ -1,0 +1,127 @@
+/**
+ * SAFETY: Guard + auto-read seam around `write`: the `tool_call` listener refuses
+ * reproduced served rows before they can reach disk.
+ * Ported from dsh@0.4.1 `src/write-hook.ts` adapted to pi's FileIO/session view.
+ * @module pi-better-edit/write-hook
+ */
+
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolCallEvent,
+  ToolCallEventResult,
+} from "@earendil-works/pi-coding-agent";
+import { abortIf, splitLines } from "./utils.js";
+import { resolveTarget } from "./fs-write.js";
+import { toCwd } from "./paths.js";
+import { createSessionHandle, sessionKeyFor } from "./served-session/session.js";
+import {
+  findServedHashEcho,
+  buildServedWriteMessage,
+  trackServedWriteRefusal,
+} from "./served-session/serve-render.js";
+import { reportDiagnostic } from "./diagnostics.js";
+import { inStoreScope } from "./store-lifecycle.js";
+
+export { findServedHashEcho };
+
+export interface WriteHookIO {
+  resolve(path: string, cwd: string, signal?: AbortSignal): Promise<string>;
+}
+
+/**
+ * SAFETY: Inspect one validated-looking built-in write request against session-scoped
+ * served state. Returns a pre-dispatch denial reason only with evidence: the
+ * candidate begins with a served anchor at any position AND reproduces the
+ * served content for that anchor (GLOSSARY.md served hash echo). No canon data
+ * means no evidence, so the check stays silent — never a shape refusal.
+ */
+export async function servedHashEchoDenial(
+  io: WriteHookIO | null | undefined,
+  rawPath: string,
+  content: string,
+  cwd: string,
+  sessionKey: string,
+  signal?: AbortSignal,
+  mode: "general" | "literal" = "general",
+): Promise<string | undefined> {
+  abortIf(signal);
+  if (mode === "literal") return undefined;
+  let absolutePath: string;
+  if (io && typeof (io as WriteHookIO).resolve === "function") {
+    absolutePath = await (io as WriteHookIO).resolve(rawPath, cwd, signal);
+  } else {
+    absolutePath = await resolveTarget(toCwd(rawPath, cwd));
+  }
+  abortIf(signal);
+  const handle = createSessionHandle(sessionKey, absolutePath);
+  const served = await handle.load();
+  let canonDigests: (string | null)[] = [];
+  try {
+    canonDigests = await handle.loadCanonDigests();
+  } catch (error) {
+    reportDiagnostic("write-hook", "Failed to load served canon digests for write:", error);
+    canonDigests = [];
+  }
+  const lines = splitLines(content);
+  const reproduction = findServedHashEcho(lines, served, canonDigests, 1);
+  if (!reproduction) return undefined;
+  const offendingLine = lines[reproduction.k - 1] ?? "";
+  const count = trackServedWriteRefusal(sessionKey, absolutePath, offendingLine);
+  return buildServedWriteMessage({
+    path: rawPath,
+    line: reproduction.line,
+    hash: reproduction.hash,
+    servedLine: reproduction.servedLine,
+    count,
+  });
+}
+
+/** The write guard body: deny before dispatch; an infrastructure failure fails open. */
+async function writeGuardUnscoped(
+  event: ToolCallEvent,
+  ctx: ExtensionContext,
+): Promise<ToolCallEventResult | undefined> {
+  if (event.toolName !== "write") return;
+  const input = event.input as Record<string, unknown> | undefined;
+  const rawPath = input?.path as unknown;
+  const content = input?.content as unknown;
+  if (typeof rawPath !== "string" || typeof content !== "string") return;
+  const modeValue = (input as Record<string, unknown>)?.mode;
+  const mode: "general" | "literal" = modeValue === "literal" ? "literal" : "general";
+
+  const cwd = ctx.cwd;
+  // SAFETY: ExtensionAPI ctx carries sessionManager at runtime; cast narrows to sessionKeyFor's expected shape which is validated by sessionKeyFor's internal guards.
+  const sessionKey = sessionKeyFor(
+    ctx as unknown as { sessionManager?: { getSessionId(): string } },
+  );
+  const signal = ctx.signal;
+  try {
+    const io: WriteHookIO = {
+      resolve: async (p: string, c: string, sig?: AbortSignal) => {
+        abortIf(sig);
+        return resolveTarget(toCwd(p, c));
+      },
+    };
+    const reason = await servedHashEchoDenial(io, rawPath, content, cwd, sessionKey, signal, mode);
+    if (reason !== undefined) {
+      return { block: true, reason };
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    reportDiagnostic(
+      "write-hook",
+      `pi-better-edit: pre-write served hash guard failed open: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return;
+}
+
+/**
+ * SAFETY: Register the pre-write served hash echo guard on the calling extension's scope.
+ * The guard denies before dispatch; infrastructure failures fail open so the
+ * plugin never breaks an otherwise valid write.
+ */
+export function registerWriteHook(pi: ExtensionAPI): void {
+  pi.on("tool_call", (event, ctx) => inStoreScope(() => writeGuardUnscoped(event, ctx)));
+}

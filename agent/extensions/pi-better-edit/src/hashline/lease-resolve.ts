@@ -1,0 +1,214 @@
+/**
+ * SAFETY: Edit-path lease resolution — the MVCC identity seam for `edit` (spec §3.1.1, §3.5). Two lease paths, chosen by ONE
+ * predicate (`isUniformLeaseFastPath`) and verified by ONE gate (`verifyRebasedSpan` over the whole window, #151): **fast**
+ * (`S_from === C ∧ S_to === C ∧ S_from === S_to`) applies at the served coordinates; **dynamic rebase** resolves each leased
+ * `line_id` in `line_lineage(C)` and applies at the rebased one.
+ *
+ * Fail-closed (never weakened): an unleased anchor, a retired/absent leased `line_id`, a coordinate that no longer carries the
+ * leased identity, or an external insert/delete strictly inside the span all reject before any write — byte-identical file.
+ * INVARIANT: a served anchor is never resolved by content — docs/.archive_adrs/0016-content-addressed-line-identity-supersedes-healing.md.
+ * `apply.ts` routes every leased edit here, so an unread interior line is accepted but a never-served BOUNDARY row stays fail-closed.
+ * OWNERSHIP: resolution is READ-ONLY on `served_leases` — never re-stamps `line_id`, never writes `retired_at`; retirement belongs to materialization.
+ */
+import {
+  isUniformLeaseFastPath,
+  resolveLineIdentity,
+  uniqueServedPosition,
+  type HEdit,
+  type LeaseSpanSource,
+  type RHEdit,
+} from "./resolve.js";
+import { DomainError } from "../domain-errors.js";
+import {
+  makeServedRejection,
+  makeTargetLostRejection,
+  UNVERIFIED_HEADLINE,
+  verifyRebasedSpan,
+  type FileSnapshotContext,
+} from "../served-session/serve-render.js";
+import type { SpanMode } from "../span-mode-config.js";
+
+type ReversedAnchorsHeal = {
+  /** The submitted `anchor_from` slot value whose resolved line ran after `toHash`. */
+  fromHash: string;
+  /** The submitted `anchor_to` slot value whose resolved line ran before `fromHash`. */
+  toHash: string;
+};
+
+export type LeasedEditResolution =
+  | { status: "fast"; resolved: RHEdit; reversed?: ReversedAnchorsHeal }
+  | {
+      status: "rebased";
+      resolved: RHEdit;
+      /**
+       * 1-based first row of the served window the rebased span remapped from. The rigid remap makes
+       * `servedStart + k` the anchor served for the line replacement line `k` replaces, so a caller
+       * comparing a replacement against served state stays range-relative against the mirror.
+       */
+      servedStart: number;
+      reversed?: ReversedAnchorsHeal;
+    };
+
+/**
+ * The resolved edit for a leased span: the caller applies it verbatim, so the lease path never hands
+ * an unleased anchor to content resolution (spec §3.1.1 step 2 / §5.3).
+ */
+function resolvedAt(edit: HEdit, fileHashes: string[], fromLine: number, toLine: number): RHEdit {
+  return {
+    content_lines: edit.content_lines,
+    hash_bounds: [
+      { line: fromLine, hash: fileHashes[fromLine - 1]!, hashMatched: true },
+      { line: toLine, hash: fileHashes[toLine - 1]!, hashMatched: true },
+    ],
+    ...(edit.placement !== undefined ? { placement: edit.placement } : {}),
+  };
+}
+
+/**
+ * Refuses anchors the lease seam cannot place: the session holds no lease for them in this file.
+ *
+ * Deterministic precedence, one condition per code: a lease held for another file wins over
+ * holding no lease anywhere. Homes come from the session-wide `(session_id, anchor)` lookup;
+ * the lookup runs here on the failure path only. Neither rejection serves rows: with no lease
+ * for this file no range can be identified, so there is nothing trustworthy to retry with.
+ */
+function throwUnknownOrForeign(args: {
+  edit: HEdit;
+  snapshot: FileSnapshotContext;
+  refusedFrom: boolean;
+  refusedTo: boolean;
+  source: LeaseSpanSource;
+}): never {
+  const { edit, snapshot, source } = args;
+  const path = snapshot.filePath ?? "this file";
+  const refused = [
+    ...new Set(
+      [
+        args.refusedFrom ? edit.hash_bounds[0].hash : undefined,
+        args.refusedTo ? edit.hash_bounds[1].hash : undefined,
+      ].filter((hash): hash is string => hash !== undefined),
+    ),
+  ];
+  const homes = [
+    ...new Set(refused.flatMap((anchor) => source.anchorHomes?.(anchor) ?? [])),
+  ].sort();
+  if (homes.length > 0) {
+    throw new DomainError("E_FOREIGN_ANCHOR", { path, anchors: refused, homes });
+  }
+  throw new DomainError("E_UNKNOWN_ANCHOR", { path, anchors: refused });
+}
+
+/**
+ * Resolves an edit's anchors through the session's immutable leases.
+ *
+ * The caller (`apply.ts`) routes every edit that has a served mirror and a lease source here — a
+ * boundary anchor with no lease is lost identity (`[E_STALE_ANCHOR]`), never a content question; a
+ * never-served interior line between the anchors is accepted
+ * (docs/.archive_adrs/0024-narrow-p2-interior-exposure-cap-removed-diffs.md) — it carries no identity to
+ * verify, and only a never-served boundary row rejects `[E_STALE_RANGE]`.
+ */
+export function resolveLeasedEdit(args: {
+  edit: HEdit;
+  snapshot: FileSnapshotContext;
+  served: (string | null)[];
+  source: LeaseSpanSource;
+  spanMode?: SpanMode;
+}): LeasedEditResolution {
+  const { edit, snapshot, served, source, spanMode } = args;
+  const { fileHashes } = snapshot;
+  const fromAnchor = edit.hash_bounds[0].hash;
+  const toAnchor = edit.hash_bounds[1].hash;
+  const fromLease = source.leaseFor(fromAnchor);
+  const toLease = source.leaseFor(toAnchor);
+
+  if (!fromLease || !toLease) {
+    throwUnknownOrForeign({
+      edit,
+      snapshot,
+      refusedFrom: !fromLease,
+      refusedTo: !toLease,
+      source,
+    });
+  }
+
+  const fromDecision = resolveLineIdentity(fromLease, source);
+  const toDecision = resolveLineIdentity(toLease, source);
+
+  // Ref: docs/.archive_adrs/0018-region-scoped-rejection-serves.md
+  if (fromDecision.kind === "stale" || toDecision.kind === "stale") {
+    const fromLiveUnshifted =
+      fromDecision.kind === "line" && fromDecision.line === fromLease.servedLineNumber;
+    const toLiveUnshifted =
+      toDecision.kind === "line" && toDecision.line === toLease.servedLineNumber;
+    const staleServedLine =
+      fromDecision.kind === "stale" ? fromLease.servedLineNumber : toLease.servedLineNumber;
+    const exactlyOneStale = (fromDecision.kind === "stale") !== (toDecision.kind === "stale");
+    const survivorLiveUnshifted =
+      fromDecision.kind === "stale" ? toLiveUnshifted : fromLiveUnshifted;
+    if (exactlyOneStale && survivorLiveUnshifted) {
+      const rawStart = Math.min(fromLease.servedLineNumber, toLease.servedLineNumber);
+      const rawEnd = Math.max(fromLease.servedLineNumber, toLease.servedLineNumber);
+      const len = fileHashes.length;
+      const startLine = Math.max(1, rawStart);
+      const endLine = Math.min(len, rawEnd);
+      if (len > 0 && startLine <= endLine && rawEnd >= 1 && rawStart <= len) {
+        throw makeServedRejection({
+          code: "E_UNVERIFIED_RANGE",
+          headline: UNVERIFIED_HEADLINE,
+          startLine,
+          endLine,
+          snapshot,
+          firstOffendingLine: staleServedLine,
+          cause: "retirement",
+        });
+      }
+    }
+    throw makeTargetLostRejection({
+      servedLine: staleServedLine,
+      ...(snapshot.filePath !== undefined ? { path: snapshot.filePath } : {}),
+      cause: "retirement",
+    });
+  }
+
+  let fromLine = fromDecision.line;
+  let toLine = toDecision.line;
+  const reversed: ReversedAnchorsHeal | undefined =
+    fromLine > toLine ? { fromHash: fromAnchor, toHash: toAnchor } : undefined;
+  if (reversed) {
+    const healed = fromLine;
+    fromLine = toLine;
+    toLine = healed;
+  }
+
+  const fromServed = uniqueServedPosition(served, fromAnchor) ?? fromLease.servedLineNumber;
+  const toServed = uniqueServedPosition(served, toAnchor) ?? toLease.servedLineNumber;
+  const servedStart = Math.min(fromServed, toServed);
+  const servedEnd = Math.max(fromServed, toServed);
+
+  verifyRebasedSpan({
+    served,
+    servedStart,
+    servedEnd,
+    rebasedStart: fromLine,
+    rebasedEnd: toLine,
+    snapshot,
+    leaseFor: (anchor) => source.leaseFor(anchor),
+    rebasedLineOf: (lineId) => source.rebasedLineOf(lineId),
+    ...(source.outlineFolds !== undefined ? { outlineFolds: source.outlineFolds } : {}),
+    ...(spanMode !== undefined ? { spanMode } : {}),
+  });
+  if (isUniformLeaseFastPath(fromLease, toLease, source.currentSnapshotHash)) {
+    return {
+      status: "fast",
+      resolved: resolvedAt(edit, fileHashes, fromLine, toLine),
+      ...(reversed ? { reversed } : {}),
+    };
+  }
+
+  return {
+    status: "rebased",
+    resolved: resolvedAt(edit, fileHashes, fromLine, toLine),
+    servedStart,
+    ...(reversed ? { reversed } : {}),
+  };
+}
