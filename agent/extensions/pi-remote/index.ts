@@ -395,9 +395,10 @@ export default function (pi: ExtensionAPI): void {
 			// A refusal outranks every tunnel state: the REFUSED line stays put.
 			if (refusalReason() === undefined) setStatus();
 			appendLog(`host ${s.name} → ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
-			// The board in ANOTHER process re-reads the states file on this event:
-			// `stateListener` is a single slot, so the event is the cross-process
-			// channel (the file is the payload; the event only says "read it").
+			// `pi.events` is a per-process EventEmitter, so this event reaches the
+			// kanban handler in THIS process only — and it fires after `publishStates`
+			// wrote, so that handler reads this transition's snapshot. Another process's
+			// board learns on its own 5 s poll; the file is that channel.
 			pi.events?.emit(TUNNEL_STATE_EVENT, undefined);
 		};
 		setStatus();

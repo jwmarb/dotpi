@@ -21,11 +21,12 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
   via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured it);
   `grep`/`find` are ours and stay active.
 - **The cross-session states file.** Every process with `remoteAgent` publishes its whole registry
-  (`lib/remote-tunnel.ts`'s `notify` funnel → `publishStates`) to
+  (`lib/remote-tunnel.ts`'s `notify` funnel → `publishStates`, before `stateListener`) to
   `$XDG_RUNTIME_DIR/pi-remote/tunnels/<pid>.json` on every state change — the agent-dir
   `cache/pi-remote/tunnels/` fallback, never a world-writable shared `/tmp`. Display-only: the
   kanban board reads it for its Hosts section, a write failure is swallowed, and `TUNNEL_STATE_EVENT`
-  is emitted so another process re-reads it now instead of waiting for its 5 s poll.
+  is emitted — same process only (`pi.events` is a per-process EventEmitter), so it repaints this
+  process's board immediately; another process's board learns on its 5 s poll.
 - **`!` commands** (`user_bash`) ride the primary tunnel; a user command carries no `host`
   (noted, not fixed in v1). A refusal or a down tunnel throws loudly.
 - **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel

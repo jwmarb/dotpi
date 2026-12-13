@@ -228,9 +228,16 @@ export function isRemoteActive(): boolean {
 	return remoteConfig() !== undefined && refusal === undefined;
 }
 
+/**
+ * One transition, in the order that matters: publish FIRST, then tell the
+ * listener. `stateListener` (pi-remote/index.ts's `onState`) re-emits
+ * TUNNEL_STATE_EVENT synchronously and the kanban handler reads the file, so
+ * the listener must see THIS transition's snapshot — the previous order left it
+ * one transition behind and the board always repainted a stale row.
+ */
 function notify(t: HostTunnel): void {
-	stateListener?.({ ...t.current });
 	publishStates();
+	stateListener?.({ ...t.current });
 }
 
 /**

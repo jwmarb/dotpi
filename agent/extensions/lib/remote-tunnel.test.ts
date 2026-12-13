@@ -819,6 +819,21 @@ describe("cross-session states file", () => {
 		expect((JSON.parse(after) as StatesFile).states.map((s) => s.state)).toEqual(["idle", "idle"]);
 	});
 
+	test("the state listener fires after the publish: it reads the snapshot this transition wrote", async () => {
+		env = makeEnv();
+		const seen: string[] = [];
+		// The listener runs synchronously inside `notify`, so a read inside it is
+		// the ordering pin: `publishStates` first means the file it reads is the
+		// one this transition just wrote. The previous order (listener first) left
+		// the last read one transition behind, and the board's repaint always lagged.
+		await startAll(() => {
+			seen.push(readFileSync(join(env!.statesDir, `${process.pid}.json`), "utf8"));
+		});
+		expect(seen.length).toBeGreaterThan(0);
+		const last = JSON.parse(seen[seen.length - 1]!) as StatesFile;
+		expect(last.states.map((s) => s.state)).toEqual(["ready", "ready"]);
+	});
+
 	test("no remoteAgent configuration publishes nothing", async () => {
 		env = makeEnv({ withConfig: "none" });
 		await startAll(() => {});

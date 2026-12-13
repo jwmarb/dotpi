@@ -979,6 +979,8 @@ function remoteTestEnv(): RemoteEnv {
 		setTimeout(() => child.emit("exit", 0, null), 1);
 		return child;
 	};
+	const statesDir = join(root, "states");
+	mkdirSync(statesDir, { recursive: true });
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	setTunnelDepsForTesting({
 		spawn: spawn as unknown as (c: string, a: string[], o: SpawnOptions) => never,
@@ -986,6 +988,11 @@ function remoteTestEnv(): RemoteEnv {
 		rustDir: join(root, "rust"),
 		binFile,
 		logFile: join(root, "pi-remote.log"),
+		// A per-test scratch, not the operator's real `pi-remote/tunnels`: without
+		// it a Linux desktop's `startAll` publishes this test's fake hosts into the
+		// directory the user's own board reads (the plan's rule: every
+		// `setTunnelDepsForTesting` call names a scratch).
+		statesDir,
 	});
 	return {
 		projDir,

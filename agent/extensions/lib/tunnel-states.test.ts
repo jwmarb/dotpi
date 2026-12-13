@@ -14,7 +14,7 @@
  *
  * Run from the repo root: `bun test agent/extensions/lib/tunnel-states.test.ts`
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,28 @@ import {
 	type StatesFile,
 	type TunnelHostState,
 } from "./tunnel-states.js";
+
+/**
+ * `fs.rename` as Windows implements it for `fs.rename`: the target must not
+ * exist, so a second write over one fails EPERM — the measurement
+ * `kanban/publish.test.ts` documents, and the reason `writeStatesFile` retries
+ * after an unlink. Installed for this whole file (mock.module is process-wide
+ * and retroactive), so EVERY write below walks the retry path; a write that
+ * cannot land would leave this file's expectations stale rather than red.
+ */
+const REAL_FS = await import("node:fs");
+// Captured before the mock: `mock.module` rewrites the namespace object itself,
+// so `REAL_FS.renameSync` would be the mock (and recurse).
+const realRenameSync = REAL_FS.renameSync;
+const winRenameSync = (from: string, to: string): void => {
+	if (REAL_FS.existsSync(to)) {
+		const err = new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`) as NodeJS.ErrnoException;
+		err.code = "EPERM";
+		throw err;
+	}
+	realRenameSync(from, to);
+};
+mock.module("node:fs", () => ({ ...REAL_FS, renameSync: winRenameSync }));
 
 const envBefore = process.env[ENV_AGENT_DIR];
 const made: string[] = [];
@@ -89,7 +111,8 @@ describe("tunnelStatesDir: where a process publishes", () => {
 describe("staleStatesOwner: which names are ours", () => {
 	test("accepts `<pid>.json` and nothing else", () => {
 		expect(staleStatesOwner("123.json")).toBe(123);
-		expect(staleStatesOwner("0.json")).toBe(0);
+		// pid 0 is the process group, not a process: it would never be swept.
+		expect(staleStatesOwner("0.json")).toBeUndefined();
 		expect(staleStatesOwner("notes.json")).toBeUndefined();
 		expect(staleStatesOwner("123.txt")).toBeUndefined();
 		expect(staleStatesOwner("12.json.bak")).toBeUndefined();
@@ -107,6 +130,19 @@ describe("writeStatesFile: the file's shape on disk", () => {
 		expect(readdirSync(dir)).toEqual([name]);
 		expect(JSON.parse(readFileSync(join(dir, name), "utf8"))).toEqual(snapshot(4242, "2026-12-13T00:00:00.000Z", states));
 		expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+	});
+
+	test("a second write over an existing target lands: EPERM, unlink, retry", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(4242, "2026-12-13T00:00:00.000Z", [host("dev", "ready")]));
+		// The target exists now, so the mock's rename throws EPERM: the retry
+		// (unlink, rename) is the only way this second snapshot lands.
+		writeStatesFile(dir, snapshot(4242, "2026-12-13T00:01:00.000Z", [host("dev", "connecting")]));
+		const written = JSON.parse(readFileSync(join(dir, statesFileName(4242)), "utf8")) as StatesFile;
+		expect(written.writtenAt).toBe("2026-12-13T00:01:00.000Z");
+		expect(written.states.map((s) => s.state)).toEqual(["connecting"]);
+		// And the retry leaves no temp file behind.
+		expect(readdirSync(dir)).toEqual([statesFileName(4242)]);
 	});
 });
 
@@ -145,6 +181,15 @@ describe("readMergedTunnelStates: the merge", () => {
 		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
 		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
 		expect(readdirSync(dir)).toEqual([statesFileName(102)]);
+	});
+
+	test("a file whose content claims another pid is ignored — the name is the liveness key", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready")]));
+		writeFileSync(join(dir, "102.json"), JSON.stringify(snapshot(103, "2026-12-13T00:00:01.000Z", [host("ghost", "ready")])));
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
+			{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 },
+		]);
 	});
 
 	test("foreign, unparseable, wrong-schema and oversize files are ignored", () => {

@@ -24,7 +24,7 @@
  * @module extensions/lib/tunnel-states
  */
 
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { agentDir } from "./layout.js";
@@ -103,7 +103,9 @@ export function staleStatesOwner(name: string): number | undefined {
 	const m = STATES_NAME.exec(name);
 	if (!m) return undefined;
 	const pid = Number(m[1]);
-	return Number.isSafeInteger(pid) ? pid : undefined;
+	// pid 0 is the process group, not a process: `pidAlive(0)` is always true, so a
+	// `0.json` file would never be swept — reject it with the rest of the grammar.
+	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
 }
 
 /** Is `v` a state this grammar knows? */
@@ -125,6 +127,12 @@ function pidAlive(pid: number): boolean {
  * Write one snapshot as `<pid>.json`, atomically: the directory 0700, the temp
  * file 0600, then a rename over the target (a reader never sees a half file).
  *
+ * The rename carries the Windows retry `kanban/index.ts`'s `replaceSync`
+ * documents: `fs.rename` fails EPERM while the target exists, so catch, unlink
+ * the target, retry — without it every publish after the first is swallowed and
+ * the board freezes on the first state. Race-free here too: one per-pid name,
+ * one synchronous writer, the board the only reader.
+ *
  * Failures are swallowed by design — a publish that cannot land must not fail a
  * tunnel: the board shows the last file it could read, and the next transition
  * tries again.
@@ -135,7 +143,16 @@ export function writeStatesFile(dir: string, snapshot: StatesFile): void {
 		const target = join(dir, statesFileName(snapshot.pid));
 		const tmp = `${target}.${process.pid}.tmp`;
 		writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 });
-		renameSync(tmp, target);
+		try {
+			renameSync(tmp, target);
+		} catch {
+			try {
+				unlinkSync(target);
+			} catch {
+				// target already gone: the retry below installs tmp
+			}
+			renameSync(tmp, target);
+		}
 	} catch {
 		// best effort, like `appendLog`
 	}
@@ -207,6 +224,9 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 			continue; // unparseable: the reader's answer for that file is "no rows"
 		}
 		if (!isStatesFile(file)) continue;
+		// The NAME says whose file this is (the liveness key); a file whose content
+		// claims another pid is a copy or a restore, not a writer.
+		if (file.pid !== pid) continue;
 		for (const raw of file.states) {
 			const row = readHostRow(raw);
 			if (!row) continue;

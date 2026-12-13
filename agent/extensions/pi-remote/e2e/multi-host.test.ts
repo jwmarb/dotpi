@@ -554,10 +554,10 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 		// row per host, each from two live sessions. The harness's XDG_RUNTIME_DIR is
 		// where they write (run.sh exports it), and this process reads.
 		const dir = tunnelStatesDir();
-		// The reader trusts only these two pids. bun runs every e2e file in ONE
-		// process, and the test process's own registry publishes into this same dir
-		// (its startAll resolves tunnelStatesDir()), so an unfiltered read would merge
-		// its own four-host registry in with the children's.
+		// The reader trusts only these two pids. This process's own registry
+		// publishes into its OWN scratch (`statesDir` in `ensureReady`), so the
+		// filter is belt-and-braces here: it guards against any OTHER pi process
+		// publishing into the harness dir, which the merge assertions must not see.
 		const pids = new Set<number>();
 		// Trusted AND alive: a dead child's file must not count, and the liveness
 		// check is the reader's own (the module's default checks the real pid).
