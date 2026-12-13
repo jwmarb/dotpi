@@ -31,6 +31,7 @@ import {
 import { REMOTE_BINARY, pushCommandFor, SENTINEL } from "./remote-config.js";
 import {
 	OWNED_NAMES,
+	appendLog,
 	backoffDelayMs,
 	configProblem,
 	hostNames,
@@ -584,5 +585,41 @@ describe("self-check", () => {
 		const lost = selfCheck(tools.map((t) => (t.name === "read" ? { ...t, description: "npm read" } : t)));
 		expect(lost.ok).toBe(false);
 		expect(lost.missing).toEqual([{ name: "read", winner: "/ext/pi-remote/index.ts" }]);
+	});
+
+	test("selfCheck narrows to the given names; the default stays the whole family", () => {
+		env = makeEnv();
+		const tools: ToolInfoLike[] = [
+			{ name: "bash", description: `x ${SENTINEL}`, sourceInfo: { path: "/ext/pi-remote/index.ts" } },
+			{ name: "read", description: "npm read", sourceInfo: { path: "/pkg/pi-better-edit/dist/index.js" } },
+		];
+		// Task 9's subset: the edit trio belongs to the vendored copy (Task 11),
+		// so their absence is not a refusal for this extension.
+		expect(selfCheck(tools, ["bash"]).ok).toBe(true);
+		// The default still covers the whole family, losers included.
+		const all = selfCheck(tools);
+		expect(all.ok).toBe(false);
+		expect(all.missing).toEqual([
+			{ name: "write", winner: "(not registered)" },
+			{ name: "grep", winner: "(not registered)" },
+			{ name: "find", winner: "(not registered)" },
+			{ name: "read", winner: "/pkg/pi-better-edit/dist/index.js" },
+			{ name: "edit", winner: "(not registered)" },
+			{ name: "undo_last_edit", winner: "(not registered)" },
+		]);
+	});
+});
+
+describe("log", () => {
+	test("appendLog writes timestamped lines to the injected log file", () => {
+		env = makeEnv();
+		appendLog("host dev → ready");
+		appendLog("host prod → down: ssh failed");
+		const lines = readFileSync(join(env.root, "pi-remote.log"), "utf8")
+			.split("\n")
+			.filter((l) => l !== "");
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z host dev → ready$/);
+		expect(lines[1]).toContain("host prod → down: ssh failed");
 	});
 });

@@ -1,0 +1,50 @@
+# pi-remote — routed `bash`/`write`/`grep`/`find` with a `host` parameter
+
+The extension half of pi-remote (plan Task 9). `index.ts` is the wiring: it re-registers the
+built-in `bash`, `write`, `grep` and `find` with an optional `host` literal-union parameter,
+routing every call through the per-host tunnels in `lib/remote-tunnel.ts` — the single policy
+gate, so there is no silent local fallback, ever. The Rust agent lives in `rust/`; its built
+binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
+
+- **Inert without configuration.** No `remoteAgent.hosts` (global `agent/settings.json` or a
+  project `.pi/settings.json`) means zero registrations and zero handlers. A MALFORMED key is
+  reported once at `session_start`, not swallowed — `readRemoteConfig` promises a problem is
+  reported.
+- **Ownership sentinel + self-check.** Every routed description carries `pi-remote:v1`. The
+  self-check re-runs at `session_start` AND every `before_agent_start` (pi-fff re-manages
+  tools at `session_start`, `/reload` re-registers); an incumbent winning a routed name
+  refuses the whole mode — loudly, naming each incumbent's source path — and a passing re-check
+  lifts the refusal. The edit trio (`read`/`edit`/`undo_last_edit`) is Task 11's vendored copy,
+  so it is not checked here.
+- **Search mandate.** In remote mode the fff search family (`ffgrep`/`fffind`/…) is deactivated
+  via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured it);
+  `grep`/`find` are ours and stay active.
+- **`!` commands** (`user_bash`) ride the primary tunnel; a user command carries no `host`
+  (noted, not fixed in v1). A refusal or a down tunnel throws loudly.
+- **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel
+  state transitions append to `agent/logs/pi-remote.log` through the lib's `appendLog`.
+
+Measured rulings baked into the code: pi's bash `timeout` parameter is in SECONDS (pi's own
+schema and the built-in local ops agree — `resolveTimeoutMs` multiplies by 1000), so the wire's
+`timeoutSec` is `Math.ceil(timeout)` and the throw is `timeout:${timeout}` with that same value;
+delegation runs through `createBashToolDefinition(...).execute` — the five-argument form that
+keeps `ctx` — rather than the wrapped tool's four-argument `execute`; `relativizeFindResultPath`
+and `GREP_MAX_LINE_LENGTH` are mirrored locally because the package's exports map blocks the
+deep imports that would reach them.
+
+## Rust agent (`rust/`) — build, test, search hook
+
+- **Tests:** `cd agent/extensions/pi-remote/rust && cargo test` (codec split/oversize, exec
+  exit/signal/timeout/cancel/cap, fs atomic + mime, grep/find both engines).
+- **Static build — the path this host took (plan Task 5):** `rustup target add
+  x86_64-unknown-linux-musl` through `~/.cargo/bin/rustup`. rustup was installed with
+  `--no-modify-path`, so `~/.cargo/bin` is **not** on PATH and the system `/usr/bin/cargo`
+  (Arch's) does not see rustup's targets — prefix builds with
+  `PATH="$HOME/.cargo/bin:$PATH"`. Then
+  `cargo build --release --target x86_64-unknown-linux-musl`; `ldd bin/pi-remote-agent` →
+  "statically linked", `file` → "static-pie linked". The musl-tools +
+  `.cargo/config.toml` linker fallback was not needed.
+- **`PI_REMOTE_SEARCH=rg|grep|find`** pins the search engine — the agent's only way to choose
+  a binary (never a silent download). Unset: prefer `rg`, fall back to GNU `grep -rn` /
+  `find(1)`; a pinned or preferred binary that is missing yields `no_search_binary` (the
+  message carries the remote's `PATH`).

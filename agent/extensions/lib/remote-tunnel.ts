@@ -277,7 +277,13 @@ function errMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
 
-function appendLog(line: string): void {
+/**
+ * Append one line to the pi-remote log (`agent/logs/pi-remote.log`, or the
+ * injected `logFile`): the tunnel's own diagnostics, plus the state
+ * transitions its consumers log (Task 9's `startAll` callback). A log write
+ * is never worth a louder failure.
+ */
+export function appendLog(line: string): void {
 	try {
 		const file = deps.logFile ?? path.join(agentDir(), "logs", "pi-remote.log");
 		mkdirSync(path.dirname(file), { recursive: true });
@@ -717,9 +723,18 @@ export async function restartHost(name: string): Promise<void> {
 	});
 }
 
-/** The ownership self-check over `pi.getAllTools()` winner rows (Task 9's seam). */
-export function selfCheck(tools: ToolInfoLike[]): OwnershipReport {
-	return checkOwnership(tools, [...OWNED_NAMES]);
+/**
+ * The ownership self-check over `pi.getAllTools()` winner rows (Task 9's
+ * seam). `ownedNames` defaults to the whole family; a caller checks a subset
+ * when only part of it has landed — Task 9 registers the routed four, the
+ * edit trio is Task 11's vendored copy, and checking the trio before it
+ * lands would refuse every session (the probe measured them package-owned).
+ */
+export function selfCheck(
+	tools: ToolInfoLike[],
+	ownedNames: readonly string[] = [...OWNED_NAMES],
+): OwnershipReport {
+	return checkOwnership(tools, [...ownedNames]);
 }
 
 /**
