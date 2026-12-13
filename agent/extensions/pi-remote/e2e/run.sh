@@ -264,7 +264,25 @@ export PI_REMOTE_E2E=1
 export PI_CODING_AGENT_DIR="$TMP/agent"
 export PI_REMOTE_E2E_PROJECT="$TMP/project"
 export PI_REMOTE_E2E_SSH_CONFIG="$SSH_CONFIG"
-
+# The children's states files land HERE, not in the operator's live dir: the
+# suite's cross-process merge assertions are about THESE children, and a reader
+# that also publishes would be reading itself. 0700, like the runtime dirs.
+mkdir -p "$TMP/runtime"
+chmod 700 "$TMP/runtime"
+export XDG_RUNTIME_DIR="$TMP/runtime"
 cd "$REPO"
 echo "==> bun test agent/extensions/pi-remote/e2e/"
 PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/
+
+# Every child's states file is swept by the read that finds its pid dead. The
+# last read in the suite may predate the last child's exit, so sweep once more
+# here, then assert the dir is empty: a leftover means the liveness sweep stopped
+# working, and nothing else in the suite would show it.
+bun -e 'const m = await import("./agent/extensions/lib/tunnel-states.ts"); m.readMergedTunnelStates(m.tunnelStatesDir());' >/dev/null
+states="$TMP/runtime/pi-remote/tunnels"
+if [ -n "$(ls -A "$states" 2>/dev/null)" ]; then
+	echo "error: $states is not empty — a states file outlived its pid" >&2
+	ls -A "$states" >&2
+	exit 1
+fi
+echo "==> $states is empty (every child's file swept)"

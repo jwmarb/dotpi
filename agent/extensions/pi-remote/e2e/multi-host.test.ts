@@ -41,6 +41,7 @@ import path from "node:path";
 
 import { controlPathFor } from "../../lib/remote-config.js";
 import { opsFor, remoteConfig, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../../lib/remote-tunnel.js";
+import { readMergedTunnelStates, tunnelStatesDir, type MergedHost } from "../../lib/tunnel-states.js";
 
 const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
 
@@ -86,6 +87,10 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 
 let projectDir = "";
 let started: Promise<void> | undefined;
+// The test process's OWN registry publishes here, never into the harness's
+// $XDG_RUNTIME_DIR: the merge assertions below are about the CHILDREN's files,
+// and the reader must not also be a writer.
+const scratchStates = mkdtempSync(path.join(tmpdir(), "pi-remote-e2e-states-"));
 
 /** Memoized bring-up: deps → settings config → startAll → every host ready. */
 function ensureReady(): Promise<void> {
@@ -100,7 +105,10 @@ function ensureReady(): Promise<void> {
 				process.env.PI_CODING_AGENT_DIR = mkdtempSync(path.join(tmpdir(), "pi-remote-e2e-agent-"));
 			}
 			projectDir = project;
-			setTunnelDepsForTesting({ cwd: project, spawn: e2eSpawn });
+			// The test process's OWN registry publishes into this scratch dir, not the
+			// harness's: the suite's merge assertions are about the CHILDREN's files,
+			// and the reader must not be one of the writers.
+			setTunnelDepsForTesting({ cwd: project, spawn: e2eSpawn, statesDir: scratchStates });
 			await startAll(() => {});
 			const bad = tunnelStates().filter((s) => s.state !== "ready");
 			if (bad.length > 0) {
@@ -112,12 +120,20 @@ function ensureReady(): Promise<void> {
 		});
 	}
 	return started;
+
 }
 
 afterAll(async () => {
 	await stopAll();
 	setTunnelDepsForTesting(undefined);
 });
+/** Await a child's exit (its states file is swept on the next read once it is gone). */
+function onceExit(child: Child): Promise<void> {
+	if (child.proc.exitCode !== null || child.proc.signalCode !== null) return Promise.resolve();
+	return new Promise((resolve) => child.proc.once("exit", () => resolve()));
+}
+
+
 
 /** Run a remote command and require exit 0; returns its merged output. */
 async function execCollect(host: string | undefined, command: string, cwd = "."): Promise<string> {
@@ -382,7 +398,7 @@ interface Child {
 
 /** Boot one child: its own project dir (its own default host), the driver,
  * the ssh shim. Returns the child handle. */
-function bootChild(host: string): Child {
+function bootChild(host: string, hosts?: Record<string, string>): Child {
 	const project = path.join(projectDir, `.child-${host}`);
 	const extDir = path.join(project, ".pi", "extensions");
 	const shimDir = path.join(project, ".pi", "bin");
@@ -391,7 +407,14 @@ function bootChild(host: string): Child {
 	writeFileSync(
 		path.join(project, ".pi", "settings.json"),
 		JSON.stringify({
-			remoteAgent: { default: host, hosts: { [host]: { remote: `agent@e2e-${host}`, remoteCwd: `/srv/e2e-${host}` } } },
+			remoteAgent: {
+				default: host,
+				// `hosts` overrides the single-host default: the merge test boots two
+				// children that BOTH configure both hosts, so each file carries both.
+				hosts: Object.fromEntries(
+					Object.entries(hosts ?? { [host]: `/srv/e2e-${host}` }).map(([name, cwd]) => [name, { remote: `agent@e2e-${name}`, remoteCwd: cwd }]),
+				),
+			},
 		}),
 	);
 	writeFileSync(path.join(extDir, "driver.ts"), DRIVER_SOURCE);
@@ -524,5 +547,65 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 		prod.proc.kill("SIGTERM");
 	}
 	}, 90_000);
+
+	e2eTest("the states file of each live child merges into one ready host", async () => {
+		await ensureReady();
+		// Both children configure BOTH hosts, so each publishes both: the merge is one
+		// row per host, each from two live sessions. The harness's XDG_RUNTIME_DIR is
+		// where they write (run.sh exports it), and this process reads.
+		const dir = tunnelStatesDir();
+		// The reader trusts only these two pids. bun runs every e2e file in ONE
+		// process, and the test process's own registry publishes into this same dir
+		// (its startAll resolves tunnelStatesDir()), so an unfiltered read would merge
+		// its own four-host registry in with the children's.
+		const pids = new Set<number>();
+		// Trusted AND alive: a dead child's file must not count, and the liveness
+		// check is the reader's own (the module's default checks the real pid).
+		const alive = (pid: number): boolean => {
+			if (!pids.has(pid)) return false;
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException).code === "EPERM";
+			}
+		};
+		const merged = (): MergedHost[] => readMergedTunnelStates(dir, { alive });
+		const both = { [DEV]: "/srv/e2e-dev", [PROD]: "/srv/e2e-prod" };
+		const dev = bootChild(DEV, both);
+		const prod = bootChild(PROD, both);
+		pids.add(dev.proc.pid!);
+		pids.add(prod.proc.pid!);
+		try {
+			const deadline = Date.now() + 30_000;
+			let ready = false;
+			while (Date.now() < deadline && !ready) {
+				const rows = merged();
+				ready = rows.length === 2 && rows.every((r) => r.state === "ready" && r.liveSessions === 2);
+				if (!ready) await new Promise((r) => setTimeout(r, 500));
+			}
+			expect(ready).toBe(true);
+			expect(merged().map((r) => r.name).sort()).toEqual([DEV, PROD]);
+
+			// One child gone: its file is swept, the row survives on the survivor's.
+			dev.proc.kill("SIGKILL");
+			await onceExit(dev);
+			const one = merged();
+			expect(one.find((r) => r.name === DEV)?.state).toBe("ready");
+			// The dead child's file is swept, so the survivor's file is the only one
+			// left listing EITHER host: one session, still ready.
+			expect(one.find((r) => r.name === DEV)?.liveSessions).toBe(1);
+			expect(one.find((r) => r.name === PROD)?.liveSessions).toBe(1);
+
+			// Both gone: no live file lists the host, so the row is omitted.
+			prod.proc.kill("SIGKILL");
+			await onceExit(prod);
+			expect(merged()).toEqual([]);
+		} finally {
+			if (dev.stderr) console.log("[child-dev]", dev.stderr.slice(0, 800));
+			if (prod.stderr) console.log("[child-prod]", prod.stderr.slice(0, 800));
+		}
+	}, 90_000);
+
 });
 
