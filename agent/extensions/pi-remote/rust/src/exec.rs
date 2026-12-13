@@ -219,7 +219,8 @@ fn signal_name(signum: i32) -> Option<&'static str> {
     })
 }
 
-fn error_frame(id: u64, code: ErrorCode, message: impl Into<String>) -> Frame {
+/// The wire's terminal error frame — shared by exec and dispatch.
+pub fn error_frame(id: u64, code: ErrorCode, message: impl Into<String>) -> Frame {
     Frame::Response(Response::Error {
         id,
         code,
