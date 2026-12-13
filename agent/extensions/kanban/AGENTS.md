@@ -19,7 +19,8 @@ Line refs were checked on 2026-11-24. The files change often, so grep for the ex
 | Pane geometry | `lib.ts` `decideSplit` (`:1168`) |
 | `/kanban` + tool argument parsing | `lib.ts` `parseCommand` (`:1298`) → `opFromParams` (`:1366`), plus `prepareToolArgs` (`:1451`) on pi's `prepareArguments` seam (`index.ts:563`), which runs **before** pi validates `op` against the literal union — that ordering is why the shim exists at all, because an `op` it cannot fold dies in pi's generic dump instead of this module's prose. Its `op` rule is `unwrapQuotes` → trim → lowercase → every run of whitespace or `-` becomes `_` (the same fold `parseColumn` does for columns; no declared op literal contains a space, so nothing legitimate is lost). `gate.test.ts` pins that the registered tool definition still carries the hook — the runtime has one call site — and that the schema's properties are exactly the parameters the shim repairs. All three functions repair every string argument first: `unwrapQuotes` (`:209`) for `id`/`column`/`run_id` and for the `/kanban` verb (it is echoed into the `Unknown subcommand` refusal, which reaches `ctx.ui.notify`), `unwrapFreeText` (`:221`) for `title`/`titles`/`note`; `TOKEN_PARAMS` (`:1429`) and `FREE_TEXT_PARAMS` (`:1427`) are that table. Pane verbs: show/open/close/restart/help |
 | What the pane draws | `lib.ts` `renderFrame` (`:1081`), `compactLines` (`:1114`, max 8 cards). `board.ts` restores the terminal in `restore()` (`:148`) on every exit |
-| Cross-extension events | `changed-files.ts` ↔ `CHANGED_FILES_EVENT`, `kanban:pane` (live flag), `lib/todo.ts` `RUN_TODOS_EVENT` |
+| The Hosts section (cross-session) | `lib.ts` `hostsBody` + `HOST_GLYPH`/`HOST_TONE`/`HOSTS_SHOWN` (6): drawn ABOVE Changed Files, so the board's own paging carries it — not a fixed header. `index.ts` `refreshHosts`/`HOSTS_POLL_MS` (5 s)/`TUNNEL_STATE_EVENT` read `../lib/tunnel-states.ts` `readMergedTunnelStates(tunnelStatesDir())` and republish the projection only when the rows changed. The merge: one row per host, best state wins (ready > connecting > installing > building > refused > down > idle), ties by `writtenAt`, a host in no live file is omitted (never shown down), liveness by pid. `board.ts` passes `projection.hosts` through and never reads a file |
+| Cross-extension events | `changed-files.ts` ↔ `CHANGED_FILES_EVENT`, `kanban:pane` (live flag), `lib/todo.ts` `RUN_TODOS_EVENT`, `lib/tunnel-states.ts` `TUNNEL_STATE_EVENT` (pi-remote → kanban; the states file is the payload, the event only says "read it") |
 
 ## CONVENTIONS
 
@@ -52,7 +53,7 @@ Line refs were checked on 2026-11-24. The files change often, so grep for the ex
   still refuses every op whose semantics it cannot honour.
 - **`cleanText` strips C0/C1 control characters (including ESC and `U+009B`)** from titles, notes and agent
   names, because they are drawn into a raw terminal.
-- `lib.ts` imports `@earendil-works/pi-tui` width helpers, the two id patterns from `../lib/run-identity.js`, and a *type* from `../subagent-herdr/rundir.js` — nothing else.
+- `lib.ts` imports `@earendil-works/pi-tui` width helpers, the two id patterns from `../lib/run-identity.js`, a *type* from `../subagent-herdr/rundir.js`, and `TUNNEL_STATE_NAMES` + `type TunnelStateName` from `../lib/tunnel-states.js` (the merge's rank table and the projection's state field) — nothing else.
 
 ## COMMANDS
 
