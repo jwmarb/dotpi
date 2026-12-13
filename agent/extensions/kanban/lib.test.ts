@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import {
+	HOSTS_SHOWN,
 	type HostInfo,
+	type Style,
 	actionableCards,
 	applyOp,
 	buildProjection,
@@ -345,6 +347,102 @@ describe("hosts in the projection", () => {
 		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board() });
 		expect("hosts" in p).toBe(false);
 		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+	});
+});
+
+/** A Style that marks its tone, so a colour assertion is a string assertion. */
+const MARKED: Style = {
+	fg: (tone, text) => `[${tone}]${text}[/]`,
+	bold: (text) => `**${text}**`,
+};
+
+const TWO_HOSTS: HostInfo[] = [
+	{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
+	{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
+];
+
+describe("hosts render", () => {
+	test("the Hosts section is drawn above Changed Files, toned by state", () => {
+		const f = renderFrame(
+			{
+				state: board(),
+				runs: {},
+				width: 80,
+				height: 24,
+				scroll: 0,
+				hosts: TWO_HOSTS,
+				changedFiles: [{ path: "a.ts", status: "modified", added: 1, removed: 0, binary: false }],
+			},
+			MARKED,
+		);
+		const text = f.lines.join("\n");
+		const hostsAt = text.indexOf("[heading]Hosts[/]");
+		expect(hostsAt).toBeGreaterThan(-1);
+		expect(text.indexOf("Changed Files")).toBeGreaterThan(hostsAt);
+		expect(text).toContain("**[heading]Hosts[/]**[dim] (2)[/]");
+		expect(text).toContain("dev  [success]ready[/] 0.2.0");
+		expect(text).toContain("prod  [error]down[/]: connection refused");
+	});
+
+	test("no Hosts section without hosts — undefined and [] alike", () => {
+		const frame = (hosts: HostInfo[] | undefined): string =>
+			renderFrame({ state: board(), runs: {}, width: 80, height: 24, scroll: 0, ...(hosts ? { hosts } : {}) }, MARKED).lines.join("\n");
+		expect(frame(undefined)).not.toContain("Hosts");
+		expect(frame([])).not.toContain("Hosts");
+	});
+
+	test("no line exceeds the width, however long the detail", () => {
+		const f = renderFrame(
+			{
+				state: board(),
+				runs: {},
+				width: 20,
+				height: 20,
+				scroll: 0,
+				hosts: [{ name: "a-very-long-host-name", remote: "user@h", remoteCwd: "/srv/h", state: "down", detail: "x".repeat(200), liveSessions: 1 }],
+			},
+			PLAIN_STYLE,
+		);
+		for (const line of f.lines) expect(visibleWidth(line)).toBeLessThanOrEqual(20);
+		expect(f.lines.join("\n")).toContain("Hosts (1)");
+	});
+
+	test("control characters in a name or a detail cannot inject escapes", () => {
+		const f = renderFrame(
+			{
+				state: board(),
+				runs: {},
+				width: 80,
+				height: 24,
+				scroll: 0,
+				hosts: [{ name: "dev\u001b[31m", remote: "user@dev", remoteCwd: "/srv/dev", state: "down", detail: "a\trefused\u001b]0;x\u0007", liveSessions: 1 }],
+			},
+			PLAIN_STYLE,
+		);
+		const text = f.lines.join("\n");
+		expect(text).not.toContain("\u001b");
+		expect(text).toContain("dev [31m  down: a refused ]0;x");
+	});
+
+	test(`more than ${HOSTS_SHOWN} hosts collapse into a "+k more" line`, () => {
+		const hosts: HostInfo[] = Array.from({ length: HOSTS_SHOWN + 3 }, (_unused, i) => ({
+			name: `h${i}`,
+			remote: `user@h${i}`,
+			remoteCwd: `/srv/h${i}`,
+			state: "ready" as const,
+			liveSessions: 1,
+		}));
+		const text = renderFrame({ state: board(), runs: {}, width: 80, height: 40, scroll: 0, hosts }, PLAIN_STYLE).lines.join("\n");
+		expect(text).toContain("Hosts (9)");
+		expect(text).toContain("+3 more");
+		expect(text.match(/h\d  ready/g)).toHaveLength(HOSTS_SHOWN);
+	});
+
+	test("compactLines summarises the hosts after its title", () => {
+		const lines = compactLines(board(), {}, 80, MARKED, 8, TWO_HOSTS);
+		expect(lines[0]).toContain("Kanban");
+		expect(lines[1]).toContain("hosts: dev ready · prod down");
+		expect(compactLines(board(), {}, 80, MARKED, 8)).not.toContain("hosts:");
 	});
 });
 

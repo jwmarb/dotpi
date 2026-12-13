@@ -1069,6 +1069,8 @@ export interface FrameInput {
 	label?: string;
 	/** Rendered as a section under the cards. */
 	changedFiles?: readonly ChangedFileInfo[];
+	/** Rendered as a section ABOVE Changed Files: every live session's tunnels. */
+	hosts?: readonly HostInfo[];
 }
 
 const FILE_TONE: Record<string, Tone> = {
@@ -1100,6 +1102,49 @@ export function changedFilesBody(files: readonly ChangedFileInfo[] | undefined, 
 	return lines;
 }
 
+
+const HOST_GLYPH: Record<TunnelStateName, string> = {
+	ready: "●",
+	idle: "○",
+	building: "◆",
+	installing: "◆",
+	connecting: "◆",
+	down: "◆",
+	refused: "◆",
+};
+
+const HOST_TONE: Record<TunnelStateName, Tone> = {
+	ready: "success",
+	idle: "dim",
+	building: "warning",
+	installing: "warning",
+	connecting: "warning",
+	down: "error",
+	refused: "error",
+};
+
+/** Hosts shown before the rest collapse into a "+k more" line. */
+export const HOSTS_SHOWN = 6;
+
+/**
+ * The "Hosts" section: one row per host, the best state any live pi process
+ * reports for it. Empty when there are none — a host in no live file is omitted
+ * by the merge, never drawn as down.
+ */
+export function hostsBody(hosts: readonly HostInfo[] | undefined, width: number, style: Style = PLAIN_STYLE): string[] {
+	if (!hosts || hosts.length === 0 || width <= 0) return [];
+	const shown = hosts.slice(0, HOSTS_SHOWN);
+	const lines = ["", fit(style.bold(style.fg("heading", "Hosts")) + style.fg("dim", ` (${hosts.length})`), width)];
+	for (const h of shown) {
+		const tone = HOST_TONE[h.state];
+		const version = h.version ? ` ${h.version}` : "";
+		const detail = h.detail ? `: ${cleanText(h.detail)}` : "";
+		const row = `${style.fg(tone, HOST_GLYPH[h.state])} ${cleanText(h.name)}  ${style.fg(tone, h.state)}${version}${detail}`;
+		lines.push(fit(row, width));
+	}
+	if (hosts.length > shown.length) lines.push(fit(style.fg("dim", `  +${hosts.length - shown.length} more`), width));
+	return lines;
+}
 export interface Frame {
 	lines: string[];
 	/** The scroll actually applied (clamped). */
@@ -1127,7 +1172,11 @@ export function renderFrame(input: FrameInput, style: Style = PLAIN_STYLE): Fram
 	if (input.banner) head.push(fit(style.fg("warning", `⚠ ${input.banner}`), width));
 	head.push(style.fg("dim", "─".repeat(width)));
 
-	const body = state ? [...renderBody(state, input.runs, width, style), ...changedFilesBody(input.changedFiles, width, style)] : [fit(style.fg("dim", "Waiting for pi to publish the board…"), width)];
+	// The Hosts section goes ABOVE Changed Files (plan decision 1): the board's own
+	// paging carries it, so it is a section in the body, not a fixed header.
+	const body = state
+		? [...renderBody(state, input.runs, width, style), ...hostsBody(input.hosts, width, style), ...changedFilesBody(input.changedFiles, width, style)]
+		: [fit(style.fg("dim", "Waiting for pi to publish the board…"), width)];
 	const footerRows = height - head.length >= 3 ? 1 : 0;
 	const room = Math.max(0, height - head.length - footerRows);
 	const maxScroll = Math.max(0, body.length - room);
@@ -1146,9 +1195,13 @@ export function renderFrame(input: FrameInput, style: Style = PLAIN_STYLE): Fram
  * The compact fallback shown below pi's editor when there is no side pane
  * (plain terminal, narrow pane, no bun). Open cards first, done collapsed.
  */
-export function compactLines(state: KanbanState, runs: RunInfos, width: number, style: Style, maxCards = 8): string[] {
+export function compactLines(state: KanbanState, runs: RunInfos, width: number, style: Style, maxCards = 8, hosts?: readonly HostInfo[]): string[] {
 	if (state.cards.length === 0 || width <= 0) return [];
 	const lines = [fit(style.bold(style.fg("heading", " Kanban")) + style.fg("dim", ` ${summarize(state)}`), width)];
+	// The hosts summary the side pane shows, in one line: the widget has no room
+	// for a section, and a user without a pane still needs to see the tunnels.
+	const hostSummary = hosts && hosts.length > 0 ? hosts.map((h) => `${cleanText(h.name)} ${h.state}`).join(" · ") : "";
+	if (hostSummary) lines.push(fit(style.fg("dim", ` hosts: ${hostSummary}`), width));
 	const order: KanbanColumn[] = ["in_progress", "review", "blocked", "backlog"];
 	const open = order.flatMap((col) => state.cards.filter((c) => c.column === col));
 	for (const card of open.slice(0, maxCards)) {
