@@ -30,7 +30,7 @@
  */
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, type Dirent } from "node:fs";
 import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
@@ -70,6 +70,7 @@ import {
 import {
 	REMOTE_BINARY,
 	checkOwnership,
+	askpassEnv,
 	controlPathFor,
 	isLocalBinaryStale,
 	mapPath,
@@ -99,12 +100,12 @@ export const OWNED_NAMES: readonly string[] = [
 export interface TunnelState {
 	name: string;
 	remote: string;
-	remoteCwd: string;
+	/** The agent's live cwd — a DISPLAY mirror (the mirror's master is `t.cwd`). */
+	cwd?: string;
 	state: TunnelStateName;
 	detail?: string;
 	version?: string;
 }
-
 const TARGET_TRIPLE = "x86_64-unknown-linux-musl";
 const PING_TIMEOUT_MS = 30_000;
 /** Bound on one fs/search op frame: a hung agent must not wedge the session (W11). */
@@ -152,7 +153,8 @@ type RequestSpec =
 	| { op: "mime"; path: string }
 	| { op: "stat"; path: string }
 	| { op: "grep"; pattern: string; path: string; glob?: string | null; ignoreCase: boolean; literal: boolean; context: number; limit: number }
-	| { op: "find"; pattern: string; path: string; limit: number };
+	| { op: "find"; pattern: string; path: string; limit: number }
+	| { op: "cwd"; set?: string };
 
 interface Pending {
 	resolve: (frame: ResponseFrame) => void;
@@ -171,6 +173,10 @@ interface HostTunnel {
 	timer?: ReturnType<typeof setTimeout>;
 	stopping: boolean;
 	installing?: Promise<void>;
+	/** The agent's live cwd — the mirror's master (T5): replay on reconnect. */
+	cwd?: string;
+	/** The agent's home (the ping's answer): the `~` fallback for trackCwd. */
+	home?: string;
 }
 
 const tunnels = new Map<string, HostTunnel>();
@@ -216,7 +222,21 @@ export function hostNames(): string[] {
 
 /** The primary host name; "" when unconfigured (on-halt composes this without a config check). */
 export function primaryHostName(): string {
-	return remoteConfig()?.default ?? "";
+return remoteConfig()?.default ?? "";
+}
+
+/** Every host's live cwd from the mirror (T5): the prompt/status display + the trackCwd base. */
+export function remoteCwds(): Record<string, string | undefined> {
+	const cfg = remoteConfig();
+	if (!cfg) return {};
+	const out: Record<string, string | undefined> = {};
+	for (const h of Object.values(cfg.hosts)) out[h.name] = tunnels.get(h.name)?.cwd;
+	return out;
+}
+
+/** One host's live cwd from the mirror (T5); `undefined` when not established. */
+export function remoteCwdOf(name: string): string | undefined {
+	return tunnels.get(name)?.cwd;
 }
 
 export function refusalReason(): string | undefined {
@@ -279,7 +299,7 @@ export function tunnelStates(): TunnelState[] {
 }
 
 function idleState(h: RemoteHostConfig): TunnelState {
-	return { name: h.name, remote: h.target, remoteCwd: remoteConfig()?.seedCwds?.[h.name] ?? "", state: "idle" };
+	return { name: h.name, remote: h.target, cwd: remoteConfig()?.seedCwds?.[h.name] ?? undefined, state: "idle" };
 }
 
 function ensureTunnel(h: RemoteHostConfig): HostTunnel {
@@ -486,6 +506,35 @@ function runSharedBuild(): Promise<void> {
 	return buildPromise;
 }
 
+/** Install step 2: the ControlMaster probe — key first, the askpass pair on 255. */
+async function ensureMaster(t: HostTunnel): Promise<void> {
+	const controlPath = controlPathFor(t.host);
+	const probe = async (auth?: "key" | "password") => {
+		const args = sshArgs(t.host, "mux", { controlPath, remoteCommand: "true", ...(auth === "password" ? { auth } : {}) });
+		return runTool("ssh", args, {
+			timeoutMs: 60_000,
+			...(auth === "password" ? { env: askpassEnv(t.host, statesDir()).env } : {}),
+		});
+	};
+	const first = await probe();
+	if (first.code === 0) return;
+	if (first.code === 255 && t.host.password !== undefined) {
+		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
+		const ap = askpassEnv(t.host, statesDir());
+		writeFileSync(ap.script, `#!/bin/sh\ncat ${ap.passFile}\n`, { mode: 0o700 });
+		writeFileSync(ap.passFile, `${t.host.password}\n`, { mode: 0o600 });
+		const second = await probe("password");
+		if (second.code === 0) return;
+		throw new Error(firstLine(second.stderr));
+	}
+	throw new Error(firstLine(first.stderr));
+}
+
+/** Where the askpass pair lives (the tunnel-states family, never /tmp). */
+function statesDir(): string {
+	return deps.statesDir ?? tunnelStatesDir();
+}
+
 /** Install step 3: probe `--version` over the mux; on mismatch push the binary and re-probe. */
 async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 	const controlPath = controlPathFor(t.host);
@@ -515,7 +564,6 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 		}
 	}
 }
-
 /**
  * Send one request, resolve on its single terminal frame. Data frames
  * stream to the pending entry's `onData` before the terminal settles it.
@@ -549,6 +597,7 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 			t.child!.stdin!.write(encodeFrame({ id, ...frame } as RequestFrame));
 			afterWrite?.(id);
 		} catch (err) {
+			console.log("CATCHERR", err instanceof Error ? err.stack : String(err));
 			t.pending.delete(id);
 			if (timer) clearTimeout(timer);
 			reject(new Error(tunnelUnavailable(t.host.name, errMessage(err))));
@@ -572,6 +621,7 @@ function dispatch(t: HostTunnel, frame: Frame): void {
 }
 
 function failTunnel(t: HostTunnel, detail: string): void {
+	console.log("FAILSTACK", detail, new Error("x").stack?.split("\n").slice(1, 4).join("|"));
 	const err = new Error(tunnelUnavailable(t.host.name, detail));
 	for (const p of t.pending.values()) p.reject(err);
 	t.pending.clear();
@@ -663,12 +713,22 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 		throw new Error(message);
 	}
 	const result = ping;
+	console.log("PINGRESULT", JSON.stringify(result));
 	if (result.protocol !== PROTOCOL_VERSION) {
 		throw new Error(
 			`agent speaks protocol ${String(result.protocol)}, extension speaks protocol ${PROTOCOL_VERSION} — rebuild the agent`,
 		);
 	}
 	t.attempt = 0;
+	// The cwd client (T5): cache the agent's home (the ping's answer), then
+	// adopt (a get) or replay (a set with the pre-drop value). The mirror is
+	// `t.cwd`; the agent's own copy dies with the agent (finding 2), so the
+	// reconnect replays what the mirror knows.
+	t.home = result.home;
+	const cwdFrame = await opFrame(t, t.cwd !== undefined && t.cwd !== "" ? { op: "cwd", set: t.cwd } : { op: "cwd" }, PING_TIMEOUT_MS);
+	if (cwdFrame.type === "result" && typeof cwdFrame.cwd === "string") {
+		t.cwd = cwdFrame.cwd;
+	}
 	setState(t, "ready", { version: result.version });
 }
 
@@ -679,8 +739,9 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 	t.stopping = false;
 	t.installing = (async () => {
 		try {
-			await buildIfStale(t);
-			await ensureRemoteBinary(t);
+					await buildIfStale(t);
+			ensureMaster(t);
+					await ensureRemoteBinary(t);
 			await openServeChannel(t);
 		} catch (err) {
 			if (t.child) {
@@ -691,6 +752,7 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 				}
 				t.child = undefined;
 			}
+			console.log("INSTERROR", err instanceof Error ? err.stack : String(err));
 			failTunnel(t, errMessage(err));
 		} finally {
 			t.installing = undefined;
@@ -748,6 +810,14 @@ export async function stopAll(): Promise<void> {
 		const err = new Error(tunnelUnavailable(t.host.name, "stopped"));
 		for (const p of t.pending.values()) p.reject(err);
 		t.pending.clear();
+		// The askpass pair goes with the tunnel (a password host's files).
+		const ap = askpassEnv(t.host, statesDir());
+		try {
+			unlinkSync(ap.script);
+			unlinkSync(ap.passFile);
+		} catch {
+			// best effort — absent for a key host, already gone for a restart
+		}
 		setState(t, "idle");
 	}
 	await Promise.all(exits);
@@ -1259,15 +1329,28 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 				engine: r.engine === "grep" ? "grep" : "rg",
 			};
 		},
-		find: async (req) => {
-			const g = gate(req.path);
-			if ("local" in g) return localFind(req);
-			const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
-			return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
-		},
+	find: async (req) => {
+		const g = gate(req.path);
+		if ("local" in g) return localFind(req);
+		const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
+		return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
+	},
+	// The cwd client (T5): the mirror IS the agent's copy (get/set through the
+	// tunnel); the extension refreshes it, so every reader sees the same cwd.
+	cwd: async () => {
+		const r = await opFrame(t, { op: "cwd" });
+		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
+		t.cwd = r.cwd;
+		return r.cwd;
+	},
+	setCwd: async (p: string) => {
+		const r = await opFrame(t, { op: "cwd", set: p });
+		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
+		t.cwd = r.cwd;
+		return r.cwd;
+	},
+};
 	};
-}
-
 /** The agent's reported bytes against the declared size: a stale agent that
  * writes nothing answers 0, and the client must not resolve silently (C1). */
 function verifyWriteBytes(result: ResultFrame, expected: number): void {

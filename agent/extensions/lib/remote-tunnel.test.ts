@@ -15,7 +15,7 @@
  */
 import { describe, expect, test, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
@@ -43,6 +43,7 @@ import {
 	opsFor,
 	primaryHostName,
 	remoteConfig,
+	remoteCwdOf,
 	restartHost,
 	selfCheck,
 	setRefusal,
@@ -123,7 +124,9 @@ interface Env {
 	control: FakeChild[];
 	/** The serve children's ssh argv (W4: the master is the serve channel's ControlMaster=auto). */
 	serveArgs: Map<string, string[]>;
-	mux: { args: string[]; child: FakeChild }[];
+	mux: { args: string[]; child: FakeChild; options?: SpawnOptions }[];
+	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
+	muxExits: number[];
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
 	probeOutputs: string[];
@@ -139,7 +142,7 @@ const DESIGN = {
 	},
 };
 
-function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: boolean } = {}): Env {
+function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "pw"; stale?: boolean } = {}): Env {
 	const root = mkdtempSync(join(tmpdir(), "remote-tunnel-"));
 	const agentDir = join(root, "agent");
 	const projDir = join(root, "proj");
@@ -156,6 +159,10 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 			? {}
 			: opts.withConfig === "broken"
 				? { remoteAgent: { hosts: { dev: { remote: "u@d", remoteCwd: "relative/path" } } } }
+				: opts.withConfig === "list"
+					? { remoteAgent: ["u@d"] }
+					: opts.withConfig === "pw"
+						? { remoteAgent: ["u:p@ss@pw"] }
 				: { remoteAgent: DESIGN };
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
 	writeFileSync(join(rustDir, "Cargo.toml"), "[package]\n");
@@ -184,6 +191,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		control: [],
 		serveArgs: new Map(),
 		mux: [],
+		muxExits: [],
 		serve: new Map(),
 		cargoFails: false,
 		probeOutputs: [EXPECTED_VERSION_LINE],
@@ -235,33 +243,38 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 				for (const line of Buffer.from(b as Uint8Array).toString("utf8").split("\n")) {
 					if (!line) continue;
 					const frame = JSON.parse(line) as { id: number; op?: string };
-					if (frame.op === "ping") {
-						reply(
-							child,
-							(env.pingResult ?? {
-								id: frame.id,
-								type: "result",
-								protocol: 3,
-								version: "0.3.0",
-								user: "u",
-								home: "/home/u",
-								cwd: "/srv/a",
-								pid: 77,
-							}) as Frame,
-						);
-					}
+					child.stdin.written.push(Buffer.from(b as Uint8Array)); // the record: the hook IS the write
+				if (frame.op === "ping") {
+					reply(
+						child,
+						(env.pingResult ?? {
+							id: frame.id,
+						type: "result",
+						protocol: 3,
+							version: "0.3.0",
+							user: "u",
+							home: "/home/u",
+							cwd: "/srv/a",
+							pid: 77,
+						}) as Frame,
+					);
+				} else if (frame.op === "cwd") {
+				} else if (frame.op === "cwd") {
+					// The cwd op auto-answers like the ping: a get answers the
+					// fake's cwd, a set echoes the set (the replay pin).
+					reply(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" } as Frame);
 				}
-				return write(b);
+				}
 			};
 			return child as unknown as FakeChild;
 		}
-		env.mux.push({ args, child });
+		env.mux.push({ args, child, options: _options });
 		setTimeout(() => {
 			if (commandLine === `${REMOTE_BINARY} --version`) {
 				const out = env.probeOutputs.length > 1 ? env.probeOutputs.shift()! : env.probeOutputs[0]!;
 				child.stdout.emit("data", Buffer.from(`${out}\n`));
 			}
-			child.emit("exit", 0, null);
+			child.emit("exit", env.muxExits.length > 0 ? env.muxExits.shift()! : 0, null);
 		}, 1);
 		return child as unknown as FakeChild;
 	};
@@ -839,5 +852,70 @@ describe("cross-session states file", () => {
 		env = makeEnv({ withConfig: "none" });
 		await startAll(() => {});
 		expect(readdirSync(env.statesDir)).toEqual([]);
+	});
+});
+
+describe("the cwd client (Task 5)", () => {
+	test("connect adopts the agent's cwd: the get frame, the answer stored", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		console.log("CONNECT-DONE", JSON.stringify(tunnelStates()));
+		const serve = serveOf(env, "u@d");
+		console.log("STDIN-LEN", serve.stdin.written.length, "SERVE-ID", serve.pid);
+		const cwdFrame = writtenFrames(serve).find((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string };
+		expect(cwdFrame, "the get frame was written").toBeDefined();
+		expect(cwdFrame.set).toBeUndefined();
+		reply(serve, { id: cwdFrame.id, type: "result", cwd: "/srv/a" });
+		await tick();
+		expect(remoteCwdOf("u@d")).toBe("/srv/a");
+	});
+
+	test("the reconnect replays the cwd: a set frame with the pre-drop value", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const first = serveOf(env, "u@d");
+		const getFrame = writtenFrames(first).find((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string };
+		reply(first, { id: getFrame.id, type: "result", cwd: "/srv/a" });
+		await tick();
+		expect(remoteCwdOf("u@d")).toBe("/srv/a");
+		await restartHost("u@d");
+		const second = serveOf(env, "u@d");
+		const setFrames = writtenFrames(second).filter((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string }[];
+		console.log("SETFRAMES", JSON.stringify(setFrames), "MIRROR", remoteCwdOf("u@d"));
+		expect(setFrames.some((f) => f.set === "/srv/a")).toBe(true);
+		reply(second, { id: setFrames[0]!.id, type: "result", cwd: "/srv/a" });
+		await tick();
+		expect(remoteCwdOf("u@d")).toBe("/srv/a");
+	});
+
+	test("opsFor throws naming the host when the cwd is not established", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const ops = opsFor("u@d");
+		await expect(ops.exec({ command: "echo hi", cwd: ".", onData: () => {} })).rejects.toThrow(/u@d/);
+	});
+
+	test("the auth sequence: BatchMode 255 → a password spawn with the askpass pair, no password in any argv", async () => {
+		env = makeEnv({ withConfig: "pw" });
+		env.muxExits = [255, 0];
+		await startReady(env);
+		expect(env.mux).toHaveLength(2);
+		expect(env.mux[0]!.args.join(" ")).toContain("-o BatchMode=yes");
+		expect(env.mux[1]!.args.join(" ")).toContain("-o PubkeyAuthentication=no");
+		expect(env.mux[1]!.args.join(" ")).toContain("-o PreferredAuthentications=password");
+		expect(env.mux.some((m) => m.args.join(" ").includes("p@ss"))).toBe(false);
+		expect(env.mux[1]!.options?.env?.SSH_ASKPASS).toContain("askpass-pw.sh");
+		expect(env.mux[1]!.options?.env?.SSH_ASKPASS_REQUIRE).toBe("force");
+		const script = join(env.statesDir, "askpass-pw.sh");
+		const pass = join(env.statesDir, ".pass-pw");
+		expect(existsSync(script)).toBe(true);
+		expect(existsSync(pass)).toBe(true);
+		expect(readFileSync(script, "utf8")).toContain("cat");
+		expect(readFileSync(pass, "utf8")).toContain("p@ss");
+		expect(statSync(script).mode & 0o777).toBe(0o700);
+		expect(statSync(pass).mode & 0o777).toBe(0o600);
+		await stopAll();
+		expect(existsSync(script)).toBe(false);
+		expect(existsSync(pass)).toBe(false);
 	});
 });
