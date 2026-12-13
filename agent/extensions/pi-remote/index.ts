@@ -62,6 +62,7 @@ import {
 	pruneLocalSearchTools,
 	resolveHost,
 	statusLineText,
+	trackCwd,
 	type RemoteConfig,
 	type RemoteHostConfig,
 } from "../lib/remote-config.js";
@@ -78,6 +79,9 @@ import {
 	startAll,
 	stopAll,
 	tunnelStates,
+	remoteCwdOf,
+	remoteCwds,
+	remoteHomeOf,
 	type TunnelState,
 } from "../lib/remote-tunnel.js";
 
@@ -86,6 +90,15 @@ const cfg = remoteConfig();
 
 /** The status-line key every pi-remote status write shares. */
 const STATUS_KEY = "pi-remote";
+
+/**
+ * PI_REMOTE_CWD: the env a subagent child seeds its tunnel cwd from at connect
+ * (plan decision — the subagent gate honors it). Published on every cwd change:
+ * a remoteCwds() diff in onState and after each setCwd. A JSON map of host → cwd.
+ */
+function publishRemoteCwdEnv(): void {
+	process.env.PI_REMOTE_CWD = JSON.stringify(remoteCwds());
+}
 
 /**
  * The names this extension registers and the self-check guards. OWNED_NAMES in
@@ -123,6 +136,11 @@ function hostGuideline(config: RemoteConfig): string {
 	return `Route this call to a remote host with the optional \`host\` parameter — configured hosts: ${hostNames().join(", ")} (default: ${config.default}).`;
 }
 
+/** The cd-guidance bullet: how the remote cwd moves (plan decision 2: PARSE). */
+function cwdGuideline(): string {
+	return "The remote cwd is tracked from your commands: the last `cd` in a command moves that host's cwd, and later calls run there. `cd -`, `$VAR`/`$(…)`, subshells and braces are not tracked (the result says so); a bare `cd` or `~` returns to the agent's home.";
+}
+
 /**
  * resolveHost + opsFor: the loud gate every routed call passes. Unknown
  * host, refusal, and a down tunnel all throw here, naming the host — there
@@ -143,8 +161,8 @@ function opsForHost(config: RemoteConfig, host: string | undefined): { ops: Remo
  * (the agent already reports signal deaths as 128 + signum). `env` is
  * dropped: the remote agent runs with its own environment.
  */
-function bashOperations(config: RemoteConfig, host: string | undefined): BashOperations {
-	const { ops } = opsForHost(config, host);
+function bashOperations(config: RemoteConfig, host: string | undefined, onNotice?: (notice: string) => void): BashOperations {
+	const { ops, host: target } = opsForHost(config, host);
 	return {
 		exec: async (command, cwd, { onData, signal, timeout }) => {
 			if (signal?.aborted) throw new Error("aborted");
@@ -157,7 +175,20 @@ function bashOperations(config: RemoteConfig, host: string | undefined): BashOpe
 			});
 			if (result.aborted) throw new Error("aborted");
 			if (result.timedOut) throw new Error(`timeout:${timeout}`);
-			return { exitCode: result.exitCode };
+			// The tunnel owns the cwd; the extension only drives it (plan decision).
+			const current = remoteCwdOf(target.name);
+			// trackCwd's `~` fallback is the AGENT's home (the ping's answer, cached
+			// on the tunnel) — not the mirror's cwd and not a config seed.
+			const home = remoteHomeOf(target.name) ?? config.localCwd;
+			const tracked = current === undefined ? null : trackCwd(command, current, home);
+			let cwdNotice: string | undefined;
+			if (tracked?.kind === "move") {
+				cwdNotice = `remote cwd → ${await ops.setCwd(tracked.cwd)}`;
+			} else if (tracked?.kind === "untracked") {
+				cwdNotice = `remote cwd not tracked: ${tracked.untracked}`;
+			}
+			if (cwdNotice !== undefined) onNotice?.(cwdNotice);
+			return { exitCode: result.exitCode, ...(cwdNotice !== undefined ? { cwdNotice } : {}) };
 		},
 	};
 }
@@ -169,8 +200,11 @@ interface SearchRoot {
 }
 
 function searchRoot(config: RemoteConfig, host: RemoteHostConfig, ctx: { cwd?: string } | undefined, searchDir: string | undefined): SearchRoot {
+	// The search path resolves LOCALLY (pi's own resolution of the call's `path`);
+	// mapPath maps it into the target's LIVE cwd — the dynamic base (T7). The ops'
+	// own gate maps the same path with the same base, so the two agree.
 	const searchPath = path.resolve(ctx?.cwd || config.localCwd, searchDir || ".");
-	const decision = mapPath(config, host, searchPath);
+	const decision = mapPath(config, host, searchPath, remoteCwdOf(host.name) ?? "");
 	if (decision.kind === "error") throw new Error(decision.message);
 	return { searchPath, root: decision };
 }
@@ -222,13 +256,25 @@ function registerBash(pi: ExtensionAPI, config: RemoteConfig): void {
 		...src,
 		description: remoteDescription(src.description, config),
 		parameters,
-		promptGuidelines: [...(src.promptGuidelines ?? []), hostGuideline(config)],
+		promptGuidelines: [...(src.promptGuidelines ?? []), hostGuideline(config), cwdGuideline()],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const { host, ...rest } = params;
+			// The built-in bash reads only `exitCode` from the operations' result —
+			// the funnel's cwdNotice rides out through the callback and is appended
+			// to the text the model sees (plan T7: registerBash appends the notice).
+			let notice: string | undefined;
+			const operations = bashOperations(config, host, (n) => {
+				notice = n;
+			});
 			// The built-in bash implementation over this call's host tunnel. The
 			// definition's execute (not the wrapped tool's) keeps the fifth `ctx`
 			// argument, so the built-in's ctx?.cwd resolution is preserved.
-			return createBashToolDefinition(config.localCwd, { operations: bashOperations(config, host) }).execute(toolCallId, rest, signal, onUpdate, ctx);
+			const toolResult = await createBashToolDefinition(config.localCwd, { operations }).execute(toolCallId, rest, signal, onUpdate, ctx);
+			if (notice === undefined) return toolResult;
+			return {
+				...toolResult,
+				content: toolResult.content.map((c) => (c.type === "text" ? { ...c, text: `${c.text}\n\n${notice}` } : c)),
+			};
 		},
 	});
 }
@@ -395,6 +441,7 @@ export default function (pi: ExtensionAPI): void {
 			// A refusal outranks every tunnel state: the REFUSED line stays put.
 			if (refusalReason() === undefined) setStatus();
 			appendLog(`host ${s.name} → ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
+			publishRemoteCwdEnv();
 			// `pi.events` is a per-process EventEmitter, so this event reaches the
 			// kanban handler in THIS process only — and it fires after `publishStates`
 			// wrote, so that handler reads this transition's snapshot. Another process's
@@ -403,9 +450,12 @@ export default function (pi: ExtensionAPI): void {
 		};
 		setStatus();
 		const hostList = Object.values(cfg.hosts)
-			.map((h) => `${h.name} ${h.remote}:${h.remoteCwd}${h.name === cfg.default ? " (default)" : ""}`)
+			.map((h) => `${h.name} ${h.target}${h.name === cfg.default ? " (default)" : ""}`)
 			.join(", ");
 		ctx.ui.notify(`pi-remote: hosts — ${hostList}`, "info");
+		// PI_REMOTE_CWD: the child seeds its tunnel cwd from this at connect (plan
+		// decision — the subagent gate honors it). Published on every cwd change.
+		publishRemoteCwdEnv();
 		// The active-set mandate: no local-reading search tool stays active in
 		// remote mode. The fff family is deactivated; grep/find are ours and stay.
 		pi.setActiveTools(pruneLocalSearchTools(pi.getActiveTools(), [...OWNED_SEARCH_NAMES]));
@@ -422,8 +472,11 @@ export default function (pi: ExtensionAPI): void {
 		// and /reload re-registers — ownership and the search mandate are
 		// re-asserted per run (Review Focus 4).
 		runSelfCheck(pi, ctx, undefined);
-		event.systemPromptOptions.cwd = cfg.hosts[cfg.default].remoteCwd;
-		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg);
+		event.systemPromptOptions.cwd = remoteCwdOf(cfg.default) ?? cfg.localCwd;
+		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg, remoteCwds());
+		// Best-effort refresh so the NEXT run sees a cwd a cd moved this one; never
+		// await it — a down tunnel must not stall the run.
+		for (const name of Object.keys(cfg.hosts)) void opsFor(name).cwd().catch(() => {});
 		pi.setActiveTools(pruneLocalSearchTools(pi.getActiveTools(), [...OWNED_SEARCH_NAMES]));
 	});
 
