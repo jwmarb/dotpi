@@ -85,7 +85,7 @@ afterEach(() => {
 const host = (name: string, state: TunnelHostState["state"], extra: Partial<TunnelHostState> = {}): TunnelHostState => ({
 	name,
 	remote: `agent@${name}`,
-	remoteCwd: `/srv/${name}`,
+	cwd: `/srv/${name}`,
 	state,
 	...extra,
 });
@@ -178,7 +178,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready", { version: "1.0.0" })]),
 			snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "idle")]),
 		]);
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
+	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
 	});
 
 	test("the best state wins: refused over idle, ready over connecting", () => {
@@ -197,7 +197,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "idle", { detail: "from-old" })]),
 			snapshot(102, "2026-12-13T00:00:09.000Z", [host("rg", "idle", { detail: "from-new" })]),
 		]);
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
+	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
 	});
 
 	test("a dead pid's file is swept, and its host omitted rather than shown down", () => {
@@ -205,7 +205,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready"), host("dead", "idle")]));
 		writeStatesFile(dir, snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "ready")]));
 		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
+	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
 		expect(readdirSync(dir)).toEqual([statesFileName(102)]);
 	});
 
@@ -214,7 +214,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready")]));
 		writeFileSync(join(dir, "102.json"), JSON.stringify(snapshot(103, "2026-12-13T00:00:01.000Z", [host("ghost", "ready")])));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 },
+			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 },
 		]);
 	});
 
@@ -229,7 +229,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		// Bigger than the cap the reader enforces: one oversized detail is enough.
 		writeFileSync(join(dir, "203.json"), JSON.stringify({ ...good, pid: 203, states: [host("huge", "idle", { detail: "x".repeat(MAX_STATES_FILE_BYTES) })] }));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "rg", remote: "agent@rg", remoteCwd: "/srv/rg", state: "ready", liveSessions: 1 },
+			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 },
 		]);
 	});
 
@@ -237,10 +237,10 @@ describe("readMergedTunnelStates: the merge", () => {
 		const dir = tempDir();
 		writeStatesFile(dir, snapshot(301, "2026-12-13T00:00:00.000Z", [
 			{ ...host("rg", "idle"), state: "exploded" as unknown as TunnelHostState["state"] },
-			{ name: "noremote", remote: "agent@n", remoteCwd: "/srv/n", state: "ready" },
+			{ name: "noremote", remote: "agent@n", cwd: "/srv/n", state: "ready" },
 		]));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "noremote", remote: "agent@n", remoteCwd: "/srv/n", state: "ready", liveSessions: 1 },
+			{ name: "noremote", remote: "agent@n", cwd: "/srv/n", state: "ready", liveSessions: 1 },
 		]);
 	});
 

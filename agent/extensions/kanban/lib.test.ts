@@ -311,14 +311,15 @@ describe("projection", () => {
 
 const REMOTE_CFG: RemoteConfig = {
 	default: "dev",
-	hosts: { dev: { name: "dev", remote: "user@dev", remoteCwd: "/srv/dev" } },
+	hosts: { dev: { name: "dev", target: "user@dev" } },
+	seedCwds: { dev: "/srv/dev" },
 	localCwd: "/home/joe/pi",
 	agentDir: "/home/joe/.pi/agent",
 	projectPiDir: "/home/joe/pi/.pi",
 };
 
 describe("the effective cwd", () => {
-	test("a remote session's cwd is its default host's remoteCwd, not the local cwd", () => {
+	test("a remote session's cwd is its default host's seed cwd, not the local cwd", () => {
 		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi")).toBe("/srv/dev");
 	});
 
@@ -329,8 +330,8 @@ describe("the effective cwd", () => {
 describe("hosts in the projection", () => {
 	test("hosts round-trip through JSON", () => {
 		const hosts: HostInfo[] = [
-			{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
-			{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
+			{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
+			{ name: "prod", remote: "user@prod", cwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
 		];
 		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), hosts });
 		expect(p.hosts).toEqual(hosts);
@@ -345,15 +346,15 @@ describe("hosts in the projection", () => {
 			leafId: null,
 			state: board(),
 			hosts: [
-				{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
-				// No remoteCwd: the row is not a row.
-				{ name: "half", remote: "user@half", state: "ready", liveSessions: 1 } as unknown as HostInfo,
+				{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1 },
+				// No remote: the row is not a row (cwd is optional — a display mirror).
+				{ name: "half", state: "ready", liveSessions: 1 } as unknown as HostInfo,
 				// A state the grammar does not know.
-				{ name: "ghost", remote: "user@ghost", remoteCwd: "/srv/ghost", state: "exploded" as unknown as TunnelStateName, liveSessions: 1 },
+				{ name: "ghost", remote: "user@ghost", cwd: "/srv/ghost", state: "exploded" as unknown as TunnelStateName, liveSessions: 1 },
 			],
 		});
 		const parsed = parseProjection(JSON.parse(JSON.stringify(p)))?.hosts;
-		expect(parsed).toEqual([{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 }]);
+		expect(parsed).toEqual([{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1 }]);
 	});
 
 	test("a liveSessions that is not an integer drops the row; an absent one defaults to 1", () => {
@@ -364,19 +365,19 @@ describe("hosts in the projection", () => {
 			leafId: null,
 			state: board(),
 			hosts: [
-				{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
-				{ name: "counted", remote: "user@c", remoteCwd: "/srv/c", state: "ready", liveSessions: 1.5 },
-				{ name: "uncounted", remote: "user@u", remoteCwd: "/srv/u", state: "ready" } as unknown as HostInfo,
+				{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1 },
+				{ name: "counted", remote: "user@c", cwd: "/srv/c", state: "ready", liveSessions: 1.5 },
+				{ name: "uncounted", remote: "user@u", cwd: "/srv/u", state: "ready" } as unknown as HostInfo,
 			],
 		});
 		const raw = JSON.parse(JSON.stringify(p)) as { hosts?: Record<string, unknown>[] };
 		// The non-integer count drops its own row; the absent one survives with the default.
 		expect(parseProjection(raw)?.hosts).toEqual([
-			{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", liveSessions: 1 },
-			{ name: "uncounted", remote: "user@u", remoteCwd: "/srv/u", state: "ready", liveSessions: 1 },
+			{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1 },
+			{ name: "uncounted", remote: "user@u", cwd: "/srv/u", state: "ready", liveSessions: 1 },
 		]);
-		expect(parseProjection({ ...raw, hosts: [{ name: "x", remote: "user@x", remoteCwd: "/srv/x", state: "ready" }] })?.hosts).toEqual([
-			{ name: "x", remote: "user@x", remoteCwd: "/srv/x", state: "ready", liveSessions: 1 },
+	expect(parseProjection({ ...raw, hosts: [{ name: "x", remote: "user@x", cwd: "/srv/x", state: "ready" }] })?.hosts).toEqual([
+			{ name: "x", remote: "user@x", cwd: "/srv/x", state: "ready", liveSessions: 1 },
 		]);
 	});
 
@@ -394,8 +395,8 @@ const MARKED: Style = {
 };
 
 const TWO_HOSTS: HostInfo[] = [
-	{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
-	{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
+	{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", version: "0.2.0", liveSessions: 1 },
+	{ name: "prod", remote: "user@prod", cwd: "/srv/prod", state: "down", detail: "connection refused", liveSessions: 2 },
 ];
 
 describe("hosts render", () => {
@@ -438,7 +439,7 @@ describe("hosts render", () => {
 				width: 20,
 				height: 20,
 				scroll: 0,
-				hosts: [{ name: "a-very-long-host-name", remote: "user@h", remoteCwd: "/srv/h", state: "down", detail: "x".repeat(200), liveSessions: 1 }],
+				hosts: [{ name: "a-very-long-host-name", remote: "user@h", cwd: "/srv/h", state: "down", detail: "x".repeat(200), liveSessions: 1 }],
 			},
 			PLAIN_STYLE,
 		);
@@ -454,7 +455,7 @@ describe("hosts render", () => {
 				width: 80,
 				height: 24,
 				scroll: 0,
-				hosts: [{ name: "dev\u001b[31m", remote: "user@dev", remoteCwd: "/srv/dev", state: "down", detail: "a\trefused\u001b]0;x\u0007", liveSessions: 1 }],
+				hosts: [{ name: "dev\u001b[31m", remote: "user@dev", cwd: "/srv/dev", state: "down", detail: "a\trefused\u001b]0;x\u0007", liveSessions: 1 }],
 			},
 			PLAIN_STYLE,
 		);
@@ -472,8 +473,8 @@ describe("hosts render", () => {
 				height: 24,
 				scroll: 0,
 				hosts: [
-					{ name: "dev", remote: "user@dev", remoteCwd: "/srv/dev", state: "ready", version: "9.9\u0007", liveSessions: 1 },
-					{ name: "prod", remote: "user@prod", remoteCwd: "/srv/prod", state: "down", detail: "refused", liveSessions: 3 },
+					{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", version: "9.9\u0007", liveSessions: 1 },
+					{ name: "prod", remote: "user@prod", cwd: "/srv/prod", state: "down", detail: "refused", liveSessions: 3 },
 				],
 			},
 			MARKED,
@@ -488,7 +489,7 @@ describe("hosts render", () => {
 		const hosts: HostInfo[] = Array.from({ length: HOSTS_SHOWN + 3 }, (_unused, i) => ({
 			name: `h${i}`,
 			remote: `user@h${i}`,
-			remoteCwd: `/srv/h${i}`,
+			cwd: `/srv/h${i}`,
 			state: "ready" as const,
 			liveSessions: 1,
 		}));

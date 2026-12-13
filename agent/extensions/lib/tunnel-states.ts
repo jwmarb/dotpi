@@ -34,7 +34,7 @@ export const TUNNEL_STATE_NAMES = ["idle", "building", "installing", "connecting
 export type TunnelStateName = (typeof TUNNEL_STATE_NAMES)[number];
 
 /** Bump when the FILE's shape changes; a reader rejects any other version. */
-export const TUNNEL_STATES_SCHEMA_VERSION = 1 as const;
+export const TUNNEL_STATES_SCHEMA_VERSION = 2 as const;
 
 /** `pi.events` channel: pi-remote → kanban, payload none (the file is the payload). */
 export const TUNNEL_STATE_EVENT = "tunnel-state:update";
@@ -48,7 +48,8 @@ export const MAX_STATES_FILE_BYTES = 65_536;
 export interface TunnelHostState {
 	name: string;
 	remote: string;
-	remoteCwd: string;
+	/** The live cwd — a DISPLAY mirror (the master is the tunnel's t.cwd). */
+	cwd?: string;
 	state: TunnelStateName;
 	/** The failure or the version line, when the state carries one. */
 	detail?: string;
@@ -67,7 +68,8 @@ export interface StatesFile {
 export interface MergedHost {
 	name: string;
 	remote: string;
-	remoteCwd: string;
+	/** The live cwd — a DISPLAY mirror. */
+	cwd?: string;
 	state: TunnelStateName;
 	detail?: string;
 	version?: string;
@@ -178,9 +180,9 @@ function readHostRow(row: unknown): TunnelHostState | undefined {
 	if (typeof row !== "object" || row === null) return undefined;
 	const r = row as Record<string, unknown>;
 	if (typeof r.name !== "string" || r.name === "") return undefined;
-	if (typeof r.remote !== "string" || typeof r.remoteCwd !== "string") return undefined;
+	if (typeof r.remote !== "string") return undefined;
 	if (!isStateName(r.state)) return undefined;
-	const out: TunnelHostState = { name: r.name, remote: r.remote, remoteCwd: r.remoteCwd, state: r.state };
+	const out: TunnelHostState = { name: r.name, remote: r.remote, cwd: typeof r.cwd === "string" ? r.cwd : undefined, state: r.state };
 	if (typeof r.detail === "string") out.detail = r.detail;
 	if (typeof r.version === "string") out.version = r.version;
 	return out;
@@ -237,7 +239,7 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 			const rank = RANK[row.state];
 			const existing = winners.get(row.name);
 			if (!existing) {
-				const host: MergedHost = { name: row.name, remote: row.remote, remoteCwd: row.remoteCwd, state: row.state, liveSessions: 1 };
+				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: 1 };
 				if (row.detail !== undefined) host.detail = row.detail;
 				if (row.version !== undefined) host.version = row.version;
 				winners.set(row.name, { host, rank, writtenAt: file.writtenAt });
@@ -246,7 +248,7 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 			existing.host.liveSessions += 1;
 			const newer = rank > existing.rank || (rank === existing.rank && file.writtenAt > existing.writtenAt);
 			if (newer) {
-				const host: MergedHost = { name: row.name, remote: row.remote, remoteCwd: row.remoteCwd, state: row.state, liveSessions: existing.host.liveSessions };
+				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: existing.host.liveSessions };
 				if (row.detail !== undefined) host.detail = row.detail;
 				if (row.version !== undefined) host.version = row.version;
 				existing.host = host;

@@ -547,7 +547,8 @@ export function parseChangedFiles(value: unknown): ChangedFileInfo[] | undefined
 export interface HostInfo {
 	name: string;
 	remote: string;
-	remoteCwd: string;
+	/** The live cwd — a DISPLAY mirror. */
+	cwd?: string;
 	state: TunnelStateName;
 	detail?: string;
 	version?: string;
@@ -567,10 +568,11 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 	for (const h of value) {
 		if (typeof h !== "object" || h === null) continue;
 		const v = h as Record<string, unknown>;
-		if (typeof v.name !== "string" || typeof v.remote !== "string" || typeof v.remoteCwd !== "string") continue;
+		if (typeof v.name !== "string" || typeof v.remote !== "string") continue;
+		const cwd = typeof v.cwd === "string" ? v.cwd : undefined;
 		if (!TUNNEL_STATE_NAMES.includes(v.state as TunnelStateName)) continue;
 		if (v.liveSessions !== undefined && !Number.isInteger(v.liveSessions)) continue;
-		const host: HostInfo = { name: v.name, remote: v.remote, remoteCwd: v.remoteCwd, state: v.state as TunnelStateName, liveSessions: (v.liveSessions as number | undefined) ?? 1 };
+		const host: HostInfo = { name: v.name, remote: v.remote, cwd, state: v.state as TunnelStateName, liveSessions: (v.liveSessions as number | undefined) ?? 1 };
 		if (typeof v.detail === "string") host.detail = v.detail;
 		if (typeof v.version === "string") host.version = v.version;
 		out.push(host);
@@ -587,7 +589,7 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
  * directory pi was launched in.
  */
 export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string): string {
-	return config ? (config.hosts[config.default]?.remoteCwd ?? localCwd) : localCwd;
+	return config ? (config.seedCwds?.[config.default] ?? localCwd) : localCwd;
 }
 
 export function buildProjection(args: {
