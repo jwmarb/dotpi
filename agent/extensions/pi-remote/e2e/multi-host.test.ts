@@ -3,7 +3,7 @@
  *
  * The plan's Task 14 test list, verbatim:
  *   - write with host 'dev' lands only on dev; prod has no such file
- *   - bash with host 'prod' runs there: its pwd is prod's remoteCwd, dev's is untouched
+ *   - bash with host 'prod' runs there: its pwd is prod's live cwd, dev's is untouched
  *   - the default host is the primary when no host parameter is given
  *   - an unknown host name rejects naming the configured set
  *   - failure isolation: kill dev's sshd — dev calls reject naming 'dev' while
@@ -202,19 +202,27 @@ live("multi-host isolation over the routing hosts", () => {
 		expect(onProd.exitCode).not.toBe(0); // prod has no such file
 	});
 
-	e2eTest("bash with host 'prod' runs there: its pwd is prod's remoteCwd, dev's is untouched", async () => {
+	e2eTest("bash with host 'prod' runs there: its pwd is prod's live cwd; a move on dev leaves prod's untouched", async () => {
 		await ensureReady();
 		const devCwd = (await execCollect(DEV, "pwd")).trim();
 		const prodCwd = (await execCollect(PROD, "pwd")).trim();
-		expect(prodCwd).toBe(remoteConfig()!.hosts[PROD]!.remoteCwd);
-		expect(devCwd).not.toBe(prodCwd);
-		expect(devCwd).toBe(remoteConfig()!.hosts[DEV]!.remoteCwd);
+		// The dynamic base (T10): the exec's pwd (cwd ".") IS the target's live
+		// cwd — the mirror and the agent's own answer agree, per host.
+		expect(await opsFor(PROD).cwd()).toBe(prodCwd);
+		expect(await opsFor(DEV).cwd()).toBe(devCwd);
+		// Per-host process memory: the old config pin "prod's remoteCwd ≠ dev's"
+		// is now a move — dev's cwd moves, prod's does not.
+		await opsFor(DEV).setCwd("/srv/e2e-dev");
+		expect(await opsFor(DEV).cwd()).toBe("/srv/e2e-dev");
+		expect(await opsFor(PROD).cwd()).toBe(prodCwd);
 	});
 
 	e2eTest("the default host is the primary when no host parameter is given", async () => {
 		await ensureReady();
+		// The list's first element is the primary (decision 5): the no-host call
+		// lands on it — its live cwd is the answer.
 		const noHost = await execCollect(undefined, "pwd");
-		expect(noHost.trim()).toBe(remoteConfig()!.hosts[PRIMARY]!.remoteCwd);
+		expect(noHost.trim()).toBe(await opsFor(PRIMARY).cwd());
 	});
 
 	e2eTest("an unknown host name rejects naming the configured set", async () => {
@@ -398,24 +406,19 @@ interface Child {
 
 /** Boot one child: its own project dir (its own default host), the driver,
  * the ssh shim. Returns the child handle. */
-function bootChild(host: string, hosts?: Record<string, string>): Child {
+function bootChild(host: string, targets?: string[]): Child {
 	const project = path.join(projectDir, `.child-${host}`);
 	const extDir = path.join(project, ".pi", "extensions");
 	const shimDir = path.join(project, ".pi", "bin");
 	mkdirSync(extDir, { recursive: true });
 	mkdirSync(shimDir, { recursive: true });
+	// The LIST shape (T9): the alias IS the host name (the list names each host
+	// by its target's host part), so the child's hosts are `agent@dev` et al.
+	// `targets` overrides the single-host default: the merge test boots two
+	// children that BOTH configure both hosts, so each file carries both.
 	writeFileSync(
 		path.join(project, ".pi", "settings.json"),
-		JSON.stringify({
-			remoteAgent: {
-				default: host,
-				// `hosts` overrides the single-host default: the merge test boots two
-				// children that BOTH configure both hosts, so each file carries both.
-				hosts: Object.fromEntries(
-					Object.entries(hosts ?? { [host]: `/srv/e2e-${host}` }).map(([name, cwd]) => [name, { remote: `agent@e2e-${name}`, remoteCwd: cwd }]),
-				),
-			},
-		}),
+		JSON.stringify({ remoteAgent: targets ?? [`agent@${host}`] }),
 	);
 	writeFileSync(path.join(extDir, "driver.ts"), DRIVER_SOURCE);
 	writeFileSync(path.join(shimDir, "ssh"), SSH_SHIM);
@@ -571,7 +574,7 @@ live("the subagent round-trip: two pi processes, their own tunnels, their own wa
 			}
 		};
 		const merged = (): MergedHost[] => readMergedTunnelStates(dir, { alive });
-		const both = { [DEV]: "/srv/e2e-dev", [PROD]: "/srv/e2e-prod" };
+		const both = [`agent@${DEV}`, `agent@${PROD}`];
 		const dev = bootChild(DEV, both);
 		const prod = bootChild(PROD, both);
 		pids.add(dev.proc.pid!);

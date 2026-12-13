@@ -114,7 +114,7 @@ function killMaster(host: string): void {
 function remoteProcessAlive(host: string, pattern: string): boolean {
 	const first = pattern.slice(0, 1);
 	const out = execSync(
-		`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" "agent@e2e-${host}" 'pgrep -f "[${first}]${pattern.slice(1)}" | head -1' || true`,
+		`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" "agent@${host}" 'pgrep -f "[${first}]${pattern.slice(1)}" | head -1' || true`,
 		{ encoding: "utf8" },
 	);
 	return out.trim().length > 0;

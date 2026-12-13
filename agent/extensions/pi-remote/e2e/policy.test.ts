@@ -9,7 +9,8 @@
  *   2. The agent dir and the project `.pi` dir stay LOCAL — `read` serves
  *      local bytes, `write` lands locally, and the remote never sees them.
  *   3. Any other out-of-root path is a loud error naming the host, the
- *      target path, `localCwd`, `remoteCwd` and both allowed roots — and the
+ *      target path, `localCwd`, the target's LIVE cwd, the `cd` remedy and both
+ *      allowed roots — and the
  *      remote sees no syscall for it (asserted via a marker file written
  *      through the agent and a before/after remote listing).
  *
@@ -84,10 +85,10 @@ afterAll(async () => {
 	setTunnelDepsForTesting(undefined);
 });
 
-function remoteCwdOf(host: string): string {
-	const h = remoteConfig()?.hosts[host];
-	if (!h) throw new Error(`host "${host}" is not configured`);
-	return h.remoteCwd;
+/** The host's LIVE cwd (the dynamic base, T10): the tunnel's mirror — the
+ *  agent's own answer — not a configured remoteCwd (the list shape has none). */
+async function liveCwd(host: string): Promise<string> {
+	return opsFor(host).cwd();
 }
 
 async function execCollect(host: string | undefined, command: string, cwd = "."): Promise<string> {
@@ -139,7 +140,7 @@ live("path policy against a real remote", () => {
 		await ops.writeFile("policy-agent-marker.txt", "REMOTE AGENT POLICY COPY");
 		expect((await ops.readFile(localAgentFile)).toString()).toBe("LOCAL AGENT POLICY");
 		// The remote copy is untouched: still its own content, never served.
-		const remoteCopy = await execCollect(PRIMARY, `cat ${remoteCwdOf(PRIMARY)}/policy-agent-marker.txt`);
+		const remoteCopy = await execCollect(PRIMARY, `cat ${await liveCwd(PRIMARY)}/policy-agent-marker.txt`);
 		expect(remoteCopy.trim()).toBe("REMOTE AGENT POLICY COPY");
 	});
 
@@ -151,7 +152,7 @@ live("path policy against a real remote", () => {
 		expect(readFileSync(localOut, "utf8")).toBe("landed locally");
 		// Had the policy leaked, the write would have landed at the remote's
 		// mapped location instead — there is no such file there.
-		const verdict = await execCollect(PRIMARY, `test -e ${remoteCwdOf(PRIMARY)}/policy-agent-out.txt && echo FOUND || echo MISSING`);
+		const verdict = await execCollect(PRIMARY, `test -e ${await liveCwd(PRIMARY)}/policy-agent-out.txt && echo FOUND || echo MISSING`);
 		expect(verdict.trim()).toBe("MISSING");
 	});
 
@@ -160,14 +161,15 @@ live("path policy against a real remote", () => {
 		const ops = opsFor(PRIMARY);
 		const cfg = remoteConfig();
 		expect(cfg).toBeDefined();
-		const host = cfg!.hosts[PRIMARY]!;
+		// The live cwd (the dynamic base) — the listing root and the pin's subject.
+		const live = await liveCwd(PRIMARY);
 		// The marker is written through the tunnel — a real agent op — and
 		// anchors the remote listing: every rejected call below must leave it
 		// (and every other file) byte-for-byte and mtime-for-mtime untouched,
 		// which is the observable proof the remote saw no syscall for them.
 		await ops.writeFile("policy-canary.txt", "canary");
 		const snapshot = async (): Promise<string> =>
-			execCollect(PRIMARY, `find ${host.remoteCwd} -type f -printf '%p|%s|%T@\\n' | sort`);
+			execCollect(PRIMARY, `find ${live} -type f -printf '%p|%s|%T@\\n' | sort`);
 		const before = await snapshot();
 
 		const outOfRoot = [
@@ -192,9 +194,10 @@ live("path policy against a real remote", () => {
 				expect(err.message).toContain(`remote host "${PRIMARY}"`);
 				expect(err.message).toContain(resolved);
 				expect(err.message).toContain(cfg!.localCwd);
-				expect(err.message).toContain(host.remoteCwd);
+				expect(err.message).toContain(live); // the LIVE cwd, not a configured base (T10)
 				expect(err.message).toContain(cfg!.agentDir);
 				expect(err.message).toContain(cfg!.projectPiDir);
+				expect(err.message).toContain("cd"); // the remedy: cd on the target, or work under localCwd
 				expect(err.message).toContain("Nothing was resolved on any host");
 			}
 		}
@@ -214,45 +217,42 @@ live("path policy against a real remote", () => {
 		expect((await ops.readFile(path.join(projectDir, ".pi", "policy-local.txt"))).toString()).toBe("project-local bytes");
 		// And the exception does not leak the other way: no such file on the
 		// remote's mapped root.
-		const verdict = await execCollect(PRIMARY, `test -e ${remoteCwdOf(PRIMARY)}/policy-local.txt && echo FOUND || echo MISSING`);
+		const verdict = await execCollect(PRIMARY, `test -e ${await liveCwd(PRIMARY)}/policy-local.txt && echo FOUND || echo MISSING`);
 		expect(verdict.trim()).toBe("MISSING");
 	});
 
-	// Last on purpose: it rewrites the project settings (adding the ghost
-	// host) and resets the tunnel registry around it — the finally restores
-	// both, and the suites' afterAll resets finish the job.
-	e2eTest("a host whose remoteCwd does not exist errors loudly, naming the host and path", async () => {
+	// Last on purpose: it rewrites the project settings (a ghost whose seed cwd
+	// does not exist) and resets the tunnel registry around it — the finally
+	// restores both, and the suites' afterAll resets finish the job.
+	e2eTest("a host whose seed cwd does not exist comes up down, every call rejecting loudly with the host and the path", async () => {
 		await ensureReady();
 		const settingsFile = path.join(projectDir, ".pi", "settings.json");
 		const original = readFileSync(settingsFile, "utf8");
 		const missingCwd = "/srv/e2e-no-such-dir";
 		try {
-			const parsed = JSON.parse(original) as { remoteAgent: { hosts: Record<string, unknown> } };
-			parsed.remoteAgent.hosts["ghost"] = { remote: "agent@e2e-rg", remoteCwd: missingCwd };
-			writeFileSync(settingsFile, JSON.stringify(parsed, null, 2) + "\n");
-			// Reset the config cache (the new host must be parsed) and bring
-			// the set up: install never touches remoteCwd (probe + push + ping
-			// all live outside it), so the ghost comes up ready — and every
-			// call aimed at it fails loudly instead of resolving anywhere.
+			// The legacy map still migrates (decision 1): remoteCwd is the seed
+			// cwd. T5's replay makes the seed REAL — the connect sends
+			// {op:"cwd",set:seed}, and the agent answers not_found for a directory
+			// that does not exist: the ghost comes up DOWN instead of ready over a
+			// cwd that was never established, and every call aimed at it rejects
+			// loudly (host + path named) — never a silent local fallback.
+			writeFileSync(
+				settingsFile,
+				JSON.stringify({ remoteAgent: { hosts: { ghost: { remote: "agent@rg", remoteCwd: missingCwd } } } }, null, 2) + "\n",
+			);
+			// Reset the config cache (the new host must be parsed) and bring the
+			// set up: the ghost's install fails at the replay, before ready.
 			setTunnelDepsForTesting({ cwd: projectDir, spawn: e2eSpawn });
 			await startAll(() => {});
-			expect(tunnelStates().find((s) => s.name === "ghost")?.state).toBe("ready");
+			expect(tunnelStates().find((s) => s.name === "ghost")?.state).toBe("down");
 
-			// A relative call maps into the missing remoteCwd: the remote
-			// answers not_found naming the full remote path — loud, and never
-			// the local file's bytes (no silent local fallback).
-			writeFileSync(path.join(projectDir, "ghost-marker.txt"), "LOCAL ghost bytes");
-			const opErr = await rejection(opsFor("ghost").readFile("ghost-marker.txt"));
-			expect(opErr.message).toContain(missingCwd);
-			expect(opErr.message).not.toContain("LOCAL ghost bytes");
-
-			// A path outside the roots through the gate: the loud error names
-			// the host and the path (the Review Focus 2 grammar).
-			const gateErr = await rejection(
-				opsFor("ghost").exec({ command: "pwd", cwd: missingCwd, onData: () => {} }),
+			// opsFor throws SYNCHRONOUSLY for a down tunnel — the rejection is
+			// wrapped so the assertion sees it as a rejection, not a test throw.
+			const err = await rejection(
+				Promise.resolve().then(() => opsFor("ghost").exec({ command: "pwd", cwd: ".", onData: () => {} })),
 			);
-			expect(gateErr.message).toContain(`remote host "ghost"`);
-			expect(gateErr.message).toContain(missingCwd);
+			expect(err.message).toContain(`host "ghost"`);
+			expect(err.message).toContain(missingCwd);
 		} finally {
 			writeFileSync(settingsFile, original);
 			await stopAll();

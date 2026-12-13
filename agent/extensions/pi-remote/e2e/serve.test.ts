@@ -57,7 +57,6 @@ import {
 	OWNED_NAMES,
 	isRemoteActive,
 	opsFor,
-	remoteConfig,
 	selfCheck,
 	setRefusal,
 	setTunnelDepsForTesting,
@@ -142,10 +141,10 @@ afterAll(async () => {
 	setTunnelDepsForTesting(undefined);
 });
 
-function remoteCwdOf(host: string): string {
-	const h = remoteConfig()?.hosts[host];
-	if (!h) throw new Error(`host "${host}" is not configured`);
-	return h.remoteCwd;
+/** The host's LIVE cwd (the dynamic base, T10): the tunnel's mirror — the
+ *  agent's own answer — not a configured remoteCwd (the list shape has none). */
+async function liveCwd(host: string): Promise<string> {
+	return opsFor(host).cwd();
 }
 
 /** Run a remote command and require exit 0; returns its merged output. */
@@ -410,7 +409,7 @@ live("serve ops over a real sshd tunnel", () => {
 		await ensureKnownTree(NO_RG);
 		const rg = await opsFor(PRIMARY).find({ pattern: "*.ts", path: "known-tree", limit: 100 });
 		expect(rg.engine).toBe("rg");
-		expect(rg.paths).toEqual([`${remoteCwdOf(PRIMARY)}/known-tree/a/x.ts`]);
+		expect(rg.paths).toEqual([`${await liveCwd(PRIMARY)}/known-tree/a/x.ts`]);
 		// .gitignore, measured honestly: rg 16 applies .gitignore to `--files`
 		// only WITHOUT an explicit --glob (an explicit glob overrides the
 		// ignore rules), and the agent's find passes --glob — so a matching
@@ -444,7 +443,7 @@ live("serve ops over a real sshd tunnel", () => {
 			id: 1,
 			op: "grep",
 			pattern: "needle",
-			path: `${remoteCwdOf(NO_RG)}/known-tree`,
+			path: `${await liveCwd(NO_RG)}/known-tree`,
 			ignoreCase: false,
 			literal: false,
 			context: 0,
