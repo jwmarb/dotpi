@@ -1,12 +1,13 @@
 # pi-remote — compiled remote execution tunnel (design)
 
-Date: 2026-12-12 · Size: project · Status: **rev 2 — pending approval**
-(rev 2 folds in the builder check and the user's four decisions; corrections
-marked inline)
+Date: 2026-12-12 · Size: project · Status: **rev 3 — pending approval**
+(rev 2 folded in the builder check and the first four user decisions; rev 3
+adds in-session multi-host — one pi session reaching several remote hosts at
+once. Corrections marked inline.)
 
 ## Intent & why
 
-The user runs pi locally but works on a remote host; today every command needs
+The user runs pi locally but works on remote hosts; today every command needs
 `ssh user@host` prepended. pi's extension API already supports routing built-in
 tools elsewhere: `createBashTool`/`createReadTool`/`createWriteTool`/
 `createEditTool` each accept an `operations` override, and the official
@@ -39,35 +40,42 @@ Questionnaire answers (2026-12-12, rev 2 — after the builder check):
    loudly.
 4. **remote platform**: Linux x86_64.
 
+User answer (rev 3): *"One session must reach several hosts"* — in-session
+multi-host is in scope for v1: a single pi session holds a tunnel to each
+configured host and the model picks the host per tool call.
+
 ## Goals
 
 - A compiled Rust agent, `pi-remote-agent`: statically linked
   (`x86_64-unknown-linux-musl`, user-confirmed platform), runs on the remote
-  host, serves pi tool operations over the tunnel: `ping`, `exec` (streaming,
+  host, serves pi tool operations over its tunnel: `ping`, `exec` (streaming,
   cancel, timeout), `read_file`, `write_file` (atomic), `mkdir`, `access`,
   `mime`, `grep`, `find`.
 - A pi extension, `agent/extensions/pi-remote/` (directory extension per local
   convention), that:
-  - installs the agent on the remote on first use (one-time SSH push,
-    version-stamped, cached locally),
-  - holds **one persistent SSH connection** for the session — one
-    authentication for install *and* serve via an SSH ControlMaster shared
-    socket,
-  - routes `bash`, `write`, and the search tools through it,
-  - routes the user's `!` commands through it,
-  - reports the remote cwd in the system prompt (via the
-    `systemPromptOptions.cwd` seam — see Constraints),
+  - installs the agent on each configured remote on first use (one-time SSH
+    push per host, version-stamped, cached locally),
+  - holds **one persistent SSH connection per configured host** — one
+    authentication per host for install *and* serve via an SSH ControlMaster
+    shared socket,
+  - routes `bash`, `write`, and the search tools through the tunnels, with an
+    optional `host` parameter on every routed tool (default: the primary
+    host),
+  - routes the user's `!` commands through the primary tunnel,
+  - reports the primary remote's cwd in the system prompt and lists the
+    configured hosts (name + remoteCwd) so the model can pick a `host`,
   - self-checks tool ownership at `session_start` and **refuses remote mode
     loudly** if a local-reading implementation would win a name it depends on.
 - A **vendored local pi-better-edit** (from `github.com/Rianico/pi-better-edit`,
   v2.22.3 — identical to the installed npm copy; MIT) with an operations seam:
-  in remote mode its `read`/`edit`/`undo_last_edit` run on remote I/O, keeping
-  the hash-anchored UX; unchanged behavior when remote mode is off.
+  in remote mode its `read`/`edit`/`undo_last_edit` run on remote I/O (with a
+  `host` parameter), keeping the hash-anchored UX; unchanged behavior when
+  remote mode is off.
 - Inert without configuration: every piece auto-loads on every machine and
   does nothing until `remoteAgent` is configured.
-- Fail loudly: with a remote configured, operations error out when the tunnel
-  is unavailable or a path policy rejects a path — never silently execute
-  locally or resolve a local-only path on the remote.
+- Fail loudly: with a remote configured, operations error out when the target
+  tunnel is unavailable or a path policy rejects a path — never silently
+  execute locally or resolve a local-only path on the remote.
 
 ## Non-goals / anti-goals
 
@@ -75,17 +83,21 @@ Questionnaire answers (2026-12-12, rev 2 — after the builder check):
   tunnel. (pi's bash tool is non-interactive anyway.)
 - **Not a general SSH replacement**: no port forwarding, X11, or agent
   forwarding through the tunnel.
+- **No cross-host operations**: no rsync/scp between hosts — every operation
+  targets exactly one host. Moving files between remotes stays a plain `ssh`
+  job.
 - **No stateful shell (default)**: each exec carries an explicit cwd; no
   cross-command `cd`/env persistence. The resident agent leaves room for a
   stateful shell later; v1 stays stateless.
-- **No remote daemon lifecycle**: nothing installed on the remote beyond the
+- **No remote daemon lifecycle**: nothing installed on a remote beyond the
   single static binary (plus, at most, an opt-in search binary install — see
-  Decisions). The agent's lifetime *is* the tunnel's: when pi exits, the SSH
-  session closes, the agent sees stdin EOF and exits. No orphans, no systemd,
-  no boot persistence.
+  Decisions). Each agent's lifetime *is* its tunnel's: when pi exits, the SSH
+  sessions close, agents see stdin EOF and exit. No orphans, no systemd, no
+  boot persistence.
 - **Anti-goal: silent local fallback.** A "remote" command quietly running
   locally, or a local-only path quietly resolved on the remote, is worse than
-  an error.
+  an error. The same applies across hosts: a call aimed at a down host errors,
+  it does not quietly run on the primary or locally.
 - **Search-binary compilation is opt-in**: the agent errors clearly when no
   search binary is present; installing one (compiling from source as the
   user's stated last resort) is a deliberate step, never a silent mid-search
@@ -115,15 +127,16 @@ Questionnaire answers (2026-12-12, rev 2 — after the builder check):
   `piBolt.packagesOverlay` replaces it with `npm:opensec-pi-fff@0.11.1`
   (installed, 0.11.1). pi-fff's tool names are mode-dependent: override mode
   registers `grep`/`find`/`multi_grep`; normal mode `ffgrep`/`fffind`/
-  `fff-multi-grep` (`FFFA_TOOL_NAMES`/`OVERRIDE_TOOL_NAMES`). It also
+  `fff-multi-grep` (`FFF_TOOL_NAMES`/`OVERRIDE_TOOL_NAMES`). It also
   **re-manages the active tool set at `session_start`** (`registerPendingTools`
   prunes stale names, #855) — any deactivation by pi-remote must re-prune
   after it. Which names are actually won in this install (including under the
-  Pi-Bolt overlay) is **unresolved — probe first** (see Plan note).
+  Pi-Bolt overlay) is **unresolved — probe first** (see Verification).
 - **codemode is not a leak**: scripts "reach the outside world only through
   tools" (`docs/codemode.md`) and codemode dispatches via `ctx.executeTool`
   (`docs/extensions.md`) — i.e. through the *registered* tools. It follows
   whichever implementation wins each name; there is no separate local path.
+  The `host` parameter rides along automatically for codemode scripts.
 - **System prompt cwd seam (rev-1 correction)**: the prompt renders cwd as a
   `<cwd>` section from `promptSections.cwd` (`core/system-prompt.js:110`);
   the string `Current working directory:` appears nowhere, so the official
@@ -159,13 +172,13 @@ Questionnaire answers (2026-12-12, rev 2 — after the builder check):
 
 1. **Remote agent over persistent SSH stdio + thin TS extension** (chosen).
    The agent is a static Rust binary on the remote; the extension spawns
-   `ssh user@host '<agent> serve'` once per session and holds it open; framed
-   request/response traffic rides the session's stdio. The user picked "SSH
-   secures and carries everything, agent on the remote"; stdio is that choice
-   with strictly less surface: no TCP listener, no port, no token, and the
-   agent's lifetime ties naturally to the tunnel (stdin EOF → exit). *Rev 2
-   composes on this: vendored better-edit for read/edit, search ops added to
-   the protocol.*
+   `ssh user@host '<agent> serve'` once per session per host and holds it
+   open; framed request/response traffic rides the session's stdio. The user
+   picked "SSH secures and carries everything, agent on the remote"; stdio is
+   that choice with strictly less surface: no TCP listener, no port, no token,
+   and the agent's lifetime ties naturally to the tunnel (stdin EOF → exit).
+   *Rev 2 composed on this: vendored better-edit for read/edit, search ops
+   added to the protocol. Rev 3 adds in-session multi-host.*
 2. *Remote agent listening on a TCP port, reached via SSH forward.* Rejected:
    adds a listener plus an auth token for no functional gain, and forces a
    remote daemon lifecycle instead of tunnel-bound lifetime.
@@ -179,7 +192,27 @@ Questionnaire answers (2026-12-12, rev 2 — after the builder check):
 
 ## Architecture
 
-### Wire protocol (agent ↔ extension)
+### How the tunnel works mechanically (no ports anywhere)
+
+`ssh user@host '<agent> serve'` is a child process of the pi extension. SSH
+connects that child's stdin/stdout to the remote command's stdin/stdout over
+the encrypted TCP connection to sshd — exactly how an interactive `ssh`
+session connects your terminal to a remote shell. No TCP port is opened on
+either machine: the pipes of the ssh child *are* the local endpoint of the
+tunnel, and the frames travel
+
+```
+extension ──stdio──> ssh (local child) ══TCP 22══> sshd ──stdio──> pi-remote-agent
+```
+
+The official `ssh.ts` example uses the same mechanism for one command per
+invocation; this design keeps the process alive for the whole session and
+speaks the richer protocol below over its stdio. **One pi process holds one
+tunnel per configured host** (N hosts = N ssh children = N independent agent
+processes, one on each host); several pi sessions can additionally target
+different hosts via per-project `.pi/settings.json` overrides.
+
+### Wire protocol (agent ↔ extension, per tunnel)
 
 Newline-delimited JSON frames over the SSH session's stdio; base64 for
 binary-safe payloads; every message id-tagged so concurrent operations
@@ -198,11 +231,13 @@ interleave safely:
 - 64 KiB cap per data frame; agent flushes per read.
 - The agent writes **only frames to stdout**; diagnostics go to stderr
   (captured by the extension for its log).
+- Host selection is a *local* concern: the extension picks the tunnel by the
+  call's `host`; the protocol itself never mentions hosts.
 
 ### Agent (`pi-remote-agent`, Rust, on the remote)
 
 - One static binary (`x86_64-unknown-linux-musl`); subcommands: `serve`,
-  `--version`.
+  `--version`. One independent process per host.
 - tokio + minimal deps; **no SSH library** — SSH lives below it.
 - `exec`: `bash -c <command>` with the request's cwd; timeout kills (TERM,
   then KILL after 5 s); output streamed as data frames; exit codes and signals
@@ -218,46 +253,73 @@ interleave safely:
 ### Extension (`agent/extensions/pi-remote/`, TypeScript, local)
 
 - Layout per directory convention: `index.ts` (wiring), `lib.ts` (pure,
-  tested: frame codec, settings shape, path policy, install/staleness logic,
-  ownership self-check), its own `AGENTS.md`, and the Rust crate in a
-  subdirectory (placement the builder's call; built binary cached under the
-  extension dir, gitignored).
-- **Config**: `settings.json` key `remoteAgent` via `lib/settings.ts` —
-  `{ "remote": "user@host", "remoteCwd": "/abs/path" }`; `remoteCwd` optional,
-  defaulting to the remote user's home. No `remoteAgent.remote` → inert.
-- **Install flow** (`session_start`, async, notified):
-  1. One ControlMaster connection for the whole flow (`ControlMaster=auto`,
-     session-scoped `ControlPath`, `ControlPersist`) — **one authentication**
-     even on FIDO2/MFA hosts, for every invocation below.
-  2. Local binary: build when missing or stale (crate source newer than
-     binary) for `x86_64-unknown-linux-musl`; cached under the extension dir.
+  tested: frame codec, settings shape, path policy, host routing,
+  install/staleness logic, ownership self-check), its own `AGENTS.md`, and the
+  Rust crate in a subdirectory (placement the builder's call; built binary
+  cached under the extension dir, gitignored — the same binary is pushed to
+  every host).
+- **Config** (`settings.json` key `remoteAgent` via `lib/settings.ts`; project
+  `.pi/settings.json` overrides per key, so per-project host sets work):
+
+  ```json
+  "remoteAgent": {
+    "default": "dev",
+    "hosts": {
+      "dev":  { "remote": "user@devhost",  "remoteCwd": "/srv/a" },
+      "prod": { "remote": "user@prodhost", "remoteCwd": "/opt/a" }
+    }
+  }
+  ```
+
+  A single host is a one-entry map; `default` names the primary (a one-entry
+  map may omit it). No `remoteAgent.hosts` → inert.
+- **Install flow** (`session_start`, async, notified) — per host:
+  1. One ControlMaster connection per host for the whole flow
+     (`ControlMaster=auto`, session-scoped `ControlPath`, `ControlPersist`) —
+     **one authentication per host** even on FIDO2/MFA hosts.
+  2. Local binary: build once when missing or stale (crate source newer than
+     binary) for `x86_64-unknown-linux-musl`; cached under the extension dir;
+     the same artifact is pushed to every host.
   3. Remote binary: `ssh host '<agent> --version'`; on mismatch, push via
      `ssh host 'umask 077 && mkdir -p ~/.pi-remote/bin && cat > …tmp &&
      chmod +x … && mv …'`, binary on stdin (atomic-ish replace; no scp
      dependency).
   4. Tunnel: spawn `ssh … user@host '~/.pi-remote/bin/pi-remote-agent serve'`,
      hold stdio, speak frames.
-  5. Status line + notify, official-example style: `remote: user@host:/path`.
-- **Routing**: `bash` and `write` rebuilt with tunnel operations (the official
-  example's pattern); the search tools route through the `grep`/`find` ops —
-  ownership per the resolution below; `read`/`edit` are owned by the vendored
-  better-edit, not by pi-remote.
-- **Path policy (user decision)**: paths under `localCwd` map to `remoteCwd`
-  (string-replace, official-example semantics); the local agent dir
-  (`~/.pi/agent` — skills, AGENTS.md, settings) and project `.pi` resource
-  dirs **stay local reads** (they belong to the pi install, not the project);
-  **any other out-of-root path errors loudly** with a clear message — never
-  silently resolved on the remote.
-- **System prompt**: mutate `event.systemPromptOptions.cwd` to the remote cwd
-  (corrected seam); `user_bash` → tunnel operations.
-- **Reconnect**: tunnel child dies → exponential backoff respawn; in-flight
-  operations fail with clear errors; status line reflects tunnel state.
+  5. Status line + notify listing each host's state:
+     `remote: dev user@devhost:/srv/a · prod user@prodhost:/opt/a`.
+- **Host selection & routing**: every routed tool gains an optional `host`
+  parameter — an enum of the configured names, defaulting to the primary.
+  pi-remote owns the `bash`/`write` registrations and extends their tool
+  definitions' schemas (builder verifies the definition shape exposed by
+  `createBashTool`/`createWriteTool`); the search tools carry the same
+  parameter; `read`/`edit` carry it through the better-edit seam. codemode
+  follows registered tools, so `tools.bash({ command, host })` works with no
+  extra wiring.
+- **Path policy (user decision, per target host)**: the session's local cwd
+  is the shared coordinate system — a local path under `localCwd` maps into
+  the *target host's* `remoteCwd` (string-replace, official-example
+  semantics); the local agent dir (`~/.pi/agent` — skills, AGENTS.md,
+  settings) and project `.pi` resource dirs **stay local reads** (they belong
+  to the pi install, not the project); **any other out-of-root path errors
+  loudly** with a clear message — never silently resolved on a remote.
+- **System prompt**: mutate `event.systemPromptOptions.cwd` to the primary
+  remote's cwd (corrected seam), and list the configured hosts (name +
+  remoteCwd + which is default) in a prompt section so the model can pick a
+  `host` (exact section seam — `customSections`/`systemPromptOptions` —
+  builder verifies). `user_bash` (`!` commands) routes to the primary tunnel;
+  a user command cannot carry a `host` parameter — noted, not fixed in v1.
+- **Reconnect & failure isolation**: each tunnel respawns independently with
+  exponential backoff; one host's tunnel being down errors only calls aimed
+  at that host — never the others, never a local fallback; status line
+  reflects per-host state.
 - **Ownership self-check** (`session_start`): pi-remote verifies the effective
-  implementations of the names it depends on are the remote-aware ones (sentinel
-  in each tool's description/annotations); on conflict it **refuses remote
-  mode with a clear error** and names the incumbent — never silently local.
+  implementations of the names it depends on are the remote-aware ones
+  (sentinel in each tool's description/annotations); on conflict it **refuses
+  remote mode with a clear error** and names the incumbent — never silently
+  local.
 - **Subagent children**: herdr children load the same extensions and settings,
-  so they inherit remote mode; a child whose cwd differs from the mapped
+  so they inherit the host set; a child whose cwd differs from the mapped
   local root hits the loud out-of-root error by policy. Consequence, noted.
 
 ### Vendored pi-better-edit (read/edit on remote I/O)
@@ -268,9 +330,13 @@ interleave safely:
   probes what pi accepts; deps `diff`, `file-type`, `unbash`, `xxhash-wasm`,
   optional `web-tree-sitter` must resolve from the vendored location).
 - **Seam**: its `index.ts` gains an operations provider — when `remoteAgent`
-  is configured, `read`/`edit`/`undo_last_edit` run on remote I/O (tunnel
-  frames); otherwise unchanged local behavior. Undo keeps working against
-  remote files because the seam covers read + write.
+  is configured, `read`/`edit`/`undo_last_edit` accept an optional `host`
+  parameter and run on that host's tunnel I/O; otherwise unchanged local
+  behavior. Undo keeps working against remote files because the seam covers
+  read + write.
+- **Undo keying**: undo records are keyed by `(host, path)` — the same local
+  path on two hosts is two different files, and undo must never restore
+  across hosts.
 - The vendored copy carries provenance + local-modification notes in its
   `AGENTS.md`; upstream updates are re-applied by diffing (builder's call on
   cadence).
@@ -302,25 +368,37 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 
 ## Security
 
-- All traffic rides inside one SSH connection; the agent binds **nothing**
-  (stdio only) — no port, no token, nothing for other remote users or
-  processes to reach.
+- All traffic rides inside SSH connections; agents bind **nothing** (stdio
+  only) — no ports, no tokens, nothing for other remote users or processes to
+  reach.
 - Auth is the user's existing SSH keys/agent; nothing secret is stored or
-  transmitted. The ControlMaster socket is 0600, session-scoped, cleaned up.
-- The remote binary lands user-owned (`~/.pi-remote/bin`, umask 077) and is
+  transmitted. ControlMaster sockets are 0600, session-scoped, cleaned up.
+- Remote binaries land user-owned (`~/.pi-remote/bin`, umask 077) and are
   replaced atomically.
-- The agent executes as the SSH user — the same trust as the user's own SSH
-  session.
+- Agents execute as the SSH user on their host — the same trust as the user's
+  own SSH sessions. A host's configuration therefore fully determines what
+  that tunnel can touch; the `host` parameter never widens it.
 
 ## Decisions (builder's call, stated)
 
 - **stdio refinement of the user's "SSH forward" pick** — same guarantees,
-  minus the listener (flagged in rev 1; carried into rev 2).
-- **ControlMaster shared socket** for install + serve: one authentication for
-  the whole flow (MFA/FIDO-safe) — resolves the builder-check's handshake
-  concern.
-- **Corrected cwd seam**: `systemPromptOptions.cwd` mutation, not
-  string replacement (verified no-op otherwise).
+  minus the listener (flagged in rev 1; carried forward).
+- **Multi-remote map schema** (`default` + `hosts`); a single host is a
+  one-entry map; project-level `.pi/settings.json` overrides give per-project
+  host sets (rev 3).
+- **Shared local coordinate system**: the session's local cwd maps into each
+  host's `remoteCwd`; the `host` parameter selects the destination (rev 3).
+- **`host` parameter on every routed tool** (schema extension of the
+  registrations pi-remote owns; better-edit seam carries it for read/edit),
+  defaulting to the primary; `user_bash` routes to the primary (rev 3).
+- **Per-tunnel lifecycle and failure isolation**: one host down errors only
+  that host's calls (rev 3).
+- **Undo keyed by `(host, path)`** (rev 3).
+- **ControlMaster shared socket per host** for install + serve: one
+  authentication per host for the whole flow (MFA/FIDO-safe).
+- **Corrected cwd seam**: `systemPromptOptions.cwd` mutation, not string
+  replacement (verified no-op otherwise); hosts listed via a prompt section
+  (exact seam for the builder to verify).
 - **Exec error contract**: `aborted` / `timeout:<secs>` throws, 128+signum for
   signals (verified in `core/tools/bash.js`).
 - **Ownership self-check with loud refusal** — the design's answer to
@@ -344,16 +422,22 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 
 - The probe (load order + live winners) and the resulting search-ownership
   mechanism.
-- better-edit seam design: how the vendored copy obtains tunnel operations
-  (shared module placement — `lib/remote-tunnel.ts` hits the "lib/ imports no
-  pi package" convention only if the operations types are structural; a
-  `pi-remote/` subdirectory import crosses extension boundaries) and its
-  dependency resolution from the vendored location.
+- Tool-definition schema extension: the exact shape `createBashTool`/
+  `createWriteTool` expose for editing the parameters schema (and the same
+  for the search tools' registrations).
+- Prompt-section seam for the host list (`customSections` vs
+  `systemPromptOptions`) — verified against the installed types.
+- better-edit seam design: how the vendored copy obtains per-host tunnel
+  operations (shared module placement — `lib/remote-tunnel.ts` hits the
+  "lib/ imports no pi package" convention only if the operations types are
+  structural; a `pi-remote/` subdirectory import crosses extension boundaries)
+  and its dependency resolution from the vendored location.
 - Exact `grep`/`find` op schema and result mapping onto the search tools'
   semantics (regex detection, filters, limits).
 - Frame schema constants (error shape, chunk cap, concurrency bound); crate
-  placement; cargo build settings; ssh spawn option values; log location;
-  first-build UX and build-failure surface.
+  placement; cargo build settings; ssh spawn option values; per-host
+  ControlMaster socket naming; log location; first-build UX and
+  build-failure surface.
 
 ## Verification
 
@@ -363,12 +447,16 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - **Rust**: unit tests for the framing codec, exec timeout/exit/signal
   semantics, grep/find invocation + output parsing; `cargo test`.
 - **TS**: `lib.ts` pure functions via `bun:test` per convention (codec mirror,
-  settings shape, staleness, path policy incl. local exceptions and loud
-  out-of-root errors, ownership self-check logic); `tsc -p tsconfig.json`.
-- **E2E spike**: Docker sshd container — install flow, exec echo/exit codes,
-  file round-trips, timeout and cancel, grep/find ops against a known tree,
-  kill-the-agent → reconnect, self-check refusal when an incumbent wins.
+  multi-host settings shape, host routing, staleness, path policy incl. local
+  exceptions and loud out-of-root errors, ownership self-check logic);
+  `tsc -p tsconfig.json`.
+- **E2E spike**: Docker sshd container(s) — install flow, exec echo/exit
+  codes, file round-trips, timeout and cancel, grep/find ops against a known
+  tree, kill-the-agent → reconnect, self-check refusal when an incumbent
+  wins. **Multi-host**: two hosts (two containers or two homes) — `host`
+  parameter routing, per-host failure isolation (one tunnel down, the other
+  keeps serving), and undo never restoring across hosts.
 - **better-edit remote round-trip**: read/edit through the tunnel with hash
   anchors stable across a remote edit; `undo_last_edit` restores remote
   content.
-- **Manual**: the user runs a real pi session against their host.
+- **Manual**: the user runs a real pi session against their hosts.
