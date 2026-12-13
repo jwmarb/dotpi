@@ -440,8 +440,9 @@ describe("install flow", () => {
 		// W4: no orphan `ssh -N` master — every ssh rides ControlMaster=auto,
 		// and the master the first ssh creates is the shared one (rev 5).
 		expect(env.control.length).toBe(0);
-		for (const h of Object.values(DESIGN.hosts)) {
-			const args = env.serveArgs.get(h.remote);
+		const cfg = remoteConfig()!;
+		for (const h of Object.values(cfg.hosts)) {
+			const args = env.serveArgs.get(h.target);
 			expect(args, `serve children carry the master identity`).toContain("ControlMaster=auto");
 			expect(args).toContain(`ControlPath=${controlPathFor(h)}`);
 		}

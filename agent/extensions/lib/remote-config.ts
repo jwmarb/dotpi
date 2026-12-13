@@ -7,25 +7,30 @@
  * key is a reported `problem`, and absence is inertness, the Global
  * Constraint that no configuration registers nothing.
  *
- * The path policy is Review Focus 1 + 2 and the spec's user decision: the
- * session's local cwd is the shared coordinate system — a path under
- * `localCwd` maps into the *target host's* `remoteCwd`; the agent dir and
- * the project `.pi` dir stay **local** (pi reads them on this machine, the
+ * The path policy is Review Focus 1 + 2 and the plan's Task 4: the session's
+ * local cwd is the shared coordinate system — a path under `localCwd` maps
+ * into the TARGET's live cwd (the caller supplies it, `base`); the agent dir
+ * and the project `.pi` dir stay **local** (pi reads them on this machine, the
  * remote never will); every other path is a loud error naming the host, the
- * path, both cwds and the allowed roots — never a silent local fallback,
- * never quiet resolution on a remote.
+ * path, the live cwd and both local roots — never a silent local fallback,
+ * never quiet resolution on a remote. The out-of-root message names the
+ * live cwd and the `cd` remedy (the agent can't observe a child's cd, so the
+ * extension decides it — see `trackCwd`).
  *
- * Ownership follows the probe findings (`docs/superpowers/notes/
- * 2026-12-12-remote-ownership-probe.md`): the winner of a tool name is
- * readable from `pi.getAllTools()` as `description` + `sourceInfo.path`, so
- * `checkOwnership` is a pure function over that shape; package-owned names
- * cannot be won at all, so the check reports losers, it never assumes wins.
+ * The settings shape is the list: `["joseph@devbox", "ops:s3cr3t@prodbox"]`
+ * — the first element is the primary, `user:password@host` splits at the
+ * first `:`, the host part names the host (`-2`/`-3` on collision). The
+ * legacy map (`{ hosts: { name: { remote, remoteCwd } } }`) is still read:
+ * `remoteCwd` becomes the seed cwd (decision 1: MIGRATE — a silent drop
+ * would write every file to the ssh login dir).
  *
  * The ssh argv is the Builder's Calls row verbatim: ControlMaster=auto,
  * machine-scoped ControlPath (no pid — rev 5, shared across pi processes so
  * subagent children join the existing master), ControlPersist=1800,
- * BatchMode=yes, ServerAliveInterval=30, ServerAliveCountMax=3; everything
- * else rides the user's `~/.ssh/config`.
+ * BatchMode=yes (the key path), ServerAliveInterval=30, ServerAliveCountMax=3;
+ * everything else rides the user's `~/.ssh/config`. Key-then-password: a
+ * `password` auth drops BatchMode and adds the three password options, and
+ * `askpassEnv` keeps the password out of both argv and the env keys.
  *
  * @module extensions/lib/remote-config
  */
@@ -35,6 +40,7 @@ import path from "node:path";
 import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
 import { SENTINEL, type ToolInfoLike } from "./remote-protocol.js";
+import { commandWord, tokenize } from "./shell-tokens.js";
 
 export { SENTINEL };
 export type { ToolInfoLike };
@@ -44,13 +50,16 @@ export const SETTINGS_KEY = "remoteAgent";
 
 export interface RemoteHostConfig {
 	name: string;
-	remote: string;
-	remoteCwd: string;
+	/** The ssh argv destination (the password stripped). */
+	target: string;
+	password?: string;
 }
 
 export interface RemoteConfig {
 	default: string;
 	hosts: Record<string, RemoteHostConfig>;
+	/** The legacy map's `remoteCwd` per host: the initial/seed cwd (decision 1). */
+	seedCwds?: Record<string, string>;
 	localCwd: string;
 	agentDir: string;
 	projectPiDir: string;
@@ -62,21 +71,75 @@ export interface ConfigProblem {
 	problem?: string;
 }
 
-/** `user@host`-shaped: an ssh target with an explicit user, the spec's key-only non-interactive contract. */
+/** `user@host`-shaped: an ssh target with an explicit user, the key-only contract. */
 const REMOTE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
- * Validate the raw `remoteAgent` settings value. Absent/empty is inert
- * (`config: undefined`, no problem — the Global Constraint); malformed is a
- * `problem` naming the host and field. Never throws.
+ * Split one list element: the host part is the last `@`'s right side, the
+ * local part splits at the first `:` into user/password. `user@host` → the
+ * key path; `user:password@host` → the password path. The name is the host
+ * part (decision 4).
  */
-export function parseRemoteAgent(
-	raw: unknown,
-	opts: { localCwd: string; agentDir: string },
-): ConfigProblem {
+export function parseTarget(raw: string): { name: string; target: string; password?: string } | { problem: string } {
+	const at = raw.lastIndexOf("@");
+	if (at <= 0 || at === raw.length - 1) {
+		return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host")` };
+	}
+	const local = raw.slice(0, at);
+	const host = raw.slice(at + 1);
+	const colon = local.indexOf(":");
+	const user = colon < 0 ? local : local.slice(0, colon);
+	const password = colon < 0 ? undefined : local.slice(colon + 1);
+	if (!user || !host) return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host")` };
+	return { name: host, target: `${user}@${host}`, password };
+}
+
+/**
+ * Validate the raw `remoteAgent` settings value. An array is the list shape
+ * (Task 4: the first element is the primary, `user:password@host` splits);
+ * the legacy map (`{ hosts: { name: { remote, remoteCwd } } }`) migrates —
+ * `remoteCwd` becomes the seed cwd. Absent/empty is inert (`config:
+ * undefined`, no problem — the Global Constraint); malformed is a `problem`
+ * naming the element. Never throws.
+ */
+export function parseRemoteAgent(raw: unknown, opts: { localCwd: string; agentDir: string }): ConfigProblem {
 	if (raw === undefined || raw === null) return { config: undefined };
-	if (typeof raw !== "object" || Array.isArray(raw)) {
-		return { problem: `remoteAgent must be an object, got ${Array.isArray(raw) ? "an array" : typeof raw}` };
+
+	if (Array.isArray(raw)) {
+		if (raw.length === 0) return { config: undefined }; // inert by absence
+		const hosts: Record<string, RemoteHostConfig> = {};
+		const seedCwds: Record<string, string> = {};
+		const names = new Set<string>();
+		for (const item of raw) {
+			if (typeof item !== "string") {
+				return { problem: `remoteAgent must be an array of "user@host" strings, got ${JSON.stringify(item)}` };
+			}
+			const parsed = parseTarget(item);
+			if ("problem" in parsed) return { problem: parsed.problem };
+			// The host part names the host; a collision suffices -2/-3 (decision 4).
+			let name = parsed.name;
+			if (names.has(name)) {
+				let n = 2;
+				while (names.has(`${name}-${n}`)) n++;
+				name = `${name}-${n}`;
+			}
+			names.add(name);
+			hosts[name] = parsed.password === undefined ? { name, target: parsed.target } : { name, target: parsed.target, password: parsed.password };
+		}
+		return {
+			config: {
+				default: Object.keys(hosts)[0]!,
+				hosts,
+				seedCwds,
+				localCwd: opts.localCwd,
+				agentDir: opts.agentDir,
+				projectPiDir: path.join(opts.localCwd, ".pi"),
+			},
+		};
+	}
+
+	if (typeof raw !== "object") {
+		return { problem: `remoteAgent must be an array of "user@host" strings or the legacy map, got ${typeof raw}` };
 	}
 	const obj = raw as Record<string, unknown>;
 	const rawHosts = obj.hosts;
@@ -88,6 +151,7 @@ export function parseRemoteAgent(
 	if (names.length === 0) return { config: undefined }; // inert by absence
 
 	const hosts: Record<string, RemoteHostConfig> = {};
+	const seedCwds: Record<string, string> = {};
 	for (const name of names) {
 		const entry = (rawHosts as Record<string, unknown>)[name];
 		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -104,7 +168,9 @@ export function parseRemoteAgent(
 				problem: `remoteAgent.hosts.${name}.remoteCwd must be an absolute path on the remote, got ${JSON.stringify(e.remoteCwd ?? "")}`,
 			};
 		}
-		hosts[name] = { name, remote: e.remote, remoteCwd: path.posix.normalize(e.remoteCwd) };
+		const target = e.remote;
+		hosts[name] = { name, target };
+		seedCwds[name] = path.posix.normalize(e.remoteCwd);
 	}
 
 	let primary: string;
@@ -125,6 +191,7 @@ export function parseRemoteAgent(
 		config: {
 			default: primary,
 			hosts,
+			seedCwds,
 			localCwd: opts.localCwd,
 			agentDir: opts.agentDir,
 			projectPiDir: path.join(opts.localCwd, ".pi"),
@@ -171,16 +238,20 @@ function isWithin(root: string, p: string): boolean {
 }
 
 /**
- * The ordered path policy (plan Task 7 Step 5): resolve against `localCwd`
- * first, then agent-dir/project-`.pi` exception → local-root prefix map with
- * a separator boundary → loud error. The error names everything the caller
- * needs and offers the only two moves: work under localCwd, or add a host
- * whose remoteCwd covers the path.
+ * The ordered path policy (Review Focus 1 + 2, Task 4): resolve against
+ * `localCwd` first, then agent-dir/project-`.pi` exception → local-root prefix
+ * map with a separator boundary into the target's LIVE cwd (`base`, the
+ * caller supplies it — the function stays pure) → loud error. The error names
+ * the host, the path, the live cwd and both local roots, and offers the two
+ * moves: cd on the target to a directory that covers the path, or work under
+ * localCwd.
  */
 export function mapPath(
 	cfg: RemoteConfig,
 	host: RemoteHostConfig,
 	absPath: string,
+	base: string,
+	home?: string,
 ): PathDecision {
 	const resolved = path.resolve(cfg.localCwd, absPath);
 	// Local-config exception first: a project `.pi` under the local cwd must
@@ -188,18 +259,28 @@ export function mapPath(
 	if (isWithin(cfg.agentDir, resolved) || isWithin(cfg.projectPiDir, resolved)) {
 		return { kind: "local" };
 	}
+	const liveCwd = base !== "" ? base : home ?? "";
 	if (isWithin(cfg.localCwd, resolved)) {
+		if (liveCwd === "") {
+			return {
+				kind: "error",
+				message:
+					`remote host "${host.name}": the target's cwd is not established (the agent died, the reconnect has not replayed it). ` +
+					`Run a command (its first cd moves the agent), or wait for the reconnect.`,
+			};
+		}
 		const relative = path.relative(cfg.localCwd, resolved);
-		const mapped = relative === "" ? host.remoteCwd : path.posix.join(host.remoteCwd, relative.split(path.sep).join("/"));
+		const mapped = relative === "" ? liveCwd : path.posix.join(liveCwd, relative.split(path.sep).join("/"));
 		return { kind: "remote", path: mapped };
 	}
 	return {
 		kind: "error",
 		message:
 			`remote host "${host.name}": path ${JSON.stringify(resolved)} is outside the roots this session can reach. ` +
-			`Mapped root: localCwd ${JSON.stringify(cfg.localCwd)} → remoteCwd ${JSON.stringify(host.remoteCwd)} on "${host.name}"; ` +
+			`The target's live cwd is ${JSON.stringify(liveCwd === "" ? "(unset)" : liveCwd)}. ` +
+			`localCwd ${JSON.stringify(cfg.localCwd)} maps into the target's cwd. ` +
 			`local roots (pi's own config, served from this machine): agent dir ${JSON.stringify(cfg.agentDir)} and project dir ${JSON.stringify(cfg.projectPiDir)}. ` +
-			`To work on this file: work under localCwd ${JSON.stringify(cfg.localCwd)} (relative paths resolve there), or add a host whose remoteCwd ${JSON.stringify(host.remoteCwd)}-style root covers the path to ${SETTINGS_KEY}.hosts. ` +
+			`To work on this file: cd on the target to a directory that covers the path, or work under localCwd ${JSON.stringify(cfg.localCwd)} (relative paths resolve there). ` +
 			`Nothing was resolved on any host.`,
 	};
 }
@@ -229,7 +310,7 @@ function fnv1a8(text: string): string {
 }
 
 /**
- * The machine-scoped ControlPath (rev 5): `/tmp/pi-remote-<uid>-<fnv1a8(remote)>.sock`
+ * The machine-scoped ControlPath (rev 5): `/tmp/pi-remote-<uid>-<fnv1a8(target)>.sock`
  * — the hash input is the ssh TARGET, not the host name: a project-level
  * `.pi/settings.json` (whole-object replace) may define the same host name
  * with a different remote in another checkout (W5), and two names for one
@@ -240,7 +321,7 @@ function fnv1a8(text: string): string {
  */
 export function controlPathFor(host: RemoteHostConfig): string {
 	const uid = process.getuid?.() ?? 0;
-	return `/tmp/pi-remote-${uid}-${fnv1a8(host.remote)}.sock`;
+	return `/tmp/pi-remote-${uid}-${fnv1a8(host.target)}.sock`;
 }
 
 export type SshMode = "mux" | "serve";
@@ -252,26 +333,32 @@ export type SshMode = "mux" | "serve";
  * piping the child's stdin, never an ssh flag: `-n` takes no argument, and a
  * bare file path would parse as the ssh destination); `serve` opens the
  * framed tunnel channel. `-T` on command modes: a pty would corrupt the byte
- * stream. `BatchMode=yes` means a passphrase prompt can never hang a session.
+ * stream. The key path adds `BatchMode=yes` (a passphrase prompt can never
+ * hang a session); the password path drops it and adds the three password
+ * options — the password rides neither argv nor the env keys (`askpassEnv`).
  */
 export function sshArgs(
 	host: RemoteHostConfig,
 	mode: SshMode,
-	o: { controlPath: string; remoteCommand?: string },
+	o: { controlPath: string; remoteCommand?: string; auth?: "key" | "password" },
 ): string[] {
 	const args = [
 		"-o", "ControlMaster=auto",
 		"-o", `ControlPath=${o.controlPath}`,
 		"-o", "ControlPersist=1800",
-		"-o", "BatchMode=yes",
 		"-o", "ServerAliveInterval=30",
 		"-o", "ServerAliveCountMax=3",
 	];
+	if (o.auth === "password") {
+		args.push("-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1");
+	} else {
+		args.push("-o", "BatchMode=yes");
+	}
 	args.push("-T");
 	if (o.remoteCommand === undefined) {
 		throw new Error(`sshArgs: mode "${mode}" requires a remoteCommand`);
 	}
-	return [...args, host.remote, o.remoteCommand];
+	return [...args, host.target, o.remoteCommand];
 }
 
 /** Where the agent binary lives on every host — the same artifact pushed to all. */
@@ -291,6 +378,32 @@ export function pushCommandFor(remotePath: string): string {
 	return (
 		`umask 077 && mkdir -p ${dir} && cat > ${tmp} && chmod +x ${tmp} && mv -f ${tmp} ${remotePath}`
 	);
+}
+
+/**
+ * The askpass pair (key-then-password): SSH_ASKPASS points at a script that
+ * prints the password file, `SSH_ASKPASS_REQUIRE=force` makes ssh use it with
+ * no display. The script (0700) and the `.pass` file (0600) live under the
+ * tunnel-states dir family — never a world-writable `/tmp` (the runtime.ts
+ * rule). The password rides neither the argv nor these env keys: the writer
+ * (`ensureMaster` in remote-tunnel.ts) writes the files.
+ */
+export interface AskpassFiles {
+	/** The SSH_ASKPASS program (0700). */
+	readonly script: string;
+	/** The password file it prints (0600). */
+	readonly passFile: string;
+	readonly env: Record<string, string>;
+}
+
+export function askpassEnv(host: RemoteHostConfig, dir: string): AskpassFiles {
+	const script = `${dir}/askpass.sh`;
+	const passFile = `${dir}/.pass`;
+	return {
+		script,
+		passFile,
+		env: { SSH_ASKPASS: script, SSH_ASKPASS_REQUIRE: "force" },
+	};
 }
 
 /**
@@ -357,32 +470,86 @@ export function pruneLocalSearchTools(active: string[], ownedRemotely: string[])
 	return active.filter((name) => !LOCAL_SEARCH_NAMES.includes(name) || ownedRemotely.includes(name));
 }
 
-/** The `<remote_agents>` system-prompt section: every host as `name user@host:/cwd`, default marked, routing stated. */
-export function hostsPromptSection(cfg: RemoteConfig): string {
-	const lines = Object.values(cfg.hosts).map(
-		(h) => `- ${h.name} ${h.remote}:${h.remoteCwd}${h.name === cfg.default ? " (default)" : ""}`,
-	);
+/** The cd tracker's answer: a move, an untracked reason, or null (no cd). */
+export type TrackCwdResult = { kind: "move"; cwd: string } | { kind: "untracked"; untracked: string } | null;
+
+/**
+ * The cd decision from the command text (decision 2: PARSE). The agent can't
+ * observe a child's cd, so the extension decides: the LAST cd in the
+ * command moves the agent; `~`/no-arg → home; absolute → normalized;
+ * relative → join+normalize; `-`/`$VAR`/`$(…)`/backticks/brace → untracked
+ * (never a guess); a subshell segment is not a move; an unclosed quote is
+ * untracked (the tokenizer's null: the caller must allow).
+ */
+export function trackCwd(command: string, currentCwd: string, home: string): TrackCwdResult {
+	const segments = tokenize(command);
+	if (segments === null) return { kind: "untracked", untracked: "the quoting never closed" };
+	let result: TrackCwdResult = null;
+	for (const segment of segments) {
+		const word = commandWord(segment).word;
+		if (word === undefined || word.text !== "cd") continue;
+		const arg = segment[1];
+		if (arg === undefined) {
+			result = { kind: "move", cwd: home }; // bare `cd` → home
+			continue;
+		}
+		if (arg.expanded) {
+			result = { kind: "untracked", untracked: "$VAR / $(…) / backtick — the value does not exist yet" };
+			continue;
+		}
+		if (arg.text === "-") {
+			result = { kind: "untracked", untracked: "cd - — the old directory is the agent's to know" };
+			continue;
+		}
+		if (arg.text === "~") {
+			result = { kind: "move", cwd: home };
+			continue;
+		}
+		if (arg.text.startsWith("~/")) {
+			result = { kind: "move", cwd: `${home}/${arg.text.slice(2)}` };
+			continue;
+		}
+		if (/[{}]/.test(arg.text)) {
+			result = { kind: "untracked", untracked: "brace — the shell expands it, not this reader" };
+			continue;
+		}
+		const target = arg.text.startsWith("/") ? path.posix.normalize(arg.text) : path.posix.normalize(`${currentCwd}/${arg.text}`);
+		result = { kind: "move", cwd: target };
+	}
+	return result;
+}
+
+/** The `<remote_agents>` system-prompt section: every host as `name target:cwd`, default marked, routing stated. */
+export function hostsPromptSection(cfg: RemoteConfig, cwds: Record<string, string | undefined>): string {
+	const lines = Object.values(cfg.hosts).map((h) => {
+		const cwd = cwds[h.name];
+		const mark = h.name === cfg.default ? " (default)" : "";
+		return cwd ? `- ${h.name} ${h.target}:${cwd}${mark}` : `- ${h.name} ${h.target}${mark}`;
+	});
 	return [
-		`Commands and file operations run on remote hosts. Pass host="${cfg.default}" or another name to route a call; paths under the session cwd map into the target host's remoteCwd. Hosts:`,
+		`Commands and file operations run on remote hosts. Pass host="${cfg.default}" or another name to route a call; paths under the session cwd map into the target host's current cwd. Hosts:`,
 		...lines,
 	].join("\n");
 }
 
 /**
- * The status line: `remote: dev user@devhost:/srv/a · prod user@prodhost:/opt/a`,
- * with any host not ready marked with its state (and detail) — down hosts
- * must be visible in the same glance that shows the healthy ones.
+ * The status line: `remote: devbox user@devhost:/srv/a · prodbox user@prodhost:/opt/a`,
+ * each host's cwd from the mirror; any host not ready marked with its state
+ * (and detail) — down hosts must be visible in the same glance that shows the
+ * healthy ones.
  */
 export function statusLineText(
 	cfg: RemoteConfig,
-	states: { name: string; state: string; detail?: string }[],
+	states: { name: string; state: string; detail?: string; cwd?: string }[],
 ): string {
 	const byName = new Map(states.map((s) => [s.name, s]));
 	const parts = Object.values(cfg.hosts).map((h) => {
-		const state = byName.get(h.name)?.state ?? "idle";
-		const detail = byName.get(h.name)?.detail;
+		const s = byName.get(h.name);
+		const state = s?.state ?? "idle";
+		const detail = s?.detail;
 		const mark = state === "ready" ? "" : ` ${state}${detail ? `: ${detail}` : ""}`;
-		return `${h.name} ${h.remote}:${h.remoteCwd}${mark}`;
+		const cwd = s?.cwd;
+		return `${h.name} ${h.target}${cwd ? `:${cwd}` : ""}${mark}`;
 	});
 	return `remote: ${parts.join(" · ")}`;
 }

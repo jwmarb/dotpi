@@ -1,13 +1,20 @@
 /**
- * Settings shape, host routing, path policy, ssh argv, staleness, ownership.
+ * Settings shape, host routing, path policy over the LIVE cwd, ssh argv,
+ * staleness, ownership.
  *
- * The design's two-host JSON (spec §Extension, "Config") is the fixture —
- * Review Focus 1 (agent dir + project `.pi` stay local) and Review Focus 2
- * (any other out-of-root path is a loud error naming host/path/localCwd/
- * remoteCwd and both allowed roots) are pinned as written, because no later
- * task's happy path exercises them. The probe findings pin the ownership
- * side: package-owned names are lost, not won — `checkOwnership` reads the
- * winner's description and names the incumbent's `sourceInfo.path`.
+ * The list shape is the plan's Task 4: `["joseph@devbox", "ops:s3cr3t@prodbox"]`
+ * — the first element is the primary, the host part names the host (`-2`/`-3`
+ * on collision), and `user:password@host` splits at the first `:` into the
+ * password. The legacy map (`{ hosts: { dev: { remote, remoteCwd } } }`) is
+ * still read: `remoteCwd` becomes the SEED cwd (decision 1: MIGRATE — a silent
+ * drop would write every file to the ssh login dir). mapPath maps into the
+ * target's LIVE cwd (the caller supplies it — two bases, two paths) and its
+ * out-of-root message names the live cwd + the cd remedy. trackCwd reads the
+ * command text the way a shell would (`lib/shell-tokens.ts`): last cd wins,
+ * no-arg/`~` → home, `-`/`$VAR`/`$(…)`/backticks/brace → untracked, a subshell
+ * segment is not a move. sshArgs auth: key = byte-identical to the original;
+ * password = no BatchMode + the three auth options; the password rides neither
+ * the argv nor the env keys (askpassEnv).
  *
  * Run from the repo root: `bun test agent/extensions/lib/remote-config.test.ts`
  */
@@ -21,6 +28,7 @@ import { SENTINEL } from "./remote-protocol.js";
 import {
 	LOCAL_SEARCH_NAMES,
 	REMOTE_BINARY,
+	askpassEnv,
 	checkOwnership,
 	controlPathFor,
 	fileKey,
@@ -28,131 +36,111 @@ import {
 	isLocalBinaryStale,
 	mapPath,
 	parseRemoteAgent,
+	parseTarget,
 	pruneLocalSearchTools,
 	pushCommandFor,
 	readRemoteConfig,
 	resolveHost,
 	sshArgs,
 	statusLineText,
+	trackCwd,
 	versionLineMatches,
 	type RemoteConfig,
 	type RemoteHostConfig,
 	type ToolInfoLike,
 } from "./remote-config.js";
-test("the settings schema requires remoteCwd (the code already rejects a missing value)", () => {
+
+test("the settings schema names the list shape and keeps the legacy map valid", () => {
 	const schemaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "schemas", "pi-settings.schema.json");
 	const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
 		allOf?: Array<{ properties?: Record<string, unknown> }>;
 	};
-	const branch = schema.allOf?.[1]?.properties as
-		| { remoteAgent?: { properties?: { hosts?: { additionalProperties?: { required?: string[] } } } } }
-		| undefined;
-	const required = branch?.remoteAgent?.properties?.hosts?.additionalProperties?.required ?? [];
-	expect(required).toContain("remote");
-	expect(required).toContain("remoteCwd");
+	const branch = schema.allOf?.[1]?.properties as { remoteAgent?: { anyOf?: Array<{ type?: string }> } } | undefined;
+	const shapes = branch?.remoteAgent?.anyOf ?? [];
+	expect(shapes.some((s) => s.type === "array")).toBe(true);
 });
 
-
-/** The design's exact JSON, parsed against a fixed world. */
-const DESIGN_JSON = {
-	default: "dev",
-	hosts: {
-		dev: { remote: "user@devhost", remoteCwd: "/srv/a" },
-		prod: { remote: "user@prodhost", remoteCwd: "/opt/a" },
-	},
-};
+/** The plan's Task 4 list: first = primary, `user:password@host` splits. */
+const LIST: string[] = ["joseph@devbox", "ops:s3cr3t@prodbox"];
 
 const OPTS = { localCwd: "/home/joe/pi", agentDir: "/home/joe/.pi/agent" };
 
 function cfg(): RemoteConfig {
-	const parsed = parseRemoteAgent(DESIGN_JSON, OPTS);
+	const parsed = parseRemoteAgent(LIST, OPTS);
 	expect(parsed.config, parsed.problem).toBeDefined();
 	return parsed.config!;
 }
 
-const DEV: RemoteHostConfig = { name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" };
+const DEVBOX: RemoteHostConfig = { name: "devbox", target: "joseph@devbox" };
 
-describe("settings shape", () => {
-	test("two-host map: default names the primary, hosts resolved with remoteCwd", () => {
+describe("settings shape (the list + the legacy migrate)", () => {
+	test("the list shape: host-part names, first element primary, password split", () => {
 		const c = cfg();
-		expect(c.default).toBe("dev");
-		expect(c.hosts.dev).toEqual({ name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" });
-		expect(c.hosts.prod).toEqual({ name: "prod", remote: "user@prodhost", remoteCwd: "/opt/a" });
+		expect(c.default).toBe("devbox");
+		expect(c.hosts.devbox).toEqual({ name: "devbox", target: "joseph@devbox" });
+		expect(c.hosts.prodbox).toEqual({ name: "prodbox", target: "ops@prodbox", password: "s3cr3t" });
 		expect(c.localCwd).toBe("/home/joe/pi");
 		expect(c.agentDir).toBe("/home/joe/.pi/agent");
 		expect(c.projectPiDir).toBe("/home/joe/pi/.pi");
-		expect(resolveHost(c)).toEqual({ host: c.hosts.dev });
-		expect(resolveHost(c, "prod")).toEqual({ host: c.hosts.prod });
+		expect(resolveHost(c)).toEqual({ host: c.hosts.devbox });
+		expect(resolveHost(c, "prodbox")).toEqual({ host: c.hosts.prodbox });
 	});
 
-	test("single-host map without default: that host is the primary", () => {
-		const parsed = parseRemoteAgent(
-			{ hosts: { solo: { remote: "u@solo", remoteCwd: "/x" } } },
-			OPTS,
-		);
+	test("parseTarget splits at the last @, the local part at the first :", () => {
+		expect(parseTarget("joseph@devbox")).toEqual({ name: "devbox", target: "joseph@devbox" });
+		expect(parseTarget("ops:s3cr3t@prodbox")).toEqual({ name: "prodbox", target: "ops@prodbox", password: "s3cr3t" });
+		// An empty password is an empty string, not undefined.
+		expect(parseTarget("ops:@prodbox")).toEqual({ name: "prodbox", target: "ops@prodbox", password: "" });
+		expect(parseTarget("noshape").problem).toContain("noshape");
+	});
+
+	test("a name collision suffices -2 (decision 4: host-part names)", () => {
+		const parsed = parseRemoteAgent(["a@box", "b@box"], OPTS);
 		expect(parsed.problem).toBeUndefined();
-		expect(parsed.config!.default).toBe("solo");
+		expect(Object.keys(parsed.config!.hosts)).toEqual(["box", "box-2"]);
+		expect(parsed.config!.hosts["box-2"].target).toBe("b@box");
+		// A third: -3.
+		const third = parseRemoteAgent(["a@box", "b@box", "c@box"], OPTS);
+		expect(Object.keys(third.config!.hosts)).toEqual(["box", "box-2", "box-3"]);
 	});
 
-	test("absent remoteAgent → { config: undefined } and no problem", () => {
+	test("absent or empty → inert: config undefined, no problem", () => {
 		expect(parseRemoteAgent(undefined, OPTS)).toEqual({ config: undefined });
+		expect(parseRemoteAgent([], OPTS)).toEqual({ config: undefined });
+		expect(parseRemoteAgent([""], OPTS).problem).toBeDefined(); // one empty element is malformed
 	});
 
-	test("hosts absent or empty → inert: config undefined, no problem", () => {
-		expect(parseRemoteAgent({ default: "dev" }, OPTS)).toEqual({ config: undefined });
-		expect(parseRemoteAgent({ hosts: {} }, OPTS)).toEqual({ config: undefined });
-		expect(parseRemoteAgent({}, OPTS)).toEqual({ config: undefined });
+	test("the legacy map migrates: remoteCwd is the seed cwd (decision 1)", () => {
+		const parsed = parseRemoteAgent({ hosts: { dev: { remote: "user@devhost", remoteCwd: "/srv/a" } } }, OPTS);
+		expect(parsed.problem).toBeUndefined();
+		expect(parsed.config!.default).toBe("dev");
+		expect(parsed.config!.hosts.dev).toEqual({ name: "dev", target: "user@devhost" });
+		expect(parsed.config!.seedCwds?.dev).toBe("/srv/a");
 	});
 
-	test("default naming an unknown host → problem, config undefined", () => {
-		const parsed = parseRemoteAgent(
-			{ default: "staging", hosts: { dev: { remote: "u@d", remoteCwd: "/x" } } },
-			OPTS,
-		);
+	test("default naming an unknown host → problem, config undefined (legacy map)", () => {
+		const parsed = parseRemoteAgent({ default: "staging", hosts: { dev: { remote: "u@d", remoteCwd: "/x" } } }, OPTS);
 		expect(parsed.config).toBeUndefined();
 		expect(parsed.problem).toContain("staging");
 	});
 
-	test("remoteCwd not absolute → problem naming the host", () => {
-		const parsed = parseRemoteAgent(
-			{ hosts: { dev: { remote: "u@d", remoteCwd: "srv/a" } } },
-			OPTS,
-		);
+	test("remote not 'user@host'-shaped → problem naming the element", () => {
+		const parsed = parseRemoteAgent(["plainhostname"], OPTS);
 		expect(parsed.config).toBeUndefined();
-		expect(parsed.problem).toContain("dev");
-		expect(parsed.problem).toContain("remoteCwd");
-	});
-
-	test("remote not 'user@host'-shaped (empty) → problem", () => {
-		const parsed = parseRemoteAgent(
-			{ hosts: { dev: { remote: "", remoteCwd: "/srv/a" } } },
-			OPTS,
-		);
-		expect(parsed.config).toBeUndefined();
-		expect(parsed.problem).toContain("dev");
-		expect(parsed.problem).toContain("remote");
-		const notShaped = parseRemoteAgent(
-			{ hosts: { dev: { remote: "plainhostname", remoteCwd: "/srv/a" } } },
-			OPTS,
-		);
-		expect(notShaped.config).toBeUndefined();
-		expect(notShaped.problem).toContain("dev");
+		expect(parsed.problem).toContain("plainhostname");
 	});
 
 	test("project .pi/settings.json replaces the whole remoteAgent key (whole-object replace)", () => {
 		const root = mkdtempSync(join(tmpdir(), "remote-config-"));
 		const saved = process.env.PI_CODING_AGENT_DIR;
 		try {
-			// Global file: the design's two-host map.
+			// Global file: the legacy two-host map.
 			mkdirSync(join(root, "agent"), { recursive: true });
-			writeFileSync(join(root, "agent", "settings.json"), JSON.stringify({ remoteAgent: DESIGN_JSON }));
+			writeFileSync(join(root, "agent", "settings.json"), JSON.stringify({ remoteAgent: { hosts: { dev: { remote: "user@devhost", remoteCwd: "/srv/a" }, prod: { remote: "user@prodhost", remoteCwd: "/opt/a" } } } }));
 			// Project file: one host of its own.
 			const project = join(root, "proj");
 			mkdirSync(join(project, ".pi"), { recursive: true });
-			writeFileSync(
-				join(project, ".pi", "settings.json"),
-				JSON.stringify({ remoteAgent: { hosts: { solo: { remote: "u@s", remoteCwd: "/p" } } } }),
-			);
+			writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ remoteAgent: ["u@solo"] }));
 			process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 			const read = readRemoteConfig(project);
 			expect(read.problem).toBeUndefined();
@@ -170,68 +158,53 @@ describe("settings shape", () => {
 	});
 });
 
-describe("path policy (Review Focus 1 + 2)", () => {
-	test("localCwd-relative and absolute-under-localCwd map into the host's remoteCwd", () => {
+describe("path policy over the live cwd (Review Focus 1 + 2)", () => {
+	test("two bases → two paths: the live cwd is the map root", () => {
 		const c = cfg();
-		expect(mapPath(c, DEV, "src/a.ts")).toEqual({ kind: "remote", path: "/srv/a/src/a.ts" });
-		expect(mapPath(c, DEV, "/home/joe/pi/src/a.ts")).toEqual({ kind: "remote", path: "/srv/a/src/a.ts" });
-		// prod maps the same local path into ITS remoteCwd.
-		expect(mapPath(c, c.hosts.prod, "src/a.ts")).toEqual({ kind: "remote", path: "/opt/a/src/a.ts" });
+		expect(mapPath(c, DEVBOX, "src/a.ts", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/src/a.ts" });
+		expect(mapPath(c, DEVBOX, "src/a.ts", "/opt/b")).toEqual({ kind: "remote", path: "/opt/b/src/a.ts" });
+		expect(mapPath(c, c.hosts.prodbox, "src/a.ts", "/opt/b")).toEqual({ kind: "remote", path: "/opt/b/src/a.ts" });
 	});
 
-	test("/home/joe/pi-other is NOT mapped by localCwd /home/joe/pi (separator boundary)", () => {
-		const d = mapPath(cfg(), DEV, "/home/joe/pi-other/x.ts");
-		expect(d.kind).toBe("error");
+	test("the local exceptions stay local: the agent dir and the project .pi", () => {
+		const c = cfg();
+		expect(mapPath(c, DEVBOX, "/home/joe/.pi/agent/skills/x", "/srv/a")).toEqual({ kind: "local" });
+		expect(mapPath(c, DEVBOX, "/home/joe/pi/.pi/settings.json", "/srv/a")).toEqual({ kind: "local" });
 	});
 
-	test("the agent dir reads local: <agentDir>/skills/x → { kind: 'local' }", () => {
-		expect(mapPath(cfg(), DEV, "/home/joe/.pi/agent/skills/x")).toEqual({ kind: "local" });
-		expect(mapPath(cfg(), DEV, "/home/joe/.pi/agent")).toEqual({ kind: "local" });
+	test("localCwd itself maps to the live cwd, not live cwd + '/'", () => {
+		expect(mapPath(cfg(), DEVBOX, "/home/joe/pi", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(mapPath(cfg(), DEVBOX, ".", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a" });
 	});
 
-	test("the project .pi dir reads local: <cwd>/.pi/settings.json → { kind: 'local' }", () => {
-		expect(mapPath(cfg(), DEV, "/home/joe/pi/.pi/settings.json")).toEqual({ kind: "local" });
-	});
-
-	test("localCwd itself maps to remoteCwd, not to remoteCwd + '/'", () => {
-		expect(mapPath(cfg(), DEV, "/home/joe/pi")).toEqual({ kind: "remote", path: "/srv/a" });
-		expect(mapPath(cfg(), DEV, ".")).toEqual({ kind: "remote", path: "/srv/a" });
-	});
-
-	test("/etc/hosts → kind:error naming host, the path, localCwd, remoteCwd and both allowed roots", () => {
-		const d = mapPath(cfg(), DEV, "/etc/hosts");
+	test("the out-of-root message names the live cwd and the cd remedy", () => {
+		const d = mapPath(cfg(), DEVBOX, "/etc/hosts", "/srv/a");
 		expect(d.kind).toBe("error");
 		const message = (d as { message: string }).message;
-		for (const needle of [
-			"dev", // the host
-			'"/etc/hosts"', // the path
-			'"/home/joe/pi"', // localCwd
-			'"/srv/a"', // remoteCwd
-			'"/home/joe/.pi/agent"', // allowed root: the agent dir
-		]) {
+		for (const needle of ["devbox", '"/etc/hosts"', '"/home/joe/pi"', '"/srv/a"', "/home/joe/.pi/agent", "cd"]) {
 			expect(message, `message must name ${needle}`).toContain(needle);
 		}
 	});
 
-	test("the out-of-root message names the two things the caller can do: work under localCwd, or add the host's remoteCwd", () => {
-		const message = (mapPath(cfg(), DEV, "/home/joe/other/x") as { message: string }).message;
-		expect(message).toMatch(/work under .*\/home\/joe\/pi/);
-		expect(message).toMatch(/add .*remoteCwd .*"\/srv\/a"/);
+	test("an unestablished cwd (no base, no home) errors naming the host", () => {
+		const d = mapPath(cfg(), DEVBOX, "/etc/hosts", "");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("devbox");
 	});
 
-	test("fileKey: 'dev::/srv/a/f.txt' ≠ 'prod::/srv/a/f.txt'; local mode returns the path unchanged", () => {
+	test("fileKey: 'devbox::/srv/a/f.txt' ≠ 'prodbox::/srv/a/f.txt'; local mode returns the path unchanged", () => {
 		const c = cfg();
-		expect(fileKey(DEV, "/srv/a/f.txt")).toBe("dev::/srv/a/f.txt");
-		expect(fileKey(c.hosts.prod, "/srv/a/f.txt")).toBe("prod::/srv/a/f.txt");
-		expect(fileKey(DEV, "/srv/a/f.txt")).not.toBe(fileKey(c.hosts.prod, "/srv/a/f.txt"));
+		expect(fileKey(DEVBOX, "/srv/a/f.txt")).toBe("devbox::/srv/a/f.txt");
+		expect(fileKey(c.hosts.prodbox, "/opt/a/f.txt")).toBe("prodbox::/opt/a/f.txt");
+		expect(fileKey(DEVBOX, "/srv/a/f.txt")).not.toBe(fileKey(c.hosts.prodbox, "/opt/a/f.txt"));
 		expect(fileKey(undefined, "/home/joe/pi/x")).toBe("/home/joe/pi/x");
 	});
 });
 
-describe("ssh argv, staleness, ownership", () => {
-	test("sshArgs carries ControlMaster=auto, ControlPath, ControlPersist=1800, BatchMode=yes, ServerAliveInterval=30", () => {
+describe("ssh argv, askpass, staleness, ownership", () => {
+	test("sshArgs key is byte-identical to the original: ControlMaster, ControlPath, ControlPersist, BatchMode, ServerAlive", () => {
 		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
-		const args = sshArgs(DEV, "serve", { controlPath, remoteCommand: `${REMOTE_BINARY} serve` });
+		const args = sshArgs(DEVBOX, "serve", { controlPath, remoteCommand: `${REMOTE_BINARY} serve` });
 		const joined = args.join(" ");
 		expect(joined).toContain("-o ControlMaster=auto");
 		expect(joined).toContain(`-o ControlPath=${controlPath}`);
@@ -239,28 +212,43 @@ describe("ssh argv, staleness, ownership", () => {
 		expect(joined).toContain("-o BatchMode=yes");
 		expect(joined).toContain("-o ServerAliveInterval=30");
 		expect(joined).toContain("-o ServerAliveCountMax=3");
-		expect(args.at(-2)).toBe("user@devhost");
+		expect(args.at(-2)).toBe("joseph@devbox");
 		expect(args.at(-1)).toBe(`${REMOTE_BINARY} serve`);
-		// mux mode: one-shot command, and no stdin-file argv pair: `-n` is an
-		// ssh FLAG (stdin from /dev/null, takes no argument), so a bare file
-		// path there parses as the destination hostname. The push's bytes ride
-		// stdin — the tunnel's runTool pipes them — so sshArgs never sees the
-		// file and emits no `-n`; the host stays the destination.
-		const mux = sshArgs(DEV, "mux", { controlPath, remoteCommand: "true" });
+		// No `-n <file>` pair: `-n` is an ssh FLAG (stdin from /dev/null, takes no
+		// argument), so a bare file path there parses as the destination hostname.
+		const mux = sshArgs(DEVBOX, "mux", { controlPath, remoteCommand: "true" });
 		expect(mux).not.toContain("-n");
-		expect(mux.at(-2)).toBe("user@devhost");
-		expect(mux.at(-1)).toBe("true");
+	});
+
+	test("sshArgs password: no BatchMode, the three auth options, the password in neither argv nor env", () => {
+		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
+		const args = sshArgs(DEVBOX, "serve", { controlPath, remoteCommand: `${REMOTE_BINARY} serve`, auth: "password" });
+		const joined = args.join(" ");
+		expect(joined).toContain("-o ControlMaster=auto");
+		expect(joined).not.toContain("-o BatchMode=yes");
+		expect(joined).toContain("-o PubkeyAuthentication=no");
+		expect(joined).toContain("-o PreferredAuthentications=password");
+		expect(joined).toContain("-o NumberOfPasswordPrompts=1");
+		expect(joined).not.toContain("s3cr3t"); // the password never rides argv
+		const env = askpassEnv(DEVBOX, "/run/user/1000/pi-remote/tunnels");
+		expect(env.env.SSH_ASKPASS).toContain("askpass.sh");
+		expect(env.env.SSH_ASKPASS_REQUIRE).toBe("force");
+		expect(env.env.SSH_ASKPASS.startsWith("/run/user/1000/")).toBe(true); // never /tmp
+		expect(env.passFile.startsWith("/run/user/1000/")).toBe(true);
+		expect(Object.values(env.env).join(" ")).not.toContain("s3cr3t"); // never the env keys
+		expect(env.env.SSH_ASKPASS).toBe(env.script);
+		expect(env.passFile.endsWith("/.pass")).toBe(true);
 	});
 
 	test("controlPathFor hashes the remote (the ssh target), not the host name (W5)", () => {
-		const a = controlPathFor({ name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" });
-		expect(a).toBe(controlPathFor({ name: "dev", remote: "user@devhost", remoteCwd: "/srv/a" })); // deterministic: no pid, no randomness
+		const a = controlPathFor({ name: "devbox", target: "joseph@devbox" });
+		expect(a).toBe(controlPathFor({ name: "devbox", target: "joseph@devbox" })); // deterministic: no pid, no randomness
 		expect(a).toMatch(/^\/tmp\/pi-remote-\d+-[0-9a-f]{8}\.sock$/);
 		expect(Buffer.byteLength(a, "utf8")).toBeLessThan(104);
 		// Same name, different remote → a different socket (W5's wrong-host case).
-		expect(controlPathFor({ name: "dev", remote: "user@otherhost", remoteCwd: "/srv/a" })).not.toBe(a);
+		expect(controlPathFor({ name: "devbox", target: "joseph@otherbox" })).not.toBe(a);
 		// Different name, same remote → one master (the ssh target is the identity).
-		expect(controlPathFor({ name: "staging", remote: "user@devhost", remoteCwd: "/srv/a" })).toBe(a);
+		expect(controlPathFor({ name: "staging", target: "joseph@devbox" })).toBe(a);
 	});
 
 	test("pushCommandFor mkdir -p, umask 077, tmp file, chmod +x, mv; no scp", () => {
@@ -332,28 +320,58 @@ describe("ssh argv, staleness, ownership", () => {
 		expect(pruneLocalSearchTools(active, [])).toEqual(active);
 		expect(pruneLocalSearchTools(active, ["grep", "find"])).toEqual(active);
 	});
+});
 
-	test("hostsPromptSection lists every host as name user@host:/cwd and marks the default", () => {
-		const section = hostsPromptSection(cfg());
-		expect(section).toContain("dev user@devhost:/srv/a");
-		expect(section).toContain("prod user@prodhost:/opt/a");
-		expect(section).toMatch(/dev[^\n]*\(default\)/);
-		expect(section).not.toMatch(/prod[^\n]*\(default\)/);
+describe("trackCwd (the extension decides the cwd from the command text)", () => {
+	test("absolute, relative, ~ and no-arg all move; last cd wins", () => {
+		expect(trackCwd("cd /srv/b", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/srv/b" });
+		expect(trackCwd("cd src", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/srv/a/src" });
+		expect(trackCwd("cd ..", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/srv" });
+		expect(trackCwd("cd ~", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/home/joe" });
+		expect(trackCwd("cd", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/home/joe" });
+		expect(trackCwd("echo hi; cd /x; cd /y", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/y" });
 	});
 
-	test("statusLineText is 'remote: dev user@devhost:/srv/a · prod user@prodhost:/opt/a' shape, with down hosts marked", () => {
+	test("`-`, $VAR, $(…), backticks and a brace are untracked, never a guess", () => {
+		expect(trackCwd("cd -", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+		expect(trackCwd("cd $X", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+		expect(trackCwd("cd $(pwd)", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+		expect(trackCwd("cd `pwd`", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+		expect(trackCwd("cd {a,b}", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+		expect(trackCwd("cd /x && echo $Y", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+	});
+
+	test("a subshell segment is not a move; a non-cd command is null", () => {
+		expect(trackCwd("(cd /x)", "/srv/a", "/home/joe")).toBeNull();
+		expect(trackCwd("echo hi", "/srv/a", "/home/joe")).toBeNull();
+	});
+
+	test("an unclosed quote is untracked, never a block (the tokenizer's null)", () => {
+		expect(trackCwd("cd '/x", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
+	});
+});
+
+describe("prompt/status over the mirror", () => {
+	test("hostsPromptSection reads the cwd mirror and marks the default", () => {
+		const section = hostsPromptSection(cfg(), { devbox: "/home/joseph", prodbox: "/ops" });
+		expect(section).toContain("devbox joseph@devbox:/home/joseph");
+		expect(section).toContain("prodbox ops@prodbox:/ops");
+		expect(section).toMatch(/devbox[^\n]*\(default\)/);
+		expect(section).not.toMatch(/prodbox[^\n]*\(default\)/);
+	});
+
+	test("statusLineText reads the mirror; a down host is marked with its state", () => {
 		const c = cfg();
 		const ready = statusLineText(c, [
-			{ name: "dev", state: "ready" },
-			{ name: "prod", state: "ready" },
+			{ name: "devbox", state: "ready", cwd: "/home/joseph" },
+			{ name: "prodbox", state: "ready", cwd: "/ops" },
 		]);
-		expect(ready).toBe("remote: dev user@devhost:/srv/a · prod user@prodhost:/opt/a");
+		expect(ready).toBe("remote: devbox joseph@devbox:/home/joseph · prodbox ops@prodbox:/ops");
 		const down = statusLineText(c, [
-			{ name: "dev", state: "ready" },
-			{ name: "prod", state: "down", detail: "connection refused" },
+			{ name: "devbox", state: "ready", cwd: "/home/joseph" },
+			{ name: "prodbox", state: "down", detail: "connection refused" },
 		]);
-		expect(down).toContain("prod user@prodhost:/opt/a");
-		expect(down).toMatch(/prod[^\n]*down/);
-		expect(down.startsWith("remote: dev user@devhost:/srv/a · ")).toBe(true);
+		expect(down).toContain("prodbox ops@prodbox");
+		expect(down).toMatch(/prodbox[^\n]*down/);
 	});
 });

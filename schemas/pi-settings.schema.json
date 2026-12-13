@@ -257,35 +257,49 @@
         "remoteAgent": {
           "type": "object",
           "description": "The remote execution tunnel in `agent/extensions/pi-remote/` (design: `docs/superpowers/specs/2026-12-12-remote-agent-design.md`): with hosts configured, pi's `bash`, `write`, `grep` and `find` — and, through the vendored `agent/extensions/pi-better-edit/`, `read`, `edit` and `undo_last_edit` — run on the named hosts over persistent per-host SSH stdio tunnels, each call taking an optional `host` argument (default: `default`). pi ignores this key; the extension reads it at load time — before pi's settings API exists — through `agent/extensions/lib/settings.ts`, so a project's `.pi/settings.json` replaces the whole object. Without `hosts` the extension registers nothing and pi behaves exactly as if the key were absent. With it, every failure is loud: a down tunnel or an out-of-root path errors naming the host, and nothing ever falls back to local execution. Configure per project, not globally — a global key drags every session, including local-only ones, into remote mode.",
-          "additionalProperties": false,
-          "properties": {
-            "default": {
-              "type": "string",
-              "description": "The host name a call's `host` argument defaults to, and the host `!` commands ride (a typed command carries no argument). Omitted with a single-entry `hosts`, that entry is the default. A name matching no `hosts` entry is a configuration problem the extension reports, never a guess."
+          "description": "The remote execution tunnel in `agent/extensions/pi-remote/` (design: `docs/superpowers/specs/2026-12-12-remote-agent-design.md`): with hosts configured, pi's `bash`, `write`, `grep` and `find` — and, through the vendored `agent/extensions/pi-better-edit/`, `read`, `edit` and `undo_last_edit` — run on the named hosts over persistent per-host SSH stdio tunnels, each call taking an optional `host` argument (default: the first element). pi ignores this key; the extension reads it at load time — before pi's settings API exists — through `agent/extensions/lib/settings.ts`, so a project's `.pi/settings.json` replaces the whole object. Without hosts the extension registers nothing and pi behaves exactly as if the key were absent. With it, every failure is loud: a down tunnel or an out-of-root path errors naming the host, and nothing ever falls back to local execution. Configure per project, not globally — a global key drags every session, including local-only ones, into remote mode.",
+          "anyOf": [
+            {
+              "type": "array",
+              "description": "The list shape (the plan's Task 4): `user@host` or `user:password@host` per element. The first element is the primary; the host part names the host (`-2`/`-3` on collision). `user:password@host` splits at the first `:` into the password — ssh asks it through SSH_ASKPASS (key-then-password, no sshpass).",
+              "items": {
+                "type": "string",
+                "description": "`user@host` or `user:password@host` as `ssh` takes it. Proxy jumps, identities and keepalives ride the user's `~/.ssh/config`; the extension adds only its own ControlMaster/keepalive options (and the password options for a `password` target)."
+              }
             },
-            "hosts": {
+            {
               "type": "object",
-              "description": "The tunnel registry, keyed by host name. Each entry is one remote reached through the user's own SSH configuration (key-based, non-interactive): the extension pushes one static `pi-remote-agent` binary per host and holds one persistent SSH connection per host per process. The agent binds nothing on the remote — the tunnel is the SSH session's stdio.",
-              "additionalProperties": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "remote",
-                  "remoteCwd"
-                ],
-                "properties": {
-                  "remote": {
-                    "type": "string",
-                    "description": "`user@host` as `ssh` takes it. Proxy jumps, identities and keepalives ride the user's `~/.ssh/config`; the extension adds only its own ControlMaster/BatchMode/keepalive options."
-                  },
-                  "remoteCwd": {
-                    "type": "string",
-                    "description": "Absolute path on the remote that the session's working directory maps into. Required: `remote-config.ts` rejects a missing value outright (the code already requires it). Paths outside the mapped root error loudly instead of resolving on the remote — except the pi install's own directories (`~/.pi/agent`, a project's `.pi`), which stay local reads."
+              "additionalProperties": false,
+              "properties": {
+                "default": {
+                  "type": "string",
+                  "description": "The legacy map's primary: the host name a call's `host` argument defaults to. Omitted, the first entry is the default."
+                },
+                "hosts": {
+                  "type": "object",
+                  "description": "The legacy map: keyed by host name. Each entry's `remoteCwd` is read as the SEED cwd (decision 1: MIGRATE — a silent drop would write every file to the ssh login dir). Migrate to the list shape; the map keeps working.",
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "remote",
+                      "remoteCwd"
+                    ],
+                    "properties": {
+                      "remote": {
+                        "type": "string",
+                        "description": "`user@host` as `ssh` takes it."
+                      },
+                      "remoteCwd": {
+                        "type": "string",
+                        "description": "Absolute path on the remote that the session's working directory starts in (the seed cwd)."
+                      }
+                    }
                   }
                 }
               }
             }
-          }
+          ]
         }
       }
     }

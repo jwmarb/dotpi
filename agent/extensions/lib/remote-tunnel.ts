@@ -279,12 +279,14 @@ export function tunnelStates(): TunnelState[] {
 }
 
 function idleState(h: RemoteHostConfig): TunnelState {
-	return { name: h.name, remote: h.remote, remoteCwd: h.remoteCwd, state: "idle" };
+	return { name: h.name, remote: h.target, remoteCwd: remoteConfig()?.seedCwds?.[h.name] ?? "", state: "idle" };
 }
 
 function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 	let t = tunnels.get(h.name);
 	if (!t) {
+		// Seed the cwd from the legacy map's remoteCwd (decision 1: MIGRATE) —
+		// the T5 adopt/replay lands on top of this.
 		t = {
 			host: h,
 			current: idleState(h),
@@ -293,6 +295,7 @@ function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 			pending: new Map(),
 			attempt: 0,
 			stopping: false,
+			cwd: remoteConfig()?.seedCwds?.[h.name] ?? "",
 		};
 		tunnels.set(h.name, t);
 	}
@@ -1122,7 +1125,7 @@ function localGlob(pattern: string, cwd: string, opts: { ignore: string[]; limit
 /** Assemble the gated ops for one ready tunnel. */
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
 	const gate = (p: string): { remote: string } | { local: true } => {
-		const d = mapPath(cfg, h, p);
+		const d = mapPath(cfg, h, p, t.cwd ?? "");
 		if (d.kind === "error") throw new Error(d.message);
 		return d.kind === "remote" ? { remote: d.path } : { local: true };
 	};
