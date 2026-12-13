@@ -53,12 +53,15 @@ describe("frame round-trips", () => {
 				context: 2,
 				limit: 100,
 			},
-			{ id: 9, op: "find", pattern: "*.ts", path: "/srv/a", limit: 10 },
+		{ id: 9, op: "find", pattern: "*.ts", path: "/srv/a", limit: 10 },
+		{ id: 12, op: "cwd" },
+		{ id: 13, op: "cwd", set: "/srv/b" },
 			{ id: 2, type: "cancel" },
 			{ id: 2, type: "data", stream: "stdout", data: "aGk=\n" },
 			{ id: 10, type: "data", stream: "file", data: "ZmlsZSBjaHVjaw==" },
 			{ id: 1, type: "result", protocol: 1, version: "0.1.0", user: "joe", home: "/home/joe", cwd: "/srv/a", pid: 42 },
-			{ id: 9, type: "result", paths: ["/srv/a/x.ts"], truncated: false, engine: "rg" },
+		{ id: 9, type: "result", paths: ["/srv/a/x.ts"], truncated: false, engine: "rg" },
+		{ id: 12, type: "result", cwd: "/srv/a" },
 			{ id: 2, type: "done", exitCode: 0, signal: null, pid: 43, timedOut: false, stdoutBytes: 3 },
 			{ id: 2, type: "error", code: "timeout", message: "timeout after 5s", timeoutSec: 5 },
 		];
@@ -179,8 +182,8 @@ describe("shared constants", () => {
 	});
 
 	test("the wire constants match Task 2 by value", () => {
-		expect(PROTOCOL_VERSION).toBe(2);
-		expect(AGENT_VERSION).toBe("0.2.0");
+		expect(PROTOCOL_VERSION).toBe(3);
+		expect(AGENT_VERSION).toBe("0.3.0");
 		expect(MAX_FRAME_BYTES).toBe(1048576);
 		expect(MAX_DATA_BYTES).toBe(65536);
 		expect(MAX_INFLIGHT).toBe(32);

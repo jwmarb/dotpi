@@ -241,8 +241,8 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 							(env.pingResult ?? {
 								id: frame.id,
 								type: "result",
-								protocol: 2,
-								version: "0.2.0",
+								protocol: 3,
+								version: "0.3.0",
 								user: "u",
 								home: "/home/u",
 								cwd: "/srv/a",
@@ -342,7 +342,7 @@ describe("install flow", () => {
 			["dev", "ready"],
 			["prod", "ready"],
 		]);
-		expect(states[0]!.version).toBe("0.2.0");
+		expect(states[0]!.version).toBe("0.3.0");
 		expect(isRemoteActive()).toBe(true);
 		expect(hostNames()).toEqual(["dev", "prod"]);
 		expect(primaryHostName()).toBe("dev");
@@ -422,12 +422,12 @@ describe("install flow", () => {
 	});
 	test("a protocol mismatch in the ping result is a loud down naming both versions", async () => {
 		env = makeEnv();
-		env.pingResult = { id: 1, type: "result", protocol: 3, version: "9.9.9" };
+		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
 		await startReady(env);
 		const states = tunnelStates();
 		expect(states.every((s) => s.state === "down")).toBe(true);
-		expect(states[0]!.detail).toContain("protocol 3");
 		expect(states[0]!.detail).toContain("protocol 2");
+		expect(states[0]!.detail).toContain("protocol 3");
 	});
 
 	test("stopAll ends every serve channel; the master is the serve children's ControlMaster=auto, never an `ssh -N` (W4)", async () => {

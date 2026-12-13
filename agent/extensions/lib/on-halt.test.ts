@@ -968,7 +968,7 @@ function remoteTestEnv(): RemoteEnv {
 					if (!line) continue;
 					const frame = JSON.parse(line) as { id: number; op?: string };
 					if (frame.op === "ping") {
-						replyTo(child, { id: frame.id, type: "result", protocol: 2, version: "0.2.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
+						replyTo(child, { id: frame.id, type: "result", protocol: 3, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
 					}
 				}
 				return write(b);

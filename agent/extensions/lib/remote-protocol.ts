@@ -21,12 +21,9 @@
  * @module extensions/lib/remote-protocol
  */
 
-/** Frame protocol version — mirrors `PROTOCOL_VERSION` in `rust/src/codec.rs`. */
-export const PROTOCOL_VERSION = 2;
-
+export const PROTOCOL_VERSION = 3;
 /** Inbound line cap, bytes — mirrors `MAX_FRAME_BYTES` in `rust/src/codec.rs`. */
 export const MAX_FRAME_BYTES = 1 << 20;
-
 /** Raw bytes per data frame — mirrors `MAX_DATA_BYTES` in `rust/src/codec.rs`. */
 export const MAX_DATA_BYTES = 1 << 16;
 
@@ -44,7 +41,7 @@ export const MAX_SINGLE_FRAME_BYTES = Math.floor(((MAX_FRAME_BYTES - 128) * 3) /
 export const MAX_INFLIGHT = 32;
 
 /** Agent binary version — mirrors `AGENT_VERSION` in `rust/src/codec.rs`. */
-export const AGENT_VERSION = "0.2.0";
+export const AGENT_VERSION = "0.3.0";
 
 /** The `--version` line `rust/src/main.rs` prints — what a probe must return. */
 export const EXPECTED_VERSION_LINE = `pi-remote-agent ${AGENT_VERSION} (protocol ${PROTOCOL_VERSION})`;
@@ -85,6 +82,7 @@ export const EXEC_RESULT_CODES: readonly RemoteErrorCode[] = ["timeout", "aborte
 /** Request ops the agent dispatches — mirrors the request table in `rust/src/codec.rs`. */
 export type RequestOp =
 	| "ping"
+	| "cwd"
 	| "exec"
 	| "read_file"
 	| "write_file"
@@ -107,6 +105,13 @@ export interface ExecRequest {
 	command: string;
 	cwd: string;
 	timeoutSec?: number;
+}
+
+export interface CwdRequest {
+	id: number;
+	op: "cwd";
+	/** Absent = get the current cwd; present = move and answer the new one. */
+	set?: string;
 }
 export interface ReadFileRequest {
 	id: number;
@@ -174,6 +179,7 @@ export interface FindRequest {
 
 export type RequestFrame =
 	| PingRequest
+	| CwdRequest
 	| ExecRequest
 	| ReadFileRequest
 	| WriteFileRequest
@@ -321,6 +327,10 @@ export interface RemoteOps {
 		signal?: AbortSignal;
 	}): Promise<GrepResult>;
 	find(req: { pattern: string; path: string; limit: number; signal?: AbortSignal }): Promise<FindResult>;
+	/** The agent's current cwd (get). */
+	cwd(): Promise<string>;
+	/** Move the agent's cwd and answer the new one (set). */
+	setCwd(p: string): Promise<string>;
 }
 
 /** Codec failure kinds. `LineTooLong`/`BadJson` mirror Rust's `CodecError`; `DataTooLarge` is the send-side cap. */
