@@ -27,6 +27,10 @@
  * expansions recorded — and every rule below compares argv elements to argv
  * elements.
  *
+ * The grammar itself — `tokenize`, the `Token` shape, `HEREDOC`, `ASSIGNMENT`
+ * and the `commandWord` walk — lives in `lib/shell-tokens.ts`, the one
+ * tokenizer for a shell command line; this file owns the gate, not the grammar.
+ *
  * **The direction of a mistake is deliberate: allow when uncertain.** A block
  * that misfires costs the agent one round trip and hands it a sentence it can
  * act on. The alternative this module refuses — rewriting the command — misfires
@@ -49,6 +53,7 @@
  *
  * @module extensions/lib/firecrawl-search
  */
+import { HEREDOC, commandWord, tokenize } from "./shell-tokens.js";
 
 /** The two environment facts the gate needs; reading them is the caller's job. */
 export interface SearchGuardEnv {
@@ -65,20 +70,6 @@ export interface SearchGuardEnv {
 export type SearchGuardVerdict =
 	| { readonly kind: "allow" }
 	| { readonly kind: "block"; readonly reason: string };
-
-/**
- * One argv element as the shell would hand it over: `text` with the quotes
- * removed, and `expanded` when any part of it is `$VAR`, `${VAR}`, `$(…)` or a
- * backtick — in which case the element's real value does not exist yet and no
- * rule here may judge it. Quoting needs no flag of its own: a quoted word and an
- * unquoted one arrive at `execve` identical, so they tokenize identically.
- * of it is `$VAR`, `${VAR}`, `$(…)` or a backtick — in which case the element's
- * real value does not exist yet and no rule here may judge it.
- */
-interface Token {
-	readonly text: string;
-	readonly expanded: boolean;
-}
 
 /** The flag whose absence is being refused. */
 const SOURCE_FLAG = "--sources";
@@ -110,23 +101,11 @@ const PASSTHROUGH_WRAPPERS = new Set(["sudo", "time", "nice", "nohup", "command"
  */
 const KEY_EXPORTERS = new Set(["export", "declare", "typeset"]);
 
-/** `<<EOF`, `<<- EOF`, `<<'EOF'`: what follows is heredoc body, not commands. */
-const HEREDOC = /<<[-~]?\s*[\w'"]/;
-
-/** A leading `FOO=bar` assignment: a value, not the command word. */
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
 /** A key supplied as a shell assignment, which `process.env` cannot see. */
 const KEY_ASSIGNMENT = /^FIRECRAWL_API_KEY=.+$/;
 
-/** Characters that end a command, when they are not inside quotes. */
-const SEPARATOR_CHARS = new Set([";", "&", "|", "\n"]);
-
 /** The binary, as a command word: so `firecrawl-cli` cannot hit it, and Windows launchers can. */
 const BINARY_WORD = /^(?:.*[/\\])?firecrawl(?:\.exe|\.cmd|\.bat)?$/;
-
-/** Characters that end a word, when they are not inside quotes. */
-const WORD_BREAK = /[\t \n]/;
 
 const ALLOW: SearchGuardVerdict = { kind: "allow" };
 
@@ -165,145 +144,6 @@ const ALEXANDRIA_PATH_REASON = [
 	"Drop the `alexandria` argument to search the web, with `--sources web`.",
 ].join("\n");
 
-/**
- * Consume one expansion starting at `at` and return the index just past it.
- * Nesting is counted for `$( … )` because a `)` inside a quoted string in a
- * substitution is not the end of it.
- */
-function expansionEnd(command: string, at: number): number {
-	const open = command[at];
-	if (open === "`") {
-		const close = command.indexOf("`", at + 1);
-		return close < 0 ? command.length : close + 1;
-	}
-	if (command[at + 1] === "(") {
-		let depth = 0;
-		for (let i = at + 1; i < command.length; i++) {
-			if (command[i] === "(") depth++;
-			else if (command[i] === ")" && --depth === 0) return i + 1;
-		}
-		return command.length;
-	}
-	if (command[at + 1] === "{") {
-		const close = command.indexOf("}", at + 2);
-		return close < 0 ? command.length : close + 1;
-	}
-	const name = /^\$\w+/.exec(command.slice(at));
-	return name ? at + name[0].length : at + 1;
-}
-
-/**
- * Split a command line into `&&`/`||`/`;`/`|`/`&`/newline-separated segments of
- * argv elements, the way a shell would read it.
- *
- * `null` means the quoting never closed: at that point which bytes are data is
- * genuinely undecidable, and the caller must allow.
- */
-function tokenize(command: string): Token[][] | null {
-	const segments: Token[][] = [];
-	let segment: Token[] = [];
-	let text = "";
-	let expanded = false;
-	let started = false;
-	let inSingle = false;
-	let inDouble = false;
-
-	const endWord = () => {
-		if (started) segment.push({ text, expanded });
-		text = "";
-		expanded = false;
-		started = false;
-	};
-	const endSegment = () => {
-		endWord();
-		segments.push(segment);
-		segment = [];
-	};
-
-	for (let at = 0; at < command.length; at++) {
-		const ch = command[at] as string;
-
-		if (inSingle) {
-			if (ch === "'") inSingle = false;
-			else text += ch;
-			continue;
-		}
-		if (ch === "'") {
-			inSingle = true;
-			started = true;
-			continue;
-		}
-		if (ch === '"') {
-			inDouble = !inDouble;
-			started = true;
-			continue;
-		}
-		if (ch === "\\" && at + 1 < command.length) {
-			text += command[++at];
-			started = true;
-			continue;
-		}
-		if (ch === "$" || ch === "`") {
-			// An expansion is inert inside single quotes and live inside double ones,
-			// where the text is kept as written because quotes already stop a `;` or a
-			// `|` from separating anything.
-			if (inDouble) {
-				text += ch;
-				expanded = true;
-				started = true;
-				continue;
-			}
-			const end = expansionEnd(command, at);
-			text += command.slice(at, end);
-			expanded = true;
-			started = true;
-			at = end - 1;
-			continue;
-		}
-		if (!inDouble && SEPARATOR_CHARS.has(ch)) {
-			while (at + 1 < command.length && SEPARATOR_CHARS.has(command[at + 1] as string)) at++;
-			endSegment();
-			continue;
-		}
-		if (!inDouble && WORD_BREAK.test(ch)) {
-			endWord();
-			continue;
-		}
-		text += ch;
-		started = true;
-	}
-
-	if (inSingle || inDouble) return null;
-	endSegment();
-	return segments;
-}
-
-/** The command word of a segment, past any `VAR=value` prefixes and argv-preserving wrappers. */
-function commandWord(tokens: readonly Token[]): {
-	word: Token | undefined;
-	at: number;
-	keyAssigned: boolean;
-} {
-	let at = 0;
-	let keyAssigned = false;
-	for (;;) {
-		const token = tokens[at] as Token | undefined;
-		if (token === undefined) break;
-		if (ASSIGNMENT.test(token.text)) {
-			// A `VAR=x cmd` prefix binds to `cmd` alone: it is a fact about this
-			// segment and nothing else, so `keyAssigned` exempts only this command.
-			if (KEY_ASSIGNMENT.test(token.text)) keyAssigned = true;
-			at++;
-			continue;
-		}
-		if (PASSTHROUGH_WRAPPERS.has(token.text)) {
-			at++;
-			continue;
-		}
-		break;
-	}
-	return { word: tokens[at], at, keyAssigned };
-}
 
 /**
  * Refuse an unambiguous keyless bare `firecrawl search`; allow everything else.
@@ -332,7 +172,15 @@ export function guardFirecrawlSearch(command: string, env: SearchGuardEnv): Sear
 	if (segments === null) return ALLOW;
 
 	for (const tokens of segments) {
-		const { word, at, keyAssigned } = commandWord(tokens);
+		// A `VAR=x cmd` prefix binds to `cmd` alone: it is a fact about this
+		// segment and nothing else, so `keyAssigned` exempts only this command.
+		let keyAssigned = false;
+		const { word, at } = commandWord(tokens, {
+			wrappers: PASSTHROUGH_WRAPPERS,
+			onAssignment: (token) => {
+				if (KEY_ASSIGNMENT.test(token.text)) keyAssigned = true;
+			},
+		});
 		if (word === undefined || word.expanded) continue;
 
 		// `export KEY=x && …` authenticates every segment after it, so nothing later

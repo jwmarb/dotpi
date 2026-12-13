@@ -22,6 +22,7 @@ have their own AGENTS.md.
 | `pi-bolt-host.ts` | No-op unless compiled. Under Pi-Bolt it gives pi-blackhole a resolvable host package |
 | `sessions.ts` | `/sessions`: session list from pi's `SessionManager.list()` |
 | `sleep.ts` | `sleep` tool: bounded pause, edge-triggered wake. Minimal template (`:185` → `:186`) |
+| `sleep-guard.ts` | `tool_call` guard that refuses, before the shell sees them, a `sleep` in a `bash`/`powershell` command line (any duration, both shells; fails open, never a rewrite). The decision is the pure `guardShellSleep` in `lib/sleep-guard.ts`. Registers no tool. |
 | `startup-fetch.ts` | `/fetch`, `/builtin-header`: neofetch-style header. Reads `settings.json` `startupFetch` through `lib/settings.ts` (so a project `.pi/settings.json` overrides it) and writes it with `patchSettingsKey` (global file only) |
 | `thinking-indicator.ts` | alt+t spinner + `setHiddenThinkingLabel`. Most hooks of any single file |
 | `todo.ts` | `todo` tool + `/todos`. **Registered only in a subagent child** (`PI_SUBAGENT_RUN_ID`, `:166`) |
@@ -44,7 +45,9 @@ have their own AGENTS.md.
 | `skill-tree.ts` | Skill walker — the one place that knows skills live under a category · subagent-herdr |
 | `skill-activation.ts` | Skill-owned tool gating · dynamic-prompt |
 | `dotenv.ts` | `.env` parser · firecrawl-cli, litellm |
-| `firecrawl-search.ts` | the keyless-`--sources` gate decision — `guardFirecrawlSearch(command, {hasApiKey, hasApiUrl})`, which tokenizes the line into argv segments the way a shell would before it judges anything, allow-when-uncertain by design, tested in `lib/firecrawl-search.test.ts`; neither refusal text is exported · firecrawl-cli |
+| `shell-tokens.ts` | the one tokenizer for a shell command line — `tokenize` into argv segments the way a shell would read them, the `Token` shape, `HEREDOC`, `ASSIGNMENT`, and the `commandWord` walk both guards share (each passes its own sets, so the policy stays at the call site); a `null` return means the quoting never closed, so it is undecidable and the caller must allow; no policy, imports no pi package; its only importers are lib modules (`firecrawl-search.ts`, `sleep-guard.ts`), and a lib-internal importer is not a consumer, so the consumer list is empty on purpose — tested in `lib/shell-tokens.test.ts` · |
+| `firecrawl-search.ts` | the keyless-`--sources` gate decision — `guardFirecrawlSearch(command, {hasApiKey, hasApiUrl})`, which judges the argv segments `lib/shell-tokens.ts` tokenizes the way a shell would read them, allow-when-uncertain by design, tested in `lib/firecrawl-search.test.ts`; neither refusal text is exported · firecrawl-cli |
+| `sleep-guard.ts` | the `sleep`-in-a-tool-call gate decision — `guardShellSleep(command)`, which refuses a sleep command word at any duration (both shells, passthrough wrappers, assignment prefixes, loop and branch control words, interpreter inline programs) and allows everything else; no env parameter, leans toward blocking by design, tested in `lib/sleep-guard.test.ts`; the refusal text is not exported · sleep-guard |
 | `git-env.ts` | git env scrub · changed-files, init |
 | `skill-categories.ts` | Category grouping for the skills catalogue · dynamic-prompt |
 | `startup-images.ts` | Inline-image helpers for the startup header · startup-fetch |

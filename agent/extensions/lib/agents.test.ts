@@ -5,7 +5,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/agents.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,8 +18,10 @@ import {
   parseAgentFile,
   type AgentInfo,
 } from "./agents.js";
+import { agentDir } from "./layout.js";
 import { resourceRoots } from "./project-layer.js";
 
+import { guardShellSleep } from "./sleep-guard.js";
 // ---------------------------------------------------------------------------
 // parseAgentFile
 // ---------------------------------------------------------------------------
@@ -531,6 +533,43 @@ describe("delegationRoster with roots", () => {
       "worker:profile",
     ]);
     expect(roster.shadowed).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// live tree: the agents/ directory itself
+// ---------------------------------------------------------------------------
+
+/**
+ * A live-tree scan, not a fixture — the precedent is `module-graph.test.ts`
+ *
+ * and `sleep.test.ts`, which read the real tree: a fixture only asserts what
+ * its author believed, and the drift this guards against happens in the real
+ * tree, when a definition re-teaches the shell `sleep` the guard refuses.
+ * The oracle is the guard itself (`guardShellSleep`), not a regex: a hand-rolled
+ */
+describe("agents live tree", () => {
+  test("no agent definition has a `sleep` command line the guard would refuse", () => {
+    const dir = join(agentDir(), "agents");
+    const offenders: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      const body = readFileSync(join(dir, entry.name), "utf8");
+      // Line by line, through the shipped oracle: every shape the guard blocks
+      // (`sudo sleep 3`, `&& sleep 3`, `sleep .5`, `Start-Sleep 3`, a sleep
+      // behind `do`/`then`) is caught, and it fails if the guard's grammar
+      // widens under the docs. Prose never matches: the judge is the command
+      // word, and a doc line's first word is prose, not a sleep verb.
+      body
+        .split("\n")
+        .forEach((line) => {
+          if (guardShellSleep(line).kind === "block") offenders.push(entry.name);
+        });
+    }
+    expect(
+      offenders,
+      `shell \`sleep\` in ${offenders.join(", ")} — the guard refuses a \`sleep\` in a bash or powershell call, which blocks the whole turn for nothing. Legal moves: \`on_halt\`, the \`sleep\` tool, ending your turn, or a client-side wait (e.g. \`curl --retry-connrefused\`).`,
+    ).toEqual([]);
   });
 });
 

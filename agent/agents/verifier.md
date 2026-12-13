@@ -96,13 +96,26 @@ INCONCLUSIVE rather than guessing from the source.
 
 ### The loop
 
-Start the app, then interrogate it. The app must be backgrounded and given a
-moment to bind:
+Start the app, then interrogate it. The app must be backgrounded, and the wait
+belongs to the **client**, not to a `sleep`: a `sleep` inside a `bash` call is
+refused by the guard, and you have no `sleep` tool. Start it and let the
+readiness probe do the waiting, in one call:
 
 ```bash
 npm run dev >/tmp/dev.log 2>&1 &   # or the project's own start command
-sleep 3
+# let curl do the waiting; the port follows the project's own start command
+curl -sf --retry-connrefused --retry 30 --retry-delay 1 http://127.0.0.1:3000 -o /dev/null \
+  || { echo "server not ready"; tail -30 /tmp/dev.log; exit 1; }
 ```
+
+A probe that exits non-zero means the app never answered — or answered 404 at
+`/`, which `-sf` also reports — so read the log tail it printed, fix the port
+or the app, and re-run. Never snapshot a page you did not wait for: an
+unrendered page launders a false PASS.
+The server itself is long-running — it stays up for the whole loop, so never
+block a turn on it or re-run to check on it. If a command of yours must run
+long and wake you when it exits, that is `on_halt`: it backgrounds the command
+and steers you on exit, error, or timeout.
 
 Then work from structure to pixels, cheapest first:
 

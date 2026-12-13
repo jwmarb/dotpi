@@ -860,6 +860,13 @@ describe("renderRuntimePrompt", () => {
 		const text = renderRuntimePrompt(makeState({ verify: "runtime" }), evidence, "i", "/tmp/a", true);
 		expect(text).toMatch(/LIVE working tree/);
 	});
+
+	test("the web block never teaches a shell sleep", () => {
+		const text = renderRuntimePrompt(makeState({ verify: "runtime" }), evidence, "img:1", "/tmp/art", true);
+		// The sleep guard refuses a `sleep` line in a bash call — the prompt must
+		// never re-add one here, or the verifier obeys it and burns a round trip.
+		expect(text).not.toMatch(/^\s*sleep /m);
+	});
 });
 
 describe("renderRejection — runtime framing", () => {
