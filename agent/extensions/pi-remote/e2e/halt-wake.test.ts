@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../../lib/remote-tunnel.js";
+import { setTunnelDepsForTesting, remoteConfig, startAll, stopAll, tunnelStates } from "../../lib/remote-tunnel.js";
 import { controlPathFor } from "../../lib/remote-config.js";
 import {
 	createRemoteHaltEffects,
@@ -95,12 +95,18 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 	return nodeSpawn(command, args, options as never);
 }
 
+/** The ControlPath socket for a host name — the ssh target is the identity (W5). */
+function sockFor(host: string): string {
+	return controlPathFor(remoteConfig()!.hosts[host]!);
+}
+
+
 /** Kill a host's ssh ControlMaster so its tunnel goes down. The bracketed
  * first letter keeps pkill from matching its own command line (the pattern
  * string rides in the sh -c argv) — measured: without it the pkill SIGTERM'd
  * its own shell and the execSync threw. */
 function killMaster(host: string): void {
-	execSync(`pkill -f "[C]ontrolPath=${controlPathFor(host)}" || true`);
+	execSync(`pkill -f "[C]ontrolPath=${sockFor(host)}" || true`);
 }
 
 /** A host's remote process still running? (pgrep over the tunnel's exec.)

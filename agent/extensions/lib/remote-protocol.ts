@@ -30,6 +30,16 @@ export const MAX_FRAME_BYTES = 1 << 20;
 /** Raw bytes per data frame — mirrors `MAX_DATA_BYTES` in `rust/src/codec.rs`. */
 export const MAX_DATA_BYTES = 1 << 16;
 
+/**
+ * The raw-byte threshold at which a single-frame payload stops fitting one
+ * line: base64 inflates 4/3, so MAX_FRAME_BYTES minus the frame's JSON
+ * overhead (128 bytes: punctuation + a 20-digit id/size) caps a single-frame
+ * read/write at 786336 bytes (~768 KiB). Above it the payload rides `data`
+ * frames (C1) — the Rust side (`RESULT_FRAME_OVERHEAD` in `rust/src/fs.rs`)
+ * computes the same boundary; both must agree.
+ */
+export const MAX_SINGLE_FRAME_BYTES = Math.floor(((MAX_FRAME_BYTES - 128) * 3) / 4);
+
 /** Concurrent operations per tunnel — mirrors `MAX_INFLIGHT` in `rust/src/codec.rs`. */
 export const MAX_INFLIGHT = 32;
 
@@ -85,7 +95,7 @@ export type RequestOp =
 	| "grep"
 	| "find";
 
-export type StreamName = "stdout" | "stderr";
+export type StreamName = "stdout" | "stderr" | "file";
 
 export interface PingRequest {
 	id: number;
@@ -107,8 +117,16 @@ export interface WriteFileRequest {
 	id: number;
 	op: "write_file";
 	path: string;
-	/** base64 of the bytes; ≤ no cap here — the agent bounds files, frames are streamed inbound. */
+	/**
+	 * base64 of the bytes — the whole file when it fits one frame, empty when
+	 * the payload rides `data` frames (the chunked contract, C1).
+	 */
 	data: string;
+	/**
+	 * Raw payload size — the chunked contract: with `data` empty the agent
+	 * waits for exactly this many bytes across `data` frames (C1).
+	 */
+	size?: number;
 	mode?: number;
 }
 export interface MkdirRequest {
@@ -141,6 +159,8 @@ export interface GrepRequest {
 	literal: boolean;
 	context: number;
 	limit: number;
+	/** Abort ⇒ the wire's `cancel` frame for this request (W11). */
+	signal?: AbortSignal;
 }
 export interface FindRequest {
 	id: number;
@@ -148,6 +168,8 @@ export interface FindRequest {
 	pattern: string;
 	path: string;
 	limit: number;
+	/** Abort ⇒ the wire's `cancel` frame for this request (W11). */
+	signal?: AbortSignal;
 }
 
 export type RequestFrame =
@@ -295,8 +317,10 @@ export interface RemoteOps {
 		literal: boolean;
 		context: number;
 		limit: number;
+		/** Abort ⇒ the wire's `cancel` frame for this request (W11). */
+		signal?: AbortSignal;
 	}): Promise<GrepResult>;
-	find(req: { pattern: string; path: string; limit: number }): Promise<FindResult>;
+	find(req: { pattern: string; path: string; limit: number; signal?: AbortSignal }): Promise<FindResult>;
 }
 
 /** Codec failure kinds. `LineTooLong`/`BadJson` mirror Rust's `CodecError`; `DataTooLarge` is the send-side cap. */

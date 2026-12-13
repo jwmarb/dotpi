@@ -229,14 +229,19 @@ function fnv1a8(text: string): string {
 }
 
 /**
- * The machine-scoped ControlPath (rev 5): `/tmp/pi-remote-<uid>-<fnv1a8(host)>.sock`,
- * no pid — shared across pi processes so subagent children join the existing
- * master; `ControlPersist=1800` expires it when idle. Under the 104-byte
- * `sun_path` limit by construction (15 + uid + 8 + 5 chars).
+/**
+ * The machine-scoped ControlPath (rev 5): `/tmp/pi-remote-<uid>-<fnv1a8(remote)>.sock`
+ * — the hash input is the ssh TARGET, not the host name: a project-level
+ * `.pi/settings.json` (whole-object replace) may define the same host name
+ * with a different remote in another checkout (W5), and two names for one
+ * target share the one master this design exists for. No pid — shared across
+ * pi processes so subagent children join the existing master;
+ * `ControlPersist=1800` expires it when idle. Under the 104-byte `sun_path`
+ * limit by construction (15 + uid + 8 + 5 chars).
  */
-export function controlPathFor(hostName: string): string {
+export function controlPathFor(host: RemoteHostConfig): string {
 	const uid = process.getuid?.() ?? 0;
-	return `/tmp/pi-remote-${uid}-${fnv1a8(hostName)}.sock`;
+	return `/tmp/pi-remote-${uid}-${fnv1a8(host.remote)}.sock`;
 }
 
 export type SshMode = "control" | "mux" | "serve";

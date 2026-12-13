@@ -7,11 +7,15 @@
 //! |-----------|------------------------------------------------------------------------------------|
 //! | request   | `{"id":N,"op":"ping"}` · `{"op":"exec",...}` · ... (tagged by `op`)                |
 //! | control   | `{"id":N,"type":"cancel"}` — any frame with `type` is control, any with `op` a request |
-//! | data      | `{"id":N,"type":"data","stream":"stdout"\|"stderr","data":"<b64>"}` (≤ 64 KiB raw) |
+//! | data      | `{"id":N,"type":"data","stream":"stdout"\|"stderr"\|"file","data":"<b64>"}` (≤ 64 KiB raw) |
 //! | result    | `{"id":N,"type":"result", …}` — terminal for non-streaming ops                     |
 //! | done      | `{"id":N,"type":"done","exitCode":N,"signal":string\|null,"pid":N,"timedOut":bool,"stdoutBytes":N}` |
 //! | error     | `{"id":N,"type":"error","code":CODE,"message":string,"timeoutSec"?:N}` — terminal |
 //!
+//! A file payload too large for one frame rides `data` frames (C1):
+//! `read_file` streams them before its `size`-only result, and a chunked
+//! `write_file` request declares the raw `size` with an empty `data` — the
+//! payload follows as `data` frames until that many bytes land.
 //! Exactly **one** terminal frame per request id. `CODE ∈ bad_request,
 //! unknown_op, not_found, permission, not_a_directory, is_a_directory,
 //! timeout, aborted, no_search_binary, too_many_operations, internal`.
@@ -88,8 +92,14 @@ pub enum Request {
     WriteFile {
         id: u64,
         path: String,
-        /// Base64 payload.
+        /// Base64 payload — the whole file when it fits one frame, empty
+        /// when the payload rides `data` frames (the chunked contract, C1).
+        #[serde(default)]
         data: String,
+        /// Raw payload size when `data` is empty: the agent waits for
+        /// exactly this many bytes across `data` frames (C1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<u32>,
     },
@@ -137,6 +147,8 @@ pub enum Control {
 pub enum Stream {
     Stdout,
     Stderr,
+    /// A file payload (chunked `read_file`/`write_file`, C1) — not exec output.
+    File,
 }
 
 /// Outbound response, tagged by `type`. Exactly one terminal frame
@@ -201,7 +213,10 @@ pub enum ResultBody {
         pid: u32,
     },
     ReadFile {
-        data: String,
+        /// Absent when the payload streamed as `data` frames (C1): the
+        /// result then carries `size` alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
         size: u64,
     },
     WriteFile {
@@ -302,19 +317,27 @@ pub enum ErrorCode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecError {
-    /// A line exceeded [`MAX_FRAME_BYTES`].
-    LineTooLong { len: usize, max: usize },
+    /// A line exceeded [`MAX_FRAME_BYTES`]. `id` is the request's id when
+    /// it is recoverable from the raw line — the serve loop answers the
+    /// oversize request with `bad_request` instead of dropping it (C1).
+    LineTooLong {
+        len: usize,
+        max: usize,
+        id: Option<u64>,
+    },
     /// The line was not valid UTF-8 or not valid JSON; `offset` is the byte
     /// position the parser reported.
-    BadJson { offset: usize, message: String },
-    /// Valid JSON that is not a frame this protocol recognises.
+    BadJson {
+        offset: usize,
+        message: String,
+    },
     BadFrame(String),
 }
 
 impl std::fmt::Display for CodecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LineTooLong { len, max } => {
+            Self::LineTooLong { len, max, .. } => {
                 write!(f, "frame line of {len} bytes exceeds the {max}-byte cap")
             }
             Self::BadJson { offset, message } => {
@@ -332,11 +355,27 @@ impl std::error::Error for CodecError {}
 // ---------------------------------------------------------------------------
 
 /// Decode one line (with or without the trailing newline) into a [`Frame`].
+/// The `id` of a request frame's first key, scanned from raw bytes — the
+/// serve loop answers an over-cap line with `bad_request` for that id
+/// (C1: an oversize request is answered, never silently dropped). Best
+/// effort: the first `"id":` occurrence is scanned — a path containing that
+/// substring can shadow it, and then the line is dropped as before.
+fn extract_id(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let idx = text.find("\"id\":")? + "\"id\":".len();
+    let digits: String = text[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
 pub fn decode_line(bytes: &[u8]) -> Result<Frame, CodecError> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(CodecError::LineTooLong {
             len: bytes.len(),
             max: MAX_FRAME_BYTES,
+            id: extract_id(bytes),
         });
     }
     let text = std::str::from_utf8(bytes).map_err(|e| CodecError::BadJson {
@@ -436,11 +475,13 @@ impl FrameReader {
                         // The buffered partial line can never become a valid
                         // frame; reject it now and swallow its remainder.
                         let len = self.buf.len();
+                        let id = extract_id(&self.buf);
                         self.buf.clear();
                         self.poisoned = true;
                         out.push(Err(CodecError::LineTooLong {
                             len,
                             max: MAX_FRAME_BYTES,
+                            id,
                         }));
                     }
                     return out;

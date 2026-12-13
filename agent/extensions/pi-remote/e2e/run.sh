@@ -82,12 +82,13 @@ if ! docker info >/dev/null 2>&1; then
 	exit 1
 fi
 
-# The ControlPath sockets the suites will create (fnv1a8 of the host names),
-# so stale sockets from a crashed run — and this run's own — are cleaned.
+# The ControlPath sockets the suites will create (fnv1a8 of the ssh targets —
+# W5: the target is the identity, and ghost shares rg's), so stale sockets from
+# a crashed run — and this run's own — are cleaned.
 mapfile -t SOCKS < <(
 	cd "$REPO" &&
 		bun -e 'import("./agent/extensions/lib/remote-config.ts").then((m) => {
-			for (const name of process.argv.slice(1)) console.log(m.controlPathFor(name));
+			for (const name of process.argv.slice(1)) console.log(m.controlPathFor({ name, remote: `agent@e2e-${name}`, remoteCwd: "/srv/e2e" }));
 		})' rg norg dev prod ghost
 )
 if [ "${#SOCKS[@]}" -ne "${#HOST_NAMES[@]}" ]; then

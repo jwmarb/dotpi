@@ -41,11 +41,13 @@ import {
 	AGENT_VERSION,
 	PROTOCOL_VERSION,
 	EXPECTED_VERSION_LINE,
+	MAX_DATA_BYTES,
+	MAX_SINGLE_FRAME_BYTES,
 	createFrameReader,
 	decodeB64,
 	encodeB64,
 	encodeFrame,
-exitCodeForSignal,
+	exitCodeForSignal,
 	type DoneFrame,
 	type ErrorFrame,
 	type FindResult,
@@ -98,6 +100,8 @@ export interface TunnelState {
 
 const TARGET_TRIPLE = "x86_64-unknown-linux-musl";
 const PING_TIMEOUT_MS = 30_000;
+/** Bound on one fs/search op frame: a hung agent must not wedge the session (W11). */
+const OP_TIMEOUT_MS = 120_000;
 const BUILD_TIMEOUT_MS = 900_000;
 /** Local-exception walks are bounded — pi's own config dirs are small. */
 const MAX_LOCAL_WALK_FILES = 20_000;
@@ -132,7 +136,7 @@ type RequestSpec =
 	| { op: "ping" }
 	| { op: "exec"; command: string; cwd: string; timeoutSec?: number }
 	| { op: "read_file"; path: string }
-	| { op: "write_file"; path: string; data: string; mode?: number }
+	| { op: "write_file"; path: string; data: string; size?: number; mode?: number }
 	| { op: "mkdir"; path: string }
 	| { op: "access"; path: string }
 	| { op: "mime"; path: string }
@@ -150,7 +154,6 @@ interface HostTunnel {
 	host: RemoteHostConfig;
 	current: TunnelState;
 	child?: ChildProcess;
-	control?: ChildProcess;
 	reader: (chunk: Buffer) => Frame[];
 	nextId: number;
 	pending: Map<number, Pending>;
@@ -311,6 +314,9 @@ function newestSourceMtime(rustDir: string): number {
 		}
 	};
 	consider(path.join(rustDir, "Cargo.toml"));
+	// A Cargo.lock-only change (a dependency bump) must rebuild too — the
+	// lock is a source the artifact depends on.
+	consider(path.join(rustDir, "Cargo.lock"));
 	const srcDir = path.join(rustDir, "src");
 	try {
 		for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
@@ -434,20 +440,9 @@ function runSharedBuild(): Promise<void> {
 	return buildPromise;
 }
 
-/** Install step 2: the machine-scoped ControlMaster (`-N`, joined not replaced). */
-function openControlMaster(t: HostTunnel): void {
-	const controlPath = controlPathFor(t.host.name);
-	try {
-		t.control = deps.spawn("ssh", sshArgs(t.host, "control", { controlPath }), { stdio: "ignore" });
-		t.control.on("error", (err) => appendLog(`${t.host.name}: control master: ${errMessage(err)}`));
-	} catch (err) {
-		appendLog(`${t.host.name}: control master spawn failed: ${errMessage(err)}`);
-	}
-}
-
 /** Install step 3: probe `--version` over the mux; on mismatch push the binary and re-probe. */
 async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
-	const controlPath = controlPathFor(t.host.name);
+	const controlPath = controlPathFor(t.host);
 	const probe = async (): Promise<string> => {
 		const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version` }), {
 			timeoutMs: 60_000,
@@ -479,7 +474,13 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
  * Send one request, resolve on its single terminal frame. Data frames
  * stream to the pending entry's `onData` before the terminal settles it.
  */
-function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number): Promise<ResponseFrame> {
+/**
+ * Send one request, resolve on its single terminal frame. Data frames
+ * stream to the pending entry's `onData` before the terminal settles it.
+ * `afterWrite` runs after the request frame is written — the chunked-write
+ * payload rides `data` frames there (C1).
+ */
+function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?: (b: Buffer) => void, afterWrite?: (id: number) => void): Promise<ResponseFrame> {
 	return new Promise<ResponseFrame>((resolve, reject) => {
 		const id = ++t.nextId; // monotonic per tunnel
 		const timer =
@@ -498,9 +499,11 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number): Promise
 				if (timer) clearTimeout(timer);
 				reject(e);
 			},
+			onData,
 		});
 		try {
 			t.child!.stdin!.write(encodeFrame({ ...frame, id } as RequestFrame));
+			afterWrite?.(id);
 		} catch (err) {
 			t.pending.delete(id);
 			if (timer) clearTimeout(timer);
@@ -568,7 +571,7 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	}
 	const child = deps.spawn(
 		"ssh",
-		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host.name), remoteCommand: `${REMOTE_BINARY} serve` }),
+		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host), remoteCommand: `${REMOTE_BINARY} serve` }),
 		{ stdio: ["pipe", "pipe", "pipe"] },
 	);
 	t.child = child;
@@ -633,7 +636,6 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 	t.installing = (async () => {
 		try {
 			await buildIfStale(t);
-			openControlMaster(t);
 			await ensureRemoteBinary(t);
 			await openServeChannel(t);
 		} catch (err) {
@@ -808,13 +810,7 @@ async function tunnelExec(
 		t.pending.delete(id);
 		throw new Error(tunnelUnavailable(t.host.name, errMessage(err)));
 	}
-	const onAbort = (): void => {
-		try {
-			t.child?.stdin?.write(encodeFrame({ id, type: "cancel" }));
-		} catch {
-			// the channel is already gone; the exit path rejects
-		}
-	};
+	const onAbort = (): void => cancelFrame(t, id);
 	if (req.signal) {
 		if (req.signal.aborted) onAbort();
 		else req.signal.addEventListener("abort", onAbort, { once: true });
@@ -847,8 +843,17 @@ async function tunnelExec(
 	throw new Error(`unexpected terminal frame for exec: ${frame.type}`);
 }
 
-async function opFrame(t: HostTunnel, frame: RequestSpec): Promise<ResultFrame> {
-	const terminal = await request(t, frame);
+/**
+ * One op frame: the default `OP_TIMEOUT_MS` bounds a hung agent (W11);
+ * `onData` accumulates a streamed payload; `afterWrite` rides the request
+ * frame's write (the chunked-write payload, C1).
+ */
+async function opFrame(
+	t: HostTunnel,
+	frame: RequestSpec,
+	opts: { timeoutMs?: number; onData?: (b: Buffer) => void; afterWrite?: (id: number) => void } = {},
+): Promise<ResultFrame> {
+	const terminal = await request(t, frame, opts.timeoutMs ?? OP_TIMEOUT_MS, opts.onData, opts.afterWrite);
 	if (terminal.type === "error") {
 		// The code rides the thrown error so callers can discriminate (the
 		// remote valAccess maps not_found/permission onto DomainError).
@@ -860,6 +865,31 @@ async function opFrame(t: HostTunnel, frame: RequestSpec): Promise<ResultFrame> 
 	return terminal as ResultFrame;
 }
 
+/** The wire's cancel frame for one request id (W11: abort ⇒ cancel). */
+function cancelFrame(t: HostTunnel, id: number): void {
+	try {
+		t.child?.stdin?.write(encodeFrame({ id, type: "cancel" }));
+	} catch {
+		// the channel is already gone; the exit path rejects
+	}
+}
+
+/** One cancellable op frame: an abort sends the wire's `cancel` for that id (W11). */
+async function opFrameCancellable(t: HostTunnel, frame: RequestSpec, signal?: AbortSignal): Promise<ResultFrame> {
+	let onAbort: (() => void) | undefined;
+	try {
+		return await opFrame(t, frame, {
+			afterWrite: (id) => {
+				if (!signal) return;
+				onAbort = () => cancelFrame(t, id);
+				if (signal.aborted) onAbort();
+				else signal.addEventListener("abort", onAbort, { once: true });
+			},
+		});
+	} finally {
+		if (onAbort) signal?.removeEventListener("abort", onAbort);
+	}
+}
 /** Local exec: the same `RemoteExecResult` contract on a local bash. */
 function localExec(req: {
 	command: string;
@@ -1061,8 +1091,12 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		readFile: async (p) => {
 			const g = gate(p);
 			if ("local" in g) return await fsReadFile(p);
-			const r = await opFrame(t, { op: "read_file", path: g.remote });
-			return decodeB64(r.data ?? "");
+			// A streamed payload accumulates in `onData`; the result's own
+			// `data` (the small-file path) is appended after (C1).
+			const chunks: Buffer[] = [];
+			const r = await opFrame(t, { op: "read_file", path: g.remote }, { onData: (b) => chunks.push(b) });
+			if (r.data) chunks.push(decodeB64(r.data));
+			return Buffer.concat(chunks);
 		},
 		access: async (p) => {
 			const g = gate(p);
@@ -1085,8 +1119,20 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 				await fsWriteFile(p, content);
 				return;
 			}
-			const data = encodeB64(typeof content === "string" ? Buffer.from(content, "utf8") : content);
-			await opFrame(t, { op: "write_file", path: g.remote, data });
+			const raw = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+			if (raw.length <= MAX_SINGLE_FRAME_BYTES) {
+				await opFrame(t, { op: "write_file", path: g.remote, data: encodeB64(raw), size: raw.length });
+				return;
+			}
+			// Over the single-frame cap: the request declares the raw size and
+			// the payload rides `data` frames (C1).
+			const chunks: string[] = [];
+			for (let off = 0; off < raw.length; off += MAX_DATA_BYTES) chunks.push(encodeB64(raw.subarray(off, off + MAX_DATA_BYTES)));
+			await opFrame(t, { op: "write_file", path: g.remote, data: "", size: raw.length }, {
+				afterWrite: (id) => {
+					for (const c of chunks) t.child!.stdin!.write(encodeFrame({ id, type: "data", stream: "file", data: c }));
+				},
+			});
 		},
 		mkdir: async (p) => {
 			const g = gate(p);
@@ -1142,7 +1188,11 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		grep: async (req) => {
 			const g = gate(req.path);
 			if ("local" in g) return localGrep(req);
-			const r = await opFrame(t, { op: "grep", ...req, path: g.remote });
+			const r = await opFrameCancellable(
+				t,
+				{ op: "grep", pattern: req.pattern, path: g.remote, glob: req.glob ?? null, ignoreCase: req.ignoreCase, literal: req.literal, context: req.context, limit: req.limit },
+				req.signal,
+			);
 			return {
 				matches: r.matches ?? [],
 				context: r.context ?? [],
@@ -1154,7 +1204,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		find: async (req) => {
 			const g = gate(req.path);
 			if ("local" in g) return localFind(req);
-			const r = await opFrame(t, { op: "find", ...req, path: g.remote });
+			const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
 			return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
 		},
 	};

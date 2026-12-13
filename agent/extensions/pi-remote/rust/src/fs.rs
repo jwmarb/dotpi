@@ -3,8 +3,13 @@
 //! (Global Constraints). Error codes follow the wire table; `write_file` is
 //! atomic (temp in the same directory, then rename).
 
-use crate::codec::{decode_b64, encode_b64, ErrorCode, MkdirBody, ResultBody};
-use std::fs;
+use crate::codec::{
+    decode_b64, encode_b64, ErrorCode, Frame, MkdirBody, Response, ResultBody, Stream,
+    MAX_DATA_BYTES, MAX_FRAME_BYTES,
+};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -23,13 +28,46 @@ fn io_error(path: &str, e: &std::io::Error) -> (ErrorCode, String) {
     (code, format!("{path}: {e}"))
 }
 
-/// `read_file`: whole file, base64, plus the byte size.
-pub fn read_file(path: &str) -> OpResult {
-    let bytes = fs::read(path).map_err(|e| io_error(path, &e))?;
-    Ok(ResultBody::ReadFile {
-        data: encode_b64(&bytes),
-        size: bytes.len() as u64,
-    })
+/// Overhead a single-frame `read_file` result leaves for its JSON envelope
+/// (`{"id":…,"type":"result","data":"…","size":…}`): 128 bytes cover a
+/// 20-digit id and size plus the punctuation. The TS mirror
+/// (`MAX_SINGLE_FRAME_BYTES` in remote-protocol.ts) computes the same
+/// boundary — both sides must agree on it.
+const RESULT_FRAME_OVERHEAD: usize = 128;
+
+/// `read_file`: the payload as frames — one result frame when the b64 fits
+/// [`MAX_FRAME_BYTES`], `data` frames + a size-only result when it does not
+/// (the >786 KiB boundary, C1). Returns the frames to send, then the result.
+pub fn read_file_frames(id: u64, path: &str) -> (Vec<Frame>, OpResult) {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return (vec![], Err(io_error(path, &e))),
+    };
+    let b64 = encode_b64(&bytes);
+    if b64.len() + RESULT_FRAME_OVERHEAD <= MAX_FRAME_BYTES {
+        return (
+            vec![],
+            Ok(ResultBody::ReadFile {
+                data: Some(b64),
+                size: bytes.len() as u64,
+            }),
+        );
+    }
+    let mut frames = Vec::with_capacity(bytes.len() / MAX_DATA_BYTES + 1);
+    for chunk in bytes.chunks(MAX_DATA_BYTES) {
+        frames.push(Frame::Response(Response::Data {
+            id,
+            stream: Stream::File,
+            data: encode_b64(chunk),
+        }));
+    }
+    (
+        frames,
+        Ok(ResultBody::ReadFile {
+            data: None,
+            size: bytes.len() as u64,
+        }),
+    )
 }
 
 /// `write_file`: atomic — temp in the **same** directory, chmod, rename.
@@ -55,8 +93,13 @@ pub fn write_file(id: u64, path: &str, data_b64: &str, mode: Option<u32>) -> OpR
     let target_mode = existing.or(mode.map(|m| m & 0o7777)).unwrap_or(0o644);
     let tmp = p.with_file_name(format!(".pi-remote-{id}.tmp"));
     let result = (|| -> std::io::Result<()> {
-        fs::write(&tmp, &bytes)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(target_mode))?;
+        // create_new: the temp name is guessable (`.pi-remote-<id>.tmp`), so
+        // a pre-existing entry (a crashed predecessor) fails loudly instead
+        // of being followed or overwritten silently.
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        drop(file);
         fs::rename(&tmp, p)?;
         Ok(())
     })();
@@ -68,6 +111,69 @@ pub fn write_file(id: u64, path: &str, data_b64: &str, mode: Option<u32>) -> OpR
     Ok(ResultBody::WriteFile {
         bytes: bytes.len() as u64,
     })
+}
+
+/// Collects the data frames of one chunked `write_file` (C1): the request
+/// declares `size`, the payload rides `data` frames, and the write runs when
+/// the last chunk lands.
+#[derive(Default)]
+pub struct WriteAccumulator {
+    pending: HashMap<u64, PendingWrite>,
+}
+
+struct PendingWrite {
+    path: String,
+    mode: Option<u32>,
+    size: u64,
+    buf: Vec<u8>,
+}
+
+/// A chunked write whose declared size has landed.
+pub struct CompletedWrite {
+    pub id: u64,
+    pub path: String,
+    pub mode: Option<u32>,
+    pub bytes: Vec<u8>,
+}
+
+impl WriteAccumulator {
+    pub fn new() -> Self {
+        Self {
+            pending: HashMap::new(),
+        }
+    }
+
+    /// Register a chunked write's parameters when its request frame lands.
+    pub fn expect(&mut self, id: u64, path: String, mode: Option<u32>, size: u64) {
+        self.pending.insert(
+            id,
+            PendingWrite {
+                path,
+                mode,
+                size,
+                buf: Vec::new(),
+            },
+        );
+    }
+
+    /// Feed one data frame; returns the completed write once `size` bytes
+    /// have landed. More than `size` is truncated to `size` (defensive).
+    pub fn feed(&mut self, id: u64, bytes: &[u8]) -> Option<CompletedWrite> {
+        let w = self.pending.get_mut(&id)?;
+        w.buf.extend_from_slice(bytes);
+        if (w.buf.len() as u64) < w.size {
+            return None;
+        }
+        let w = self.pending.remove(&id)?;
+        let mut bytes = w.buf;
+        bytes.truncate(w.size as usize);
+        Some(CompletedWrite {
+            id,
+            path: w.path,
+            mode: w.mode,
+            bytes,
+        })
+    }
 }
 
 /// `mkdir -p`: recursive, idempotent.
@@ -186,24 +292,55 @@ mod tests {
     }
 
     #[test]
-    fn read_file_returns_b64_and_size_and_not_found_for_missing() {
+    fn read_file_frames_small_file_is_one_result_and_large_file_streams_data_frames() {
         let dir = temp_dir("read");
         let path = dir.join("f.bin");
         fs::write(&path, b"\x00\x01\xff data").unwrap();
 
-        let body = read_file(path.to_str().unwrap()).expect("read of an existing file");
+        let (frames, body) = read_file_frames(5, path.to_str().unwrap());
+        assert!(
+            frames.is_empty(),
+            "a small file rides the result frame, no data frames"
+        );
         assert_eq!(
             body,
-            ResultBody::ReadFile {
-                data: encode_b64(b"\x00\x01\xff data"),
-                size: 8,
-            }
+            Ok(ResultBody::ReadFile {
+                data: Some(encode_b64(b"\x00\x01\xff data")),
+                size: 8
+            })
         );
 
-        let err = read_file(dir.join("missing").to_str().unwrap()).unwrap_err();
+        // Over the single-frame cap: the payload streams as `data` frames and
+        // the result carries size alone (C1).
+        let big = dir.join("big.bin");
+        let blob: Vec<u8> = (0..MAX_FRAME_BYTES as u64)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&big, &blob).unwrap();
+        let (frames, body) = read_file_frames(6, big.to_str().unwrap());
+        let Ok(ResultBody::ReadFile { data, size }) = body else {
+            panic!("expected a ReadFile body")
+        };
+        assert!(data.is_none(), "the streamed payload leaves no data field");
+        assert_eq!(size, blob.len() as u64);
+        assert_eq!(
+            frames.len(),
+            (blob.len() as usize + MAX_DATA_BYTES - 1) / MAX_DATA_BYTES
+        );
+        let mut joined = Vec::new();
+        for f in &frames {
+            let Frame::Response(Response::Data { data, .. }) = f else {
+                panic!("expected a data frame")
+            };
+            joined.extend_from_slice(&decode_b64(data).unwrap());
+        }
+        assert_eq!(joined, blob);
+
+        let err = read_file_frames(7, dir.join("missing").to_str().unwrap())
+            .1
+            .unwrap_err();
         assert_eq!(err.0, ErrorCode::NotFound);
     }
-
     #[test]
     fn stat_returns_ino_size_times_and_is_dir_and_not_found_for_missing() {
         let dir = temp_dir("stat");
@@ -211,7 +348,14 @@ mod tests {
         fs::write(&path, b"hello").unwrap();
 
         let body = stat(path.to_str().unwrap()).expect("stat of an existing file");
-        let ResultBody::Stat { ino, size, mtime_ms, ctime_ms, is_dir } = body else {
+        let ResultBody::Stat {
+            ino,
+            size,
+            mtime_ms,
+            ctime_ms,
+            is_dir,
+        } = body
+        else {
             panic!("expected a Stat body, got {body:?}");
         };
         assert_ne!(ino, 0);
@@ -246,6 +390,37 @@ mod tests {
         // The existing mode survives the atomic replace.
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o640);
+    }
+
+    #[test]
+    fn write_file_refuses_a_pre_created_temp_name_instead_of_following_it() {
+        let dir = temp_dir("creat_new");
+        let path = dir.join("f.txt");
+        fs::write(&path, b"old").unwrap();
+        // A guessable temp name that already exists (a crashed predecessor):
+        // create_new refuses rather than following or overwriting it.
+        fs::write(dir.join(".pi-remote-7.tmp"), b"stale").unwrap();
+        let err = write_file(7, path.to_str().unwrap(), &encode_b64(b"new"), None).unwrap_err();
+        assert_eq!(err.0, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn write_accumulator_completes_when_the_declared_size_lands() {
+        let mut acc = WriteAccumulator::new();
+        acc.expect(3, "/srv/a/f".to_string(), Some(0o644), 6);
+        assert!(
+            acc.feed(3, b"abc").is_none(),
+            "under the declared size: no answer yet"
+        );
+        let done = acc
+            .feed(3, b"def")
+            .expect("the last chunk completes the write");
+        assert_eq!(done.id, 3);
+        assert_eq!(done.path, "/srv/a/f");
+        assert_eq!(done.mode, Some(0o644));
+        assert_eq!(done.bytes, b"abcdef");
+        // The entry is gone: a second feed finds nothing.
+        assert!(acc.feed(3, b"xyz").is_none());
     }
 
     #[test]

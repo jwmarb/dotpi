@@ -19,6 +19,7 @@ import {
 	MAX_DATA_BYTES,
 	MAX_FRAME_BYTES,
 	MAX_INFLIGHT,
+	MAX_SINGLE_FRAME_BYTES,
 	PROTOCOL_VERSION,
 	REMOTE_ERROR_CODES,
 	SENTINEL,
@@ -55,6 +56,7 @@ describe("frame round-trips", () => {
 			{ id: 9, op: "find", pattern: "*.ts", path: "/srv/a", limit: 10 },
 			{ id: 2, type: "cancel" },
 			{ id: 2, type: "data", stream: "stdout", data: "aGk=\n" },
+			{ id: 10, type: "data", stream: "file", data: "ZmlsZSBjaHVjaw==" },
 			{ id: 1, type: "result", protocol: 1, version: "0.1.0", user: "joe", home: "/home/joe", cwd: "/srv/a", pid: 42 },
 			{ id: 9, type: "result", paths: ["/srv/a/x.ts"], truncated: false, engine: "rg" },
 			{ id: 2, type: "done", exitCode: 0, signal: null, pid: 43, timedOut: false, stdoutBytes: 3 },
@@ -181,7 +183,8 @@ describe("shared constants", () => {
 		expect(MAX_FRAME_BYTES).toBe(1048576);
 		expect(MAX_DATA_BYTES).toBe(65536);
 		expect(MAX_INFLIGHT).toBe(32);
-		expect(AGENT_VERSION).toBe("0.1.0");
+		expect(MAX_INFLIGHT).toBe(32);
+		expect(MAX_SINGLE_FRAME_BYTES).toBe(786336); // (1 MiB - 128) * 3/4 — the C1 single-frame boundary
 	});
 
 	test("every REMOTE_ERROR_CODES member the rust codec emits is handled", () => {

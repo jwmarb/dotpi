@@ -60,16 +60,22 @@ function sourceFiles(dir: string): string[] {
 }
 
 /**
- * Every file that can hold an edge: the extensions at the top level, each directory
- * extension's own files, and `lib/` itself (whose imports are the cycle graph).
+ * Every file that can hold an edge: the extensions at the top level, each
+ * directory extension's own files **recursively** — a nested file (a
+ * `src/` tree, say) stands for its extension — and `lib/` itself (whose
+ * imports are the cycle graph).
  */
 function importerFiles(): string[] {
-  const out = [...sourceFiles(EXT_ROOT), ...sourceFiles(LIB_DIR)];
-  for (const entry of readdirSync(EXT_ROOT, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    if (entry.name === "lib" || entry.name === "node_modules" || entry.name.startsWith(".")) continue;
-    out.push(...sourceFiles(join(EXT_ROOT, entry.name)));
-  }
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    out.push(...sourceFiles(dir));
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+      walk(join(dir, entry.name));
+    }
+  };
+  walk(EXT_ROOT);
   return out;
 }
 

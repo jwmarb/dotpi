@@ -23,12 +23,15 @@ import type { SpawnOptions } from "node:child_process";
 import {
 	EXEC_RESULT_CODES,
 	EXPECTED_VERSION_LINE,
+	MAX_DATA_BYTES,
+	MAX_SINGLE_FRAME_BYTES,
 	REMOTE_ERROR_CODES,
+	decodeB64,
 	encodeB64,
 	type Frame,
 	type ToolInfoLike,
 } from "./remote-protocol.js";
-import { REMOTE_BINARY, pushCommandFor, SENTINEL } from "./remote-config.js";
+import { REMOTE_BINARY, controlPathFor, pushCommandFor, SENTINEL } from "./remote-config.js";
 import {
 	OWNED_NAMES,
 	appendLog,
@@ -113,6 +116,8 @@ interface Env {
 	cargo: FakeChild[];
 	bash: FakeChild[];
 	control: FakeChild[];
+	/** The serve children's ssh argv (W4: the master is the serve channel's ControlMaster=auto). */
+	serveArgs: Map<string, string[]>;
 	mux: { args: string[]; child: FakeChild }[];
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
@@ -170,6 +175,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		cargo: [],
 		bash: [],
 		control: [],
+		serveArgs: new Map(),
 		mux: [],
 		serve: new Map(),
 		cargoFails: false,
@@ -177,7 +183,6 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		pingResult: null,
 		cleanup: () => {},
 	};
-	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 	const spawn = (command: string, args: string[], _options: SpawnOptions): FakeChild => {
 		const child = fakeChild();
@@ -215,6 +220,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 			const list = env.serve.get(remote) ?? [];
 			list.push(child);
 			env.serve.set(remote, list);
+			env.serveArgs.set(remote, args);
 			// Auto-answer the install ping; ops frames are answered per test.
 			const write = child.stdin.write.bind(child.stdin);
 			child.stdin.write = (b: string | Uint8Array): boolean => {
@@ -251,6 +257,8 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken"; stale?: bool
 		}, 1);
 		return child as unknown as FakeChild;
 	};
+
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	setTunnelDepsForTesting({
@@ -360,6 +368,15 @@ describe("install flow", () => {
 		expect(() => opsFor("dev")).toThrow(/tunnel unavailable for host "dev"/);
 	});
 
+
+	test("a Cargo.lock-only change rebuilds (the lock is a source the artifact depends on)", async () => {
+		env = makeEnv();
+		writeFileSync(join(env.rustDir, "Cargo.lock"), "version = 1\n");
+		const fresh = new Date(Date.now() + 60_000);
+		utimesSync(join(env.rustDir, "Cargo.lock"), fresh, fresh);
+		await startReady(env);
+		expect(env.cargo).toHaveLength(1);
+	});
 	test("a protocol mismatch in the ping result is a loud down naming both versions", async () => {
 		env = makeEnv();
 		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
@@ -370,15 +387,22 @@ describe("install flow", () => {
 		expect(states[0]!.detail).toContain("protocol 1");
 	});
 
-	test("stopAll ends every serve channel and never kills the shared master (rev 5)", async () => {
+	test("stopAll ends every serve channel; the master is the serve children's ControlMaster=auto, never an `ssh -N` (W4)", async () => {
 		env = makeEnv();
 		await startReady(env);
 		const serves = [...env.serve.values()].flat();
 		expect(serves.length).toBe(2);
 		await stopAll();
 		expect(serves.every((c) => c.stdinEnded)).toBe(true);
-		expect(env.control.length).toBe(2);
-		expect(env.control.every((c) => c.kills.length === 0)).toBe(true); // no `ssh -O exit`, no kill
+		// W4: no orphan `ssh -N` master — every ssh rides ControlMaster=auto,
+		// and the master the first ssh creates is the shared one (rev 5).
+		expect(env.control.length).toBe(0);
+		for (const h of Object.values(DESIGN.hosts)) {
+			const args = env.serveArgs.get(h.remote);
+			expect(args, `serve children carry the master identity`).toContain("ControlMaster=auto");
+			expect(args).toContain(`ControlPath=${controlPathFor(h)}`);
+		}
+		expect(serves.every((c) => c.kills.length === 0)).toBe(true); // no `ssh -O exit`, no kill
 		await tick();
 		expect(tunnelStates().every((s) => s.state === "idle")).toBe(true);
 	});
@@ -439,6 +463,61 @@ describe("request pump", () => {
 		expect(r).toEqual({ exitCode: 0, signal: null, timedOut: false, aborted: false, pid: 9, stdoutBytes: 3 });
 	});
 
+
+	test("a >786 KiB write rides data frames; the result resolves the op (C1)", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const blob = Buffer.alloc(MAX_SINGLE_FRAME_BYTES + 1); // one byte past the single-frame cap
+		for (let i = 0; i < blob.length; i++) blob[i] = i & 0xff;
+		const p = ops.writeFile(join(env.projDir, "big.bin"), blob);
+		await tick();
+		const frames = writtenFrames(serve);
+		const wf = frames.find((f) => f.op === "write_file") as { id: number; op: "write_file"; path: string; data?: string; size?: number };
+		expect(wf.data).toBe(""); // the payload does not ride the request frame
+		expect(wf.size).toBe(blob.length);
+		const dataFrames = frames.filter((f) => f.type === "data") as { id: number; type: "data"; stream: string; data: string }[];
+		expect(dataFrames.length).toBe(Math.ceil(blob.length / MAX_DATA_BYTES));
+		expect(dataFrames.every((f) => f.stream === "file")).toBe(true);
+		const joined = Buffer.concat(dataFrames.map((f) => decodeB64(f.data)));
+		expect(joined.length).toBe(blob.length);
+		expect(joined.equals(blob)).toBe(true);
+		reply(serve, { id: wf.id, type: "result", bytes: blob.length });
+		await expect(p).resolves.toBeUndefined();
+	});
+
+	test("a streamed read accumulates data frames and the size-only result (C1)", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const blob = Buffer.alloc(MAX_DATA_BYTES * 2 + 7);
+		for (let i = 0; i < blob.length; i++) blob[i] = i & 0xff;
+		const p = ops.readFile(join(env.projDir, "big.bin"));
+		await tick();
+		const rf = writtenFrames(serve).find((f) => f.op === "read_file") as { id: number };
+		reply(serve, { id: rf.id, type: "data", stream: "file", data: encodeB64(blob.subarray(0, MAX_DATA_BYTES)) });
+		reply(serve, { id: rf.id, type: "data", stream: "file", data: encodeB64(blob.subarray(MAX_DATA_BYTES)) });
+		reply(serve, { id: rf.id, type: "result", size: blob.length });
+		expect((await p).equals(blob)).toBe(true);
+	});
+
+	test("an aborted grep sends the cancel frame for its request id (W11)", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const ac = new AbortController();
+		const p = ops.grep({ pattern: "x", path: env.projDir, ignoreCase: false, literal: false, context: 0, limit: 10, signal: ac.signal });
+		await tick();
+		const gf = writtenFrames(serve).find((f) => f.op === "grep") as { id: number };
+		ac.abort();
+		await tick();
+		expect(writtenFrames(serve)).toContainEqual({ id: gf.id, type: "cancel" });
+		reply(serve, { id: gf.id, type: "result", matches: [], context: [], truncated: false, limitReached: false, engine: "rg" });
+		expect((await p).matches).toEqual([]);
+	});
 	test("an AbortSignal sends a cancel frame for that request id", async () => {
 		env = makeEnv();
 		await startReady(env);

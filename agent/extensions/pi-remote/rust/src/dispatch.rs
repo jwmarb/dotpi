@@ -4,7 +4,8 @@
 //! business and are ignored here.
 
 use crate::codec::{
-    ErrorCode, Frame, Request, Response, ResultBody, ResultFrame, AGENT_VERSION, PROTOCOL_VERSION,
+    ErrorCode, Frame, Request, Response, ResultBody, ResultFrame, Stream, AGENT_VERSION,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::exec::{self, error_frame, ActiveExecs, CancelRegistry, ExecReq, FrameSink};
 use crate::{fs, search};
@@ -77,17 +78,43 @@ async fn request(
             // registry does not grow with every exec.
             cancels.remove(id);
         }
-        Request::ReadFile { id, path } => respond(sink, id, fs::read_file(&path)),
+        // The blocking ops run on the blocking pool (W10): the stdin loop and
+        // exec reaping must not wait on a big read or grep.
+        Request::ReadFile { id, path } => {
+            let (frames, result) =
+                tokio::task::spawn_blocking(move || fs::read_file_frames(id, &path))
+                    .await
+                    .unwrap_or((
+                        vec![],
+                        Err((
+                            ErrorCode::Internal,
+                            "read_file: task join failed".to_string(),
+                        )),
+                    ));
+            for f in frames {
+                sink.send(f);
+            }
+            respond(sink, id, result);
+        }
         Request::WriteFile {
             id,
             path,
             data,
             mode,
-        } => respond(sink, id, fs::write_file(id, &path, &data, mode)),
-        Request::Mkdir { id, path } => respond(sink, id, fs::mkdir(&path)),
-        Request::Access { id, path } => respond(sink, id, fs::access(&path)),
-        Request::Stat { id, path } => respond(sink, id, fs::stat(&path)),
-        Request::Mime { id, path } => respond(sink, id, fs::mime(&path)),
+            ..
+        } => {
+            respond(
+                sink,
+                id,
+                blocking(move || fs::write_file(id, &path, &data, mode)).await,
+            );
+        }
+        Request::Mkdir { id, path } => respond(sink, id, blocking(move || fs::mkdir(&path)).await),
+        Request::Access { id, path } => {
+            respond(sink, id, blocking(move || fs::access(&path)).await)
+        }
+        Request::Stat { id, path } => respond(sink, id, blocking(move || fs::stat(&path)).await),
+        Request::Mime { id, path } => respond(sink, id, blocking(move || fs::mime(&path)).await),
         Request::Grep {
             id,
             pattern,
@@ -98,16 +125,27 @@ async fn request(
             context,
             limit,
         } => {
-            let params = search::GrepParams {
-                pattern: &pattern,
-                path: &path,
-                glob: glob.as_deref(),
-                ignore_case,
-                literal,
-                context,
-                limit,
-            };
-            respond(sink, id, search_grep(&params));
+            respond(
+                sink,
+                id,
+                blocking(move || {
+                    let (pinned, path_env) = search_env();
+                    search::grep(
+                        &search::GrepParams {
+                            pattern: &pattern,
+                            path: &path,
+                            glob: glob.as_deref(),
+                            ignore_case,
+                            literal,
+                            context,
+                            limit,
+                        },
+                        pinned.as_deref(),
+                        &path_env,
+                    )
+                })
+                .await,
+            );
         }
         Request::Find {
             id,
@@ -115,14 +153,25 @@ async fn request(
             path,
             limit,
         } => {
-            let (pinned, path_env) = search_env();
             respond(
                 sink,
                 id,
-                search::find(&pattern, &path, limit, pinned.as_deref(), &path_env),
+                blocking(move || {
+                    let (pinned, path_env) = search_env();
+                    search::find(&pattern, &path, limit, pinned.as_deref(), &path_env)
+                })
+                .await,
             );
         }
     }
+}
+
+/// One blocking fs/search op on the blocking pool (W10): the stdin loop and
+/// exec reaping must not wait on a big read or grep.
+pub async fn blocking(f: impl FnOnce() -> fs::OpResult + Send + 'static) -> fs::OpResult {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err((ErrorCode::Internal, format!("internal error: {e}"))))
 }
 
 fn respond(sink: &mut dyn FrameSink, id: u64, result: fs::OpResult) {
@@ -130,11 +179,6 @@ fn respond(sink: &mut dyn FrameSink, id: u64, result: fs::OpResult) {
         Ok(body) => sink.send(Frame::Response(Response::Result(ResultFrame { id, body }))),
         Err((code, message)) => sink.send(error_frame(id, code, message)),
     }
-}
-
-fn search_grep(params: &search::GrepParams) -> fs::OpResult {
-    let (pinned, path_env) = search_env();
-    search::grep(params, pinned.as_deref(), &path_env)
 }
 
 /// The engine pin and PATH the search ops choose binaries with.
@@ -240,10 +284,11 @@ mod tests {
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
         handle(
-            Frame::Request(Request::ReadFile {
+            decode_line(&encode_line(&Frame::Request(Request::ReadFile {
                 id: 5,
                 path: path.to_string_lossy().into_owned(),
-            }),
+            })))
+            .unwrap(),
             &mut sink,
             &cancels,
             &active,
@@ -252,7 +297,7 @@ mod tests {
         match &sink.0[0] {
             Frame::Response(Response::Result(r)) => match &r.body {
                 ResultBody::ReadFile { data, size } => {
-                    assert_eq!(data, &crate::codec::encode_b64(b"hi"));
+                    assert_eq!(data, &Some(crate::codec::encode_b64(b"hi")));
                     assert_eq!(*size, 2);
                 }
                 other => panic!("expected a read_file body, got {other:?}"),
@@ -277,6 +322,55 @@ mod tests {
                 assert_eq!(*code, ErrorCode::NotFound);
             }
             other => panic!("expected an error frame, got {other:?}"),
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_frame_cap_streams_data_frames_then_a_size_only_result() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-remote-dispatch-big-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        let blob: Vec<u8> = (0..MAX_FRAME_BYTES as u64)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&path, &blob).unwrap();
+
+        let mut sink = Sink(vec![]);
+        let (cancels, active) = registries();
+        handle(
+            Frame::Request(Request::ReadFile {
+                id: 11,
+                path: path.to_string_lossy().into_owned(),
+            }),
+            &mut sink,
+            &cancels,
+            &active,
+        )
+        .await;
+
+        // 16 data frames (1 MiB / 64 KiB) + 1 result — the C1 boundary.
+        assert_eq!(sink.0.len(), 17, "16 data frames + 1 result");
+        for f in &sink.0[..16] {
+            assert!(matches!(
+                f,
+                Frame::Response(Response::Data {
+                    stream: Stream::File,
+                    ..
+                })
+            ));
+        }
+        match &sink.0[16] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::ReadFile { data, size } => {
+                    assert!(data.is_none(), "the streamed payload leaves no data field");
+                    assert_eq!(*size, blob.len() as u64);
+                }
+                other => panic!("expected a read_file body, got {other:?}"),
+            },
+            other => panic!("expected a result frame, got {other:?}"),
         }
 
         fs::remove_dir_all(&dir).ok();

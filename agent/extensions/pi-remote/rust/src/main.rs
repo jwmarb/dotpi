@@ -7,7 +7,10 @@ mod search;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use codec::{Control, ErrorCode, Frame, FrameReader, MAX_INFLIGHT};
+use codec::{
+    decode_b64, encode_b64, Control, ErrorCode, Frame, FrameReader, Request, Response,
+    MAX_FRAME_BYTES, MAX_INFLIGHT,
+};
 use exec::{ActiveExecs, CancelRegistry, FrameSink};
 
 fn main() {
@@ -53,8 +56,11 @@ impl FrameSink for LineSink {
 enum Inbound {
     Cancel(u64),
     Op(u64, Frame),
+    /// A chunk of a chunked write's payload (C1).
+    Data(u64, Vec<u8>),
+    /// An over-cap line whose id is recoverable — answered `bad_request` (C1).
+    BadLine(u64),
 }
-
 fn request_id(req: &codec::Request) -> u64 {
     match req {
         codec::Request::Ping { id } => *id,
@@ -68,6 +74,34 @@ fn request_id(req: &codec::Request) -> u64 {
         codec::Request::Grep { id, .. } => *id,
         codec::Request::Find { id, .. } => *id,
     }
+}
+
+/// Spawn one request's task: the in-flight semaphore, the dispatch, and the
+/// panic guard — a panic becomes an `internal` error for that id, and the
+/// loop survives.
+fn spawn_op(
+    tasks: &mut tokio::task::JoinSet<()>,
+    frame: Frame,
+    id: u64,
+    sem: Arc<tokio::sync::Semaphore>,
+    cancels: Arc<CancelRegistry>,
+    active: Arc<ActiveExecs>,
+    out: Arc<Mutex<std::io::Stdout>>,
+) {
+    tasks.spawn(async move {
+        if sem.acquire().await.is_err() {
+            return; // semaphore closed — nothing left to serve
+        }
+        let out_op = out.clone();
+        let inner = tokio::spawn(async move {
+            let mut sink = LineSink { out: out_op };
+            dispatch::handle(frame, &mut sink, &cancels, &active).await;
+        });
+        if inner.await.is_err() {
+            let mut sink = LineSink { out };
+            sink.send(exec::error_frame(id, ErrorCode::Internal, "internal error"));
+        }
+    });
 }
 
 /// The serve loop: stdin frames in, exactly one terminal frame per request
@@ -98,9 +132,21 @@ async fn serve() {
                 Ok(Frame::UnknownRequest { id, op }) => {
                     let _ = tx.send(Inbound::Op(id, Frame::UnknownRequest { id, op }));
                 }
-                // Responses are never inbound; bad lines are logged, not
-                // answered (they carry no trustworthy id).
+                // An inbound data frame is a chunk of a write's payload (C1).
+                Ok(Frame::Response(Response::Data { id, data, .. })) => match decode_b64(&data) {
+                    Ok(bytes) => {
+                        let _ = tx.send(Inbound::Data(id, bytes));
+                    }
+                    Err(e) => eprintln!("pi-remote-agent: dropping bad data frame: {e}"),
+                },
+                // Other response types are never inbound.
                 Ok(Frame::Response(_)) => {}
+                // Responses are never inbound; bad lines are logged, not
+                // answered — except an over-cap line whose id IS recoverable:
+                // answer it `bad_request` (C1).
+                Err(codec::CodecError::LineTooLong { id: Some(id), .. }) => {
+                    let _ = tx.send(Inbound::BadLine(id));
+                }
                 Err(e) => eprintln!("pi-remote-agent: dropping bad frame: {e}"),
             };
             let mut reader = FrameReader::new();
@@ -132,6 +178,9 @@ async fn serve() {
     drop(tx);
 
     let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    // The chunked-write accumulator (C1): a write's request frame registers
+    // its parameters; its payload rides data frames until the size lands.
+    let mut writes = fs::WriteAccumulator::new();
     loop {
         tokio::select! {
             inbound = rx.recv() => {
@@ -140,30 +189,43 @@ async fn serve() {
                 match inbound {
                     Inbound::Cancel(id) => cancels.cancel(id),
                     Inbound::Op(id, frame) => {
-                        let sem = sem.clone();
-                        let cancels = cancels.clone();
-                        let active = active.clone();
-                        let out = out.clone();
-                        tasks.spawn(async move {
-                            if sem.acquire().await.is_err() {
-                                return; // semaphore closed — nothing left to serve
+                        if let Frame::Request(Request::WriteFile { path, mode, data, size, .. }) = &frame {
+                            if data.is_empty() {
+                                // A chunked write's request frame: register the
+                                // write (or answer an empty write now).
+                                if size.unwrap_or(0) == 0 {
+                                    spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                                } else {
+                                    writes.expect(id, path.clone(), *mode, size.unwrap());
+                                }
+                                continue;
                             }
-                            let out_op = out.clone();
-                            let inner = tokio::spawn(async move {
-                                let mut sink = LineSink { out: out_op };
-                                dispatch::handle(frame, &mut sink, &cancels, &active).await;
+                        }
+                        spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                    }
+                    Inbound::Data(id, bytes) => {
+                        if let Some(w) = writes.feed(id, &bytes) {
+                            // The last chunk landed: run the write as a normal
+                            // request (the full payload rides one frame).
+                            let frame = Frame::Request(Request::WriteFile {
+                                id: w.id,
+                                path: w.path,
+                                data: encode_b64(&w.bytes),
+                                size: Some(w.bytes.len() as u64),
+                                mode: w.mode,
                             });
-                            if inner.await.is_err() {
-                                // A panic in one op becomes an internal error
-                                // for that id; the loop survives.
-                                let mut sink = LineSink { out };
-                                sink.send(exec::error_frame(
-                                    id,
-                                    ErrorCode::Internal,
-                                    "internal error",
-                                ));
-                            }
-                        });
+                            spawn_op(&mut tasks, frame, id, sem.clone(), cancels.clone(), active.clone(), out.clone());
+                        }
+                    }
+                    Inbound::BadLine(id) => {
+                        // An over-cap line whose id is recoverable: answer it
+                        // `bad_request` instead of dropping it (C1).
+                        let mut sink = LineSink { out: out.clone() };
+                        sink.send(exec::error_frame(
+                            id,
+                            ErrorCode::BadRequest,
+                            &format!("frame line exceeds the {}-byte cap", MAX_FRAME_BYTES),
+                        ));
                     }
                 }
             }
