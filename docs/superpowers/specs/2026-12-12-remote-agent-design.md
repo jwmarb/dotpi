@@ -1,9 +1,10 @@
 # pi-remote — compiled remote execution tunnel (design)
 
-Date: 2026-12-12 · Size: project · Status: **rev 3 — pending approval**
+Date: 2026-12-12 · Size: project · Status: **rev 4 — approved**
 (rev 2 folded in the builder check and the first four user decisions; rev 3
-adds in-session multi-host — one pi session reaching several remote hosts at
-once. Corrections marked inline.)
+added in-session multi-host; rev 4 adds remote `on_halt` watches and records
+`sleep`'s host-independence, both per user request. Corrections marked
+inline.)
 
 ## Intent & why
 
@@ -44,6 +45,10 @@ User answer (rev 3): *"One session must reach several hosts"* — in-session
 multi-host is in scope for v1: a single pi session holds a tunnel to each
 configured host and the model picks the host per tool call.
 
+User addition (rev 4): *"tools like `on_halt` and `sleep` should also work
+with pi-remote"* — remote `on_halt` watches (new goal + section below); `sleep`
+is a pure local timer and stays host-independent by design.
+
 ## Goals
 
 - A compiled Rust agent, `pi-remote-agent`: statically linked
@@ -71,6 +76,13 @@ configured host and the model picks the host per tool call.
   in remote mode its `read`/`edit`/`undo_last_edit` run on remote I/O (with a
   `host` parameter), keeping the hash-anchored UX; unchanged behavior when
   remote mode is off.
+- **Remote `on_halt` watches** (rev 4): the `on_halt` tool's watched command
+  runs on the target host through its tunnel (optional `host` parameter,
+  default primary), keeping the existing wake contract — `[on_halt]` steer
+  message, outcome classification, bounded output capture, watch-id grammar —
+  with the host named in the wake. `sleep` stays host-independent (a pure
+  local timer; its early-wake already picks up `[on_halt]` wakes from remote
+  watches).
 - Inert without configuration: every piece auto-loads on every machine and
   does nothing until `remoteAgent` is configured.
 - Fail loudly: with a remote configured, operations error out when the target
@@ -346,6 +358,35 @@ interleave safely:
   remote work depending on the ownership resolution — documented, applied
   only with explicit confirmation.
 
+### on_halt — remote watch; sleep's host-independence (rev 4)
+
+- **on_halt remote mode**: when `remoteAgent` is configured, the watched
+  command runs through the target host's tunnel (`exec` op; optional `host`
+  parameter, default primary) instead of a local `spawn`. The state machine
+  is unchanged: outcome classification (`success`/`error`/`timeout`), watch-id
+  grammar, bounded head+tail capture (fed from the tunnel's streaming data
+  frames), 24 h timeout ceiling. Timeout enforcement rides the tunnel: the
+  watch's timeout is passed as the exec `timeoutSec` (agent-side TERM→KILL),
+  and the wake message names the host. Without remote config, on_halt is
+  exactly today's local behavior.
+- **Why not a local spawn in remote mode**: watching a local process while
+  the session is remote is the same silent-local hazard as local command
+  execution — a 24 h `make` watched on the wrong machine reports the wrong
+  outcome. Hence routing, with the loud-failure rule applying to a down host
+  (the watch errors; it never quietly falls back to local).
+- **sleep**: a pure local timer — no process, filesystem, or network
+  touchpoint — so it is host-independent and unchanged in remote mode. Its
+  edge-triggered early-wake polls pending messages, so an `[on_halt]` wake
+  from a remote watch ends a sleep early exactly as it does for local
+  watches. `sleep-guard` operates on bash command strings and is likewise
+  host-independent.
+- **Shared tunnel module**: on_halt joining the consumer list settles the
+  design's open placement question — the pure tunnel module (ssh spawn +
+  frame codec + host registry, no pi imports) fits `agent/extensions/lib/
+  remote-tunnel.ts`, shared by pi-remote, the vendored better-edit, and
+  on_halt without violating the lib/ convention (builder confirms).
+
+
 ### Search tools — ownership resolution (probe first)
 
 The search names (`grep`/`find` or `ffgrep`/`fffind`, mode- and overlay-
@@ -394,6 +435,15 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - **Per-tunnel lifecycle and failure isolation**: one host down errors only
   that host's calls (rev 3).
 - **Undo keyed by `(host, path)`** (rev 3).
+- **Remote on_halt watches** (rev 4): watched commands run through the target
+  host's tunnel; the wake contract is unchanged and names the host. A down
+  host errors the watch (loud), never a silent local spawn.
+- **sleep stays host-independent** (rev 4): pure local timer; its early-wake
+  already picks up remote on_halt wakes; sleep-guard is string-level and
+  host-independent.
+- **Shared tunnel module** lands in `agent/extensions/lib/remote-tunnel.ts`
+  (rev 4 hint; builder confirms) — one pure implementation for pi-remote,
+  the vendored better-edit, and on_halt.
 - **ControlMaster shared socket per host** for install + serve: one
   authentication per host for the whole flow (MFA/FIDO-safe).
 - **Corrected cwd seam**: `systemPromptOptions.cwd` mutation, not string
@@ -459,4 +509,8 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - **better-edit remote round-trip**: read/edit through the tunnel with hash
   anchors stable across a remote edit; `undo_last_edit` restores remote
   content.
+- **on_halt remote watch**: watch a long-running remote command (sleep in a
+  container), confirm the `[on_halt]` wake carries the remote outcome and the
+  host name; a down host errors the watch loudly (no silent local spawn); a
+  sleep in progress wakes early on the remote watch's steer message.
 - **Manual**: the user runs a real pi session against their hosts.
