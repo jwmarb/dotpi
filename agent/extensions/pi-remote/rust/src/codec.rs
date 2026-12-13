@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version this agent speaks (Task 6 mirrors it as `PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Inbound line cap, in bytes.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// Raw bytes per outbound data frame, in bytes.
@@ -32,7 +32,7 @@ pub const MAX_DATA_BYTES: usize = 1 << 16;
 /// Concurrent in-flight operations the agent bounds at once.
 pub const MAX_INFLIGHT: usize = 32;
 /// Agent version, reported by `ping` and `--version`.
-pub const AGENT_VERSION: &str = "0.2.0";
+pub const AGENT_VERSION: &str = "0.3.0";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -55,8 +55,9 @@ pub enum Frame {
 
 /// The ops this agent implements; `decode_line` routes anything else to
 /// [`Frame::UnknownRequest`] (keeping the id for the error reply).
-const KNOWN_OPS: [&str; 10] = [
+const KNOWN_OPS: [&str; 11] = [
     "ping",
+    "cwd",
     "exec",
     "read_file",
     "write_file",
@@ -74,6 +75,14 @@ const KNOWN_OPS: [&str; 10] = [
 pub enum Request {
     #[serde(rename = "ping")]
     Ping { id: u64 },
+    #[serde(rename = "cwd")]
+    Cwd {
+        id: u64,
+        /// Absent = get the current cwd; present = move and answer the new one
+        /// (the answer is the cwd AFTER the request, so a set confirms itself).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
+    },
     #[serde(rename = "exec")]
     Exec {
         id: u64,
@@ -219,6 +228,12 @@ pub enum ResultBody {
         data: Option<String>,
         size: u64,
     },
+    /// The cwd a `cwd` op answers: the cwd AFTER the request, so a set
+    /// confirms itself. Declared before `Mime` — an untagged `Mime` (all fields
+    /// optional) would otherwise swallow the frame.
+    Cwd {
+        cwd: String,
+    },
     WriteFile {
         bytes: u64,
     },
@@ -256,6 +271,7 @@ pub enum ResultBody {
         engine: SearchEngine,
     },
     /// `mkdir` answers with a bare result frame — no payload fields.
+    #[serde(rename = "mkdir")]
     Mkdir(MkdirBody),
 }
 
@@ -650,13 +666,45 @@ mod tests {
     }
 
     #[test]
+    fn cwd_request_roundtrips_with_and_without_a_set() {
+        // set absent = get; set present = move and answer the new one. The
+        // wire carries the op tag, and `set` only when present — a get frame
+        // must not carry it.
+        let get = Frame::Request(Request::Cwd { id: 8, set: None });
+        let line = encode_line(&get);
+        let text = String::from_utf8_lossy(&line).to_string();
+        assert!(text.contains("\"op\":\"cwd\""), "request must carry the op tag, got: {text}");
+        assert!(!text.contains("\"set\""), "set must be omitted when absent, got: {text}");
+        assert_eq!(decode_line(&line).unwrap(), get);
+
+        let set = Frame::Request(Request::Cwd { id: 9, set: Some("/srv/app".to_string()) });
+        let line = encode_line(&set);
+        let text = String::from_utf8_lossy(&line).to_string();
+        assert!(text.contains("\"set\":\"/srv/app\""), "set must serialize when present, got: {text}");
+        assert_eq!(decode_line(&line).unwrap(), set);
+    }
+
+    #[test]
+    fn cwd_result_roundtrips_the_answer_after_the_request() {
+        // The answer is the cwd AFTER the request, so a set confirms itself.
+        let frame = Frame::Response(Response::Result(ResultFrame {
+            id: 8,
+            body: ResultBody::Cwd { cwd: "/srv/app".to_string() },
+        }));
+        let line = encode_line(&frame);
+        let text = String::from_utf8_lossy(&line).to_string();
+        assert!(text.contains("\"cwd\":\"/srv/app\""), "the cwd must ride the result, got: {text}");
+        assert_eq!(decode_line(&line).unwrap(), frame);
+    }
+
+    #[test]
     fn wire_constants_match_the_shared_contract() {
         // Task 6 mirrors these by value; pin them here so a silent change
         // breaks the build instead of the wire.
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         assert_eq!(MAX_FRAME_BYTES, 1_048_576);
         assert_eq!(MAX_DATA_BYTES, 65_536);
         assert_eq!(MAX_INFLIGHT, 32);
-        assert_eq!(AGENT_VERSION, "0.2.0");
+        assert_eq!(AGENT_VERSION, "0.3.0");
     }
 }

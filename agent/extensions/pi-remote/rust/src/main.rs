@@ -64,6 +64,7 @@ enum Inbound {
 fn request_id(req: &codec::Request) -> u64 {
     match req {
         codec::Request::Ping { id } => *id,
+        codec::Request::Cwd { id, .. } => *id,
         codec::Request::Exec { id, .. } => *id,
         codec::Request::ReadFile { id, .. } => *id,
         codec::Request::WriteFile { id, .. } => *id,
