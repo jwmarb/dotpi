@@ -231,13 +231,13 @@ describe("ssh argv, askpass, staleness, ownership", () => {
 		expect(joined).toContain("-o NumberOfPasswordPrompts=1");
 		expect(joined).not.toContain("s3cr3t"); // the password never rides argv
 		const env = askpassEnv(DEVBOX, "/run/user/1000/pi-remote/tunnels");
-		expect(env.env.SSH_ASKPASS).toContain("askpass.sh");
+		expect(env.env.SSH_ASKPASS).toContain("askpass-devbox.sh"); // the pair is named per host (parallel installs)
 		expect(env.env.SSH_ASKPASS_REQUIRE).toBe("force");
 		expect(env.env.SSH_ASKPASS.startsWith("/run/user/1000/")).toBe(true); // never /tmp
 		expect(env.passFile.startsWith("/run/user/1000/")).toBe(true);
 		expect(Object.values(env.env).join(" ")).not.toContain("s3cr3t"); // never the env keys
 		expect(env.env.SSH_ASKPASS).toBe(env.script);
-		expect(env.passFile.endsWith("/.pass")).toBe(true);
+		expect(env.passFile.endsWith("/.pass-devbox")).toBe(true);
 	});
 
 	test("controlPathFor hashes the remote (the ssh target), not the host name (W5)", () => {

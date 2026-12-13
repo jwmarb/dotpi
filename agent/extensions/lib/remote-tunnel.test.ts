@@ -126,7 +126,12 @@ interface Env {
 	serveArgs: Map<string, string[]>;
 	mux: { args: string[]; child: FakeChild; options?: SpawnOptions }[];
 	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
+	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
 	muxExits: number[];
+	/** The cwd op's answer mode: "auto" (the default — a get answers /srv/a, a set
+	 *  echoes it), or "no-cwd" (a result WITHOUT the cwd field: the mirror stays
+	 *  empty and the gate's not-established path is the only way through). */
+	cwdAnswer?: "auto" | "no-cwd";
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
 	probeOutputs: string[];
@@ -259,10 +264,16 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 						}) as Frame,
 					);
 				} else if (frame.op === "cwd") {
-				} else if (frame.op === "cwd") {
 					// The cwd op auto-answers like the ping: a get answers the
-					// fake's cwd, a set echoes the set (the replay pin).
-					reply(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" } as Frame);
+					// fake's cwd, a set echoes the set (the replay pin). "no-cwd"
+					// answers a result without the cwd field — the mirror stays
+					// empty, which is how a test reaches the gate's
+					// not-established path (a real agent always answers one).
+					if (env.cwdAnswer === "no-cwd") {
+						reply(child, { id: frame.id, type: "result" } as Frame);
+					} else {
+						reply(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" } as Frame);
+					}
 				}
 				}
 			};
@@ -365,17 +376,19 @@ describe("install flow", () => {
 		env = makeEnv();
 		env.probeOutputs = ["pi-remote-agent 0.0.9 (protocol 1)", EXPECTED_VERSION_LINE];
 		await startReady(env);
-		// Per host: probe, push (stdin = the artifact), re-probe.
+		// Per host: the ControlMaster check ("true"), then probe, push (stdin = the
+		// artifact), re-probe — ensureMaster runs between buildIfStale and the probe.
 		const devMux = env.mux.filter((m) => m.args.includes("user@devhost"));
-		expect(devMux[0]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
-		expect(devMux[1]!.args.at(-1)).toBe(pushCommandFor(REMOTE_BINARY));
+		expect(devMux[0]!.args.at(-1)).toBe("true");
+		expect(devMux[1]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
+		expect(devMux[2]!.args.at(-1)).toBe(pushCommandFor(REMOTE_BINARY));
 		// No `-n <file>` argv pair: `-n` is an ssh flag (stdin from /dev/null,
 		// no argument) — a bare path there parses as the destination. The
 		// artifact's bytes ride stdin (asserted below).
-		expect(devMux[1]!.args).not.toContain("-n");
-		expect(devMux[1]!.args).not.toContain(env.binFile);
-		expect(Buffer.concat(devMux[1]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
-		expect(devMux[2]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
+		expect(devMux[2]!.args).not.toContain("-n");
+		expect(devMux[2]!.args).not.toContain(env.binFile);
+		expect(Buffer.concat(devMux[2]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
+		expect(devMux[3]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(tunnelStates()[0]!.state).toBe("ready");
 	});
 
@@ -856,18 +869,20 @@ describe("cross-session states file", () => {
 });
 
 describe("the cwd client (Task 5)", () => {
+	// Naming ruling (plan decision 4, host part): a list target "u@d" is the HOST
+	// "d" — the registry, the mirror and opsFor are keyed by NAME, so every
+	// assertion below keys on "d"; the ssh destination ("u@d") keys the fake's
+	// serve map, which is why serveOf still takes it.
 	test("connect adopts the agent's cwd: the get frame, the answer stored", async () => {
 		env = makeEnv({ withConfig: "list" });
 		await startReady(env);
-		console.log("CONNECT-DONE", JSON.stringify(tunnelStates()));
 		const serve = serveOf(env, "u@d");
-		console.log("STDIN-LEN", serve.stdin.written.length, "SERVE-ID", serve.pid);
 		const cwdFrame = writtenFrames(serve).find((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string };
 		expect(cwdFrame, "the get frame was written").toBeDefined();
 		expect(cwdFrame.set).toBeUndefined();
-		reply(serve, { id: cwdFrame.id, type: "result", cwd: "/srv/a" });
-		await tick();
-		expect(remoteCwdOf("u@d")).toBe("/srv/a");
+		// The fake auto-answers the cwd op (like the ping): the get answered
+		// /srv/a, and the adopt stored it — no manual reply needed.
+		expect(remoteCwdOf("d")).toBe("/srv/a");
 	});
 
 	test("the reconnect replays the cwd: a set frame with the pre-drop value", async () => {
@@ -875,34 +890,44 @@ describe("the cwd client (Task 5)", () => {
 		await startReady(env);
 		const first = serveOf(env, "u@d");
 		const getFrame = writtenFrames(first).find((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string };
-		reply(first, { id: getFrame.id, type: "result", cwd: "/srv/a" });
-		await tick();
-		expect(remoteCwdOf("u@d")).toBe("/srv/a");
-		await restartHost("u@d");
+		expect(getFrame, "the first connect adopted").toBeDefined();
+		expect(remoteCwdOf("d")).toBe("/srv/a");
+		await restartHost("d");
 		const second = serveOf(env, "u@d");
 		const setFrames = writtenFrames(second).filter((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string }[];
-		console.log("SETFRAMES", JSON.stringify(setFrames), "MIRROR", remoteCwdOf("u@d"));
 		expect(setFrames.some((f) => f.set === "/srv/a")).toBe(true);
-		reply(second, { id: setFrames[0]!.id, type: "result", cwd: "/srv/a" });
-		await tick();
-		expect(remoteCwdOf("u@d")).toBe("/srv/a");
+		expect(remoteCwdOf("d")).toBe("/srv/a");
 	});
 
 	test("opsFor throws naming the host when the cwd is not established", async () => {
 		env = makeEnv({ withConfig: "list" });
+		// "no-cwd": the agent answers the cwd op with a result that carries no cwd
+		// — the mirror stays empty, the tunnel is ready, and the gate is the only
+		// path through. (A conforming agent always answers one; this pins the
+		// client's defence, the same family as C1's stale-agent answers.)
+		env.cwdAnswer = "no-cwd";
 		await startReady(env);
-		const ops = opsFor("u@d");
-		await expect(ops.exec({ command: "echo hi", cwd: ".", onData: () => {} })).rejects.toThrow(/u@d/);
+		const ops = opsFor("d");
+		const err = await ops.exec({ command: "echo hi", cwd: ".", onData: () => {} }).catch((e: Error) => e);
+		expect(err).toBeInstanceOf(Error);
+		const message = (err as Error).message;
+		expect(message).toContain('host "d"');
+		expect(message).toContain("not established");
 	});
 
 	test("the auth sequence: BatchMode 255 → a password spawn with the askpass pair, no password in any argv", async () => {
 		env = makeEnv({ withConfig: "pw" });
 		env.muxExits = [255, 0];
 		await startReady(env);
-		expect(env.mux).toHaveLength(2);
+		// The install order the pins encode: the master check (key, 255) → the
+		// password retry (0) → the version probe over the now-up master.
+		expect(env.mux).toHaveLength(3);
+		expect(env.mux[0]!.args.at(-1)).toBe("true");
 		expect(env.mux[0]!.args.join(" ")).toContain("-o BatchMode=yes");
+		expect(env.mux[1]!.args.at(-1)).toBe("true");
 		expect(env.mux[1]!.args.join(" ")).toContain("-o PubkeyAuthentication=no");
 		expect(env.mux[1]!.args.join(" ")).toContain("-o PreferredAuthentications=password");
+		expect(env.mux[2]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(env.mux.some((m) => m.args.join(" ").includes("p@ss"))).toBe(false);
 		expect(env.mux[1]!.options?.env?.SSH_ASKPASS).toContain("askpass-pw.sh");
 		expect(env.mux[1]!.options?.env?.SSH_ASKPASS_REQUIRE).toBe("force");
@@ -917,5 +942,23 @@ describe("the cwd client (Task 5)", () => {
 		await stopAll();
 		expect(existsSync(script)).toBe(false);
 		expect(existsSync(pass)).toBe(false);
+	});
+
+	test("a descendant seeds its cwd from PI_REMOTE_CWD: the connect replays it", async () => {
+		const saved = process.env.PI_REMOTE_CWD;
+		process.env.PI_REMOTE_CWD = JSON.stringify({ d: "/srv/inherited" });
+		try {
+			env = makeEnv({ withConfig: "list" });
+			await startReady(env);
+			const serve = serveOf(env, "u@d");
+			const cwdFrames = writtenFrames(serve).filter((f) => "op" in f && f.op === "cwd") as { id: number; op?: string; set?: string }[];
+			// The seed makes the connect REPLAY (a set) instead of adopting: the
+			// child's fresh agent is moved to the parent's cwd, one round trip.
+			expect(cwdFrames.some((f) => f.set === "/srv/inherited")).toBe(true);
+			expect(remoteCwdOf("d")).toBe("/srv/inherited");
+		} finally {
+			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
+			else process.env.PI_REMOTE_CWD = saved;
+		}
 	});
 });

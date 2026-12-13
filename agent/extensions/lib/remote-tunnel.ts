@@ -30,7 +30,7 @@
  */
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, type Dirent } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
 import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
@@ -239,6 +239,11 @@ export function remoteCwdOf(name: string): string | undefined {
 	return tunnels.get(name)?.cwd;
 }
 
+/** One host's agent home (the ping's answer, T5): trackCwd's `~` fallback (T7). */
+export function remoteHomeOf(name: string): string | undefined {
+	return tunnels.get(name)?.home;
+}
+
 export function refusalReason(): string | undefined {
 	return refusal;
 }
@@ -302,6 +307,27 @@ function idleState(h: RemoteHostConfig): TunnelState {
 	return { name: h.name, remote: h.target, cwd: remoteConfig()?.seedCwds?.[h.name] ?? undefined, state: "idle" };
 }
 
+/**
+ * The descendant-inherit seed (plan decision 3): `PI_REMOTE_CWD` is the parent
+ * pi's published cwd map (host name → cwd). A child process seeds its tunnel
+ * from it, so the connect REPLAYS the parent's cwd into the child's fresh
+ * agent instead of adopting the launch dir. Only descendants ever see the
+ * variable (the parent publishes it into its own process env, and children
+ * inherit it); a top-level pi without it seeds nothing. A malformed map or an
+ * empty entry seeds nothing — the adopt decides.
+ */
+function inheritedCwd(name: string): string | undefined {
+	const raw = process.env.PI_REMOTE_CWD;
+	if (!raw) return undefined;
+	try {
+		const map = JSON.parse(raw) as Record<string, unknown>;
+		const cwd = map[name];
+		return typeof cwd === "string" && cwd !== "" ? cwd : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 	let t = tunnels.get(h.name);
 	if (!t) {
@@ -315,7 +341,10 @@ function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 			pending: new Map(),
 			attempt: 0,
 			stopping: false,
-			cwd: remoteConfig()?.seedCwds?.[h.name] ?? "",
+			// Seed order: the descendant-inherit env (decision 3) beats the legacy
+			// map's seed (decision 1); neither beats the adopt — a child that sees
+			// no PI_REMOTE_CWD entry seeds nothing and adopts the launch dir.
+			cwd: inheritedCwd(h.name) ?? remoteConfig()?.seedCwds?.[h.name] ?? "",
 		};
 		tunnels.set(h.name, t);
 	}
@@ -406,7 +435,7 @@ function fileMtime(file: string): number {
 function runTool(
 	command: string,
 	args: string[],
-	opts: { cwd?: string; stdinFile?: string; timeoutMs?: number } = {},
+	opts: { cwd?: string; stdinFile?: string; timeoutMs?: number; env?: Record<string, string> } = {},
 ): Promise<{ stdout: string; stderr: string; code: number }> {
 	return new Promise((resolve, reject) => {
 		let child: ChildProcess;
@@ -414,6 +443,9 @@ function runTool(
 			child = deps.spawn(command, args, {
 				cwd: opts.cwd,
 				stdio: [opts.stdinFile !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+				// The askpass pair rides the child's env (ensureMaster's password
+				// retry) — merged over the process env so ssh keeps PATH/HOME.
+				...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
 			});
 		} catch (err) {
 			reject(err instanceof Error ? err : new Error(String(err)));
@@ -597,7 +629,6 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 			t.child!.stdin!.write(encodeFrame({ id, ...frame } as RequestFrame));
 			afterWrite?.(id);
 		} catch (err) {
-			console.log("CATCHERR", err instanceof Error ? err.stack : String(err));
 			t.pending.delete(id);
 			if (timer) clearTimeout(timer);
 			reject(new Error(tunnelUnavailable(t.host.name, errMessage(err))));
@@ -621,7 +652,6 @@ function dispatch(t: HostTunnel, frame: Frame): void {
 }
 
 function failTunnel(t: HostTunnel, detail: string): void {
-	console.log("FAILSTACK", detail, new Error("x").stack?.split("\n").slice(1, 4).join("|"));
 	const err = new Error(tunnelUnavailable(t.host.name, detail));
 	for (const p of t.pending.values()) p.reject(err);
 	t.pending.clear();
@@ -713,7 +743,6 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 		throw new Error(message);
 	}
 	const result = ping;
-	console.log("PINGRESULT", JSON.stringify(result));
 	if (result.protocol !== PROTOCOL_VERSION) {
 		throw new Error(
 			`agent speaks protocol ${String(result.protocol)}, extension speaks protocol ${PROTOCOL_VERSION} — rebuild the agent`,
@@ -725,7 +754,7 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	// `t.cwd`; the agent's own copy dies with the agent (finding 2), so the
 	// reconnect replays what the mirror knows.
 	t.home = result.home;
-	const cwdFrame = await opFrame(t, t.cwd !== undefined && t.cwd !== "" ? { op: "cwd", set: t.cwd } : { op: "cwd" }, PING_TIMEOUT_MS);
+	const cwdFrame = await opFrame(t, t.cwd !== undefined && t.cwd !== "" ? { op: "cwd", set: t.cwd } : { op: "cwd" }, { timeoutMs: PING_TIMEOUT_MS });
 	if (cwdFrame.type === "result" && typeof cwdFrame.cwd === "string") {
 		t.cwd = cwdFrame.cwd;
 	}
@@ -739,9 +768,12 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 	t.stopping = false;
 	t.installing = (async () => {
 		try {
-					await buildIfStale(t);
-			ensureMaster(t);
-					await ensureRemoteBinary(t);
+			await buildIfStale(t);
+			// The ControlMaster probe runs BETWEEN the build and the version probe
+			// (plan T5): a key host is up with no auth later; a password host gets
+			// its askpass pair here, so the serve channel never authenticates.
+			await ensureMaster(t);
+			await ensureRemoteBinary(t);
 			await openServeChannel(t);
 		} catch (err) {
 			if (t.child) {
@@ -752,7 +784,6 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 				}
 				t.child = undefined;
 			}
-			console.log("INSTERROR", err instanceof Error ? err.stack : String(err));
 			failTunnel(t, errMessage(err));
 		} finally {
 			t.installing = undefined;

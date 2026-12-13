@@ -969,6 +969,10 @@ function remoteTestEnv(): RemoteEnv {
 					const frame = JSON.parse(line) as { id: number; op?: string };
 					if (frame.op === "ping") {
 						replyTo(child, { id: frame.id, type: "result", protocol: 3, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
+					} else if (frame.op === "cwd") {
+						// The cwd op auto-answers like the ping (T5): a get answers the
+						// fake's cwd, a set echoes it — the install must not hang on it.
+						replyTo(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" });
 					}
 				}
 				return write(b);

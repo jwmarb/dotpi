@@ -385,8 +385,12 @@ export function pushCommandFor(remotePath: string): string {
  * prints the password file, `SSH_ASKPASS_REQUIRE=force` makes ssh use it with
  * no display. The script (0700) and the `.pass` file (0600) live under the
  * tunnel-states dir family — never a world-writable `/tmp` (the runtime.ts
- * rule). The password rides neither the argv nor these env keys: the writer
- * (`ensureMaster` in remote-tunnel.ts) writes the files.
+ * rule). The pair is named PER HOST (`askpass-<name>.sh` / `.pass-<name>`):
+ * hosts install in parallel, so one shared pair would let host B's ensureMaster
+ * overwrite host A's password mid-auth — and one host's stopAll would unlink
+ * the pair another host's retry still needs. The password rides neither the
+ * argv nor these env keys: the writer (`ensureMaster` in remote-tunnel.ts)
+ * writes the files.
  */
 export interface AskpassFiles {
 	/** The SSH_ASKPASS program (0700). */
@@ -397,8 +401,8 @@ export interface AskpassFiles {
 }
 
 export function askpassEnv(host: RemoteHostConfig, dir: string): AskpassFiles {
-	const script = `${dir}/askpass.sh`;
-	const passFile = `${dir}/.pass`;
+	const script = `${dir}/askpass-${host.name}.sh`;
+	const passFile = `${dir}/.pass-${host.name}`;
 	return {
 		script,
 		passFile,
