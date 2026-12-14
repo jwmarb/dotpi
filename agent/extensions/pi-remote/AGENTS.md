@@ -71,6 +71,17 @@ is the local signal every consumer understands).
   decision 4).
 - **The board.** The states file's schema v3 carries the writer's `env`; the merge marks
   the host a live session works in with `here` — the kanban board's `(here)` (decision 3).
+- **The session-environment announce/honour** (plan `2026-12-13-session-env`). Every move
+  funnels through `switchEnvironment`, which emits `SESSION_ENV_EVENT` (`session-env:changed`,
+  `{env, host, at}`) — the one announce point; the `sessions` extension listens and stamps the
+  live session with the new environment (last touch wins). The reverse is honoured by a
+  `SESSION_ENV_SWITCH_REQUEST_EVENT` listener (`session-env:switch-request`, `{env}` — emitted by
+  `/sessions` when a resume's environment differs), registered in the config-present branch only:
+  `moveEnvironmentTo` validates via `resolveEnvName`, gates a remote target behind its tunnel's
+  readiness (`opsFor(name).cwd()`), then `switchEnvironment` + a notify. Decision 2: the session
+  is resumed FIRST, then the environment moves to it (switching first would stamp the session
+  being left with the destination). Both event names live in `lib/session-env.ts` — siblings must
+  not import each other for a name. Inert without `remoteAgent`.
 
 
 ## The wire ops (protocol 3) + the cwd lifetime rule
