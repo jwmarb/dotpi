@@ -1,0 +1,274 @@
+/**
+ * Tests for the transcript parser (lib/analytics.ts) — the analytics engine's
+ * single reader of session JSONL.
+ *
+ * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { parseTranscript } from "./analytics.js";
+
+/** Writes a synthetic transcript to a unique tmp path and returns it. */
+const fixture = (name: string, lines: string[]): string => {
+	const path = join(
+		tmpdir(),
+		`analytics-test-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`,
+	);
+	writeFileSync(path, lines.join("\n"));
+	return path;
+};
+
+// ---------------------------------------------------------------------------
+// parseTranscript
+// ---------------------------------------------------------------------------
+
+describe("parseTranscript", () => {
+	test("maps one transcript of every entry type to its typed variant", () => {
+		const path = fixture("types", [
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "01a22a74",
+				timestamp: "2026-11-30T03:17:15.010Z",
+				cwd: "/home/joseph/market",
+			}),
+			JSON.stringify({
+				type: "model_change",
+				id: "83071388",
+				parentId: null,
+				timestamp: "2026-11-30T03:17:15.682Z",
+				provider: "fallback",
+				modelId: "auto",
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "a49036b9",
+				parentId: "8454f119",
+				timestamp: "2026-11-30T03:19:37.977Z",
+				message: {
+					role: "assistant",
+					content: [],
+					provider: "litellm",
+					model: "qwen/qwen3.8-flash-next",
+					usage: {
+						input: 18465,
+						output: 653,
+						cacheRead: 0,
+						cacheWrite: 0,
+						reasoning: 483,
+						totalTokens: 19118,
+						cost: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							total: 0,
+							totalFromProvider: false,
+						},
+					},
+					stopReason: "toolUse",
+					durationMs: 27716,
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "fb117c86",
+				parentId: "a49036b9",
+				timestamp: "2026-11-30T03:19:38.015Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "call_67cd67bb2d9b4f4fb05906e1",
+					toolName: "bash",
+					content: [],
+					durationMs: 33,
+				},
+			}),
+			JSON.stringify({
+				type: "compaction",
+				id: "d2ce1559",
+				parentId: "248fd40b",
+				timestamp: "2026-12-11T15:37:58.230Z",
+				summary: "[Session Goal]\n- ultrawork",
+			}),
+			// Crash tail: the file was cut mid-line.
+			'{"type":"message","id":"trunc",',
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(6);
+		expect(entries[0]).toEqual({
+			kind: "session",
+			ts: "2026-11-30T03:17:15.010Z",
+		});
+		expect(entries[1]).toEqual({
+			kind: "model_change",
+			ts: "2026-11-30T03:17:15.682Z",
+			provider: "fallback",
+			modelId: "auto",
+		});
+		expect(entries[2]).toEqual({
+			kind: "message",
+			ts: "2026-11-30T03:19:37.977Z",
+			role: "assistant",
+			provider: "litellm",
+			model: "qwen/qwen3.8-flash-next",
+			usage: {
+				input: 18465,
+				output: 653,
+				cacheRead: 0,
+				cost: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					total: 0,
+					totalFromProvider: false,
+				},
+			},
+			durationMs: 27716,
+			stopReason: "toolUse",
+		});
+		expect(entries[3]).toEqual({
+			kind: "tool_result",
+			ts: "2026-11-30T03:19:38.015Z",
+			durationMs: 33,
+		});
+		expect(entries[4]).toEqual({
+			kind: "compaction",
+			ts: "2026-12-11T15:37:58.230Z",
+		});
+		expect(entries[5]).toEqual({
+			kind: "unknown",
+			line: '{"type":"message","id":"trunc",',
+		});
+	});
+
+	test("a user message carries its role and nothing else", () => {
+		const path = fixture("user", [
+			JSON.stringify({
+				type: "message",
+				id: "8454f119",
+				parentId: "064cd705",
+				timestamp: "2026-11-30T03:19:10.255Z",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "hello" }],
+				},
+			}),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toEqual({
+			kind: "message",
+			ts: "2026-11-30T03:19:10.255Z",
+			role: "user",
+		});
+	});
+
+	test("custom and custom_message entries become Custom with their customType", () => {
+		const path = fixture("custom", [
+			JSON.stringify({
+				type: "custom",
+				customType: "pi.virtual-model-state",
+				data: {},
+				id: "c1",
+				parentId: "b1",
+				timestamp: "2026-12-01T00:00:00.000Z",
+			}),
+			JSON.stringify({
+				type: "custom_message",
+				customType: "kanban-reminder",
+				content: "reminder",
+				display: true,
+				id: "c2",
+				parentId: "b1",
+				timestamp: "2026-12-01T00:01:00.000Z",
+			}),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(2);
+		expect(entries[0]).toEqual({
+			kind: "custom",
+			ts: "2026-12-01T00:00:00.000Z",
+			customType: "pi.virtual-model-state",
+		});
+		expect(entries[1]).toEqual({
+			kind: "custom",
+			ts: "2026-12-01T00:01:00.000Z",
+			customType: "kanban-reminder",
+		});
+	});
+
+	test("an out-of-union entry type is recorded as unknown with its raw line", () => {
+		const line =
+			'{"type":"thinking_level_change","id":"bbbc6727","parentId":"83071388","timestamp":"2026-11-30T03:17:15.682Z","thinkingLevel":"xhigh"}';
+		const path = fixture("thinking-level", [line]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toEqual({ kind: "unknown", line });
+	});
+
+	test("a malformed line mid-file is recorded as unknown and parsing continues", () => {
+		const path = fixture("malformed", [
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "s1",
+				timestamp: "2026-11-30T03:17:15.010Z",
+				cwd: "/tmp",
+			}),
+			"not json at all",
+			JSON.stringify({
+				type: "compaction",
+				id: "c1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:00.000Z",
+				summary: "x",
+			}),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(3);
+		expect(entries[1]).toEqual({ kind: "unknown", line: "not json at all" });
+		expect(entries[2]).toEqual({
+			kind: "compaction",
+			ts: "2026-12-01T00:00:00.000Z",
+		});
+	});
+
+	test("blank lines are skipped, not recorded", () => {
+		const path = fixture("blank", [
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "s1",
+				timestamp: "2026-11-30T03:17:15.010Z",
+				cwd: "/tmp",
+			}),
+			"",
+			"",
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(1);
+		expect(entries[0]!.kind).toBe("session");
+	});
+
+	test("an empty file yields no entries", () => {
+		const path = fixture("empty", [""]);
+
+		expect(parseTranscript(path)).toEqual([]);
+	});
+});
