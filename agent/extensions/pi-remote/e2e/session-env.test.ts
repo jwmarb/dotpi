@@ -12,8 +12,10 @@
  * reliably flush a session (the entry lands with the first message) and the
  * `/sessions` modal is interactive — so this suite drives the SAME writer
  * through a real `SessionManager` instead: real `appendCustomEntry`, a real
- * flush via one user message, real files on disk. The announce/honour half is
- * pinned over real tunnels in `env.test.ts` (task 3).
+ * flush via one user message, real files on disk. The announce half is pinned
+ * in `pi-remote/env.test.ts`; the resume's move (the honour half) rides
+ * `switchSession`'s `withSession` — pi is stale after the replacement — and is
+ * pinned in `lib/sessions.test.ts`'s resume-wiring suite.
  *
  * Self-contained: the suite writes its own `remoteAgent` settings, so it needs
  * no harness project or tunnel — but it self-skips without `PI_REMOTE_E2E=1`
