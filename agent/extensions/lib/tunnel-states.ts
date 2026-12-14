@@ -33,8 +33,15 @@ import { agentDir } from "./layout.js";
 export const TUNNEL_STATE_NAMES = ["idle", "building", "installing", "connecting", "ready", "down", "refused"] as const;
 export type TunnelStateName = (typeof TUNNEL_STATE_NAMES)[number];
 
-/** Bump when the FILE's shape changes; a reader rejects any other version. */
-export const TUNNEL_STATES_SCHEMA_VERSION = 2 as const;
+/**
+ * Bump when the FILE's shape changes; a reader rejects any other version.
+ * v3 (the environment axis): the file-level `env` (the writer's current
+ * environment at publish time) feeds the merged `here` mark — a HARD gate: an
+ * older live session's hosts vanish from a newer session's board until it
+ * restarts. Accepted: the states dir is ephemeral per-pid and every writer is
+ * in this repo.
+ */
+export const TUNNEL_STATES_SCHEMA_VERSION = 3 as const;
 
 /** `pi.events` channel: pi-remote → kanban, payload none (the file is the payload). */
 export const TUNNEL_STATE_EVENT = "tunnel-state:update";
@@ -61,6 +68,8 @@ export interface StatesFile {
 	schemaVersion: typeof TUNNEL_STATES_SCHEMA_VERSION;
 	pid: number;
 	writtenAt: string;
+	/** The writer's current environment at publish time (schema v3): `local` or a host name. */
+	env: string;
 	states: TunnelHostState[];
 }
 
@@ -75,6 +84,8 @@ export interface MergedHost {
 	version?: string;
 	/** How many live sessions list this host (one file each). */
 	liveSessions: number;
+	/** Decision 3: at least one live session's environment names this host — the board's (here). */
+	here: boolean;
 }
 
 /** Higher wins the merge. Plan decision 5: ready > connecting > installing > building > refused > down > idle. */
@@ -172,6 +183,7 @@ function isStatesFile(v: unknown): v is StatesFile {
 		Number.isSafeInteger(f.pid) &&
 		(f.pid as number) > 0 &&
 		typeof f.writtenAt === "string" &&
+		typeof f.env === "string" &&
 		Array.isArray(f.states)
 	);
 }
@@ -230,6 +242,8 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 		.sort()
 		.slice(0, MAX_STATES_FILES);
 	const winners = new Map<string, { host: MergedHost; rank: number; writtenAt: string }>();
+	/** The live files' non-local environments: the (here) marks' source (applied after every file is read). */
+	const envNames = new Set<string>();
 	for (const name of names) {
 		const pid = staleStatesOwner(name);
 		if (pid === undefined) continue;
@@ -252,13 +266,17 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 		// The NAME says whose file this is (the liveness key); a file whose content
 		// claims another pid is a copy or a restore, not a writer.
 		if (file.pid !== pid) continue;
+		// The writer's environment (schema v3): a non-local env names its host's
+		// row for the (here) mark. A local-env file names no host — it contributes
+		// its rows but no mark.
+		if (file.env !== "" && file.env !== "local") envNames.add(file.env);
 		for (const raw of file.states) {
 			const row = readHostRow(raw);
 			if (!row) continue;
 			const rank = RANK[row.state];
 			const existing = winners.get(row.name);
 			if (!existing) {
-				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: 1 };
+				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: 1, here: false };
 				if (row.detail !== undefined) host.detail = row.detail;
 				if (row.version !== undefined) host.version = row.version;
 				winners.set(row.name, { host, rank, writtenAt: file.writtenAt });
@@ -267,7 +285,7 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 			existing.host.liveSessions += 1;
 			const newer = rank > existing.rank || (rank === existing.rank && file.writtenAt > existing.writtenAt);
 			if (newer) {
-				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: existing.host.liveSessions };
+				const host: MergedHost = { name: row.name, remote: row.remote, cwd: row.cwd, state: row.state, liveSessions: existing.host.liveSessions, here: existing.host.here };
 				if (row.detail !== undefined) host.detail = row.detail;
 				if (row.version !== undefined) host.version = row.version;
 				existing.host = host;
@@ -276,6 +294,13 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 			}
 		}
 	}
+	// The (here) marks ride the envs, not the row objects: applied after every
+	// file is read, so a row replacement (a newer equal-rank row) keeps its mark.
+	for (const name of envNames) {
+		const w = winners.get(name);
+		if (w) w.host.here = true;
+	}
+
 	return [...winners.values()]
 		.map((w) => w.host)
 		.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

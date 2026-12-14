@@ -90,11 +90,12 @@ const host = (name: string, state: TunnelHostState["state"], extra: Partial<Tunn
 	...extra,
 });
 
-/** One process's snapshot: a schema version, a pid, a timestamp, and rows. */
-const snapshot = (pid: number, writtenAt: string, states: TunnelHostState[]): StatesFile => ({
+/** One process's snapshot: a schema version, a pid, a timestamp, the writer's environment, and rows. */
+const snapshot = (pid: number, writtenAt: string, states: TunnelHostState[], env = "local"): StatesFile => ({
 	schemaVersion: TUNNEL_STATES_SCHEMA_VERSION,
 	pid,
 	writtenAt,
+	env,
 	states,
 });
 
@@ -178,7 +179,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready", { version: "1.0.0" })]),
 			snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "idle")]),
 		]);
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2, here: false }]);
 	});
 
 	test("the best state wins: refused over idle, ready over connecting", () => {
@@ -197,7 +198,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "idle", { detail: "from-old" })]),
 			snapshot(102, "2026-12-13T00:00:09.000Z", [host("rg", "idle", { detail: "from-new" })]),
 		]);
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2, here: false }]);
 	});
 
 	test("a dead pid's file is swept, and its host omitted rather than shown down", () => {
@@ -205,7 +206,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready"), host("dead", "idle")]));
 		writeStatesFile(dir, snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "ready")]));
 		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
-		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1, here: false }]);
 		expect(readdirSync(dir)).toEqual([statesFileName(102)]);
 	});
 
@@ -238,7 +239,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready")]));
 		writeFileSync(join(dir, "102.json"), JSON.stringify(snapshot(103, "2026-12-13T00:00:01.000Z", [host("ghost", "ready")])));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 },
+			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1, here: false },
 		]);
 	});
 
@@ -256,7 +257,7 @@ describe("readMergedTunnelStates: the merge", () => {
 		// Bigger than the cap the reader enforces: one oversized detail is enough.
 		writeFileSync(join(dir, "203.json"), JSON.stringify({ ...good, pid: 203, states: [host("huge", "idle", { detail: "x".repeat(MAX_STATES_FILE_BYTES) })] }));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 },
+			{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1, here: false },
 		]);
 	});
 
@@ -267,7 +268,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			{ name: "noremote", remote: "agent@n", cwd: "/srv/n", state: "ready" },
 		]));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([
-			{ name: "noremote", remote: "agent@n", cwd: "/srv/n", state: "ready", liveSessions: 1 },
+			{ name: "noremote", remote: "agent@n", cwd: "/srv/n", state: "ready", liveSessions: 1, here: false },
 		]);
 	});
 
@@ -290,3 +291,53 @@ describe("readMergedTunnelStates: the merge", () => {
 	});
 });
 
+describe("the here mark (schema v3): the board's (here)", () => {
+	test("a live file's env names its host's merged row here: true", () => {
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("dev", "ready"), host("prod", "idle")], "dev"),
+			snapshot(102, "2026-12-13T00:00:01.000Z", [host("dev", "ready")], "local"),
+		]);
+		const byName = new Map(merged.map((m) => [m.name, m]));
+		expect(byName.get("dev")?.here).toBe(true);
+		expect(byName.get("prod")?.here).toBe(false);
+	});
+
+	test("a local-env file marks nothing: every row is here: false", () => {
+		const merged = merge([snapshot(101, "2026-12-13T00:00:00.000Z", [host("dev", "ready")], "local")]);
+		expect(merged.length).toBe(1);
+		expect(merged.every((m) => m.here === false)).toBe(true);
+	});
+
+	test("the mark survives a row replacement: it is applied after every file is read", () => {
+		// The older file names dev; the newer file REPLACES dev's row (a newer
+		// writtenAt at an equal rank) — the mark rides the env, not the row object.
+		const merged = merge([
+			snapshot(101, "2026-12-13T00:00:00.000Z", [host("dev", "idle", { detail: "old" })], "dev"),
+			snapshot(102, "2026-12-13T00:00:09.000Z", [host("dev", "idle", { detail: "new" })], "local"),
+		]);
+		expect(merged[0]?.detail).toBe("new");
+		expect(merged[0]?.here).toBe(true);
+	});
+
+	test("a v2 file is rejected by the version gate — the bump is hard", () => {
+		const dir = tempDir();
+		// The pid matches and every field is valid except the version: only the
+		// gate can reject it. An older live session's hosts vanish from a newer
+		// session's board until it restarts — accepted: the states dir is ephemeral
+		// per-pid and every writer is in this repo.
+		writeFileSync(
+			join(dir, "205.json"),
+			JSON.stringify({ schemaVersion: 2, pid: 205, writtenAt: "2026-12-13T00:00:00.000Z", states: [{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready" }] }),
+		);
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([]);
+	});
+
+	test("a v3 file without env is rejected: the grammar requires it", () => {
+		const dir = tempDir();
+		writeFileSync(
+			join(dir, "206.json"),
+			JSON.stringify({ schemaVersion: 3, pid: 206, writtenAt: "2026-12-13T00:00:00.000Z", states: [{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready" }] }),
+		);
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([]);
+	});
+});

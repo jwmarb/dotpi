@@ -67,6 +67,7 @@ import {
 	writeStatesFile,
 	type TunnelStateName,
 } from "./tunnel-states.js";
+import { currentEnv } from "./remote-env.js";
 import {
 	REMOTE_BINARY,
 	checkOwnership,
@@ -284,6 +285,9 @@ function publishStates(): void {
 			schemaVersion: TUNNEL_STATES_SCHEMA_VERSION,
 			pid: process.pid,
 			writtenAt: new Date().toISOString(),
+			// The writer's environment (schema v3): the reader's (here) mark source —
+			// the board marks the host a live session works in.
+			env: currentEnv(),
 			states: tunnelStates(),
 		});
 	} catch {
