@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	backfillSessionEnvIndex,
 	envTokenCell,
 	FIRST_MESSAGE_MAX_CHARS,
 	formatSessionDate,
@@ -13,7 +14,7 @@ import {
 	truncatePreview,
 } from "../sessions.js";
 import { remoteConfig, setTunnelDepsForTesting } from "./remote-tunnel.js";
-import { readSessionEnvIndex } from "./session-env.js";
+import { readSessionEnvIndex, SESSION_ENV_CUSTOM_TYPE, writeSessionEnvTag } from "./session-env.js";
 import { LOCAL_ENV } from "./remote-env.js";
 
 describe("normalizePreview", () => {
@@ -190,5 +191,35 @@ describe("sessionsTitleText", () => {
 		expect(sessionsTitleText(3, 5, "dev", false, true, false)).toBe("Sessions — dev (3/5)");
 		expect(sessionsTitleText(5, 5, "dev", true, true, false)).toBe("Sessions — all (5)");
 		expect(sessionsTitleText(2, 5, "dev", true, true, true)).toBe("Sessions — all (2/5)");
+	});
+});
+
+describe("backfillSessionEnvIndex", () => {
+	let dir = "";
+	afterEach(() => {
+		if (dir) rmSync(dir, { recursive: true, force: true });
+		dir = "";
+	});
+
+	test("recovers a tagged session's entry; an untagged file is legacy local", () => {
+		dir = mkdtempSync(join(tmpdir(), "pi-sessions-backfill-"));
+		const entry = JSON.stringify({ type: "custom", customType: SESSION_ENV_CUSTOM_TYPE, data: { env: "dev", at: "t" } }) + "\n";
+		const tagged = join(dir, "tagged.jsonl");
+		writeFileSync(tagged, JSON.stringify({ type: "message" }) + "\n" + entry);
+		const untagged = join(dir, "untagged.jsonl");
+		writeFileSync(untagged, JSON.stringify({ type: "message" }) + "\n");
+		backfillSessionEnvIndex(dir, [{ path: tagged }, { path: untagged }]);
+		const index = readSessionEnvIndex(dir);
+		expect(index.sessions["tagged.jsonl"]).toEqual({ env: "dev", at: "t" });
+		expect(index.sessions["untagged.jsonl"]).toEqual({ env: LOCAL_ENV, legacy: true });
+	});
+
+	test("an existing row is left alone — the backfill only fills misses", () => {
+		dir = mkdtempSync(join(tmpdir(), "pi-sessions-backfill-"));
+		writeSessionEnvTag(dir, "a.jsonl", { env: "prod", at: "old" }, ["a.jsonl"]);
+		const file = join(dir, "a.jsonl");
+		writeFileSync(file, JSON.stringify({ type: "custom", customType: SESSION_ENV_CUSTOM_TYPE, data: { env: "dev", at: "new" } }) + "\n");
+		backfillSessionEnvIndex(dir, [{ path: file }]);
+		expect(readSessionEnvIndex(dir).sessions["a.jsonl"]).toEqual({ env: "prod", at: "old" });
 	});
 });

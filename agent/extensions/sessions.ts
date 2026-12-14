@@ -19,17 +19,20 @@ import {
 	matchesKey,
 } from "@earendil-works/pi-tui";
 import { LOCAL_ENV, currentEnv, currentEnvHost } from "./lib/remote-env.js";
-import { remoteConfig } from "./lib/remote-tunnel.js";
+import { hostNames, remoteConfig } from "./lib/remote-tunnel.js";
 import { cachedByWidth, frame, row } from "./lib/widget.js";
 import {
 	SESSION_ENV_CUSTOM_TYPE,
 	SESSION_ENV_EVENT,
+	SESSION_ENV_SWITCH_REQUEST_EVENT,
 	encodeSessionEnvTag,
 	envColumnWanted,
 	envOfSessionFile,
 	filterSessionsByEnv,
 	indexKeyFor,
 	readSessionEnvIndex,
+	recoverTagFromSessionFile,
+	resumePlanFor,
 	writeSessionEnvTag,
 	type SessionEnvTag,
 } from "./lib/session-env.js";
@@ -403,6 +406,25 @@ export function tagLiveSessionEnv(ctx: ExtensionContext, env: string, host: stri
 	writeSessionEnvTag(dir, indexKeyFor(file), tag, liveSessionKeys(dir));
 }
 
+/**
+ * Backfill the sidecar index before listing (plan task 5): recover the tag
+ * for each session the index has no row for — the last `pi-session-env`
+ * entry in the file's tail wins; a file with no entry is legacy local. Rows
+ * are written through `writeSessionEnvTag`, so the index stays atomic and
+ * dead keys (session files gone) are pruned against the listing. An existing
+ * row is left alone: the backfill fills misses, it does not reconcile.
+ */
+export function backfillSessionEnvIndex(sessionDir: string, sessions: readonly { path: string }[]): void {
+	const liveKeys = sessions.map((s) => indexKeyFor(s.path));
+	const index = readSessionEnvIndex(sessionDir);
+	for (const s of sessions) {
+		const key = indexKeyFor(s.path);
+		if (index.sessions[key]) continue; // already cached — the backfill fills misses only
+		const recovered = recoverTagFromSessionFile(s.path);
+		writeSessionEnvTag(sessionDir, key, recovered ?? { env: LOCAL_ENV, legacy: true }, liveKeys);
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Extension
 // ---------------------------------------------------------------------------
@@ -460,7 +482,12 @@ export default function (pi: ExtensionAPI) {
 			// config: tags stay empty, the environment is local, and the modal
 			// renders byte-identically to the pre-feature list.
 			const cfg = remoteConfig();
-			const tags: Record<string, SessionEnvTag> = cfg ? readSessionEnvIndex(ctx.sessionManager.getSessionDir()).sessions : {};
+			const sessionDir = ctx.sessionManager.getSessionDir();
+			// Backfill the sidecar before listing (plan task 5): recover the tag
+			// for each session the index has no row for, so the modal's tags (and
+			// the resume decision below) see every session's environment.
+			if (cfg) backfillSessionEnvIndex(sessionDir, sessions);
+			const tags: Record<string, SessionEnvTag> = cfg ? readSessionEnvIndex(sessionDir).sessions : {};
 			const showAllByDefault = !cfg;
 			const selected = await ctx.ui.custom<string | undefined>(
 				(tui, theme, _kb, done) =>
@@ -476,6 +503,33 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify("Already in this session", "info");
 				return;
 			}
+			// The resume decision (plan task 5, decision 2): the session's
+			// environment vs the current one. `resume` — today's path.
+			// `switch-then-resume` — resume FIRST, then move the environment to
+			// it (switching first would stamp the session being left with the
+			// destination). `ask` — the environment is unknown (a host no longer
+			// configured, or no configuration); never a silent cross-environment
+			// resume.
+			const tag = tags[indexKeyFor(selected)];
+			const knownEnvs = cfg ? [LOCAL_ENV, ...hostNames()] : [];
+			const plan = resumePlanFor(tag, currentEnv(), knownEnvs);
+			if (plan.action === "ask") {
+				const ok = await ctx.ui.confirm(
+					"Unknown session environment",
+					`This session was conducted in "${plan.env}", which is no longer a known environment. Resume it anyway?`,
+				);
+				if (!ok) return;
+			} else if (plan.action === "switch-then-resume") {
+				const { cancelled } = await ctx.switchSession(selected);
+				if (cancelled) {
+					ctx.ui.notify("Session switch cancelled", "warning");
+					return;
+				}
+				pi.events?.emit(SESSION_ENV_SWITCH_REQUEST_EVENT, { env: plan.env });
+				ctx.ui.notify(`Resumed in the ${plan.env} environment`, "info");
+				return;
+			}
+			// resume (and the confirmed ask): today's path — switch, no move.
 			const { cancelled } = await ctx.switchSession(selected);
 			if (cancelled) {
 				ctx.ui.notify("Session switch cancelled", "warning");
