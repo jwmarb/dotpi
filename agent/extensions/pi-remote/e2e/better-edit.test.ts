@@ -287,6 +287,10 @@ live("the vendored pi-better-edit over a real tunnel", () => {
 		const read = findTool(tools, "read");
 		const schema = read.parameters as { properties?: Record<string, unknown> };
 		expect(schema.properties?.host).toBeUndefined();
+		// The sentinel is the identity marker for the routing-capable trio —
+		// stamped unconditionally (a local-booting session's self-check must
+		// pass so it can switch); the `host` parameter above stays env-gated.
+		expect(read.description).toContain("pi-remote:v1");
 		const result = await (read.execute as (...args: unknown[]) => Promise<unknown>)("call-1", { file: "local.txt" }, undefined, undefined, {
 			cwd: unconfigured,
 			sessionManager: { getSessionId: () => "e2e" },

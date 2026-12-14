@@ -550,9 +550,11 @@ export function regEditUndo(pi: ExtensionAPI): void {
     scopedTool({
       name: "undo_last_edit",
       label: "Undo Last Edit",
-      description: remoteEnabled()
-        ? `${loadP("../prompts/undo-last-edit.md")} ${SENTINEL}`
-        : loadP("../prompts/undo-last-edit.md"),
+      // The sentinel is the identity marker for the routing-capable trio —
+      // stamped unconditionally so the ownership check passes in a local
+      // environment too (a local-booting session can then switch). The
+      // `host` parameter below stays env-gated.
+      description: `${loadP("../prompts/undo-last-edit.md")} ${SENTINEL}`,
       promptSnippet: loadP("../prompts/undo-last-edit-snippet.md"),
       promptGuidelines: loadGuide("../prompts/undo-last-edit-guidelines.md"),
       parameters: Type.Object({

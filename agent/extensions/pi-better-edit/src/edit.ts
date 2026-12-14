@@ -108,7 +108,12 @@ export function buildToolDef(
   return {
     name: "edit",
     label: "Edit",
-    description: remoteEnabled() ? `${E_DESC} ${SENTINEL}` : E_DESC,
+  // The sentinel is the identity marker for the routing-capable trio —
+  // stamped unconditionally so the ownership check passes in a local
+  // environment too (a local-booting session can then switch). The `host`
+  // parameter stays env-gated: a local session never offers a host the
+  // environment refuses to route to.
+  description: `${E_DESC} ${SENTINEL}`,
     parameters,
     promptSnippet: E_SNIPPET,
     promptGuidelines: E_GUIDE,

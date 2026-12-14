@@ -405,7 +405,12 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
     scopedTool({
       name: "read",
       label: "Read",
-      description: remoteEnabled() ? `${R_DESC} ${SENTINEL}` : R_DESC,
+      // The sentinel is the identity marker for the routing-capable trio —
+      // stamped unconditionally so the ownership check passes in a local
+      // environment too (a local-booting session can then switch). The
+      // `host` parameter below stays env-gated: a local session never
+      // offers a host the environment refuses to route to.
+      description: `${R_DESC} ${SENTINEL}`,
       promptSnippet: R_SNIPPET,
       promptGuidelines: readGuide(),
       renderCall: (args: ReadRenderArgs, theme, context) => {
