@@ -271,4 +271,43 @@ describe("parseTranscript", () => {
 
 		expect(parseTranscript(path)).toEqual([]);
 	});
+	test("a usage block without every engine-read cost field is dropped, leaving no usage key", () => {
+		const ts = "2026-11-30T03:19:37.977Z";
+		const path = fixture("no-usage", [
+			JSON.stringify({
+				type: "message",
+				id: "u1",
+				parentId: "s1",
+				timestamp: ts,
+				message: { role: "assistant", content: [], usage: { input: 1, output: 2, cacheRead: 0 } },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "u2",
+				parentId: "s1",
+				timestamp: ts,
+				message: { role: "assistant", content: [], usage: { input: 1, output: 2, cacheRead: 0, cost: "free" } },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "u3",
+				parentId: "s1",
+				timestamp: ts,
+				message: {
+					role: "assistant",
+					content: [],
+					usage: { input: 1, output: 2, cacheRead: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				},
+			}),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(3);
+		for (const entry of entries) {
+			// toStrictEqual: a `usage: undefined` key must not pass either.
+			expect(entry).toStrictEqual({ kind: "message", ts, role: "assistant" });
+		}
+	});
+
 });

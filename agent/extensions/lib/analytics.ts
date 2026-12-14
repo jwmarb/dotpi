@@ -23,7 +23,7 @@
  */
 import { readFileSync } from "node:fs";
 
-/** The cost block an assistant message records, kept exactly as recorded. */
+/** The cost block an assistant message records: kept only when every field here is present and of its declared type (see `costOf`). */
 export interface UsageCost {
 	input: number;
 	output: number;
@@ -145,6 +145,27 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string): Tra
 	};
 }
 
+/** The cost block, kept only when every field the engine reads is present and of its declared type. */
+function costOf(raw: unknown): UsageCost | undefined {
+	if (typeof raw !== "object" || raw === null) return undefined;
+	const cost = raw as Record<string, unknown>;
+	const input = num(cost["input"]);
+	const output = num(cost["output"]);
+	const cacheRead = num(cost["cacheRead"]);
+	const cacheWrite = num(cost["cacheWrite"]);
+	const total = num(cost["total"]);
+	const totalFromProvider = bool(cost["totalFromProvider"]);
+	if (
+		input === undefined ||
+		output === undefined ||
+		cacheRead === undefined ||
+		cacheWrite === undefined ||
+		total === undefined ||
+		totalFromProvider === undefined
+	) return undefined;
+	return { input, output, cacheRead, cacheWrite, total, totalFromProvider };
+}
+
 /** The usage block, kept only when every field the engine reads is present. */
 function usageOf(message: Record<string, unknown>): Usage | undefined {
 	const raw = message["usage"];
@@ -153,14 +174,15 @@ function usageOf(message: Record<string, unknown>): Usage | undefined {
 	const input = num(usage["input"]);
 	const output = num(usage["output"]);
 	const cacheRead = num(usage["cacheRead"]);
-	const cost = usage["cost"];
-	if (input === undefined || output === undefined || cacheRead === undefined) return undefined;
-	if (typeof cost !== "object" || cost === null) return undefined;
-	return { input, output, cacheRead, cost: cost as UsageCost };
+	const cost = costOf(usage["cost"]);
+	if (input === undefined || output === undefined || cacheRead === undefined || cost === undefined) return undefined;
+	return { input, output, cacheRead, cost };
 }
-
 const str = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : undefined;
 
 const num = (value: unknown): number | undefined =>
 	typeof value === "number" ? value : undefined;
+
+const bool = (value: unknown): boolean | undefined =>
+	typeof value === "boolean" ? value : undefined;
