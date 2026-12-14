@@ -127,7 +127,7 @@ live("the environment axis over real tunnels", () => {
 				if (prop === "getActiveTools") return () => [...active.list];
 				if (prop === "setActiveTools") return (next: string[]): void => void (active.list = [...next]);
 				if (prop === "getAllTools") return () => [];
-				if (prop === "events") return { emit: () => {} };
+				if (prop === "events") return { emit: () => {}, on: () => () => {} };
 				return (): undefined => undefined;
 			},
 		});
