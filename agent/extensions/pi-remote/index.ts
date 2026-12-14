@@ -48,6 +48,7 @@ import {
 	formatSize,
 	truncateHead,
 	truncateLine,
+	type AgentToolResult,
 	type BashOperations,
 	type FindToolDetails,
 	type GrepToolDetails,
@@ -417,7 +418,11 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 			});
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.matches.length === 0) {
-				return appendResultText({ content: [{ type: "text", text: "No matches found" }], details: undefined }, [envLine(config, target)]);
+				// The annotation keeps the literals exact: appendResultText's generic
+				// infers T from the argument, and an unannotated literal would widen
+				// `type: "text"` to `string` — the pi boundary refuses the widened shape.
+				const empty: AgentToolResult<GrepToolDetails | undefined> = { content: [{ type: "text", text: "No matches found" }], details: undefined };
+				return appendResultText(empty, [envLine(config, target)]);
 			}
 			// Context lines per match window, as the built-in's formatBlock prints
 			// them: the agent returns matches and context as separate arrays, so
@@ -465,7 +470,8 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 				details.linesTruncated = true;
 			}
 			if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-			return appendResultText({ content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined }, [envLine(config, target)]);
+			const final: AgentToolResult<GrepToolDetails | undefined> = { content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined };
+			return appendResultText(final, [envLine(config, target)]);
 		},
 	});
 }
@@ -493,7 +499,8 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 			const result = await ops.find({ pattern, path: searchPath, limit: effectiveLimit, ...(signal ? { signal } : {}) });
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.paths.length === 0) {
-				return appendResultText({ content: [{ type: "text", text: "No files found matching pattern" }], details: undefined }, [envLine(config, target)]);
+				const empty: AgentToolResult<FindToolDetails | undefined> = { content: [{ type: "text", text: "No files found matching pattern" }], details: undefined };
+				return appendResultText(empty, [envLine(config, target)]);
 			}
 			const relativized = result.paths.map((p) => displayPath(root, searchPath, p));
 			const resultLimitReached = relativized.length >= effectiveLimit;
@@ -511,7 +518,8 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 				details.truncation = truncation;
 			}
 			if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-			return appendResultText({ content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined }, [envLine(config, target)]);
+			const final: AgentToolResult<FindToolDetails | undefined> = { content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined };
+			return appendResultText(final, [envLine(config, target)]);
 		},
 	});
 }
