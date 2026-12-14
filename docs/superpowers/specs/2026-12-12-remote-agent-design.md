@@ -1,10 +1,13 @@
 # pi-remote — compiled remote execution tunnel (design)
 
-Date: 2026-12-12 · Size: project · Status: **rev 5 — approved**
+Date: 2026-12-12 · Size: project · Status: **rev 6 — approved**
 (rev 2 folded in the builder check and the first four user decisions; rev 3
 added in-session multi-host; rev 4 added remote `on_halt` watches; rev 5
-settles subagent behavior. Rev 5 erratum: probe-measured tool-name collision
-semantics folded into Constraints — 2026-12-12.)
+settled subagent behavior; rev 6 added the ENVIRONMENT AXIS — `local` the
+unconditional default, a named host from `remoteAgent` as the routing axis
+above the per-call `host`. Rev 5 erratum: probe-measured tool-name collision
+semantics folded into Constraints — 2026-12-12. Rev 6 plan:
+`docs/superpowers/plans/2026-12-13-remote-environment.md`.)
 
 ## Intent & why
 
@@ -431,6 +434,46 @@ Mandate either way: in remote mode no local-reading search tool may remain
 active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 `session_start` pass (and after `/reload`, per its #855 stale-name handling).
 
+
+### The environment axis (rev 6)
+
+An explicit **environment** sits above the per-call `host`: `local` — the
+machine pi runs on, the UNCONDITIONAL default (decision 1: NO settings key,
+no migration, no notify; a configured `remoteAgent` starts local) — or a named
+host from `remoteAgent`. The state is per-pi-process module state
+(`lib/remote-env.ts`); `currentEnvHost()`'s `undefined` is the local signal
+every consumer understands (the ops gate, `remoteEnabled`, the on-halt
+watchdog pick).
+
+- **The switch** (decision 2): the orchestrator moves the environment with the
+  `set_environment` tool; the human with `/remote-env user@host
+  /path/to/dir` (or `/remote-env local`). A remote target is gated behind its
+  tunnel's readiness BEFORE the move; an optional `cwd` moves the target's cwd
+  as part of the switch. The switch republishes `PI_REMOTE_ENV` +
+  `PI_REMOTE_CWD`, changes the active set, and re-renders the status line.
+- **Routing**: every routed tool resolves `params.host ?? currentEnvHost()`.
+  The per-call `host` parameter survives as a ONE-CALL override — it never
+  moves the environment, and a switch never changes a tool registration. A
+  local environment runs pi's built-in LOCAL ops (the local branch never
+  touches the tunnel gate); `user_bash` rides the environment (undefined
+  locally). `opsFor`'s `host ?? cfg.default` is intentionally unchanged — the
+  environment is resolved one layer up, in the tools.
+- **Descendants**: a subagent inherits its parent's environment through
+  `PI_REMOTE_ENV` (the `PI_REMOTE_CWD` pattern), validated against the child's
+  config at `initEnv` — a var naming no known host falls back to local.
+- **Context-awareness, three channels**: (a) dynamic-prompt renders a
+  `## Environment` section — measured: the forced prompt SUPPRESSES the
+  sections pi-remote writes, so dynamic-prompt renders it itself, read from
+  the env modules (not from `event.systemPromptOptions.sections` — the
+  extension load order is unmeasured); pi-remote keeps writing
+  `sections["remote_agents"]` for a plain pi install. (b) The footer status
+  line carries the `env:` token. (c) An `[env …]` line is appended to every
+  routed tool result — bash/write/grep/find AND the vendored read/edit/undo
+  (decision 4).
+- **The board** (decision 3): the states file's schema v3 carries the writer's
+  `env`; the merge marks the host a live session works in with `here` — the
+  kanban board's `(here)`.
+
 ## Security
 
 - All traffic rides inside SSH connections; agents bind **nothing** (stdio
@@ -456,6 +499,9 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - **`host` parameter on every routed tool** (schema extension of the
   registrations pi-remote owns; better-edit seam carries it for read/edit),
   defaulting to the primary; `user_bash` routes to the primary (rev 3).
+  (rev 6: superseded by the environment axis — routing follows the current
+  environment; `host` is a one-call override; `user_bash` rides the
+  environment.)
 - **Per-tunnel lifecycle and failure isolation**: one host down errors only
   that host's calls (rev 3).
 - **Undo keyed by `(host, path)`** (rev 3).
@@ -498,6 +544,12 @@ active; `pi.setActiveTools` pruning must re-apply after pi-fff's
 - NDJSON + base64 framing, 64 KiB chunks, id-tagged concurrency.
 - Push via `cat` over ssh with tmp+mv replace.
 - Inert without config; status line while active; no `/remote` command in v1.
+- **The environment axis** (rev 6, user decisions binding): (1) NO
+  `remoteDefault` key — a new session is always local first; (2) `/remote-env
+  user@host /path/to/dir` (human) + `set_environment` (tool); (3) the board
+  marks the current environment (`here`, states schema v3); (4) the vendored
+  read/edit/undo results carry the `[env …]` line too (a vendored-copy diff is
+  accepted).
 
 ## What's left to the builder
 
