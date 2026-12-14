@@ -1,6 +1,7 @@
 /**
- * Tests for the transcript parser (lib/analytics.ts) — the analytics engine's
- * single reader of session JSONL.
+ * Tests for the transcript parser and the task segmenter (lib/analytics.ts)
+ * — the analytics engine's single reader of session JSONL and its task
+ * splitter.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
@@ -9,7 +10,7 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseTranscript } from "./analytics.js";
+import { parseTranscript, segmentTasks, WAKE_PREFIXES } from "./analytics.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -100,10 +101,11 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(6);
-		expect(entries[0]).toEqual({
-			kind: "session",
-			ts: "2026-11-30T03:17:15.010Z",
-		});
+	expect(entries[0]).toEqual({
+		kind: "session",
+		ts: "2026-11-30T03:17:15.010Z",
+		cwd: "/home/joseph/market",
+	});
 		expect(entries[1]).toEqual({
 			kind: "model_change",
 			ts: "2026-11-30T03:17:15.682Z",
@@ -147,7 +149,7 @@ describe("parseTranscript", () => {
 		});
 	});
 
-	test("a user message carries its role and nothing else", () => {
+	test("a user message carries its role and its text", () => {
 		const path = fixture("user", [
 			JSON.stringify({
 				type: "message",
@@ -164,11 +166,12 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(1);
-		expect(entries[0]).toEqual({
-			kind: "message",
-			ts: "2026-11-30T03:19:10.255Z",
-			role: "user",
-		});
+	expect(entries[0]).toEqual({
+		kind: "message",
+		ts: "2026-11-30T03:19:10.255Z",
+		role: "user",
+		text: "hello",
+	});
 	});
 
 	test("custom and custom_message entries become Custom with their customType", () => {
@@ -310,4 +313,107 @@ describe("parseTranscript", () => {
 		}
 	});
 
+});
+
+// ---------------------------------------------------------------------------
+// segmentTasks
+// ---------------------------------------------------------------------------
+
+/** JSONL record builders for the segmenter fixtures — the shapes
+ * `parseTranscript` accepts. */
+const sessionRecord = (ts: string, cwd: string): string =>
+	JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: ts, cwd });
+
+const userMsg = (ts: string, text: string): string =>
+	JSON.stringify({ type: "message", id: `u-${ts}`, parentId: "s1", timestamp: ts, message: { role: "user", content: [{ type: "text", text }] } });
+
+const assistantMsg = (ts: string): string =>
+	JSON.stringify({ type: "message", id: `a-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [] } });
+
+const bashMsg = (ts: string): string =>
+	JSON.stringify({ type: "message", id: `b-${ts}`, parentId: "s1", timestamp: ts, message: { role: "bashExecution", content: [] } });
+
+const kanbanReminder = (ts: string): string =>
+	JSON.stringify({ type: "custom_message", customType: "kanban-reminder", content: "Not done yet: 1 kanban card still needs you.", id: `k-${ts}`, parentId: "s1", timestamp: ts, display: true });
+
+describe("segmentTasks", () => {
+	test("WAKE_PREFIXES is the injected-message grammar", () => {
+		expect(WAKE_PREFIXES).toEqual(["[subagent update", "[on_halt]", "[RALPH LOOP", "ultrawork — MAXIMUM INTENSITY MODE"]);
+	});
+
+	test("wakes merge into the open task; a genuine request mid-delegation starts a new one", () => {
+		const path = fixture("segment", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg("2026-12-01T00:00:01.000Z", "do X"),
+			assistantMsg("2026-12-01T00:00:02.000Z"),
+			userMsg("2026-12-01T00:00:03.000Z", "[subagent update — delivered automatically, not typed by the user]"),
+			kanbanReminder("2026-12-01T00:00:04.000Z"),
+			userMsg("2026-12-01T00:10:00.000Z", "do Y"),
+			assistantMsg("2026-12-01T00:10:01.000Z"),
+			userMsg("2026-12-01T00:10:02.000Z", "[on_halt] watch halt-1 — success"),
+		]);
+
+		const tasks = segmentTasks(parseTranscript(path));
+
+		expect(tasks).toHaveLength(2);
+		expect(tasks[0]!.id).toBe("2026-12-01T00:00:01.000Z");
+		expect(tasks[0]!.projectId).toBe("/home/joseph/market");
+		expect(tasks[0]!.startTs).toBe(Date.parse("2026-12-01T00:00:01.000Z"));
+		expect(tasks[0]!.endTs).toBe(Date.parse("2026-12-01T00:00:04.000Z"));
+		expect(tasks[0]!.thinkTimeMs).toBe(Date.parse("2026-12-01T00:10:00.000Z") - Date.parse("2026-12-01T00:00:04.000Z"));
+		expect(tasks[0]!.entries).toHaveLength(4);
+		expect(tasks[0]!.entries[3]!.kind).toBe("custom");
+		expect(tasks[1]!.id).toBe("2026-12-01T00:10:00.000Z");
+		expect(tasks[1]!.startTs).toBe(Date.parse("2026-12-01T00:10:00.000Z"));
+		expect(tasks[1]!.endTs).toBe(Date.parse("2026-12-01T00:10:02.000Z"));
+		expect(tasks[1]!.thinkTimeMs).toBe(0);
+		expect(tasks[1]!.entries).toHaveLength(3);
+	});
+
+	test("a session with only injected wakes yields no tasks", () => {
+		const path = fixture("wakes-only", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg("2026-12-01T00:00:01.000Z", "[subagent update — delivered automatically, not typed by the user]"),
+			userMsg("2026-12-01T00:00:02.000Z", "[on_halt] watch halt-1 — success"),
+			userMsg("2026-12-01T00:00:03.000Z", "[RALPH LOOP 0/25] You are running in a completion loop."),
+			kanbanReminder("2026-12-01T00:00:04.000Z"),
+			userMsg("2026-12-01T00:00:05.000Z", "ultrawork — MAXIMUM INTENSITY MODE\n\n- Explore aggressively and in parallel; prefer several independent probes over one cautious step.\n\n[RALPH LOOP 0/25] You are running in a completion loop."),
+		]);
+
+		expect(segmentTasks(parseTranscript(path))).toEqual([]);
+	});
+
+	test("a session with no user messages yields no tasks", () => {
+		const path = fixture("no-user", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			assistantMsg("2026-12-01T00:00:01.000Z"),
+		]);
+
+		expect(segmentTasks(parseTranscript(path))).toEqual([]);
+	});
+
+	test("a bashExecution message is a message, not a task boundary", () => {
+		const path = fixture("bash", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg("2026-12-01T00:00:01.000Z", "do X"),
+			bashMsg("2026-12-01T00:00:02.000Z"),
+			userMsg("2026-12-01T00:00:03.000Z", "do Y"),
+		]);
+
+		const tasks = segmentTasks(parseTranscript(path));
+
+		expect(tasks).toHaveLength(2);
+		expect(tasks[0]!.entries).toHaveLength(2);
+		expect(tasks[0]!.entries[1]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:02.000Z", role: "bashExecution" });
+	});
+
+	test("a transcript with no session header gets an empty projectId", () => {
+		const path = fixture("no-session", [userMsg("2026-12-01T00:00:01.000Z", "do X")]);
+
+		const tasks = segmentTasks(parseTranscript(path));
+
+		expect(tasks).toHaveLength(1);
+		expect(tasks[0]!.projectId).toBe("");
+		expect(tasks[0]!.id).toBe("2026-12-01T00:00:01.000Z");
+	});
 });

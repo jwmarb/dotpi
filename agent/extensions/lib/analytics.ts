@@ -19,6 +19,11 @@
  * corpus entries do); the message-level `durationMs` is kept on the `message`
  * entry instead, as the union's own `durationMs?` field.
  *
+ * NOTE: `segmentTasks` (below) reads two fields beyond the plan's union:
+ * the `session` entry's `cwd` (the project id) and a user message's text
+ * (the wake grammar). Both are kept when present, as optional fields on
+ * their variants.
+ *
  * @module lib/analytics
  */
 import { readFileSync } from "node:fs";
@@ -43,12 +48,13 @@ export interface Usage {
 
 /** One parsed line of a session transcript. */
 export type TranscriptEntry =
-	| { kind: "session"; ts: string }
+	| { kind: "session"; ts: string; cwd?: string }
 	| { kind: "model_change"; ts: string; provider: string; modelId: string }
 	| {
 			kind: "message";
 			ts: string;
 			role: string;
+			text?: string;
 			provider?: string;
 			model?: string;
 			usage?: Usage;
@@ -90,8 +96,10 @@ function mapEntry(record: unknown, line: string): TranscriptEntry {
 	const ts = str(rec["timestamp"]);
 	if (ts === undefined) return { kind: "unknown", line };
 	switch (rec["type"]) {
-		case "session":
-			return { kind: "session", ts };
+		case "session": {
+			const cwd = str(rec["cwd"]);
+			return { kind: "session", ts, ...(cwd !== undefined ? { cwd } : {}) };
+		}
 		case "model_change": {
 			const provider = str(rec["provider"]);
 			const modelId = str(rec["modelId"]);
@@ -120,6 +128,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string): Tra
 	const message = raw as Record<string, unknown>;
 	const role = str(message["role"]);
 	if (role === undefined) return { kind: "unknown", line };
+	const text = role === "user" ? textOf(message["content"]) : undefined;
 	if (role === "toolResult") {
 		const durationMs = num(message["durationMs"]);
 		return {
@@ -137,6 +146,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string): Tra
 		kind: "message",
 		ts,
 		role,
+		...(text !== undefined ? { text } : {}),
 		...(provider !== undefined ? { provider } : {}),
 		...(model !== undefined ? { model } : {}),
 		...(usage !== undefined ? { usage } : {}),
@@ -178,6 +188,25 @@ function usageOf(message: Record<string, unknown>): Usage | undefined {
 	if (input === undefined || output === undefined || cacheRead === undefined || cost === undefined) return undefined;
 	return { input, output, cacheRead, cost };
 }
+
+/** The text of a user message's content: every `text` block, joined by
+ * newlines. The wake grammar (`WAKE_PREFIXES`) reads it; no other consumer
+ * does (yet). */
+function textOf(raw: unknown): string | undefined {
+	if (typeof raw === "string") return raw;
+	if (!Array.isArray(raw)) return undefined;
+	const texts: string[] = [];
+	for (const block of raw) {
+		if (typeof block !== "object" || block === null) continue;
+		const b = block as Record<string, unknown>;
+		if (b["type"] === "text") {
+			const text = str(b["text"]);
+			if (text !== undefined) texts.push(text);
+		}
+	}
+	return texts.length > 0 ? texts.join("\n") : undefined;
+}
+
 const str = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : undefined;
 
@@ -186,3 +215,114 @@ const num = (value: unknown): number | undefined =>
 
 const bool = (value: unknown): boolean | undefined =>
 	typeof value === "boolean" ? value : undefined;
+
+/**
+ * The injected-message grammar: a user message whose text starts with one of
+ * these is a wake — a subagent update, an `[on_halt]` completion, a ralph-loop
+ * drive — not a genuine user request. Kanban nudges arrive as `custom`
+ * entries (`customType` `kanban-reminder`) and are wakes by their kind.
+ *
+ * Encoded from the corpus (54 sessions, 650 user messages; first-line
+ * counts): 340 `[subagent update`, 18 `[on_halt]`, 48 `ultrawork — MAXIMUM
+ * INTENSITY MODE`, 50 kanban-reminder customs. `[RALPH LOOP` is the
+ * non-ultrawork continuation form (`renderContinuation` in
+ * `ralph-loop/lib.ts`); 0 first-line hits in the corpus, encoded anyway.
+ * The ultrawork drive is matched by the directive's first line because the
+ * `[RALPH LOOP n/cap]` marker sits mid-text inside it (`ULTRAWORK_DIRECTIVE`
+ * in `ralph-loop/lib.ts` is prepended to the loop text).
+ */
+export const WAKE_PREFIXES: readonly string[] = ["[subagent update", "[on_halt]", "[RALPH LOOP", "ultrawork — MAXIMUM INTENSITY MODE"];
+
+/** The `customType` of the kanban nudge: an injected wake, never a task start. */
+const KANBAN_WAKE_TYPE = "kanban-reminder";
+
+/**
+ * One task: a genuine user request, merged with the wakes it causes (subagent
+ * updates, `[on_halt]` completions, ralph-loop drives, kanban reminders) up to
+ * the next genuine request or session end.
+ */
+export interface Task {
+	/** The ISO ts of the task's first entry — stable across runs while the
+	 * transcript prefix is unchanged. */
+	id: string;
+	/** The session's `cwd`: the project directory. `""` when the transcript
+	 * carries no session header with `cwd`. */
+	projectId: string;
+	/** `Date.parse` of the task's first entry's ts; NaN if it is unparseable. */
+	startTs: number;
+	/** `Date.parse` of the task's last timestamped entry's ts — a crash-tail
+	 * `unknown` has none, so the task ends at its last timestamped entry. */
+	endTs: number;
+	/** Milliseconds from this task's end to the next task's start; 0 for the
+	 * last task (no next task). */
+	thinkTimeMs: number;
+	/** Every entry from the task's first entry to its last, inclusive — the
+	 * wakes it causes included. Entries before the first genuine request (the
+	 * session header) belong to no task. */
+	entries: TranscriptEntry[];
+}
+
+/**
+ * Splits a transcript into tasks: one per genuine user request, each merged
+ * with the wakes it causes, up to the next genuine request or session end.
+ * Zero genuine user messages → `[]`.
+ */
+export function segmentTasks(entries: TranscriptEntry[]): Task[] {
+	const tasks: Task[] = [];
+	let current: TranscriptEntry[] = [];
+	let projectId = "";
+	let sessionSeen = false;
+	for (const entry of entries) {
+		if (entry.kind === "session" && !sessionSeen) {
+			sessionSeen = true;
+			projectId = entry.cwd ?? "";
+		}
+		if (entry.kind === "message" && entry.role === "user" && !isWake(entry)) {
+			if (current.length > 0) tasks.push(makeTask(current, projectId));
+			current = [entry];
+		} else if (current.length > 0) {
+			current.push(entry);
+		}
+	}
+	if (current.length > 0) tasks.push(makeTask(current, projectId));
+	for (let i = 0; i + 1 < tasks.length; i++) {
+		tasks[i]!.thinkTimeMs = tasks[i + 1]!.startTs - tasks[i]!.endTs;
+	}
+	return tasks;
+}
+
+/** True when the entry is an injected wake, not a genuine user request: a
+ * user message whose text starts with a `WAKE_PREFIXES` entry, or a
+ * kanban-reminder `custom` entry. */
+function isWake(entry: TranscriptEntry): boolean {
+	if (entry.kind === "custom") return entry.customType === KANBAN_WAKE_TYPE;
+	if (entry.kind === "message" && entry.role === "user") {
+		const text = entry.text ?? "";
+		return WAKE_PREFIXES.some((prefix) => text.startsWith(prefix));
+	}
+	return false;
+}
+
+/** The task for one slice of entries: the first entry is the request; the
+ * task ends at its last timestamped entry (a crash-tail `unknown` has no ts). */
+function makeTask(slice: TranscriptEntry[], projectId: string): Task {
+	const first = slice[0]!;
+	const firstTs = first.kind === "unknown" ? "" : first.ts;
+	return {
+		id: firstTs,
+		projectId,
+		startTs: Date.parse(firstTs),
+		endTs: Date.parse(lastTsOf(slice)),
+		thinkTimeMs: 0,
+		entries: slice,
+	};
+}
+
+/** The ts of the last entry that carries one; `""` when none does. */
+function lastTsOf(slice: TranscriptEntry[]): string {
+	for (let i = slice.length - 1; i >= 0; i--) {
+		const entry = slice[i]!;
+		if (entry.kind !== "unknown") return entry.ts;
+	}
+	return "";
+}
