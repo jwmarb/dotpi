@@ -35,6 +35,7 @@ import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
+import { SESSION_ENV_EVENT, SESSION_ENV_SWITCH_REQUEST_EVENT } from "../lib/session-env.js";
 
 interface FakeChild extends EventEmitter {
 	stdin: {
@@ -114,6 +115,10 @@ interface Harness {
 	/** The stateful active set: pi.setActiveTools/getActiveTools over it. */
 	active: { list: string[] };
 	projDir: string;
+	/** Every `pi.events.emit` the extension made, in order (the announce pin). */
+	emitted: Array<{ channel: string; data: unknown }>;
+	/** The fake event bus: emit dispatches to the registered listeners (the reverse pin). */
+	events: { emit: (channel: string, data: unknown) => void; on: (channel: string, handler: (data: unknown) => void) => () => void };
 	serveFor(host: "devhost" | "prodhost"): FakeChild;
 }
 
@@ -205,6 +210,27 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, CapturedCommand>();
 	const active = { list: ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep"] };
+	const emitted: Array<{ channel: string; data: unknown }> = [];
+	const listeners = new Map<string, Array<(data: unknown) => void>>();
+	// The fake event bus: emit records AND dispatches to the registered
+	// listeners (the real pi.events is an EventEmitter), so the announce pin can
+	// read what the extension emitted and the reverse pin can drive its
+	// SESSION_ENV_SWITCH_REQUEST listener.
+	const events = {
+		emit: (channel: string, data: unknown): void => {
+			emitted.push({ channel, data });
+			for (const handler of listeners.get(channel) ?? []) handler(data);
+		},
+		on: (channel: string, handler: (data: unknown) => void): (() => void) => {
+			const list = listeners.get(channel) ?? [];
+			listeners.set(channel, list);
+			list.push(handler);
+			return () => {
+				const i = list.indexOf(handler);
+				if (i >= 0) list.splice(i, 1);
+			};
+		},
+	};
 	const mod = (await import(`./index.js?env=${importCounter++}`)) as { default: (pi: unknown) => void };
 	mod.default({
 		registerTool: (tool: CapturedTool) => {
@@ -223,7 +249,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 		// The self-check reads the OWNER rows: every routed name must be present
 		// with the vendored sentinel, or the mode refuses.
 		getAllTools: () => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } })),
-		events: { emit: () => {} },
+		events,
 	});
 
 	// The real session's first move: session_start — initEnv (local, decision
@@ -254,6 +280,8 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 		commands,
 		active,
 		projDir,
+		emitted,
+		events,
 		serveFor: (host) => {
 			const list = serveByTarget.get(`u@${host}`);
 			const child = list?.at(-1);
@@ -458,5 +486,26 @@ describe("the environment axis (step 6)", () => {
 		const out = await setEnvironment(h, { environment: "devhost" });
 		expect(currentEnv()).toBe("devhost");
 		expect(out).toContain("devhost");
+	});
+
+	test("the announce: every environment move emits SESSION_ENV_EVENT with the new environment", async () => {
+		const h = await bringUp();
+		await setEnvironment(h, { environment: "devhost" });
+		const announce = h.emitted.filter((e) => e.channel === SESSION_ENV_EVENT);
+		expect(announce.length).toBeGreaterThan(0);
+		const last = announce.at(-1)!.data as { env?: unknown; host?: unknown; at?: unknown };
+		expect(last.env).toBe("devhost");
+		expect(last.host).toBe("devhost");
+		expect(typeof last.at).toBe("string");
+	});
+
+	test("the reverse: a SESSION_ENV_SWITCH_REQUEST_EVENT moves the environment (the resume's honour)", async () => {
+		const h = await bringUp();
+		// /sessions resumed a session whose environment is prodhost and asked
+		// pi-remote to move there; the move is async (the readiness gate, then
+		// the switch), so wait for it to land.
+		h.events.emit(SESSION_ENV_SWITCH_REQUEST_EVENT, { env: "prodhost" });
+		for (let i = 0; i < 100 && currentEnv() !== "prodhost"; i++) await tick();
+		expect(currentEnv()).toBe("prodhost");
 	});
 });

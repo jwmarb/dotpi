@@ -116,7 +116,9 @@ function fakePi(tools: CapturedTool[], handlers: Map<string, Handler>): Record<s
 		// (a real pi session has them registered by this extension/the vendored
 		// edit trio).
 		getAllTools: () => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } })),
-		events: { emit: () => {} },
+		// `on` exists so pi-remote's SESSION_ENV_SWITCH_REQUEST listener registers
+		// without crashing; the funnel pins no events, so the bus is inert.
+		events: { emit: () => {}, on: () => () => {} },
 	};
 }
 

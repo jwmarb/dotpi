@@ -57,6 +57,7 @@ import { Type } from "typebox";
 
 import { SENTINEL, type GrepMatch, type RemoteOps } from "../lib/remote-protocol.js";
 import { TUNNEL_STATE_EVENT } from "../lib/tunnel-states.js";
+import { SESSION_ENV_EVENT, SESSION_ENV_SWITCH_REQUEST_EVENT } from "../lib/session-env.js";
 import {
 	LOCAL_ENV,
 	currentEnv,
@@ -103,6 +104,13 @@ const cfg = remoteConfig();
 
 /** The status-line key every pi-remote status write shares. */
 const STATUS_KEY = "pi-remote";
+
+/**
+ * The context of the most recent `session_start` — the SESSION_ENV_SWITCH_REQUEST
+ * listener notifies and re-renders the status through it (the event payload
+ * carries no ctx). Module-level, like sessions.ts's capturedCtx.
+ */
+let capturedRemoteCtx: ExtensionContext | undefined;
 
 /**
  * PI_REMOTE_CWD: the env a subagent child seeds its tunnel cwd from at connect
@@ -550,9 +558,35 @@ function environmentReport(config: RemoteConfig): string {
 function switchEnvironment(config: RemoteConfig, name: string, pi: ExtensionAPI, setStatus: (text: string) => void): void {
 	setEnv(name);
 	publishEnvVar();
+	// The announce (plan task 3): every mover funnels through this one point,
+	// so the sessions extension stamps the live session with the new environment
+	// (last touch wins) whichever mover drove the switch.
+	pi.events?.emit(SESSION_ENV_EVENT, { env: currentEnv(), host: currentEnvHost(), at: new Date().toISOString() });
 	publishRemoteCwdEnv();
 	applyActiveSet(pi);
 	setStatus(statusLineText(config, currentEnv(), tunnelStates()));
+}
+
+/**
+ * Move the environment to a named target (plan task 3) — the reverse of the
+ * announce: /sessions resumed a session whose environment differs from the
+ * current one and asks pi-remote to move there (decision 2: the session is
+ * resumed FIRST, so this move stamps the session being entered). Validate via
+ * resolveEnvName, gate a remote target behind its tunnel's readiness
+ * (opsFor(name).cwd()) BEFORE the move, then switch (which announces). Throws
+ * the resolveEnvName error or the tunnelUnavailable grammar; the environment
+ * stays put on either.
+ */
+async function moveEnvironmentTo(config: RemoteConfig, name: string, pi: ExtensionAPI, setStatus: (text: string) => void): Promise<void> {
+	const resolved = resolveEnvName(name, [LOCAL_ENV, ...hostNames()]);
+	if ("error" in resolved) throw new Error(resolved.error);
+	const env = resolved.env;
+	if (env !== LOCAL_ENV) {
+		// The readiness gate BEFORE the move: an unready tunnel throws the
+		// existing tunnelUnavailable grammar and the environment stays put.
+		await opsFor(env).cwd();
+	}
+	switchEnvironment(config, env, pi, setStatus);
 }
 
 /**
@@ -674,7 +708,29 @@ export default function (pi: ExtensionAPI): void {
 	registerSetEnvironment(pi, cfg);
 	registerRemoteEnvCommand(pi, cfg);
 
+	// Honour a resume's environment request (plan task 3): /sessions resumed a
+	// session whose environment differs from the current one (decision 2: the
+	// session is resumed FIRST, so this move stamps the session being entered,
+	// not the one being left) and asks pi-remote to move there. The move is
+	// async (the readiness gate); the notify rides its settle.
+	pi.events?.on(SESSION_ENV_SWITCH_REQUEST_EVENT, (data: unknown) => {
+		const payload = data as { env?: unknown } | undefined;
+		const env = typeof payload?.env === "string" ? payload.env : undefined;
+		if (env === undefined) return;
+		const setStatus = (text: string): void => {
+			capturedRemoteCtx?.ui.setStatus(STATUS_KEY, text);
+		};
+		void moveEnvironmentTo(cfg, env, pi, setStatus)
+			.then(() => {
+				capturedRemoteCtx?.ui.notify(`pi-remote: environment → ${env}`, "info");
+			})
+			.catch((err: unknown) => {
+				capturedRemoteCtx?.ui.notify(`pi-remote: ${err instanceof Error ? err.message : String(err)}`, "error");
+			});
+	});
+
 	pi.on("session_start", (_event, ctx) => {
+		capturedRemoteCtx = ctx;
 		// The environment axis (step 5d): seed the slot from the config —
 		// PI_REMOTE_ENV when it names a known host (the subagent inheritance),
 		// else local (decision 1: no key, no notify — a new session is local
