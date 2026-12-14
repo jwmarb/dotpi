@@ -4,7 +4,7 @@
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
-  "hideThinkingBlock": true,
+  "hideThinkingBlock": false,
   "steeringMode": "all",
   "extensions": [
     "+builtin:mcp",
@@ -25,7 +25,9 @@
       "maxRetryDelayMs": 60000
     }
   },
-  "remoteAgent": ["joseph@hornet.lan"],
+  "remoteAgent": [
+    "joseph@hornet.lan"
+  ],
   "modelFallback": {
     "chain": [
       {
