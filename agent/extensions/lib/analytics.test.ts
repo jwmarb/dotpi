@@ -1,16 +1,17 @@
 /**
- * Tests for the transcript parser and the task segmenter (lib/analytics.ts)
- * — the analytics engine's single reader of session JSONL and its task
- * splitter.
+ * Tests for the transcript parser, the task segmenter, and the interval-union
+ * time segmenter (lib/analytics.ts) — the analytics engine's single reader of
+ * session JSONL, its task splitter, and its wall-time segmenter.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseTranscript, segmentTasks, WAKE_PREFIXES } from "./analytics.js";
+import { parseTranscript, segmentTasks, segmentTime, type Task, WAKE_PREFIXES } from "./analytics.js";
+import { exitPath, formatExitSidecar, runsDir } from "../subagent-herdr/rundir.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -138,6 +139,7 @@ describe("parseTranscript", () => {
 			kind: "tool_result",
 			ts: "2026-11-30T03:19:38.015Z",
 			durationMs: 33,
+			toolCallId: "call_67cd67bb2d9b4f4fb05906e1",
 		});
 		expect(entries[4]).toEqual({
 			kind: "compaction",
@@ -415,5 +417,109 @@ describe("segmentTasks", () => {
 		expect(tasks).toHaveLength(1);
 		expect(tasks[0]!.projectId).toBe("");
 		expect(tasks[0]!.id).toBe("2026-12-01T00:00:01.000Z");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// segmentTime
+// ---------------------------------------------------------------------------
+
+/** The ISO ts `sec` seconds after the fixture epoch the segmentTime fixtures use. */
+const T = (sec: number): string => new Date(Date.parse("2026-12-01T00:00:00.000Z") + sec * 1000).toISOString();
+
+const assistantMsgDur = (ts: string, durationMs: number): string =>
+	JSON.stringify({ type: "message", id: `a-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [], durationMs } });
+
+const subagentCallMsg = (ts: string, callId: string): string =>
+	JSON.stringify({ type: "message", id: `s-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [{ type: "toolCall", id: callId, name: "subagent", arguments: {} }] } });
+
+const toolResultMsg = (ts: string, extra: { toolCallId?: string; runId?: string; durationMs?: number }): string =>
+	JSON.stringify({
+		type: "message",
+		id: `t-${ts}`,
+		parentId: "s1",
+		timestamp: ts,
+		message: {
+			role: "toolResult",
+			content: [],
+			toolCallId: extra.toolCallId,
+			durationMs: extra.durationMs,
+			...(extra.runId !== undefined ? { details: { ok: true, task: extra.runId } } : {}),
+		},
+	});
+
+const compactionMsg = (ts: string): string =>
+	JSON.stringify({ type: "compaction", id: `c-${ts}`, parentId: "s1", timestamp: ts, summary: "x" });
+
+/** A runs dir holding one run dir for `runId`: the child's session file, and its `.exit` sidecar when `exitAt` is given. */
+const runsDirFixture = (runId: string, exitAt: number | undefined): string => {
+	const parent = join(tmpdir(), `analytics-runs-${runId}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+	const dir = join(runsDir(parent), runId);
+	mkdirSync(dir, { recursive: true });
+	const sessionFile = join(dir, `2026-12-01T00-00-00-000Z_${runId}.jsonl`);
+	writeFileSync(sessionFile, "");
+	if (exitAt !== undefined) writeFileSync(exitPath(sessionFile), formatExitSidecar(exitAt));
+	return parent;
+};
+
+/** The fixture's single task: `segmentTasks`'s first and only result. */
+const firstTask = (path: string): Task => segmentTasks(parseTranscript(path))[0]!;
+
+describe("segmentTime", () => {
+	test("the union honours precedence: an overlap counts once, to the higher class", () => {
+		const path = fixture("segment-time", [
+			sessionRecord("2026-11-30T23:59:59.000Z", "/home/joseph/market"),
+			userMsg(T(0), "do X"),
+			subagentCallMsg(T(1), "c1"),
+			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ab12" }),
+			assistantMsgDur(T(3), 2000),
+			toolResultMsg(T(5), { toolCallId: "c2", durationMs: 1000 }),
+			assistantMsgDur(T(12), 2000),
+			toolResultMsg(T(15), { toolCallId: "c3", durationMs: 1000 }),
+			compactionMsg(T(17)),
+			assistantMsg(T(20)),
+		]);
+		const runsDir = runsDirFixture("sub-ab12", Date.parse(T(10)));
+
+		const segments = segmentTime(firstTask(path), runsDir);
+
+		// The subagent's [T(1), T(10)] wins the overlaps: the model's [T(1), T(3)]
+		// and the tool's [T(4), T(5)] sit inside it and add nothing. What remains:
+		// model [T(10), T(12)], tool [T(14), T(15)], compaction [T(15), T(17)] (the
+		// delta from the T(15) entry), gap [T(0), T(1)] + [T(12), T(14)] +
+		// [T(17), T(20)].
+		expect(segments).toStrictEqual({ modelMs: 2000, toolMs: 1000, subagentMs: 9000, compactionMs: 2000, gapMs: 6000 });
+		// The classes and the gap tile the task's 20 s wall time exactly.
+		expect(segments.subagentMs + segments.modelMs + segments.toolMs + segments.compactionMs + segments.gapMs).toBe(20000);
+	});
+
+	test("a subagent run with no `.exit` sidecar caps at the task end", () => {
+		const path = fixture("segment-time-no-sidecar", [
+			sessionRecord("2026-11-30T23:59:59.000Z", "/home/joseph/market"),
+			userMsg(T(0), "do X"),
+			subagentCallMsg(T(1), "c1"),
+			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ff99" }),
+			assistantMsg(T(20)),
+		]);
+		const runsDir = runsDirFixture("sub-ff99", undefined);
+
+		const segments = segmentTime(firstTask(path), runsDir);
+
+		expect(segments).toStrictEqual({ modelMs: 0, toolMs: 0, subagentMs: 19000, compactionMs: 0, gapMs: 1000 });
+	});
+
+	test("a child outliving the task counts up to the task end", () => {
+		const path = fixture("segment-time-late", [
+			sessionRecord("2026-11-30T23:59:59.000Z", "/home/joseph/market"),
+			userMsg(T(0), "do X"),
+			subagentCallMsg(T(1), "c1"),
+			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ff99" }),
+			assistantMsg(T(20)),
+		]);
+		const runsDir = runsDirFixture("sub-ff99", Date.parse(T(30)));
+
+		const segments = segmentTime(firstTask(path), runsDir);
+
+		expect(segments).toStrictEqual({ modelMs: 0, toolMs: 0, subagentMs: 19000, compactionMs: 0, gapMs: 1000 });
 	});
 });
