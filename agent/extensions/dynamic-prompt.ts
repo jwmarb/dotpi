@@ -20,6 +20,8 @@ import { agentDir, skillsDir } from './lib/layout.js';
 import { promptMcpServersSection } from './lib/mcp-config.js';
 import { projectRoots, TrustRequiringSnapshot, type ResourceRoots } from './lib/project-layer.js';
 import { KANBAN_TOOL, QUESTIONNAIRE_TOOL, derivePromptInputs } from './lib/prompt-inputs.js';
+import { currentEnv, envPromptSection } from './lib/remote-env.js';
+import { remoteConfig, remoteCwds } from './lib/remote-tunnel.js';
 import { groupByCategory } from './lib/skill-categories.js';
 import {
   SkillActivation,
@@ -207,11 +209,17 @@ export default function (pi: ExtensionAPI) {
     // (the config, pre-connection), so the model still learns which servers exist
     // and that `tool_search` is how to reach their tools. No indirect server (or
     // an unreadable config) yields '' and a prompt byte-identical to before.
+    // The environment axis (the every-turn channel): read from the modules,
+    // NOT from event.systemPromptOptions.sections — the forced prompt below
+    // SUPPRESSES the sections pi-remote writes (and the extension load order
+    // is unmeasured). No remoteAgent ⇒ "" ⇒ byte-identical.
+    const remoteCfg = remoteConfig();
     const orchestratorPrompt = buildOrchestratorPrompt({
       ...inputs.buildOptions,
       // pi loaded `mcp.json` from this process's own profile, which is exactly
       // what `agentDir()` resolves.
       mcpServersSection: promptMcpServersSection(agentDir()),
+      environmentSection: remoteCfg ? envPromptSection(remoteCfg, currentEnv(), remoteCwds(), {}) : "",
     });
 
     // Replace the default prompt entirely with the orchestrator prompt
@@ -475,6 +483,15 @@ export function buildOrchestratorPrompt(opts: {
    * is rendered verbatim.
    */
   mcpServersSection?: string;
+  /**
+   * The `## Environment` section body (the environment axis's every-turn
+   * channel): the forced prompt SUPPRESSES the sections pi-remote writes, so
+   * the caller renders it here — read from `lib/remote-env.js` +
+   * `lib/remote-tunnel.js`, NOT from `event.systemPromptOptions.sections` (the
+   * extension load order is unmeasured). Absent or blank (no `remoteAgent`)
+   * renders nothing: the prompt is byte-identical.
+   */
+  environmentSection?: string;
   /**
    * The clock, for the `Current date:` footer. Injected rather than read so a
    * test can pin the footer without freezing time globally; production omits it
@@ -959,6 +976,21 @@ ${renderSkillCategories(catalogSkills, opts.skillsLibrary)}
 `
       : '';
 
+  // --- Environment section ---
+  // The environment axis's every-turn channel: which environment the session
+  // routes by, rendered right after the header block. The caller reads it from
+  // the env modules (the sections pi-remote writes are SUPPRESSED by the
+  // forced prompt). Absent or blank renders nothing: byte-identical.
+  const environmentSection =
+    opts.environmentSection && opts.environmentSection.trim().length > 0
+      ? `
+## Environment
+
+${opts.environmentSection.trim()}
+`
+      : '';
+
+
   // --- MCP servers section ---
   // pi's own servers section, re-emitted because the forced prompt above left
   // core no place to render it. The text is pi's and stays pi's: it already
@@ -1068,5 +1100,5 @@ When given a task:
 - If you're unsure, read relevant files before making assumptions${opts.hasQuestionnaire ? `\n- If reading the code cannot resolve the uncertainty, ask via the \`${QUESTIONNAIRE_TOOL}\` tool instead of assuming` : ''}
 - Communicate your plan to the user for complex or risky operations
 
-${askUserSection}${toolSection}${agentSection}${boardSection}${planningSection}${delegationSection}${qualityPassSection}${skillSection}${mcpSection}${contextSection}${guidelinesSection}${customSection}${appendSection}${footer}`;
+${environmentSection}${askUserSection}${toolSection}${agentSection}${boardSection}${planningSection}${delegationSection}${qualityPassSection}${skillSection}${mcpSection}${contextSection}${guidelinesSection}${customSection}${appendSection}${footer}`;
 }

@@ -1389,6 +1389,38 @@ describe("the MCP servers section", () => {
   });
 });
 
+describe("the ## Environment section (the environment axis)", () => {
+  test("renders under its own heading, right after the header block", () => {
+    const p = build({ environmentSection: "Current environment: LOCAL machine (/work/repo)\n\nbody text" });
+    expect(p).toContain("## Environment");
+    expect(p).toContain("Current environment: LOCAL machine (/work/repo)");
+    // Right after the header block: after ## Error Handling, before the footer.
+    const envAt = p.indexOf("## Environment");
+    expect(p.indexOf("## Error Handling")).toBeLessThan(envAt);
+    expect(envAt).toBeLessThan(p.indexOf("Current date:"));
+  });
+
+  test("renders before the inventories when they are present", () => {
+    const p = build({
+      toolInventory: [{ name: "bash", description: "run" }],
+      contextInventory: [{ path: "/work/repo/AGENTS.md" }],
+      environmentSection: "Current environment: LOCAL machine (/work/repo)",
+    });
+    expect(p.indexOf("## Environment")).toBeLessThan(p.indexOf("## Available Tools"));
+    expect(p.indexOf("## Environment")).toBeLessThan(p.indexOf("## Project Context"));
+  });
+
+  test("absent or blank: the prompt is byte-identical (the no-config pin)", () => {
+    // No remoteAgent ⇒ the caller passes "": the prompt is then byte-identical
+    // to the one this builder shipped before the field existed.
+    const before = build();
+    expect(build({ environmentSection: undefined })).toBe(before);
+    expect(build({ environmentSection: "" })).toBe(before);
+    expect(build({ environmentSection: "  \n " })).toBe(before);
+  });
+});
+
+
 describe("caller-supplied text", () => {
   test("a custom prompt and an appended prompt both land", () => {
     const p = build({ customPrompt: "CUSTOM-MARK", appendSystemPrompt: "APPEND-MARK" });
