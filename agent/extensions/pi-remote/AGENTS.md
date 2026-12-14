@@ -2,8 +2,10 @@
 
 The extension half of pi-remote (plan Task 9). `index.ts` is the wiring: it re-registers the
 built-in `bash`, `write`, `grep` and `find` with an optional `host` literal-union parameter,
-routing every call through the per-host tunnels in `lib/remote-tunnel.ts` — the single policy
-gate, so there is no silent local fallback, ever. The Rust agent lives in `rust/`; its built
+routing every call BY THE CURRENT ENVIRONMENT (`lib/remote-env.ts`): a remote environment
+through the per-host tunnels in `lib/remote-tunnel.ts` — the single policy gate, so there is
+no silent local fallback, ever — and a local environment through pi's built-in LOCAL ops (the
+local branch never touches the tunnel gate). The Rust agent lives in `rust/`; its built
 binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
 
 - **Inert without configuration.** No `remoteAgent.hosts` (global `agent/settings.json` or a
@@ -17,9 +19,10 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
   lifts the refusal. The edit trio (`read`/`edit`/`undo_last_edit`) IS checked:
   the vendored copy carries the sentinel, so an incumbent winning one of them
   refuses the mode (the e2e pins the winner map).
-- **Search mandate.** In remote mode the fff search family (`ffgrep`/`fffind`/…) is deactivated
-  via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured it);
-  `grep`/`find` are ours and stay active.
+- **Search mandate.** In a REMOTE environment the fff search family (`ffgrep`/`fffind`/…) is
+  deactivated via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured
+  it); `grep`/`find` are ours and stay active. In a LOCAL environment the saved family is
+  RESTORED (`restoreLocalSearchTools`, the saved set captured once at `session_start`).
 - **The cross-session states file.** Every process with `remoteAgent` publishes its whole registry
   (`lib/remote-tunnel.ts`'s `notify` funnel → `publishStates`, before `stateListener`) to
   `$XDG_RUNTIME_DIR/pi-remote/tunnels/<pid>.json` on every state change — the agent-dir
@@ -27,10 +30,48 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
   kanban board reads it for its Hosts section, a write failure is swallowed, and `TUNNEL_STATE_EVENT`
   is emitted — same process only (`pi.events` is a per-process EventEmitter), so it repaints this
   process's board immediately; another process's board learns on its 5 s poll.
-- **`!` commands** (`user_bash`) ride the primary tunnel; a user command carries no `host`
-  (noted, not fixed in v1). A refusal or a down tunnel throws loudly.
+- **`!` commands** (`user_bash`) ride the CURRENT environment: a local one returns undefined
+  (pi runs them locally); a remote one rides that host's tunnel. A user command carries no
+  `host` (noted, not fixed in v1). A refusal or a down tunnel throws loudly.
 - **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel
   state transitions append to `agent/logs/pi-remote.log` through the lib's `appendLog`.
+
+## Environment (the routing axis)
+
+An explicit ENVIRONMENT axis sits above the per-call `host` (plan
+`docs/superpowers/plans/2026-12-13-remote-environment.md`): `local` — the machine pi runs
+on, the UNCONDITIONAL default (decision 1: NO settings key, no migration, no notify — a
+configured `remoteAgent` now starts local) — or a named host from `remoteAgent`. The state
+lives in `lib/remote-env.ts` (per-pi-process module state; `currentEnvHost()`'s `undefined`
+is the local signal every consumer understands).
+
+- **The switch.** The orchestrator moves it with the `set_environment` tool; the human with
+  `/remote-env user@host /path/to/dir` (or `/remote-env local`). A remote target is gated
+  behind its tunnel's readiness (`opsFor(name).cwd()`) BEFORE the environment moves — an
+  unready tunnel throws the existing `tunnelUnavailable` grammar and the environment stays
+  put; an optional `cwd` moves the target's cwd as part of the switch. The switch
+  republishes `PI_REMOTE_ENV` + `PI_REMOTE_CWD`, changes the active set, and re-renders the
+  status line.
+- **Routing.** Every routed tool resolves `params.host ?? currentEnvHost()`. The per-call
+  `host` parameter survives as a ONE-CALL override — it never moves the environment, and
+  the environment never changes a registration (no `unregisterTool`; tools keep their
+  `host` params at every load).
+- **Descendants.** A subagent inherits its parent's environment through `PI_REMOTE_ENV`
+  (the `PI_REMOTE_CWD` pattern), validated against the child's config at `initEnv` — a var
+  naming no known host falls back to local, never to a phantom. A `/reload` re-runs
+  `initEnv`, and the published var carries the session's environment across it.
+- **Context-awareness, three channels.** (a) dynamic-prompt renders a `## Environment`
+  section — MEASURED RULING: `dynamic-prompt.ts` returns `{systemPrompt}`, which SUPPRESSES
+  the sections pi-remote writes, so the section is rendered by dynamic-prompt itself, read
+  from `lib/remote-env.ts` + `lib/remote-tunnel.ts` (NOT from
+  `event.systemPromptOptions.sections` — the extension load order is unmeasured); pi-remote
+  keeps writing `sections["remote_agents"]` for a plain pi install. (b) The footer status
+  line carries the `env:` token. (c) An `[env …]` line is appended to every routed tool
+  result — bash/write/grep/find AND the vendored read/edit/undo (`stampEnvLine`,
+  decision 4).
+- **The board.** The states file's schema v3 carries the writer's `env`; the merge marks
+  the host a live session works in with `here` — the kanban board's `(here)` (decision 3).
+
 
 ## The wire ops (protocol 3) + the cwd lifetime rule
 

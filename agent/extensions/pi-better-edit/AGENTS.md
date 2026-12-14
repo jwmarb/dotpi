@@ -16,21 +16,27 @@ Upstream is unmodified except for these files (plan Task 11,
 
 | File | What the seam adds |
 |---|---|
-| `src/remote-ops.ts` | NEW — the whole seam: `setRemoteOps`/`remoteOps`/`remoteEnabled`/`withHost`/`activeHost`/`fileKey`/`unfileKey`/`hostParamSchema`, over `lib/remote-tunnel.ts` (`opsFor`, `remoteConfig`) and `lib/remote-protocol.ts` (`RemoteOps`, `SENTINEL`). |
+| `src/remote-ops.ts` | NEW — the whole seam: `setRemoteOps`/`remoteOps`/`remoteEnabled`/`withHost`/`activeHost`/`fileKey`/`unfileKey`/`hostOfKey`/`hostParamSchema`/`stampEnvLine`, over `lib/remote-tunnel.ts` (`opsFor`, `remoteConfig`, `remoteCwds`), `lib/remote-env.ts` (`currentEnvHost`, `LOCAL_ENV`, `envLabel`) and `lib/remote-protocol.ts` (`RemoteOps`, `SENTINEL`). The environment axis (plan 2026-12-13): `remoteEnabled()` is configured AND the current environment routes remotely; `activeHost()` resolves the per-call `host` override (which never moves the environment) over the environment's host; `stampEnvLine` appends the `[env …]` line (decision 4). |
 | `src/fs-write.ts` | `readBytes`/`writeAtomic` delegate to `remoteOps()` (`readFile`/`mkdir`+`writeFile`); `resolveTarget` returns the path unchanged in remote mode, because the tunnel applies the path policy and a local `lstat` walk would resolve a remote path against the local tree. |
-| `src/read.ts`, `src/edit.ts`, `src/edit-undo.ts` | `host` schema parameter (declared only in remote mode), `SENTINEL` appended to the tool description, `execute` wrapped in `withHost(params.host, …)`; the edit adapter lifts `host` out before the strict payload admission and the presenter. |
+| `src/read.ts`, `src/edit.ts`, `src/edit-undo.ts` | `host` schema parameter (declared only in remote mode), `SENTINEL` appended to the tool description, `execute` wrapped in `withHost(params.host, …)` and its result stamped with the `[env …]` line (`stampEnvLine`, decision 4 — the routing is otherwise silent); the edit adapter lifts `host` out before the strict payload admission and the presenter. |
 | `src/undo-store.ts` | undo rows keyed `(host, path)` at `upsertUndo`/`getUndoEntry`/`deleteUndo` (the three primitives `readUndo`/`writeUndo`/`removeUndo` route through); transaction rows are unkeyed in `parseUndoRows`, where the stored path feeds file I/O back. |
 | `src/snapshot-store/index.ts` | the per-path hash-anchor store keyed `(host, path)` at its public entry points — the single layer both `snapshotIOFor` (the `hashesFor` path) and the direct callers go through. |
 | `package.json`, `tsconfig.json` | manifest for a directory extension (`pi.extensions: ["./index.ts"]`, no `main`/`dist`, runtime deps only) and the typecheck scope. |
 
 Inert without configuration (the Global Constraint): with no `remoteAgent` settings every
 seam function is the npm package's behaviour — no `host` parameter, plain-path store keys,
-local I/O, byte-identical store rows, so no store migration.
+local I/O, byte-identical store rows, so no store migration. With configuration, the
+ENVIRONMENT decides (decision 1): a LOCAL-environment session is local everywhere —
+`remoteEnabled()` false, the trio does local I/O, and its `host` parameter is not even
+declared; a REMOTE environment routes the calls. The `[env …]` stamp rides the results
+whenever the settings exist.
 
 ## The `fileKey` rule
 
 `fileKey(path)` is `` `${activeHost()}::${path}` `` in remote mode and `path` unchanged
-locally (Review Focus 6: the same path on two hosts is two files). Every store key — undo
+locally — `activeHost()` is the per-call `host` override, else the current environment's
+host (`undefined` ⇒ local) (Review Focus 6: the same path on two hosts is two files).
+Every store key — undo
 records and hash anchors — goes through it, so served anchors for `/srv/a/f.txt` on `dev`
 can never be reused for the same path on `prod`. `unfileKey` is the inverse, for the few
 rows whose stored path feeds file I/O back. `opsFor` is the only I/O gate: a configured host
