@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 import { EXPECTED_VERSION_LINE, encodeB64 } from "./remote-protocol.js";
 import { REMOTE_BINARY } from "./remote-config.js";
+import { currentEnv, resetEnvForTesting, setEnv } from "./remote-env.js";
 import { setTunnelDepsForTesting, startAll, stopAll } from "./remote-tunnel.js";
 import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
@@ -1145,7 +1146,7 @@ End of [on_halt] watch halt-7.`);
 		}
 	});
 
-	test("execute resolves the per-host watchdog: the requested host, else the primary, else the local one", async () => {
+	test("execute resolves the per-host watchdog: the requested host, else the ENVIRONMENT's, else the local one", async () => {
 		const calls: (string | null)[] = [];
 		const fakeWd = (host: string | null): Watchdog => ({
 			watch: () => {
@@ -1158,20 +1159,30 @@ End of [on_halt] watch halt-7.`);
 			setWatchdogFor("dev", fakeWd("dev"));
 			setWatchdogFor("prod", fakeWd("prod"));
 			setWatchdog(fakeWd(null));
-			// Configured: no host param → the primary's (dev); host "prod" → prod's.
-			await onHaltTool.execute("call-r1", { command: "a", timeout: 30 }, undefined, undefined, { cwd: env.projDir } as any);
-			await onHaltTool.execute("call-r2", { command: "b", timeout: 30, host: "prod" } as any, undefined, undefined, { cwd: env.projDir } as any);
+			// The slot starts clean: the local pin below is the FIRST premise.
+			resetEnvForTesting();
+			// The step-4 pin: configured AND a LOCAL environment, the local effects
+			// answer — the local watchdog serves, so no opsFor call is even reachable.
+			await onHaltTool.execute("call-r0", { command: "a", timeout: 30 }, undefined, undefined, { cwd: env.projDir } as any);
+			expect(calls).toEqual([null]);
+			calls.length = 0;
+			// A REMOTE environment: no host param → the environment's host (dev); the
+			// per-call `host` overrides it (prod) — and never moves the environment.
+			setEnv("dev");
+			await onHaltTool.execute("call-r1", { command: "b", timeout: 30 }, undefined, undefined, { cwd: env.projDir } as any);
+			await onHaltTool.execute("call-r2", { command: "c", timeout: 30, host: "prod" } as any, undefined, undefined, { cwd: env.projDir } as any);
 			expect(calls).toEqual(["dev", "prod"]);
+			expect(currentEnv()).toBe("dev");
 		} finally {
+			resetEnvForTesting();
 			await env.cleanup();
 		}
 		// Unconfigured: the local (null-keyed) watchdog serves.
 		calls.length = 0;
 		setWatchdog(fakeWd(null));
-		await onHaltTool.execute("call-r3", { command: "c", timeout: 30 }, undefined, undefined, {} as any);
+		await onHaltTool.execute("call-r3", { command: "d", timeout: 30 }, undefined, undefined, {} as any);
 		expect(calls).toEqual([null]);
 	});
-
 	test("with remoteAgent configured, the tool schema gains the host parameter", async () => {
 		const env = remoteTestEnv();
 		try {

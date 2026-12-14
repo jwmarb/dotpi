@@ -37,7 +37,8 @@ import { PassThrough } from "node:stream";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { signalNameFromNumber, type RemoteExecResult } from "./lib/remote-protocol.js";
-import { hostNames, opsFor, primaryHostName, remoteConfig } from "./lib/remote-tunnel.js";
+import { hostNames, opsFor, remoteConfig } from "./lib/remote-tunnel.js";
+import { currentEnvHost } from "./lib/remote-env.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
 
 // ---------------------------------------------------------------------------
@@ -641,10 +642,12 @@ interface HaltToolContext {
 }
 
 /**
+/**
  * The per-host watchdog registry: a configured host name, or null for the
- * local (unconfigured) watchdog. `execute` resolves the requested — or the
- * primary — host's watchdog; the local one is the fallback only when remote
- * mode is not configured.
+ * local watchdog. `execute` resolves the requested — or the CURRENT
+ * ENVIRONMENT's — host's watchdog: in a local environment the local one
+ * serves (its wake carries no host label), and the local one is the fallback
+ * whenever no host watchdog is bound.
  */
 const watchdogs = new Map<string | null, Watchdog>();
 
@@ -707,10 +710,12 @@ export const onHaltTool = defineTool({
 		}
 		const timeout = validateTimeout(params.timeout, MAX_TIMEOUT_SECONDS);
 		const hostParam = typeof params.host === "string" ? params.host : undefined;
-		// The per-host registry: the requested host's watchdog, else the primary's.
-		// Unconfigured, `primaryHostName()` is "" and the lookup misses — the
-		// local watchdog (bound under null) serves, exactly as before remote mode.
-		const watchdog = watchdogs.get(hostParam ?? primaryHostName()) ?? watchdogs.get(null);
+		// The per-host registry: the requested host's watchdog, else the current
+		// environment's host's (the environment axis). In a LOCAL environment
+		// `currentEnvHost()` is undefined and the lookup misses — the local watchdog
+		// (bound under null) serves, so a local `on_halt` spawns a local `bash -c`
+		// and its wake carries no host label; unconfigured behaves the same.
+		const watchdog = watchdogs.get(hostParam ?? currentEnvHost() ?? null) ?? watchdogs.get(null);
 		if (!watchdog) {
 			throw new Error("on_halt: no watchdog bound (the extension was not registered)");
 		}
@@ -792,9 +797,11 @@ export default function (pi: ExtensionAPI): void {
 	setWatchdog(createWatchdog(createSpawnEffects(send)));
 	// Remote mode: one watchdog per configured host, each watching through that
 	// host's tunnel — `opsFor` runs at watch time, so a tunnel that is not up
-	// yet errors the watch loudly instead of falling back to local. Inert
-	// without configuration: nothing registers here, and the local watchdog
-	// bound above serves every watch.
+	// yet errors the watch loudly instead of falling back to local. Which one
+	// ANSWERS is the environment's: a local environment the local watchdog
+	// bound above, a remote environment the environment's host (a per-call
+	// `host` overrides). Inert without configuration: nothing registers here,
+	// and the local watchdog serves every watch.
 	if (remoteConfig() !== undefined) {
 		for (const host of hostNames()) {
 			setWatchdogFor(host, createWatchdog(createRemoteHaltEffects(send, host)));
