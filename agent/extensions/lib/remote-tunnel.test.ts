@@ -129,9 +129,10 @@ interface Env {
 	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
 	muxExits: number[];
 	/** The cwd op's answer mode: "auto" (the default — a get answers /srv/a, a set
-	 *  echoes it), or "no-cwd" (a result WITHOUT the cwd field: the mirror stays
-	 *  empty and the gate's not-established path is the only way through). */
-	cwdAnswer?: "auto" | "no-cwd";
+	 *  echoes it), "no-cwd" (a result WITHOUT the cwd field: the mirror stays
+	 *  empty and the gate's not-established path is the only way through), or
+	 *  "refuse-set" (a set answers an error frame — the W3 refused replay). */
+	cwdAnswer?: "auto" | "no-cwd" | "refuse-set";
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
 	probeOutputs: string[];
@@ -271,6 +272,10 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 					// not-established path (a real agent always answers one).
 					if (env.cwdAnswer === "no-cwd") {
 						reply(child, { id: frame.id, type: "result" } as Frame);
+					} else if (env.cwdAnswer === "refuse-set" && frame.set !== undefined) {
+						// W3: the agent refuses the replayed cwd — the directory is
+						// gone. The error frame is what opFrame rejects on.
+						reply(child, { id: frame.id, type: "error", code: "not_found", message: `cwd: ${frame.set}: not found` } as Frame);
 					} else {
 						reply(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" } as Frame);
 					}
@@ -931,8 +936,10 @@ describe("the cwd client (Task 5)", () => {
 		expect(env.mux.some((m) => m.args.join(" ").includes("p@ss"))).toBe(false);
 		expect(env.mux[1]!.options?.env?.SSH_ASKPASS).toContain("askpass-pw.sh");
 		expect(env.mux[1]!.options?.env?.SSH_ASKPASS_REQUIRE).toBe("force");
-		const script = join(env.statesDir, "askpass-pw.sh");
-		const pass = join(env.statesDir, ".pass-pw");
+		// The pair lives in the PER-PID subdirectory (W10): the states sweep
+		// reclaims a dead pid's whole family by the same liveness rule as its file.
+		const script = join(env.statesDir, String(process.pid), "askpass-pw.sh");
+		const pass = join(env.statesDir, String(process.pid), ".pass-pw");
 		expect(existsSync(script)).toBe(true);
 		expect(existsSync(pass)).toBe(true);
 		expect(readFileSync(script, "utf8")).toContain("cat");
@@ -953,7 +960,7 @@ describe("the cwd client (Task 5)", () => {
 		rmSync(env.statesDir, { recursive: true, force: true });
 		await startReady(env);
 		expect(tunnelStates()[0]!.state).toBe("ready");
-		expect(existsSync(join(env.statesDir, "askpass-pw.sh"))).toBe(true);
+		expect(existsSync(join(env.statesDir, String(process.pid), "askpass-pw.sh"))).toBe(true);
 	});
 
 	test("a descendant seeds its cwd from PI_REMOTE_CWD: the connect replays it", async () => {
@@ -972,5 +979,47 @@ describe("the cwd client (Task 5)", () => {
 			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
 			else process.env.PI_REMOTE_CWD = saved;
 		}
+	});
+
+	test("a refused cwd replay does not down the tunnel: adopt the real cwd, carry the refusal (W3)", async () => {
+		const saved = process.env.PI_REMOTE_CWD;
+		// The seed names a directory the host does not have: the replay's set is
+		// refused (an error frame). W3: that must NOT down-host the tunnel —
+		// opFrame rejects → openServeChannel throws → failTunnel marks the host
+		// down → every reconnect replays the same refusal, forever, while
+		// mapPath's cd remedy stays unreachable (opsFor throws for a down tunnel).
+		process.env.PI_REMOTE_CWD = JSON.stringify({ d: "/srv/gone" });
+		try {
+			env = makeEnv({ withConfig: "list" });
+			env.cwdAnswer = "refuse-set";
+			await startReady(env);
+			// READY, not down: the mirror adopted the agent's real cwd (the fake's
+			// get answer) and the refusal rides the state's detail.
+			expect(tunnelStates()[0]!.state).toBe("ready");
+			expect(remoteCwdOf("d")).toBe("/srv/a");
+			const detail = tunnelStates()[0]!.detail;
+			expect(detail).toContain("cwd replay refused");
+			expect(detail).toContain("/srv/gone");
+			// And opsFor works again: the remedy path is reachable.
+			expect(() => opsFor("d")).not.toThrow();
+		} finally {
+			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
+			else process.env.PI_REMOTE_CWD = saved;
+		}
+	});
+
+	test("the display states carry the live cwd: tunnelStates().cwd tracks the mirror (W6)", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		// The list shape seeds nothing: current.cwd starts undefined, and the
+		// display states merge the LIVE mirror (t.cwd) — the status line, the
+		// states file and W6's effectiveCwd all read this snapshot. Without the
+		// merge the board row reads as the LOCAL cwd even after a cd moved the
+		// agent (measured before the merge: current.cwd stayed undefined while
+		// remoteCwdOf moved). The adopted cwd is the mirror's, not the seed's.
+		expect(tunnelStates()[0]!.cwd).toBe("/srv/a");
+		await opsFor("d").setCwd("/srv/moved");
+		expect(remoteCwdOf("d")).toBe("/srv/moved");
+		expect(tunnelStates()[0]!.cwd).toBe("/srv/moved");
 	});
 });

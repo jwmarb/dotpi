@@ -583,13 +583,20 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 
 /**
  * The cwd the board shows for a session. The choice, not the plumbing: the
- * caller supplies the default host's `remoteCwd` (undefined when remote is not
- * configured) and the local `process.cwd()`, and this decides which one the
- * board draws — a remote session's files live on its host, so its cwd is not the
- * directory pi was launched in.
+ * caller supplies the merged host rows — the live display mirror, each host's
+ * cwd as the tunnel reports it (undefined when remote is not configured, or
+ * when no live session has published a row yet) — and the local
+ * `process.cwd()`, and this decides which one the board draws — a remote
+ * session's files live on its host, so its cwd is not the directory pi was
+ * launched in. The default host's row is the answer; the legacy map's seed
+ * cwd is the fallback while no row exists. (W6: a list-shaped config
+ * populates no seed, so reading the seed alone showed a remote session's row
+ * as the LOCAL cwd — the very thing this function exists to prevent.)
  */
-export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string): string {
-	return config ? (config.seedCwds?.[config.default] ?? localCwd) : localCwd;
+export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string, hosts: readonly HostInfo[] = []): string {
+	if (!config) return localCwd;
+	const row = hosts.find((h) => h.name === config.default);
+	return row?.cwd ?? config.seedCwds?.[config.default] ?? localCwd;
 }
 
 export function buildProjection(args: {

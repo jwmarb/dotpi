@@ -15,7 +15,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/tunnel-states.test.ts`
  */
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -178,7 +178,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready", { version: "1.0.0" })]),
 			snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "idle")]),
 		]);
-	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", version: "1.0.0", liveSessions: 2 }]);
 	});
 
 	test("the best state wins: refused over idle, ready over connecting", () => {
@@ -197,7 +197,7 @@ describe("readMergedTunnelStates: the merge", () => {
 			snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "idle", { detail: "from-old" })]),
 			snapshot(102, "2026-12-13T00:00:09.000Z", [host("rg", "idle", { detail: "from-new" })]),
 		]);
-	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "idle", detail: "from-new", liveSessions: 2 }]);
 	});
 
 	test("a dead pid's file is swept, and its host omitted rather than shown down", () => {
@@ -205,8 +205,32 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready"), host("dead", "idle")]));
 		writeStatesFile(dir, snapshot(102, "2026-12-13T00:00:01.000Z", [host("rg", "ready")]));
 		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
-	expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
+		expect(merged).toEqual([{ name: "rg", remote: "agent@rg", cwd: "/srv/rg", state: "ready", liveSessions: 1 }]);
 		expect(readdirSync(dir)).toEqual([statesFileName(102)]);
+	});
+
+	test("a v1-shaped file is rejected by the version check, not the pid check (W7)", () => {
+		const dir = tempDir();
+		// The pid MATCHES the name: only the schema version can reject it. A v1
+		// file — no cwd mirror; its row's cwd would be a FIXED config base, not a
+		// live one — must not reach the board as a live cwd.
+		writeFileSync(
+			join(dir, "204.json"),
+			JSON.stringify({ schemaVersion: 1, pid: 204, writtenAt: "2026-12-13T00:00:00.000Z", states: [{ name: "rg", remote: "agent@rg", cwd: "/srv/seed", state: "ready" }] }),
+		);
+		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([]);
+	});
+
+	test("a dead pid's askpass directory is swept with its states file (W10)", () => {
+		const dir = tempDir();
+		writeStatesFile(dir, snapshot(101, "2026-12-13T00:00:00.000Z", [host("rg", "ready")]));
+		// The per-pid askpass family (W10): the plaintext password file that only
+		// stopAll used to reclaim — a session that died without it leaked it.
+		mkdirSync(join(dir, "101"), { recursive: true });
+		writeFileSync(join(dir, "101", ".pass-dev"), "hunter2\n");
+		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid !== 101 });
+		expect(merged).toEqual([]);
+		expect(readdirSync(dir)).toEqual([]);
 	});
 
 	test("a file whose content claims another pid is ignored — the name is the liveness key", () => {
@@ -225,7 +249,10 @@ describe("readMergedTunnelStates: the merge", () => {
 		writeFileSync(join(dir, "notes.txt"), "not ours\n");
 		writeFileSync(join(dir, "12.json.bak"), "{}\n");
 		writeFileSync(join(dir, "201.json"), "{ not json\n");
-		writeFileSync(join(dir, "202.json"), JSON.stringify({ ...good, schemaVersion: 2 }));
+		// The wrong-schema case (W7): the pid MATCHES the name, so only the version
+		// check can reject it — `schemaVersion: 2` (the constant) made the old case
+		// vacuous: the file was schema-valid and dropped by the pid check instead.
+		writeFileSync(join(dir, "202.json"), JSON.stringify({ ...good, pid: 202, schemaVersion: TUNNEL_STATES_SCHEMA_VERSION + 1 }));
 		// Bigger than the cap the reader enforces: one oversized detail is enough.
 		writeFileSync(join(dir, "203.json"), JSON.stringify({ ...good, pid: 203, states: [host("huge", "idle", { detail: "x".repeat(MAX_STATES_FILE_BYTES) })] }));
 		expect(readMergedTunnelStates(dir, { alive: () => true })).toEqual([

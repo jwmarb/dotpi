@@ -91,7 +91,17 @@ export function parseTarget(raw: string): { name: string; target: string; passwo
 	const user = colon < 0 ? local : local.slice(0, colon);
 	const password = colon < 0 ? undefined : local.slice(colon + 1);
 	if (!user || !host) return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host")` };
-	return { name: host, target: `${user}@${host}`, password };
+	// The same shape gate the legacy map applies to `remote` (C1): the target rides
+	// ssh's argv in OPTION position, so a leading `-` is consumed by ssh's getopt as
+	// an option — `-oProxyCommand=…` execs LOCALLY, automatically at session_start.
+	// The same string reaches the filesystem (askpassEnv interpolates the host part
+	// into `askpass-<name>.sh`) and the generated askpass script unquoted, so `..`
+	// and metachars must not pass either. One gate, both surfaces.
+	const target = `${user}@${host}`;
+	if (!REMOTE_SHAPE.test(target)) {
+		return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host"), got ${JSON.stringify(target)}` };
+	}
+	return { name: host, target, password };
 }
 
 /**
@@ -358,7 +368,9 @@ export function sshArgs(
 	if (o.remoteCommand === undefined) {
 		throw new Error(`sshArgs: mode "${mode}" requires a remoteCommand`);
 	}
-	return [...args, host.target, o.remoteCommand];
+	// The `--` belt (C1): options end here, so even a target that slipped past
+	// REMOTE_SHAPE could never be consumed by ssh's getopt as an option.
+	return [...args, "--", host.target, o.remoteCommand];
 }
 
 /** Where the agent binary lives on every host — the same artifact pushed to all. */
@@ -481,17 +493,67 @@ export type TrackCwdResult = { kind: "move"; cwd: string } | { kind: "untracked"
  * The cd decision from the command text (decision 2: PARSE). The agent can't
  * observe a child's cd, so the extension decides: the LAST cd in the
  * command moves the agent; `~`/no-arg → home; absolute → normalized;
- * relative → join+normalize; `-`/`$VAR`/`$(…)`/backticks/brace → untracked
- * (never a guess); a subshell segment is not a move; an unclosed quote is
- * untracked (the tokenizer's null: the caller must allow).
+ * relative → join+normalize; `-`/`$VAR`/`$(…)`/backticks/brace/glob →
+ * untracked (never a guess); a `cd` that is not a segment's command word
+ * (control flow, a wrapper) or a `pushd`/`popd` dir-stack move → untracked;
+ * a subshell segment is not a move; a backgrounded `&` untracks the move;
+ * an unclosed quote is untracked (the tokenizer's null: the caller must
+ * allow). Every "cannot know" answer is a NOTICE, never a silent stale mirror.
  */
+
+/** Commands that move the cwd through a mechanism this reader does not model (W9). */
+const DIR_STACK_CMDS = new Set(["pushd", "popd"]);
+
+/**
+ * Does the command background anything with a bare `&` (not `&&`) outside
+ * quotes? A backgrounded `cd` runs in a subshell: bash does not move, and
+ * which cd moves the agent is not this reader's to guess (W9).
+ */
+function hasBareAmpersand(command: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\") i++;
+			else if (ch === '"') inDouble = false;
+			continue;
+		}
+		if (ch === "'") inSingle = true;
+		else if (ch === '"') inDouble = true;
+		else if (ch === "\\") i++;
+		else if (ch === "&") {
+			if (command[i + 1] === "&") i++; // `&&` — a separator run, not a background
+			else return true;
+		}
+	}
+	return false;
+}
+
 export function trackCwd(command: string, currentCwd: string, home: string): TrackCwdResult {
 	const segments = tokenize(command);
 	if (segments === null) return { kind: "untracked", untracked: "the quoting never closed" };
 	let result: TrackCwdResult = null;
 	for (const segment of segments) {
 		const word = commandWord(segment).word;
-		if (word === undefined || word.text !== "cd") continue;
+		if (word === undefined) continue;
+		if (word.text !== "cd") {
+			// A `cd` that is not this segment's command word — control flow
+			// (`if cd /x; then`, `do cd x`, `! cd x`), a wrapper (`builtin cd`) —
+			// or a dir-stack move (`pushd`/`popd`): the mirror cannot be trusted
+			// to stay current, so say so instead of going stale in silence (W9).
+			if (segment.some((t) => t.text === "cd")) {
+				return { kind: "untracked", untracked: "a `cd` that is not the command (control flow or a wrapper) — the move is the shell's, not this reader's" };
+			}
+			if (DIR_STACK_CMDS.has(word.text)) {
+				return { kind: "untracked", untracked: `${word.text} moves the cwd through the dir stack — this reader does not track it` };
+			}
+			continue;
+		}
 		const arg = segment[1];
 		if (arg === undefined) {
 			result = { kind: "move", cwd: home }; // bare `cd` → home
@@ -513,22 +575,47 @@ export function trackCwd(command: string, currentCwd: string, home: string): Tra
 			result = { kind: "move", cwd: `${home}/${arg.text.slice(2)}` };
 			continue;
 		}
+		if (arg.text.startsWith("~")) {
+			result = { kind: "untracked", untracked: "~otheruser — another user's home is not this reader's to resolve" };
+			continue;
+		}
 		if (/[{}]/.test(arg.text)) {
 			result = { kind: "untracked", untracked: "brace — the shell expands it, not this reader" };
+			continue;
+		}
+		if (/[*?[]/.test(arg.text)) {
+			result = { kind: "untracked", untracked: "a glob — the shell expands it, not this reader" };
+			continue;
+		}
+		if (!arg.text.startsWith("/") && currentCwd === "") {
+			// A relative cd with no base would fabricate `/x`: the agent's cwd is
+			// not established, so there is nothing to resolve against — say so
+			// instead of inventing a root.
+			result = { kind: "untracked", untracked: "the agent's cwd is not established — a relative cd has no base to resolve against" };
 			continue;
 		}
 		const target = arg.text.startsWith("/") ? path.posix.normalize(arg.text) : path.posix.normalize(`${currentCwd}/${arg.text}`);
 		result = { kind: "move", cwd: target };
 	}
+	// A bare `&` backgrounds the segment: bash runs its `cd` in a subshell, which
+	// does not move the agent (W9). Conservative: a move in a command with a bare
+	// `&` is untracked — this reader cannot tell which cd moves.
+	if (result?.kind === "move" && hasBareAmpersand(command)) {
+		return { kind: "untracked", untracked: "a background `&` — bash runs it in a subshell; which cd moves the agent is not this reader's to guess" };
+	}
 	return result;
 }
 
 /** The `<remote_agents>` system-prompt section: every host as `name target:cwd`, default marked, routing stated. */
-export function hostsPromptSection(cfg: RemoteConfig, cwds: Record<string, string | undefined>): string {
+export function hostsPromptSection(cfg: RemoteConfig, cwds: Record<string, string | undefined>, notices?: Record<string, string | undefined>): string {
 	const lines = Object.values(cfg.hosts).map((h) => {
 		const cwd = cwds[h.name];
 		const mark = h.name === cfg.default ? " (default)" : "";
-		return cwd ? `- ${h.name} ${h.target}:${cwd}${mark}` : `- ${h.name} ${h.target}${mark}`;
+		// A notice rides the line (W3: a refused cwd replay) — the model must see
+		// that the cwd it was promised is not the cwd the agent is in.
+		const note = notices?.[h.name];
+		const tail = note ? ` — ${note}` : "";
+		return cwd ? `- ${h.name} ${h.target}:${cwd}${mark}${tail}` : `- ${h.name} ${h.target}${mark}${tail}`;
 	});
 	return [
 		`Commands and file operations run on remote hosts. Pass host="${cfg.default}" or another name to route a call; paths under the session cwd map into the target host's current cwd. Hosts:`,
@@ -551,7 +638,9 @@ export function statusLineText(
 		const s = byName.get(h.name);
 		const state = s?.state ?? "idle";
 		const detail = s?.detail;
-		const mark = state === "ready" ? "" : ` ${state}${detail ? `: ${detail}` : ""}`;
+		// A ready host can still carry a detail (W3: a refused cwd replay) — it
+		// belongs in the same glance as the states.
+		const mark = state === "ready" ? (detail ? ` (${detail})` : "") : ` ${state}${detail ? `: ${detail}` : ""}`;
 		const cwd = s?.cwd;
 		return `${h.name} ${h.target}${cwd ? `:${cwd}` : ""}${mark}`;
 	});

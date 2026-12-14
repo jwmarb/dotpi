@@ -326,6 +326,25 @@ describe("the effective cwd", () => {
 	test("no remote configuration: the local cwd", () => {
 		expect(effectiveCwd(undefined, process.cwd())).toBe(process.cwd());
 	});
+
+	test("a list-shaped config's board cwd is the merged default row's, not the local cwd (W6)", () => {
+		// The list shape populates no seedCwds (the array branch returns {}): reading
+		// the seed alone showed a remote session's row as the LOCAL cwd — the very
+		// thing effectiveCwd exists to prevent. The merged row (the live mirror) is
+		// the answer; the seed is only the legacy map's fallback.
+		const listCfg: RemoteConfig = {
+			default: "dev",
+			hosts: { dev: { name: "dev", target: "user@dev" } },
+			seedCwds: {},
+			localCwd: "/home/joe/pi",
+			agentDir: "/home/joe/.pi/agent",
+			projectPiDir: "/home/joe/pi/.pi",
+		};
+		const rows: HostInfo[] = [{ name: "dev", remote: "user@dev", cwd: "/srv/live", state: "ready", liveSessions: 1 }];
+		expect(effectiveCwd(listCfg, "/home/joe/pi", rows)).toBe("/srv/live");
+		// No row yet (no live session published): the local cwd — never fabricated.
+		expect(effectiveCwd(listCfg, "/home/joe/pi")).toBe("/home/joe/pi");
+	});
 });
 describe("hosts in the projection", () => {
 	test("hosts round-trip through JSON", () => {

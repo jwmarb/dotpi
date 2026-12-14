@@ -392,9 +392,10 @@ export default function kanban(pi: ExtensionAPI) {
 			ownerPid: process.pid,
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionName: ctx.sessionManager.getSessionName(),
-			// The board draws the cwd the session actually works in: a remote session's
-			// default host, not the directory pi was launched in.
-			cwd: effectiveCwd(remoteConfig(), process.cwd()),
+			// The board draws the cwd the session actually works in: the merged
+			// default host's row (the live mirror), not the directory pi was
+			// launched in — a list-shaped config seeds nothing (W6).
+			cwd: effectiveCwd(remoteConfig(), process.cwd(), hosts),
 			leafId: ctx.sessionManager.getLeafId(),
 			state,
 			changedFiles,

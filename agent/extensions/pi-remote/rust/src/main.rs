@@ -12,8 +12,8 @@ use codec::{
     decode_b64, encode_b64, Control, ErrorCode, Frame, FrameReader, Request, Response,
     MAX_FRAME_BYTES, MAX_INFLIGHT,
 };
-use exec::{ActiveExecs, CancelRegistry, FrameSink};
 use cwd::AgentCwd;
+use exec::{ActiveExecs, CancelRegistry, FrameSink};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,7 +99,7 @@ fn spawn_op(
         let out_op = out.clone();
         let inner = tokio::spawn(async move {
             let mut sink = LineSink { out: out_op };
-            dispatch::handle(frame, &mut sink, &cancels, &active, &cwd).await;
+            dispatch::handle(frame, &mut sink, &cancels, &active, cwd).await;
         });
         if inner.await.is_err() {
             let mut sink = LineSink { out };

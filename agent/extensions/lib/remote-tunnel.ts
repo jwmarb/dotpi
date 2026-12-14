@@ -222,7 +222,7 @@ export function hostNames(): string[] {
 
 /** The primary host name; "" when unconfigured (on-halt composes this without a config check). */
 export function primaryHostName(): string {
-return remoteConfig()?.default ?? "";
+	return remoteConfig()?.default ?? "";
 }
 
 /** Every host's live cwd from the mirror (T5): the prompt/status display + the trackCwd base. */
@@ -292,7 +292,9 @@ function publishStates(): void {
 
 function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?: string; version?: string }): void {
 	t.current = { ...t.current, state, ...extra };
-	if (state === "ready") t.current.detail = undefined;
+	// A recovery clears the failure detail — unless the transition CARRIES one
+	// (W3: a ready tunnel whose cwd replay was refused keeps the refusal visible).
+	if (state === "ready" && extra?.detail === undefined) t.current.detail = undefined;
 	notify(t);
 }
 
@@ -300,7 +302,18 @@ function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?:
 export function tunnelStates(): TunnelState[] {
 	const cfg = remoteConfig();
 	if (!cfg) return [];
-	return Object.values(cfg.hosts).map((h) => ({ ...(tunnels.get(h.name)?.current ?? idleState(h)) }));
+	return Object.values(cfg.hosts).map((h) => {
+		const t = tunnels.get(h.name);
+		const base = t?.current ?? idleState(h);
+		// The live mirror (`t.cwd`) is the master of the display cwd — the
+		// TunnelState.cwd doc. `current.cwd` carries the seed until a cwd is
+		// established, so a non-empty `t.cwd` wins HERE: the status line, the
+		// states file (→ the board's merged row) and W6's effectiveCwd all read
+		// this snapshot, and a list-shaped config seeds nothing — without the
+		// merge the board row reads as the LOCAL cwd even after a cd moved the
+		// agent (measured: current.cwd stayed undefined while remoteCwdOf moved).
+		return t?.cwd ? { ...base, cwd: t.cwd } : base;
+	});
 }
 
 function idleState(h: RemoteHostConfig): TunnelState {
@@ -545,7 +558,7 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 		const args = sshArgs(t.host, "mux", { controlPath, remoteCommand: "true", ...(auth === "password" ? { auth } : {}) });
 		return runTool("ssh", args, {
 			timeoutMs: 60_000,
-			...(auth === "password" ? { env: askpassEnv(t.host, statesDir()).env } : {}),
+			...(auth === "password" ? { env: askpassEnv(t.host, askpassDir()).env } : {}),
 		});
 	};
 	const first = await probe();
@@ -553,9 +566,11 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 	if (first.code === 255 && t.host.password !== undefined) {
 		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
 		// The states dir may not exist yet — installs run in parallel and the
+		// The states dir may not exist yet — installs run in parallel and the
 		// first publishStates to create it can lose this race — so the writer
 		// owns its directory's existence, exactly like writeStatesFile does.
-		const dir = statesDir();
+		// The per-pid subdir (W10) is what makes the sweep able to reclaim it.
+		const dir = askpassDir();
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		const ap = askpassEnv(t.host, dir);
 		writeFileSync(ap.script, `#!/bin/sh\ncat ${ap.passFile}\n`, { mode: 0o700 });
@@ -567,9 +582,22 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 	throw new Error(firstLine(first.stderr));
 }
 
-/** Where the askpass pair lives (the tunnel-states family, never /tmp). */
+/** Where the states family lives (never /tmp — the runtime.ts rule). */
 function statesDir(): string {
 	return deps.statesDir ?? tunnelStatesDir();
+}
+
+/**
+ * Where the askpass pair lives: a PER-PID subdirectory of the states dir (W10).
+ * The pair's only other exit path was stopAll — a session that died without it
+ * leaked a plaintext password file in $XDG_RUNTIME_DIR indefinitely, because
+ * the states sweep's grammar is `^(\d+)\.json$` and never looks at an
+ * `askpass-*` / `.pass-*` name. Naming the family by the pid reuses the sweep's
+ * liveness rule: readMergedTunnelStates removes a dead pid's directory together
+ * with its states file.
+ */
+function askpassDir(): string {
+	return path.join(statesDir(), String(process.pid));
 }
 
 /** Install step 3: probe `--version` over the mux; on mismatch push the binary and re-probe. */
@@ -758,12 +786,41 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	// adopt (a get) or replay (a set with the pre-drop value). The mirror is
 	// `t.cwd`; the agent's own copy dies with the agent (finding 2), so the
 	// reconnect replays what the mirror knows.
-	t.home = result.home;
-	const cwdFrame = await opFrame(t, t.cwd !== undefined && t.cwd !== "" ? { op: "cwd", set: t.cwd } : { op: "cwd" }, { timeoutMs: PING_TIMEOUT_MS });
-	if (cwdFrame.type === "result" && typeof cwdFrame.cwd === "string") {
-		t.cwd = cwdFrame.cwd;
+	//
+	// The replay is best-effort (W3): a refused set — the mirror names a directory
+	// this host no longer has — must not down-host the tunnel forever. opFrame
+	// rejects, openServeChannel throws, failTunnel marks the host down, and every
+	// reconnect replays the same refusal while mapPath's "run a command, its first
+	// cd moves the agent" remedy stays unreachable (opsFor throws for a down
+	// tunnel). Fall back to a get, adopt the agent's real cwd, and carry the
+	// refusal as the state's detail — the status line, the board and the prompt
+	// section all read it.
+	let cwdDetail: string | undefined;
+	const adopt = async (): Promise<void> => {
+		const frame = await opFrame(t, { op: "cwd" }, { timeoutMs: PING_TIMEOUT_MS });
+		if (frame.type === "result" && typeof frame.cwd === "string") t.cwd = frame.cwd;
+	};
+	if (t.cwd !== undefined && t.cwd !== "") {
+		try {
+			const frame = await opFrame(t, { op: "cwd", set: t.cwd }, { timeoutMs: PING_TIMEOUT_MS });
+			if (frame.type === "result" && typeof frame.cwd === "string") t.cwd = frame.cwd;
+		} catch (err) {
+			cwdDetail = `cwd replay refused (${t.cwd}): ${errMessage(err)}`;
+			appendLog(`${t.host.name}: ${cwdDetail} — adopting the agent's cwd instead`);
+			try {
+				await adopt();
+			} catch {
+				t.cwd = undefined; // even the get failed: the mirror stays unestablished
+			}
+		}
+	} else {
+		try {
+			await adopt();
+		} catch {
+			t.cwd = undefined;
+		}
 	}
-	setState(t, "ready", { version: result.version });
+	setState(t, "ready", { version: result.version, ...(cwdDetail !== undefined ? { detail: cwdDetail } : {}) });
 }
 
 /** The per-host install flow, run once per host, isolated: one failure marks one host down. */
@@ -846,8 +903,9 @@ export async function stopAll(): Promise<void> {
 		const err = new Error(tunnelUnavailable(t.host.name, "stopped"));
 		for (const p of t.pending.values()) p.reject(err);
 		t.pending.clear();
-		// The askpass pair goes with the tunnel (a password host's files).
-		const ap = askpassEnv(t.host, statesDir());
+		// The askpass pair goes with the tunnel (a password host's files); the
+		// per-pid directory itself is the sweep's to reclaim when this pid dies.
+		const ap = askpassEnv(t.host, askpassDir());
 		try {
 			unlinkSync(ap.script);
 			unlinkSync(ap.passFile);
@@ -1386,7 +1444,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		return r.cwd;
 	},
 };
-	};
+}
 /** The agent's reported bytes against the declared size: a stale agent that
  * writes nothing answers 0, and the client must not resolve silently (C1). */
 function verifyWriteBytes(result: ResultFrame, expected: number): void {

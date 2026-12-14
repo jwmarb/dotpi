@@ -50,14 +50,27 @@ import {
 	type ToolInfoLike,
 } from "./remote-config.js";
 
-test("the settings schema names the list shape and keeps the legacy map valid", () => {
+test("the settings schema admits the list shape: no outer type, the array branch reachable (W5)", () => {
 	const schemaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "schemas", "pi-settings.schema.json");
-	const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
+	const raw = readFileSync(schemaPath, "utf8");
+	const schema = JSON.parse(raw) as {
 		allOf?: Array<{ properties?: Record<string, unknown> }>;
 	};
-	const branch = schema.allOf?.[1]?.properties as { remoteAgent?: { anyOf?: Array<{ type?: string }> } } | undefined;
-	const shapes = branch?.remoteAgent?.anyOf ?? [];
-	expect(shapes.some((s) => s.type === "array")).toBe(true);
+	const branch = schema.allOf?.[1]?.properties as { remoteAgent?: Record<string, unknown> } | undefined;
+	const node = branch?.remoteAgent;
+	// The outer node must NOT declare "type": "object" — that EXCLUDES arrays and
+	// makes the list branch unreachable: a valid list config failed validation
+	// (W5). The anyOf's array branch is the list shape's door.
+	expect(node?.type).toBeUndefined();
+	const shapes = (node?.anyOf ?? []) as Array<{ type?: string; items?: { type?: string } }>;
+	const arrayBranch = shapes.find((s) => s.type === "array");
+	expect(arrayBranch, "the array branch must be reachable").toBeDefined();
+	// A list config validates: every element is a string (the branch's items).
+	expect(arrayBranch!.items?.type).toBe("string");
+	// One description, and it is the list-era one: the stale duplicate said
+	// "default: `default`" / "Without `hosts`" — the deleted map shape.
+	expect(String(node?.description)).toContain("the first element");
+	expect(raw).not.toContain("default: `default`");
 });
 
 /** The plan's Task 4 list: first = primary, `user:password@host` splits. */
@@ -94,6 +107,32 @@ describe("settings shape (the list + the legacy migrate)", () => {
 		expect(parseTarget("noshape").problem).toContain("noshape");
 	});
 
+
+	test("a malformed target is a problem, not a target (C1)", () => {
+		// The target rides ssh's argv in OPTION position: a leading `-` is consumed
+		// by ssh's getopt as an option — `-oProxyCommand=touch /tmp/pwned@host`
+		// yields a target ssh execs LOCALLY, automatically at session_start. The
+		// same string reaches the askpass pair's filename (`askpass-<name>.sh`)
+		// and the generated script unquoted, so `..` walks out of the states dir
+		// and metachars ride the shell. REMOTE_SHAPE gates every one of them.
+		const bad = [
+			"-oProxyCommand=touch /tmp/pwned@host",
+			"user@../../home/joseph/.ssh/authorized_keys",
+			"user@host; rm -rf /",
+			"user name@host",
+			"a@b@c",
+			"-x@host",
+		];
+		for (const raw of bad) {
+			const parsed = parseTarget(raw);
+			expect("problem" in parsed, `expected a problem for ${JSON.stringify(raw)}`).toBe(true);
+			if ("problem" in parsed) expect(parsed.problem).toContain("user@host");
+		}
+		// And the list shape refuses the element too (parseRemoteAgent's door).
+		expect(parseRemoteAgent(["-oProxyCommand=touch /tmp/pwned@host"], OPTS).problem).toContain("-oProxyCommand");
+		// A well-formed target still parses: the gate is the shape, not the string.
+		expect(parseTarget("joseph@dev-box_1")).toEqual({ name: "dev-box_1", target: "joseph@dev-box_1" });
+	});
 	test("a name collision suffices -2 (decision 4: host-part names)", () => {
 		const parsed = parseRemoteAgent(["a@box", "b@box"], OPTS);
 		expect(parsed.problem).toBeUndefined();
@@ -220,6 +259,19 @@ describe("ssh argv, askpass, staleness, ownership", () => {
 		expect(mux).not.toContain("-n");
 	});
 
+
+	test("sshArgs puts `--` before the destination: a target can never be an option (C1)", () => {
+		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
+		const args = sshArgs(DEVBOX, "serve", { controlPath, remoteCommand: `${REMOTE_BINARY} serve` });
+		// The belt: options end at `--`, the destination and the command follow.
+		// Measured: `ssh -G -- "-oProxyCommand=…"` treats the string as a hostname
+		// ("hostname contains invalid characters"), never as an option.
+		expect(args.at(-3)).toBe("--");
+		expect(args.at(-2)).toBe("joseph@devbox");
+		expect(args.at(-1)).toBe(`${REMOTE_BINARY} serve`);
+		// Nothing but the destination and the command may follow the `--`.
+		expect(args.slice(args.indexOf("--") + 1)).toEqual(["joseph@devbox", `${REMOTE_BINARY} serve`]);
+	});
 	test("sshArgs password: no BatchMode, the three auth options, the password in neither argv nor env", () => {
 		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
 		const args = sshArgs(DEVBOX, "serve", { controlPath, remoteCommand: `${REMOTE_BINARY} serve`, auth: "password" });
@@ -349,6 +401,41 @@ describe("trackCwd (the extension decides the cwd from the command text)", () =>
 	test("an unclosed quote is untracked, never a block (the tokenizer's null)", () => {
 		expect(trackCwd("cd '/x", "/srv/a", "/home/joe")!.untracked).toBeTruthy();
 	});
+
+	test("a `cd` that is not the command word is untracked, never a silent stale mirror (W9)", () => {
+		// Control flow, wrappers and `sudo`: the command word is not `cd`, so the
+		// old reader skipped the segment and the mirror went stale in silence.
+		for (const command of ["if cd /x; then echo hi; fi", "for d in a b; do cd $d; done", "then cd /x", "! cd /x", "builtin cd /x", "sudo cd /x"]) {
+			const tracked = trackCwd(command, "/srv/a", "/home/joe");
+			expect(tracked, command).not.toEqual({ kind: "move", cwd: expect.any(String) });
+			expect(tracked!.kind).toBe("untracked");
+		}
+		// pushd/popd move the cwd through a mechanism this reader does not model.
+		expect(trackCwd("pushd /x", "/srv/a", "/home/joe")!.untracked).toContain("dir stack");
+		expect(trackCwd("popd", "/srv/a", "/home/joe")!.untracked).toContain("dir stack");
+		// A plain `cd` that IS the command word still moves.
+		expect(trackCwd("cd /x", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+	});
+
+	test("a backgrounded `&` is not a move: bash runs it in a subshell (W9)", () => {
+		expect(trackCwd("cd /x &", "/srv/a", "/home/joe")!.untracked).toContain("background");
+		expect(trackCwd("cd /x & wait", "/srv/a", "/home/joe")!.untracked).toContain("background");
+		// `&&` is a separator run, not a background: the move stands.
+		expect(trackCwd("cd /x && cd /y", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/y" });
+		// A command with no cd and a background is still null (no noisy notice).
+		expect(trackCwd("echo a & echo b", "/srv/a", "/home/joe")).toBeNull();
+	});
+
+	test("a cd the reader cannot resolve is untracked, never a fabricated path", () => {
+		// A relative cd with no base would fabricate `/x`.
+		expect(trackCwd("cd src", "", "/home/joe")!.untracked).toContain("not established");
+		// An absolute cd needs no base.
+		expect(trackCwd("cd /x", "", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		// Another user's home is not this reader's to resolve.
+		expect(trackCwd("cd ~otheruser", "/srv/a", "/home/joe")!.untracked).toContain("~otheruser");
+		// A glob is the shell's to expand.
+		expect(trackCwd("cd /srv/*", "/srv/a", "/home/joe")!.untracked).toContain("glob");
+	});
 });
 
 describe("prompt/status over the mirror", () => {
@@ -373,5 +460,21 @@ describe("prompt/status over the mirror", () => {
 		]);
 		expect(down).toContain("prodbox ops@prodbox");
 		expect(down).toMatch(/prodbox[^\n]*down/);
+	});
+
+	test("a ready host's detail and the prompt's notices surface (W3)", () => {
+		const c = cfg();
+		// The status line shows a ready host's detail (the refused cwd replay).
+		const line = statusLineText(c, [{ name: "devbox", state: "ready", cwd: "/srv/a", detail: "cwd replay refused (/srv/gone)" }]);
+		expect(line).toContain("devbox joseph@devbox:/srv/a");
+		expect(line).toContain("cwd replay refused");
+		// The prompt section carries the notice where the model reads its routing.
+		const section = hostsPromptSection(c, { devbox: "/srv/a" }, { devbox: "cwd replay refused (/srv/gone)" });
+		expect(section).toContain("cwd replay refused (/srv/gone)");
+		// Without a notice the line is unchanged: the existing format stands.
+		// Without a detail the ready host renders no mark: the existing format stands.
+		const plain = statusLineText(c, [{ name: "devbox", state: "ready", cwd: "/srv/a" }]);
+		expect(plain).toContain("devbox joseph@devbox:/srv/a ·");
+		expect(plain).not.toContain("(");
 	});
 });

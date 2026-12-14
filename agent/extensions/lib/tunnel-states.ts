@@ -191,8 +191,9 @@ function readHostRow(row: unknown): TunnelHostState | undefined {
 /**
  * Every live session's hosts, merged into one row per host.
  *
- * A file is read only while its pid is alive (a dead pid's file is removed, so
- * a long-lived dir does not grow forever); a foreign, unparseable, wrong-schema
+ * A file is read only while its pid is alive (a dead pid's file — and its
+ * per-pid askpass directory, W10 — is removed, so a long-lived dir does not
+ * grow forever); a foreign, unparseable, wrong-schema
  * or oversize file is ignored. Per host the highest-ranked state wins, and an
  * equal rank is broken by the newer `writtenAt` — the plan's decision 4.
  * `liveSessions` counts the live files that list the host, so "one session
@@ -201,15 +202,33 @@ function readHostRow(row: unknown): TunnelHostState | undefined {
  */
 export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number) => boolean } = {}): MergedHost[] {
 	const alive = opts.alive ?? pidAlive;
-	let names: string[];
+	let entries: string[];
 	try {
-		names = readdirSync(dir)
-			.filter((name) => staleStatesOwner(name) !== undefined)
-			.sort()
-			.slice(0, MAX_STATES_FILES);
+		entries = readdirSync(dir);
 	} catch {
 		return [];
 	}
+	// W10: the askpass family lives in a per-pid subdirectory of this dir; a dead
+	// pid's directory goes with the same liveness rule that sweeps its states
+	// file — otherwise a session that died without stopAll leaks its plaintext
+	// password file indefinitely (the `^(\d+)\.json$` grammar never sees it).
+	for (const name of entries) {
+		const m = /^(\d+)$/.exec(name);
+		if (!m) continue;
+		const pid = Number(m[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+		if (!alive(pid)) {
+			try {
+				rmSync(join(dir, name), { recursive: true, force: true });
+			} catch {
+				// best effort: the directory costs bytes in tmpfs until the next sweep
+			}
+		}
+	}
+	const names = entries
+		.filter((name) => staleStatesOwner(name) !== undefined)
+		.sort()
+		.slice(0, MAX_STATES_FILES);
 	const winners = new Map<string, { host: MergedHost; rank: number; writtenAt: string }>();
 	for (const name of names) {
 		const pid = staleStatesOwner(name);

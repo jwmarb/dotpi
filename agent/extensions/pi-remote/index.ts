@@ -94,7 +94,8 @@ const STATUS_KEY = "pi-remote";
 /**
  * PI_REMOTE_CWD: the env a subagent child seeds its tunnel cwd from at connect
  * (plan decision — the subagent gate honors it). Published on every cwd change:
- * a remoteCwds() diff in onState and after each setCwd. A JSON map of host → cwd.
+ * a remoteCwds() diff in onState, after each setCwd the funnel drives, and after
+ * the before_agent_start refresh. A JSON map of host → cwd.
  */
 function publishRemoteCwdEnv(): void {
 	process.env.PI_REMOTE_CWD = JSON.stringify(remoteCwds());
@@ -180,10 +181,25 @@ function bashOperations(config: RemoteConfig, host: string | undefined, onNotice
 			// trackCwd's `~` fallback is the AGENT's home (the ping's answer, cached
 			// on the tunnel) — not the mirror's cwd and not a config seed.
 			const home = remoteHomeOf(target.name) ?? config.localCwd;
-			const tracked = current === undefined ? null : trackCwd(command, current, home);
+			// The exit-0 gate (C2): a command that failed never moved the shell —
+			// `git checkout main && cd sub` that fails at checkout, or
+			// `test -d /srv/x && cd /srv/x` whose test fails — left bash in the OLD
+			// directory, so tracking its `cd` would move the mirror (and every later
+			// relative path) to a base the model did not choose.
+			const tracked = result.exitCode === 0 && current !== undefined ? trackCwd(command, current, home) : null;
 			let cwdNotice: string | undefined;
 			if (tracked?.kind === "move") {
-				cwdNotice = `remote cwd → ${await ops.setCwd(tracked.cwd)}`;
+				try {
+					cwdNotice = `remote cwd → ${await ops.setCwd(tracked.cwd)}`;
+					// PI_REMOTE_CWD follows the mirror (W2): a subagent delegated
+					// after this cd must seed the NEW cwd, not the pre-cd one.
+					publishRemoteCwdEnv();
+				} catch (err) {
+					// The target refused the move (W1): the command already ran, and
+					// a rejected setCwd must not discard its output out of `exec` —
+					// the refusal rides the notice channel instead.
+					cwdNotice = `remote cwd not moved: the target refused ${tracked.cwd} (${err instanceof Error ? err.message : String(err)})`;
+				}
 			} else if (tracked?.kind === "untracked") {
 				cwdNotice = `remote cwd not tracked: ${tracked.untracked}`;
 			}
@@ -473,10 +489,24 @@ export default function (pi: ExtensionAPI): void {
 		// re-asserted per run (Review Focus 4).
 		runSelfCheck(pi, ctx, undefined);
 		event.systemPromptOptions.cwd = remoteCwdOf(cfg.default) ?? cfg.localCwd;
-		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg, remoteCwds());
+		// W3: a ready tunnel can carry a detail — the cwd replay's refusal — and the
+		// model must see it where its routing decision reads (the status line and the
+		// board show it too).
+		const cwdNotices = Object.fromEntries(tunnelStates().filter((s) => s.state === "ready" && s.detail !== undefined).map((s) => [s.name, s.detail as string]));
+		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg, remoteCwds(), cwdNotices);
 		// Best-effort refresh so the NEXT run sees a cwd a cd moved this one; never
-		// await it — a down tunnel must not stall the run.
-		for (const name of Object.keys(cfg.hosts)) void opsFor(name).cwd().catch(() => {});
+		// await it — a down tunnel must not stall the run. opsFor throws
+		// SYNCHRONOUSLY (not configured / refused / tunnel unavailable), so the throw
+		// rides the same chain instead of escaping the handler (W4) — and a refresh
+		// that lands republishes PI_REMOTE_CWD (W2), the mirror being the agent's
+		// answer, so a subagent seeded from a stale env cannot inherit a pre-refresh
+		// cwd.
+		for (const name of Object.keys(cfg.hosts)) {
+			void Promise.resolve()
+				.then(() => opsFor(name).cwd())
+				.then(() => publishRemoteCwdEnv())
+				.catch(() => {});
+		}
 		pi.setActiveTools(pruneLocalSearchTools(pi.getActiveTools(), [...OWNED_SEARCH_NAMES]));
 	});
 

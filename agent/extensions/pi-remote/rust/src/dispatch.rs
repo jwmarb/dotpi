@@ -7,8 +7,9 @@ use crate::codec::{
     ErrorCode, Frame, Request, Response, ResultBody, ResultFrame, Stream, AGENT_VERSION,
     MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
-use crate::exec::{self, error_frame, ActiveExecs, CancelRegistry, ExecReq, FrameSink};
 use crate::cwd::AgentCwd;
+use crate::exec::{self, error_frame, ActiveExecs, CancelRegistry, ExecReq, FrameSink};
+use std::sync::Arc;
 
 use crate::{fs, search};
 
@@ -19,7 +20,7 @@ pub async fn handle(
     sink: &mut dyn FrameSink,
     cancels: &CancelRegistry,
     active: &ActiveExecs,
-    cwd: &AgentCwd,
+    cwd: Arc<AgentCwd>,
 ) {
     match frame {
         Frame::Request(req) => request(req, sink, cancels, active, cwd).await,
@@ -41,7 +42,7 @@ async fn request(
     sink: &mut dyn FrameSink,
     cancels: &CancelRegistry,
     active: &ActiveExecs,
-    cwd: &AgentCwd,
+    cwd: Arc<AgentCwd>,
 ) {
     match req {
         Request::Ping { id } => {
@@ -60,16 +61,30 @@ async fn request(
             })));
         }
         Request::Cwd { id, set } => match set {
-            Some(p) => match cwd.set(&p) {
-                Ok(new) => sink.send(Frame::Response(Response::Result(ResultFrame {
-                    id,
-                    body: ResultBody::Cwd { cwd: new.to_string_lossy().into_owned() },
-                }))),
-                Err((code, message)) => sink.send(error_frame(id, code, &message)),
-            },
+            Some(p) => {
+                // canonicalize + chdir are syscalls: the file's own blocking-pool
+                // rule (the ReadFile/WriteFile arms below) says they ride the
+                // blocking pool, not the async executor — a hung network filesystem
+                // must not stall the stdin loop or the exec reaping.
+                let result = match tokio::task::spawn_blocking(move || cwd.set(&p)).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err((ErrorCode::Internal, "cwd: task join failed".to_string())),
+                };
+                match result {
+                    Ok(new) => sink.send(Frame::Response(Response::Result(ResultFrame {
+                        id,
+                        body: ResultBody::Cwd {
+                            cwd: new.to_string_lossy().into_owned(),
+                        },
+                    }))),
+                    Err((code, message)) => sink.send(error_frame(id, code, &message)),
+                }
+            }
             None => sink.send(Frame::Response(Response::Result(ResultFrame {
                 id,
-                body: ResultBody::Cwd { cwd: cwd.get().to_string_lossy().into_owned() },
+                body: ResultBody::Cwd {
+                    cwd: cwd.get().to_string_lossy().into_owned(),
+                },
             }))),
         },
 
@@ -259,13 +274,13 @@ mod tests {
     async fn ping_answers_with_protocol_version_and_pid() {
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             decode_line(&encode_line(&Frame::Request(Request::Ping { id: 3 }))).unwrap(),
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
 
@@ -295,7 +310,7 @@ mod tests {
     async fn unknown_op_answers_with_an_unknown_op_error() {
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             Frame::UnknownRequest {
                 id: 9,
@@ -304,7 +319,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
 
@@ -334,7 +349,7 @@ mod tests {
 
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             decode_line(&encode_line(&Frame::Request(Request::ReadFile {
                 id: 5,
@@ -344,7 +359,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
         match &sink.0[0] {
@@ -359,7 +374,7 @@ mod tests {
         }
 
         let mut sink = Sink(vec![]);
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             Frame::Request(Request::ReadFile {
                 id: 6,
@@ -368,7 +383,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
         match &sink.0[0] {
@@ -403,7 +418,7 @@ mod tests {
         let a = active.clone();
         let handle = tokio::spawn(async move {
             let mut sink = Sink(vec![]);
-            let cwd = AgentCwd::seeded();
+            let cwd = Arc::new(AgentCwd::seeded());
             handle(
                 Frame::Request(Request::Grep {
                     id: 5,
@@ -418,7 +433,7 @@ mod tests {
                 &mut sink,
                 &c,
                 &a,
-                &cwd,
+                cwd,
             )
             .await;
             sink.0
@@ -449,7 +464,7 @@ mod tests {
 
         let mut sink = Sink(vec![]);
         let (cancels, active) = registries();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             Frame::Request(Request::ReadFile {
                 id: 11,
@@ -458,7 +473,7 @@ mod tests {
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
 
@@ -492,18 +507,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         let (cancels, active) = registries();
 
         // get: answers the process's current dir — the seeded cwd.
         let mut sink = Sink(vec![]);
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
-            decode_line(&encode_line(&Frame::Request(Request::Cwd { id: 21, set: None }))).unwrap(),
+            decode_line(&encode_line(&Frame::Request(Request::Cwd {
+                id: 21,
+                set: None,
+            })))
+            .unwrap(),
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
         match &sink.0[0] {
@@ -518,24 +537,24 @@ mod tests {
         let target = dir.join("sub");
         std::fs::create_dir_all(&target).unwrap();
         let mut sink = Sink(vec![]);
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
-            decode_line(
-                &encode_line(&Frame::Request(Request::Cwd {
-                    id: 22,
-                    set: Some(target.to_string_lossy().into_owned()),
-                })),
-            )
+            decode_line(&encode_line(&Frame::Request(Request::Cwd {
+                id: 22,
+                set: Some(target.to_string_lossy().into_owned()),
+            })))
             .unwrap(),
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
         match &sink.0[0] {
             Frame::Response(Response::Result(r)) => match &r.body {
-                ResultBody::Cwd { cwd: got } => assert_eq!(got, &target.to_string_lossy().to_string()),
+                ResultBody::Cwd { cwd: got } => {
+                    assert_eq!(got, &target.to_string_lossy().to_string())
+                }
                 other => panic!("expected a cwd body, got {other:?}"),
             },
             other => panic!("expected a result frame, got {other:?}"),
@@ -543,18 +562,20 @@ mod tests {
 
         // The follow-up ping agrees with the moved cwd.
         let mut sink = Sink(vec![]);
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         handle(
             decode_line(&encode_line(&Frame::Request(Request::Ping { id: 23 }))).unwrap(),
             &mut sink,
             &cancels,
             &active,
-            &cwd,
+            cwd,
         )
         .await;
         match &sink.0[0] {
             Frame::Response(Response::Result(r)) => match &r.body {
-                ResultBody::Ping { cwd, .. } => assert_eq!(cwd, &target.to_string_lossy().to_string()),
+                ResultBody::Ping { cwd, .. } => {
+                    assert_eq!(cwd, &target.to_string_lossy().to_string())
+                }
                 other => panic!("expected a ping body, got {other:?}"),
             },
             other => panic!("expected a result frame, got {other:?}"),
@@ -568,35 +589,44 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a-file.txt");
         std::fs::write(&file, b"x").unwrap();
-        let cwd = AgentCwd::seeded();
+        let cwd = Arc::new(AgentCwd::seeded());
         let (cancels, active) = registries();
 
         let cases: Vec<(u64, String, ErrorCode)> = vec![
             (31, "relative/path".to_string(), ErrorCode::BadRequest),
-            (32, dir.join("gone").to_string_lossy().into_owned(), ErrorCode::NotFound),
-            (33, file.to_string_lossy().into_owned(), ErrorCode::IsADirectory),
+            (
+                32,
+                dir.join("gone").to_string_lossy().into_owned(),
+                ErrorCode::NotFound,
+            ),
+            (
+                33,
+                file.to_string_lossy().into_owned(),
+                ErrorCode::IsADirectory,
+            ),
         ];
         for (id, path, want) in cases {
             let mut sink = Sink(vec![]);
-            let cwd = AgentCwd::seeded();
+            let cwd = Arc::new(AgentCwd::seeded());
             handle(
-                decode_line(
-                    &encode_line(&Frame::Request(Request::Cwd { id, set: Some(path) })),
-                )
+                decode_line(&encode_line(&Frame::Request(Request::Cwd {
+                    id,
+                    set: Some(path),
+                })))
                 .unwrap(),
                 &mut sink,
                 &cancels,
                 &active,
-                &cwd,
+                cwd,
             )
             .await;
             match &sink.0[0] {
-                Frame::Response(Response::Error { code, .. }) => assert_eq!(*code, want, "for {id}"),
+                Frame::Response(Response::Error { code, .. }) => {
+                    assert_eq!(*code, want, "for {id}")
+                }
                 other => panic!("expected an error frame, got {other:?}"),
             }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
-
-
 }

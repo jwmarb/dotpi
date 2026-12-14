@@ -41,16 +41,25 @@ impl AgentCwd {
     pub fn set(&self, p: &str) -> Result<PathBuf, (ErrorCode, String)> {
         let candidate = Path::new(p);
         if !candidate.is_absolute() {
-            return Err((ErrorCode::BadRequest, format!("cwd: {p}: must be an absolute path")));
+            return Err((
+                ErrorCode::BadRequest,
+                format!("cwd: {p}: must be an absolute path"),
+            ));
         }
         let canonical = candidate.canonicalize().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => (ErrorCode::NotFound, format!("cwd: {p}: not found")),
             _ => (ErrorCode::NotADirectory, format!("cwd: {p}: {e}")),
         })?;
         if !canonical.is_dir() {
-            return Err((ErrorCode::IsADirectory, format!("cwd: {p}: is a directory")));
+            // The path IS a file here: fs.rs's wording ("exists and is not a
+            // directory") — "is a directory" stated the opposite.
+            return Err((
+                ErrorCode::IsADirectory,
+                format!("cwd: {p}: exists and is not a directory"),
+            ));
         }
-        std::env::set_current_dir(&canonical).map_err(|e| (ErrorCode::Internal, format!("cwd: {p}: {e}")))?;
+        std::env::set_current_dir(&canonical)
+            .map_err(|e| (ErrorCode::Internal, format!("cwd: {p}: {e}")))?;
         *lock(&self.path) = canonical.clone();
         Ok(canonical)
     }
@@ -58,7 +67,8 @@ impl AgentCwd {
 
 /// Poison-proof lock: a handler panic must not wedge every later op.
 fn lock(path: &Mutex<PathBuf>) -> std::sync::MutexGuard<'_, PathBuf> {
-    path.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    path.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

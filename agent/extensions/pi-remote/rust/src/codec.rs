@@ -673,14 +673,26 @@ mod tests {
         let get = Frame::Request(Request::Cwd { id: 8, set: None });
         let line = encode_line(&get);
         let text = String::from_utf8_lossy(&line).to_string();
-        assert!(text.contains("\"op\":\"cwd\""), "request must carry the op tag, got: {text}");
-        assert!(!text.contains("\"set\""), "set must be omitted when absent, got: {text}");
+        assert!(
+            text.contains("\"op\":\"cwd\""),
+            "request must carry the op tag, got: {text}"
+        );
+        assert!(
+            !text.contains("\"set\""),
+            "set must be omitted when absent, got: {text}"
+        );
         assert_eq!(decode_line(&line).unwrap(), get);
 
-        let set = Frame::Request(Request::Cwd { id: 9, set: Some("/srv/app".to_string()) });
+        let set = Frame::Request(Request::Cwd {
+            id: 9,
+            set: Some("/srv/app".to_string()),
+        });
         let line = encode_line(&set);
         let text = String::from_utf8_lossy(&line).to_string();
-        assert!(text.contains("\"set\":\"/srv/app\""), "set must serialize when present, got: {text}");
+        assert!(
+            text.contains("\"set\":\"/srv/app\""),
+            "set must serialize when present, got: {text}"
+        );
         assert_eq!(decode_line(&line).unwrap(), set);
     }
 
@@ -689,11 +701,16 @@ mod tests {
         // The answer is the cwd AFTER the request, so a set confirms itself.
         let frame = Frame::Response(Response::Result(ResultFrame {
             id: 8,
-            body: ResultBody::Cwd { cwd: "/srv/app".to_string() },
+            body: ResultBody::Cwd {
+                cwd: "/srv/app".to_string(),
+            },
         }));
         let line = encode_line(&frame);
         let text = String::from_utf8_lossy(&line).to_string();
-        assert!(text.contains("\"cwd\":\"/srv/app\""), "the cwd must ride the result, got: {text}");
+        assert!(
+            text.contains("\"cwd\":\"/srv/app\""),
+            "the cwd must ride the result, got: {text}"
+        );
         assert_eq!(decode_line(&line).unwrap(), frame);
     }
 

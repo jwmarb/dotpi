@@ -21,9 +21,12 @@
  * @module extensions/lib/remote-protocol
  */
 
+/** Protocol version this side speaks — mirrors `PROTOCOL_VERSION` in `rust/src/codec.rs`. */
 export const PROTOCOL_VERSION = 3;
+
 /** Inbound line cap, bytes — mirrors `MAX_FRAME_BYTES` in `rust/src/codec.rs`. */
 export const MAX_FRAME_BYTES = 1 << 20;
+
 /** Raw bytes per data frame — mirrors `MAX_DATA_BYTES` in `rust/src/codec.rs`. */
 export const MAX_DATA_BYTES = 1 << 16;
 

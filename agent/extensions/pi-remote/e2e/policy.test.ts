@@ -224,35 +224,46 @@ live("path policy against a real remote", () => {
 	// Last on purpose: it rewrites the project settings (a ghost whose seed cwd
 	// does not exist) and resets the tunnel registry around it — the finally
 	// restores both, and the suites' afterAll resets finish the job.
-	e2eTest("a host whose seed cwd does not exist comes up down, every call rejecting loudly with the host and the path", async () => {
+	e2eTest("a host whose seed cwd does not exist comes up READY at the agent's real cwd, the refusal surfaced — never down, never local (W3)", async () => {
 		await ensureReady();
 		const settingsFile = path.join(projectDir, ".pi", "settings.json");
 		const original = readFileSync(settingsFile, "utf8");
 		const missingCwd = "/srv/e2e-no-such-dir";
 		try {
 			// The legacy map still migrates (decision 1): remoteCwd is the seed
-			// cwd. T5's replay makes the seed REAL — the connect sends
-			// {op:"cwd",set:seed}, and the agent answers not_found for a directory
-			// that does not exist: the ghost comes up DOWN instead of ready over a
-			// cwd that was never established, and every call aimed at it rejects
-			// loudly (host + path named) — never a silent local fallback.
+			// cwd. The connect replays it ({op:"cwd",set:seed}) and the agent
+			// answers not_found for a directory that does not exist. W3: that
+			// refusal must NOT down-host the tunnel — opFrame rejecting used to
+			// throw openServeChannel into failTunnel, and every reconnect replayed
+			// the same refusal forever while mapPath's "run a command, its first cd
+			// moves the agent" remedy stayed unreachable (opsFor throws for a down
+			// tunnel). The replay is best-effort now: fall back to a get, adopt the
+			// agent's real cwd, and carry the refusal as the state's detail.
 			writeFileSync(
 				settingsFile,
 				JSON.stringify({ remoteAgent: { hosts: { ghost: { remote: "agent@rg", remoteCwd: missingCwd } } } }, null, 2) + "\n",
 			);
 			// Reset the config cache (the new host must be parsed) and bring the
-			// set up: the ghost's install fails at the replay, before ready.
+			// set up: the ghost's replay is refused and its cwd adopted.
 			setTunnelDepsForTesting({ cwd: projectDir, spawn: e2eSpawn });
 			await startAll(() => {});
-			expect(tunnelStates().find((s) => s.name === "ghost")?.state).toBe("down");
-
-			// opsFor throws SYNCHRONOUSLY for a down tunnel — the rejection is
-			// wrapped so the assertion sees it as a rejection, not a test throw.
-			const err = await rejection(
-				Promise.resolve().then(() => opsFor("ghost").exec({ command: "pwd", cwd: ".", onData: () => {} })),
-			);
-			expect(err.message).toContain(`host "ghost"`);
-			expect(err.message).toContain(missingCwd);
+			const ghost = tunnelStates().find((s) => s.name === "ghost");
+			// READY, not down: the remedy path is reachable again.
+			expect(ghost?.state).toBe("ready");
+			// The refusal is surfaced loudly in the state's detail — the status
+			// line, the board and the prompt section all read it.
+			expect(ghost?.detail).toContain("cwd replay refused");
+			expect(ghost?.detail).toContain(missingCwd);
+			// The mirror adopted the agent's REAL cwd — never the missing seed —
+			// and a call aimed at the ghost runs THERE, not locally: the
+			// never-a-silent-local-fallback invariant this test has always held.
+			const ghostCwd = await opsFor("ghost").cwd();
+			expect(ghostCwd).not.toBe(missingCwd);
+			let out = "";
+			const result = await opsFor("ghost").exec({ command: "pwd", cwd: ".", onData: (b) => void (out += b.toString("utf8")) });
+			expect(result.exitCode).toBe(0);
+			expect(out.trim()).toBe(ghostCwd);
+			expect(out.trim()).not.toBe(process.cwd());
 		} finally {
 			writeFileSync(settingsFile, original);
 			await stopAll();
