@@ -40,6 +40,7 @@ import { signalNameFromNumber, type RemoteExecResult } from "./lib/remote-protoc
 import { hostNames, opsFor, remoteConfig } from "./lib/remote-tunnel.js";
 import { currentEnvHost } from "./lib/remote-env.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
+import { releaseWatch, trackWatch } from "./lib/on-halt-watches.js";
 
 // ---------------------------------------------------------------------------
 // Pure logic (tested from lib/on-halt.test.ts)
@@ -278,6 +279,16 @@ export interface HaltEffects {
 	drainMs?: number;
 	/** Set in remote mode: the host label every wake names (the watchdog forwards it, read once). */
 	hostLabel?: string;
+	/**
+	 * Fired synchronously after the spawn CALL succeeded — a handle came back —
+	 * before any listener that can schedule a settle. "Successful" is the call,
+	 * not the watch's fate: the process may still error or be killed by the
+	 * timeout, and the id retires at settle whatever the wake says. Never fired
+	 * on the spawn-throw path.
+	 */
+	onWatch?: (id: string) => void;
+	/** Fired synchronously exactly once, inside `settle()`, before the wake is sent. */
+	onSettle?: (id: string) => void;
 }
 
 export interface Watchdog {
@@ -342,6 +353,17 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		const sendSafe = (text: string): void => {
 			try { effects.send(text); } catch { /* never propagate */ }
 		};
+		// Same discipline for the registry hooks: onSettle runs inside a settle
+		// reached from timer and promise callbacks, and an uncaught throw from
+		// one reaches pi's uncaughtException handler. The wired hooks
+		// (trackWatch/releaseWatch) are Set operations that cannot throw; the
+		// guard is for arbitrary implementations of the optional hooks.
+		const onWatchSafe = (watchId: string): void => {
+			try { effects.onWatch?.(watchId); } catch { /* never propagate */ }
+		};
+		const onSettleSafe = (watchId: string): void => {
+			try { effects.onSettle?.(watchId); } catch { /* never propagate */ }
+		};
 
 		let handle: ChildHandle;
 		try {
@@ -367,6 +389,15 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 			}));
 			return { id, pid: undefined, spawnError: message };
 		}
+
+		// The spawn CALL succeeded (a handle came back — the process may still
+		// error or time out; the id retires at settle whatever the wake says):
+		// publish it into the process-wide registry BEFORE anything can settle.
+		// This precedes every handle.once(...) registration and the timeout
+		// timer, so no settle can run before the id is tracked. Not conditioned
+		// on pid: a remote watch's pid is undefined until its terminal frame,
+		// and remote watches must be tracked.
+		onWatchSafe(id);
 
 		const record: WatchRecord = { handle, cancelTimers: [], settled: false };
 
@@ -400,6 +431,9 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 			const settle = (): void => {
 				if (record.settled) return;
 				record.settled = true;
+				// Retire the id BEFORE the wake is sent: the release happens even
+				// when effects.send throws after a /reload (sendSafe swallows it).
+				onSettleSafe(id);
 				cancelDrainGrace();
 				const snap = acc.snapshot();
 				sendSafe(formatWakeMessage({
@@ -457,7 +491,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 }
 
 // ---------------------------------------------------------------------------
-// The real effects: `bash -c` spawns, real timers, a module-level id counter.
+// The real effects: `bash -c` spawns, real timers, a process-wide id counter.
 // No `shell: true` (Assumption A5): the watcher must signal the child itself.
 // The child is spawned **detached** (its own process group, POSIX) so the
 // timeout kill lands on the whole group — grandchildren of a compound command
@@ -466,7 +500,18 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 // surfaces as an error wake (Task 5's spawn-error paths), never silently.
 // ---------------------------------------------------------------------------
 
-let spawnSeq = 0;
+// The id counter is process-wide, not module-level: the watch registry is
+// process-wide too, and /reload restarts module state — a reloaded extension
+// must not reuse an id a still-running previous-load watch holds in the global
+// Set. A fresh process still starts at halt-1; only post-/reload ids keep
+// climbing.
+const SPAWN_SEQ_KEY = Symbol.for("dotpi.on-halt.spawn-seq");
+function nextSpawnSeq(): number {
+	const g = globalThis as Record<symbol, number | undefined>;
+	const next = (g[SPAWN_SEQ_KEY] ?? 0) + 1;
+	g[SPAWN_SEQ_KEY] = next;
+	return next;
+}
 
 export function createSpawnEffects(send: (text: string) => void, graceMs?: number): HaltEffects {
 	return {
@@ -519,7 +564,7 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 			return () => clearTimeout(timer);
 		},
 		nextId(): string {
-			return watchIdFor(++spawnSeq);
+			return watchIdFor(nextSpawnSeq());
 		},
 		...(graceMs !== undefined ? { graceMs } : {}),
 	};
@@ -626,7 +671,7 @@ export function createRemoteHaltEffects(send: (text: string) => void, hostName: 
 			return () => clearTimeout(timer);
 		},
 		nextId(): string {
-			return watchIdFor(++spawnSeq);
+			return watchIdFor(nextSpawnSeq());
 		},
 		...(graceMs !== undefined ? { graceMs } : {}),
 	};
@@ -794,7 +839,13 @@ export default function (pi: ExtensionAPI): void {
 			pi.sendUserMessage(text, { deliverAs: "steer" });
 		} catch {}
 	};
-	setWatchdog(createWatchdog(createSpawnEffects(send)));
+	// Publish every live watch id into the process-wide registry
+	// (lib/on-halt-watches.ts) so the completion loop can tell a turn that
+	// ended to WAIT for a wake from one that ended to report. Set.add/Set.delete
+	// cannot throw, but the watchdog wraps them defensively for arbitrary hook
+	// implementations.
+	const hooks = { onWatch: trackWatch, onSettle: releaseWatch };
+	setWatchdog(createWatchdog({ ...createSpawnEffects(send), ...hooks }));
 	// Remote mode: one watchdog per configured host, each watching through that
 	// host's tunnel — `opsFor` runs at watch time, so a tunnel that is not up
 	// yet errors the watch loudly instead of falling back to local. Which one
@@ -804,7 +855,7 @@ export default function (pi: ExtensionAPI): void {
 	// and the local watchdog serves every watch.
 	if (remoteConfig() !== undefined) {
 		for (const host of hostNames()) {
-			setWatchdogFor(host, createWatchdog(createRemoteHaltEffects(send, host)));
+			setWatchdogFor(host, createWatchdog({ ...createRemoteHaltEffects(send, host), ...hooks }));
 		}
 	}
 	pi.registerTool(onHaltTool);

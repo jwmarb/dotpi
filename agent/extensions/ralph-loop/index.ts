@@ -37,12 +37,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	DEFAULT_MAX_ITERATIONS,
-	STALL_LIMIT,
 	type LoopState,
 	type StopReason,
-	detectCompletion,
-	fingerprint,
-	isProgress,
 	parseArgs,
 	renderContinuation,
 	renderOpening,
@@ -54,12 +50,15 @@ import {
 	decideVerificationTransition,
 	nextVerificationRound,
 	renderExtensionQuestion,
+	armedWatchCount,
+	settlePlan,
 	type VerificationSource,
 } from "./lib.js";
 import { type Baseline, captureBaseline, runGate } from "./gate.js";
 import { ensureImage } from "./image.js";
 import { runRuntimeGate } from "./runtime-gate.js";
 import { piExecutable } from "../lib/runtime.js";
+import { pendingWatchIds } from "../lib/on-halt-watches.js";
 
 /** Footer status key. */
 const STATUS_KEY = "ralph-loop";
@@ -182,9 +181,15 @@ export default function activate(pi: ExtensionAPI): void {
 		lastStop = undefined;
 	};
 
-	/** Update (or clear) the footer status. */
+	/**
+	 * Update (or clear) the footer status. The ⏸ marker counts the ARMED
+	 * watches — the pending ids outside the loop's start baseline — so the
+	 * marker a user sees is the watches the loop is waiting on, not every
+	 * watch the process happens to hold. `agent_start` refreshes it too, so
+	 * ⏸ can render mid-turn: it marks waiting, not idleness.
+	 */
 	const showStatus = (ctx: ExtensionContext): void => {
-		ctx.ui.setStatus(STATUS_KEY, state ? statusLine(state) : undefined);
+		ctx.ui.setStatus(STATUS_KEY, state ? statusLine(state, armedWatchCount(pendingWatchIds(), state.watchBaseline)) : undefined);
 	};
 
 	/**
@@ -268,11 +273,15 @@ export default function activate(pi: ExtensionAPI): void {
 	// turn leaves stale tools/files behind — they accumulate across turns and
 	// inflate apparent progress — and a stale `lastStop`/`lastText` could be read
 	// as completion one settle too late.
-	pi.on("agent_start", () => {
+	pi.on("agent_start", (_event, ctx) => {
 		if (!state) return;
 		// The send landed and a turn is really running — disarm the watchdog.
 		state.dispatchedAt = undefined;
 		resetObservations();
+		// Refresh the footer the moment the [on_halt] wake starts its turn:
+		// showStatus re-reads the registry, so a marker for a watch that has
+		// since settled does not survive into the wake turn.
+		showStatus(ctx);
 	});
 
 	pi.on("tool_execution_start", (event) => {
@@ -333,74 +342,67 @@ export default function activate(pi: ExtensionAPI): void {
 
 	pi.on("agent_settled", (_event, ctx) => {
 		lastCtx = ctx;
-		// Two latches, two distinct states: `awaitingDecision` holds while the cap
-		// dialog is open, `verifying` while a gate audit runs. A settle arriving
-		// during either must not open a second dialog, launch a second audit, or
-		// dispatch a continuation underneath one.
-		if (!state || state.stopping) return;
-		if (state.awaitingDecision || state.verifying) return;
-
-		// The user took over: a queued message is theirs, not ours.
-		if (ctx.hasPendingMessages()) return;
-
-		// The user (or an error) ended the turn. Either way, do not re-prompt.
-		if (lastStop === "aborted") {
-			stop(ctx, "cancelled");
+		// The decision is the pure `settlePlan` in lib.ts — its order (latches,
+		// queued user message, aborted/error, the on_halt pause, progress
+		// accounting, completion, stall ceiling, cap) is unit-tested there. This
+		// handler keeps only the side effects of the plan it returns.
+		if (!state) return;
+		// Latches before the bag: settlePlan ignores a latched-down settle
+		// anyway, and on an invalidated runtime `ctx.hasPendingMessages()` can
+		// throw — pi's accessor asserts the run is still active. The gate keeps
+		// the throw off the path that ends in `ignore` regardless.
+		if (state.stopping || state.awaitingDecision || state.verifying) return;
+		const plan = settlePlan(state, {
+			lastStop,
+			lastText,
+			toolNames: tools,
+			filePaths: files,
+			wroteFiles: wrote,
+			hasPendingMessages: ctx.hasPendingMessages(),
+			pendingWatchIds: pendingWatchIds(),
+		});
+		if (plan.kind === "ignore") return;
+		if (plan.kind === "pause") {
+			// A background watch the loop armed itself is pending: this turn ended
+			// to WAIT, not to report. Pause — no fingerprint update, no stall
+			// accounting, no dispatch. The [on_halt] wake starts the next turn;
+			// that turn's settle decides.
+			//
+			// Before completion on purpose: a <promise>DONE</promise> emitted while a
+			// watched process may still be writing the tree is not auditable — the
+			// gate's baseline and evidence would race that process — so the claim is
+			// dropped and the verification budget is not spent.
+			showStatus(ctx);
 			return;
 		}
-		if (lastStop === "error") {
-			stop(ctx, "error");
-			return;
+		if (plan.progress) {
+			state.stallCount = plan.progress.stallCount;
+			state.nudged = plan.progress.nudged;
+			state.lastFingerprint = plan.progress.lastFingerprint;
 		}
-
-		// 1. Progress accounting runs FIRST, before the completion branch, so that a
-		// turn which claims completion is still judged on what it actually did. A
-		// turn that only re-emits the tag without fixing anything is a stall.
-		const current = fingerprint(tools, files, lastText);
-		if (isProgress(current, state.lastFingerprint, wrote)) {
-			state.stallCount = 0;
-			state.nudged = false;
-		} else {
-			state.stallCount += 1;
-		}
-		state.lastFingerprint = current;
-
-		// 2. Completion claimed? Either accept it, or send it to the gate.
-		if (detectCompletion(lastText, state.promise)) {
-			if (state.verify === "off") {
-				stop(ctx, "complete");
+		switch (plan.kind) {
+			case "stop":
+				stop(ctx, plan.reason);
 				return;
-			}
-			// The gate has its own budget: audits are expensive, so a loop that keeps
-			// re-claiming completion must not buy unlimited frontier-model calls.
-			if (state.verifications >= state.maxVerifications) {
-				stop(ctx, "verification-limit");
+			case "verify":
+				void verifyCompletion(ctx, plan.claim);
 				return;
+			case "ask-extension":
+				void askToContinue(ctx);
+				return;
+			case "continue":
+				state.iteration = plan.nextIteration;
+				showStatus(ctx);
+				dispatchContinuation(plan.stalled);
+				return;
+			default: {
+				// Exhaustiveness: a future SettlePlan kind must not silently do
+				// nothing — the compiler refuses the build until this applier
+				// grows an arm for it.
+				const _never: never = plan;
+				void _never;
 			}
-			void verifyCompletion(ctx, lastText ?? "");
-			return;
 		}
-
-		// 3. Stalled? Nudge once, then bail.
-		if (state.stallCount >= STALL_LIMIT) {
-			stop(ctx, "stalled");
-			return;
-		}
-		const shouldNudge = state.stallCount > 0 && !state.nudged;
-		if (shouldNudge) {
-			state.nudged = true;
-		}
-
-		// 4. Cap reached? Ask rather than dying quietly.
-		if (state.iteration >= state.maxIterations) {
-			void askToContinue(ctx);
-			return;
-		}
-
-		// 5. Otherwise: go again.
-		state.iteration += 1;
-		showStatus(ctx);
-		dispatchContinuation(shouldNudge);
 	});
 
 	/**
@@ -701,6 +703,11 @@ export default function activate(pi: ExtensionAPI): void {
 			verifyPhase: undefined,
 			verifications: 0,
 			maxVerifications: DEFAULT_MAX_VERIFICATIONS,
+			// Watches already pending at the start never pause this loop — a wake
+			// armed across a switch/reload may have been dropped by the invalidated
+			// runtime — so only watches armed after this point do. See LoopState.
+			// watchBaseline.
+			watchBaseline: new Set(pendingWatchIds()),
 		};
 		resetObservations();
 		touchedPaths = new Set();

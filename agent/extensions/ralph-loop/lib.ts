@@ -142,6 +142,16 @@ export interface LoopState extends LoopOptions {
 	verifications: number;
 	/** Ceiling on gate audits — each one costs an expensive model call. */
 	maxVerifications: number;
+	/**
+	 * Watch ids that were already pending when the loop started: `startLoop`
+	 * snapshots `pendingWatchIds()` into this set. The settle handler pauses
+	 * only on ids OUTSIDE it — a watch armed across a session switch/reload can
+	 * have its wake dropped (the on-halt send wrapper swallows the throw from
+	 * the invalidated runtime), so pausing on a pre-existing id could wedge the
+	 * loop on a wake that never arrives. Watches armed after the start are the
+	 * loop's own: their wakes reach this session, so pausing on them is safe.
+	 */
+	watchBaseline: ReadonlySet<string>;
 }
 
 /**
@@ -677,6 +687,150 @@ export function nextVerificationRound(
 	return { verifications: next, budgetLabel: `${next}/${state.maxVerifications}` };
 }
 
+// ---------------------------------------------------------------------------
+// Settle transition policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Everything a settle decision reads about the turn that just ended, gathered
+ * by `index.ts` from its observation buffers.
+ */
+export interface SettleObservations {
+	/** `stopReason` of the last assistant message (`aborted`, `error`, …). */
+	lastStop: string | undefined;
+	/** The assistant's final text — its completion claim, unverified. */
+	lastText: string | undefined;
+	/** Tool names invoked during the iteration. */
+	toolNames: readonly string[];
+	/** Paths the iteration touched (a shell command rides as a `$ …` mark). */
+	filePaths: readonly string[];
+	/** Whether the iteration wrote to disk. */
+	wroteFiles: boolean;
+	/** A user message is queued: the next turn belongs to the human. */
+	hasPendingMessages: boolean;
+	/** The process-wide pending `on_halt` watch ids, read at this instant. */
+	pendingWatchIds: readonly string[];
+}
+
+/**
+ * Progress accounting for the iteration that just settled.
+ *
+ * Returned, never assigned: `settlePlan` is pure, so `index.ts` writes these
+ * onto the state before acting on the plan. `nudged` reflects the nudge slot
+ * AFTER accounting — retired on progress, and spent (consumed) only on the
+ * `ask-extension` / `continue` paths, which are the only ones that reach the
+ * nudge point; a `stop` or `verify` leaves it as accounting found it.
+ */
+export interface SettleProgress {
+	stallCount: number;
+	nudged: boolean;
+	lastFingerprint: string;
+}
+
+/**
+ * What the loop does with the settle. The orchestration (stop, notify,
+ * `verifyCompletion`, `askToContinue`, `dispatchContinuation`) stays in
+ * `index.ts`, as with `VerificationTransition`.
+ */
+export type SettlePlan =
+	/** A latch is down, or the user has a queued message: not the loop's turn. */
+	| { kind: "ignore" }
+	/**
+	 * A watch the loop armed is still pending: this turn ended to WAIT, not to
+	 * report. Not an iteration — no progress accounting, no dispatch; the
+	 * `[on_halt]` wake starts the next turn and that settle decides.
+	 */
+	| { kind: "pause" }
+	| { kind: "stop"; reason: StopReason; progress?: SettleProgress }
+	| { kind: "verify"; claim: string; progress: SettleProgress }
+	| { kind: "ask-extension"; progress: SettleProgress }
+	| { kind: "continue"; progress: SettleProgress; stalled: boolean; nextIteration: number };
+
+/**
+ * How many of `pending` the loop is waiting on: the ids outside `baseline`, the
+ * set that was already pending when the loop started. The footer marker and the
+ * pause decision read the same number, so the `⏸` a user sees is exactly the
+ * watch the loop is paused on.
+ */
+export function armedWatchCount(pending: readonly string[], baseline: ReadonlySet<string>): number {
+	let armed = 0;
+	for (const id of pending) {
+		if (!baseline.has(id)) armed += 1;
+	}
+	return armed;
+}
+
+/**
+ * The pure decision at `agent_settled`: what the loop does with the turn that
+ * just ended.
+ *
+ * The ORDER is the contract, which is why this is one function rather than a
+ * handful of predicates a caller can reorder by accident:
+ *
+ *  1. A latch down (`stopping` / `awaitingDecision` / `verifying`), no loop, or
+ *     a queued user message ⇒ `ignore`.
+ *  2. `aborted` ⇒ stop cancelled, `error` ⇒ stop error. Re-prompting after a
+ *     human hit escape is the extension fighting the human.
+ *  3. A watch the loop armed is pending ⇒ `pause`. Deliberately BEFORE progress
+ *     and completion: a `<promise>DONE</promise>` signed while a watched process
+ *     may still be writing the tree is not auditable — the gate's baseline and
+ *     evidence would race that process — so the claim is dropped and the
+ *     verification budget is not spent; the wake turn's settle decides.
+ *  4. Progress accounting, BEFORE the completion check: a turn that only
+ *     re-emits the tag without fixing anything is a stall.
+ *  5. Completion claimed ⇒ `stop complete` (gate off), `stop verification-limit`
+ *     (audit budget spent), else `verify`.
+ *  6. Stall ceiling ⇒ stop stalled; then the iteration cap ⇒ `ask-extension`;
+ *     else `continue`.
+ *
+ * @param state The live loop, or `undefined` when none is running.
+ * @param obs What the turn did.
+ */
+export function settlePlan(state: LoopState | undefined, obs: SettleObservations): SettlePlan {
+	if (!state || state.stopping || state.awaitingDecision || state.verifying) return { kind: "ignore" };
+	if (obs.hasPendingMessages) return { kind: "ignore" };
+
+	if (obs.lastStop === "aborted") return { kind: "stop", reason: "cancelled" };
+	if (obs.lastStop === "error") return { kind: "stop", reason: "error" };
+
+	// Only a watch the loop did NOT find pending at its start can pause it: a
+	// watch armed across a session switch/reload may have had its wake dropped by
+	// the invalidated runtime, and pausing on that is a wedge. The baseline makes
+	// the wedge unreachable, and self-healing once the stale id settles.
+	if (armedWatchCount(obs.pendingWatchIds, state.watchBaseline) > 0) return { kind: "pause" };
+
+	// 4. Progress accounting runs FIRST, before the completion branch, so a turn
+	// that claims completion is still judged on what it actually did.
+	const current = fingerprint(obs.toolNames, obs.filePaths, obs.lastText);
+	const madeProgress = isProgress(current, state.lastFingerprint, obs.wroteFiles);
+	const stallCount = madeProgress ? 0 : state.stallCount + 1;
+	// Accounting leaves the nudge slot alone on a stall (and retires it on
+	// progress); SPENDING it happens only on the paths that reach the nudge point
+	// — ask-extension and continue — exactly where the handler's order puts it.
+	const accounted: SettleProgress = {
+		stallCount,
+		nudged: madeProgress ? false : state.nudged,
+		lastFingerprint: current,
+	};
+	const stalled = stallCount > 0 && !state.nudged;
+	const nudged = madeProgress ? false : state.nudged || stalled;
+
+	// 5. Completion claimed? Accept it, bound it, or send it to the gate.
+	if (detectCompletion(obs.lastText, state.promise)) {
+		if (state.verify === "off") return { kind: "stop", reason: "complete", progress: accounted };
+		if (state.verifications >= state.maxVerifications) {
+			return { kind: "stop", reason: "verification-limit", progress: accounted };
+		}
+		return { kind: "verify", claim: obs.lastText ?? "", progress: accounted };
+	}
+
+	// 6. Stalled? Bail once the nudge is spent. At the cap, ask rather than dying
+	// quietly. Otherwise: go again.
+	if (stallCount >= STALL_LIMIT) return { kind: "stop", reason: "stalled", progress: accounted };
+	if (state.iteration >= state.maxIterations) return { kind: "ask-extension", progress: { ...accounted, nudged } };
+	return { kind: "continue", progress: { ...accounted, nudged }, stalled, nextIteration: state.iteration + 1 };
+}
+
 /**
  * Render the cap-extension question.
  *
@@ -812,10 +966,18 @@ export function renderOpening(state: LoopState): string {
 	return lines.join("\n");
 }
 
-/** One-line status string for the footer. */
-export function statusLine(state: LoopState): string {
+/**
+ * One-line status string for the footer. `pendingWatches` is the number of
+ * live `on_halt` watches: a positive count appends the ` ⏸ on_halt×N` marker —
+ * the loop is paused waiting for a background wake, not stalled. The marker
+ * rides on the NON-VERIFYING line only: while a gate audit runs the footer
+ * reports the audit phase instead. The default `0` keeps every existing caller
+ * rendering the bare line.
+ */
+export function statusLine(state: LoopState, pendingWatches = 0): string {
 	const label = state.ultrawork ? "ulw" : "ralph";
 	const stall = state.stallCount > 0 ? ` ⚠${state.stallCount}` : "";
+	const waiting = pendingWatches > 0 ? ` ⏸ on_halt×${pendingWatches}` : "";
 	// While the gate runs the loop is doing something the user cannot otherwise
 	// see (a headless child), so the footer says so explicitly.
 	if (state.verifying) {
@@ -824,7 +986,7 @@ export function statusLine(state: LoopState): string {
 		const phase = state.verifyPhase ? ` ${state.verifyPhase}` : "";
 		return `${label}${phase} ${state.verifications}/${state.maxVerifications}`;
 	}
-	return `${label} ${state.iteration}/${state.maxIterations}${stall}`;
+	return `${label} ${state.iteration}/${state.maxIterations}${stall}${waiting}`;
 }
 
 /** Human-readable closing message for a stop reason. */

@@ -51,9 +51,9 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 | The orchestrator's system prompt | `agent/extensions/dynamic-prompt.ts` (replaces pi's default with discovered inventories) |
 | List/resume previous sessions | `agent/extensions/sessions.ts` (`/sessions`) |
 | Pause for a bounded delay, then resume | `agent/extensions/sleep.ts` (`sleep`; required timeout ≤ 3600 s, never ends the run, wakes early on a queued message) |
-| Run a long command and get woken when it finishes | `agent/extensions/on-halt.ts` (`on_halt`; background `bash -c`, watch id, `[on_halt]` wake with output) |
+| Run a long command and get woken when it finishes | `agent/extensions/on-halt.ts` (`on_halt`; background `bash -c`, watch id, `[on_halt]` wake with output) — publishes pending watch ids for the loop (`lib/on-halt-watches.ts`) |
 | Refuse a `sleep` that would block a whole turn | `agent/extensions/sleep-guard.ts` (`tool_call` guard on `bash`/`powershell`; the decision is the pure `guardShellSleep` in `lib/sleep-guard.ts`, sharing the shell tokenizer in `lib/shell-tokens.ts`) |
-| Loop on a goal until it declares completion | `agent/extensions/ralph-loop/` (`/ralph-loop`, `/ulw-loop`, `/loop-stop`; `<promise>DONE</promise>`; `--verify[=static|runtime|both]`; loop state is in-memory per session — `.claude/ralph-loop/` + `RALPH_*` belong to the legacy skill, not this extension) |
+| Loop on a goal until it declares completion | `agent/extensions/ralph-loop/` (`/ralph-loop`, `/ulw-loop`, `/loop-stop`; `<promise>DONE</promise>`; `--verify[=static|runtime|both]`; loop state is in-memory per session — `.claude/ralph-loop/` + `RALPH_*` belong to the legacy skill, not this extension) — pauses instead of dispatching while an `on_halt` watch it armed itself is pending (start-baseline diff over `lib/on-halt-watches.ts`) |
 | Delegate work to a subagent | `agent/extensions/subagent-herdr/` (`subagent`, `subagent_tasks`; event-driven, no blocking wait; a stalled run is auto-diagnosed by a read-only `healthcheck` child) |
 | Review changed files | `agent/extensions/changed-files.ts` (`/diff`, `/changed-files`) |
 | Track the orchestrator's work on a board | `agent/extensions/kanban/` (`kanban` tool, `/kanban`, read-only side pane, widget fallback; state lives in the session branch; orchestrator only) |

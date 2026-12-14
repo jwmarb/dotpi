@@ -39,6 +39,9 @@ import {
 	renderExtensionQuestion,
 	type VerificationSource,
 	type VerificationTransition,
+	armedWatchCount,
+	settlePlan,
+	type SettleObservations,
 } from "./lib.js";
 import { parseRuntimeVerdict, renderRuntimePrompt, RUNTIME_FALLBACK_MODEL } from "./runtime-gate.js";
 import { withChainEnv } from "./gate.js";
@@ -74,6 +77,7 @@ function makeState(overrides: Partial<LoopState> = {}): LoopState {
 		verifyPhase: undefined,
 		verifications: 0,
 		maxVerifications: DEFAULT_MAX_VERIFICATIONS,
+		watchBaseline: new Set(),
 		...overrides,
 	};
 }
@@ -371,6 +375,30 @@ describe("statusLine", () => {
 	test("surfaces a stall streak", () => {
 		expect(statusLine(makeState({ iteration: 5, stallCount: 2 }))).toContain("⚠2");
 	});
+	test("the pending-watch default is the bare line", () => {
+		expect(statusLine(makeState({ iteration: 3 }), 0)).toBe("ralph 3/25");
+	});
+
+	test("a pending watch appends the pause marker", () => {
+		expect(statusLine(makeState({ iteration: 3 }), 2)).toBe("ralph 3/25 ⏸ on_halt×2");
+	});
+
+	test("the pause marker comes after the stall marker", () => {
+		const line = statusLine(makeState({ iteration: 5, stallCount: 2 }), 1);
+		expect(line).toContain("⚠2");
+		expect(line).toContain("⏸ on_halt×1");
+		// Order is the contract: stall first, then the pause marker.
+		expect(line.indexOf("⚠2")).toBeLessThan(line.indexOf("⏸ on_halt×1"));
+	});
+
+	test("the pause marker never rides the verifying line", () => {
+		// The verifying branch returns before the pause marker is appended: while
+		// a gate audit runs the footer reports the audit phase, marker or no marker.
+		expect(statusLine(makeState({ verifying: true, verifyPhase: "auditing" }), 3)).toBe(
+			"ralph auditing 0/3",
+		);
+	});
+
 });
 
 describe("stopMessage", () => {
@@ -700,6 +728,25 @@ describe("gate-aware status and stop messages", () => {
 			),
 		).toBe("ralph running tests 1/3");
 	});
+
+	test("a pending watch never paints over the audit phase", () => {
+		// The pause ordering makes `verifying && pending > 0` unreachable — a
+		// settle during a gate audit is ignored before the pause is reached —
+		// but the audit line must not grow a marker even if it is ever called
+		// with a live count.
+		expect(
+			statusLine(
+				makeState({
+					verify: "both",
+					verifying: true,
+					verifyPhase: "auditing",
+					verifications: 2,
+				}),
+				1,
+			),
+		).toBe("ralph auditing 2/3");
+	});
+
 
 	test("the footer returns to iterations when not auditing", () => {
 		expect(statusLine(makeState({ verify: "both", iteration: 3 }))).toBe("ralph 3/25");
@@ -1366,6 +1413,7 @@ describe("decideVerificationTransition", () => {
 			verifyPhase: undefined,
 			verifications: 1,
 			maxVerifications: DEFAULT_MAX_VERIFICATIONS,
+			watchBaseline: new Set(),
 			...overrides,
 		};
 	}
@@ -1467,6 +1515,177 @@ describe("nextVerificationRound", () => {
 	});
 });
 
+// ---------------------------------------------------------------------------
+// Settle transition policy (armedWatchCount, settlePlan)
+// ---------------------------------------------------------------------------
+
+describe("armedWatchCount", () => {
+	test("counts only the pending ids outside the baseline", () => {
+		expect(armedWatchCount([], new Set())).toBe(0);
+		expect(armedWatchCount(["halt-1"], new Set())).toBe(1);
+		expect(armedWatchCount(["halt-1"], new Set(["halt-1"]))).toBe(0);
+		expect(armedWatchCount(["halt-1", "halt-2"], new Set(["halt-1"]))).toBe(1);
+	});
+});
+
+describe("settlePlan", () => {
+	/** A quiet turn: some text, no writes, no user message, no watches. */
+	const obs = (overrides: Partial<SettleObservations> = {}): SettleObservations => ({
+		lastStop: undefined,
+		lastText: "kept working",
+		toolNames: [],
+		filePaths: [],
+		wroteFiles: false,
+		hasPendingMessages: false,
+		pendingWatchIds: [],
+		...overrides,
+	});
+
+	test("a clean settle continues the loop", () => {
+		const plan = settlePlan(makeState(), obs());
+		expect(plan.kind).toBe("continue");
+		if (plan.kind !== "continue") return;
+		expect(plan.nextIteration).toBe(1);
+		expect(plan.stalled).toBe(false);
+		expect(plan.progress.stallCount).toBe(0);
+		expect(plan.progress.nudged).toBe(false);
+	});
+
+	test("no loop, a latch down, or a queued user message ignores the settle", () => {
+		expect(settlePlan(undefined, obs()).kind).toBe("ignore");
+		expect(settlePlan(makeState({ stopping: true }), obs()).kind).toBe("ignore");
+		expect(settlePlan(makeState({ awaitingDecision: true }), obs()).kind).toBe("ignore");
+		expect(settlePlan(makeState({ verifying: true }), obs()).kind).toBe("ignore");
+		expect(settlePlan(makeState(), obs({ hasPendingMessages: true })).kind).toBe("ignore");
+	});
+
+	test("aborted stops cancelled and error stops error — before any watch pause", () => {
+		expect(settlePlan(makeState(), obs({ lastStop: "aborted" }))).toEqual({ kind: "stop", reason: "cancelled" });
+		expect(settlePlan(makeState(), obs({ lastStop: "error" }))).toEqual({ kind: "stop", reason: "error" });
+		expect(
+			settlePlan(makeState(), obs({ lastStop: "aborted", pendingWatchIds: ["halt-9"] })),
+		).toEqual({ kind: "stop", reason: "cancelled" });
+	});
+
+	test("a watch the loop armed pauses the settle", () => {
+		expect(settlePlan(makeState(), obs({ pendingWatchIds: ["halt-7"] }))).toEqual({ kind: "pause" });
+	});
+
+	test("a watch pending at the loop's start never pauses it — the lost-wake wedge stays unreachable", () => {
+		const state = makeState({ watchBaseline: new Set(["halt-1", "halt-2"]) });
+		expect(settlePlan(state, obs({ pendingWatchIds: [] })).kind).toBe("continue");
+		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1"] })).kind).toBe("continue");
+		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1", "halt-2"] })).kind).toBe("continue");
+		// The first id armed AFTER the start pauses, baseline or not.
+		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1", "halt-3"] }))).toEqual({ kind: "pause" });
+	});
+
+	test("pause precedes completion: a DONE claim signed while a watch is pending is dropped, not verified", () => {
+		const plan = settlePlan(
+			makeState({ verify: "both" }),
+			obs({ lastText: "all done\n<promise>DONE</promise>", pendingWatchIds: ["halt-7"] }),
+		);
+		expect(plan).toEqual({ kind: "pause" });
+	});
+
+	test("progress accounting: a repeated fingerprint stalls and spends the nudge; a write is always progress", () => {
+		const first = settlePlan(makeState(), obs());
+		expect(first.kind).toBe("continue");
+		if (first.kind !== "continue") return;
+		expect(first.progress.stallCount).toBe(0);
+
+		// Same fingerprint as the settle before it, no write: a stall, and the
+		// streak's first one spends the nudge.
+		const stalled = settlePlan(
+			makeState({ lastFingerprint: first.progress.lastFingerprint }),
+			obs(),
+		);
+		expect(stalled.kind).toBe("continue");
+		if (stalled.kind !== "continue") return;
+		expect(stalled.progress.stallCount).toBe(1);
+		expect(stalled.stalled).toBe(true);
+		expect(stalled.progress.nudged).toBe(true);
+
+		// A write is progress whatever the fingerprint did.
+		const wrote = settlePlan(makeState({ lastFingerprint: "stale" }), obs({ wroteFiles: true }));
+		expect(wrote.kind).toBe("continue");
+		if (wrote.kind !== "continue") return;
+		expect(wrote.progress.stallCount).toBe(0);
+		expect(wrote.progress.nudged).toBe(false);
+	});
+
+	test("the stall ceiling stops the loop once the streak hits STALL_LIMIT", () => {
+		const same = fingerprint([], [], "kept working");
+		const plan = settlePlan(makeState({ stallCount: STALL_LIMIT - 1, lastFingerprint: same }), obs());
+		expect(plan.kind).toBe("stop");
+		if (plan.kind !== "stop") return;
+		expect(plan.reason).toBe("stalled");
+		expect(plan.progress?.stallCount).toBe(STALL_LIMIT);
+	});
+
+	test("completion with the gate off stops complete", () => {
+		const plan = settlePlan(makeState(), obs({ lastText: "sign-off\n<promise>DONE</promise>" }));
+		expect(plan.kind).toBe("stop");
+		if (plan.kind === "stop") expect(plan.reason).toBe("complete");
+	});
+
+	test("completion with the gate on verifies the claim", () => {
+		const plan = settlePlan(makeState({ verify: "both" }), obs({ lastText: "<promise>DONE</promise>" }));
+		expect(plan.kind).toBe("verify");
+		if (plan.kind === "verify") expect(plan.claim).toBe("<promise>DONE</promise>");
+	});
+
+	test("completion with the audit budget spent stops verification-limit", () => {
+		const plan = settlePlan(
+			makeState({ verify: "static", verifications: 3, maxVerifications: 3 }),
+			obs({ lastText: "<promise>DONE</promise>" }),
+		);
+		expect(plan.kind).toBe("stop");
+		if (plan.kind === "stop") expect(plan.reason).toBe("verification-limit");
+	});
+
+	test("the cap asks for an extension instead of continuing", () => {
+		const plan = settlePlan(makeState({ iteration: 25, maxIterations: 25 }), obs());
+		expect(plan.kind).toBe("ask-extension");
+	});
+
+	test("a stalled settle at the cap still asks — the nudge is spent where the handler spends it", () => {
+		const same = fingerprint([], [], "kept working");
+		const plan = settlePlan(
+			makeState({ stallCount: STALL_LIMIT - 2, iteration: 25, maxIterations: 25, lastFingerprint: same }),
+			obs(),
+		);
+		expect(plan.kind).toBe("ask-extension");
+		if (plan.kind !== "ask-extension") return;
+		expect(plan.progress.nudged).toBe(true);
+	});
+
+	test("the verify path leaves a spent nudge as accounting found it", () => {
+		const lastText = "all done\n<promise>DONE</promise>";
+		const plan = settlePlan(
+			makeState({ verify: "both", nudged: true, lastFingerprint: fingerprint([], [], lastText) }),
+			obs({ lastText }),
+		);
+		expect(plan.kind).toBe("verify");
+		if (plan.kind !== "verify") return;
+		expect(plan.progress.nudged).toBe(true);
+	});
+
+	test("a stall with the nudge already spent does not re-nudge: stalled stays false", () => {
+		const same = fingerprint([], [], "kept working");
+		const plan = settlePlan(
+			makeState({ nudged: true, stallCount: 1, lastFingerprint: same }),
+			obs(),
+		);
+		expect(plan.kind).toBe("continue");
+		if (plan.kind !== "continue") return;
+		// The stall IS counted (1 → 2), yet `stalled` stays false: the pre-accounting
+		// `state.nudged` is what that flag reads, and the slot is already spent.
+		expect(plan.progress.stallCount).toBe(2);
+		expect(plan.stalled).toBe(false);
+		expect(plan.progress.nudged).toBe(true);
+	});
+});
 describe("renderExtensionQuestion", () => {
 	function makeState(overrides: Partial<LoopState> = {}): LoopState {
 		return {
@@ -1486,6 +1705,7 @@ describe("renderExtensionQuestion", () => {
 			verifyPhase: undefined,
 			verifications: 1,
 			maxVerifications: 5,
+			watchBaseline: new Set(),
 			...overrides,
 		};
 	}

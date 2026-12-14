@@ -290,7 +290,14 @@ interface FakeFx {
 	children: FakeChild[];
 }
 
-function fakeEffects(opts?: { graceMs?: number; drainMs?: number; exitOnSpawn?: { code: number | null; signal: string | null }; spawnThrows?: Error }): FakeFx {
+function fakeEffects(opts?: {
+	graceMs?: number;
+	drainMs?: number;
+	exitOnSpawn?: { code: number | null; signal: string | null };
+	spawnThrows?: Error;
+	onWatch?: (id: string) => void;
+	onSettle?: (id: string) => void;
+}): FakeFx {
 	const sent: string[] = [];
 	const timers: { cb: () => void; ms: number }[] = [];
 	const children: FakeChild[] = [];
@@ -314,6 +321,8 @@ function fakeEffects(opts?: { graceMs?: number; drainMs?: number; exitOnSpawn?: 
 		nextId: () => watchIdFor(++seq),
 		...(opts?.graceMs !== undefined ? { graceMs: opts.graceMs } : {}),
 		...(opts?.drainMs !== undefined ? { drainMs: opts.drainMs } : {}),
+		...(opts?.onWatch !== undefined ? { onWatch: opts.onWatch } : {}),
+		...(opts?.onSettle !== undefined ? { onSettle: opts.onSettle } : {}),
 	};
 	return { effects, sent, timers, children };
 }
@@ -542,6 +551,101 @@ test("a throwing send cannot propagate from the spawn-failure path", () => {
 	const wd = createWatchdog({ ...fx.effects, send: () => { throw new Error("stale"); } });
 	expect(() => wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 })).not.toThrow();
 });
+
+// ---------------------------------------------------------------------------
+// The lifecycle hooks: the registry seam (lib/on-halt-watches.ts) is wired
+// through HaltEffects.onWatch/onSettle, so the contract is pinned here with
+// recorders — no import of the registry, no global state crossing suites.
+// ---------------------------------------------------------------------------
+
+describe("watch lifecycle hooks", () => {
+	test("ARM: onWatch fires synchronously inside watch(), before any settle", () => {
+		const calls: string[] = [];
+		const settles: string[] = [];
+		const fx = fakeEffects({
+			onWatch: (id) => calls.push(`watch:${id}`),
+			onSettle: (id) => settles.push(id),
+		});
+		const wd = createWatchdog(fx.effects);
+		wd.watch({ command: "sleep 30", cwd: "/work", timeoutMs: 30_000 });
+		// Synchronous: the id is tracked the moment watch() returns — before any
+		// listener that can schedule a settle — and nothing has settled yet.
+		expect(calls).toEqual(["watch:halt-1"]);
+		expect(settles).toEqual([]);
+	});
+
+	test("settle ordering: onSettle fires exactly once, before the wake is sent", async () => {
+		const settledIds: string[] = [];
+		const sentAtSettle: number[] = [];
+		const fx = fakeEffects({
+			onSettle: (id) => {
+				settledIds.push(id);
+				// Observed INSIDE the hook: the settle runs before sendSafe, so
+				// the wake has not been sent yet at this instant.
+				sentAtSettle.push(fx.sent.length);
+			},
+		});
+		const wd = createWatchdog(fx.effects);
+		wd.watch({ command: "echo hi", cwd: "/work", timeoutMs: 30_000 });
+		const child = fx.children[0]!;
+		child.emitExit(0, null);
+		child.closeStreams();
+		await awaitWakes(fx.sent);
+		expect(settledIds).toEqual(["halt-1"]);
+		expect(sentAtSettle).toEqual([0]);
+		// The wake arrived after the hook: settle precedes the send.
+		expect(fx.sent.length).toBe(1);
+		expect(fx.sent[0]).toContain("[on_halt] watch halt-1 — success");
+	});
+
+	test("spawn-throw: neither hook fires, and the one wake is the spawn failure", () => {
+		const watched: string[] = [];
+		const settled: string[] = [];
+		const fx = fakeEffects({
+			spawnThrows: new Error("spawn bash ENOENT"),
+			onWatch: (id) => watched.push(id),
+			onSettle: (id) => settled.push(id),
+		});
+		const wd = createWatchdog(fx.effects);
+		const r = wd.watch({ command: "true", cwd: "/work", timeoutMs: 30_000 });
+		expect(r.spawnError).toContain("spawn bash ENOENT");
+		// This pins "the tool acked 'No watch is running'": no id was ever
+		// tracked, so the loop must not pause on a failed spawn. The spawn-throw
+		// path calls sendSafe synchronously INSIDE watch(), so the assertion is
+		// "neither hook fires" — not "onSettle fires without onWatch".
+		expect(watched).toEqual([]);
+		expect(settled).toEqual([]);
+		expect(fx.sent.length).toBe(1);
+		expect(fx.sent[0]).toContain("spawn failed");
+	});
+});
+
+test("nextId is process-unique across effects bags and has no spawn side effect", () => {
+	// The counter lives on globalThis (Symbol.for("dotpi.on-halt.spawn-seq")),
+	// so two effects bags — as after a /reload — never hand out the same id a
+	// still-running previous-load watch holds in the registry. Pin the CARRIER,
+	// not just the inequality: a module-level counter would also pass
+	// `idA !== idB` (both bags share one seq) yet reuse ids across module
+	// copies, so assert the global key itself advanced through BOTH calls.
+	const sent: string[] = [];
+	const a = createSpawnEffects((text) => { sent.push(text); });
+	const b = createSpawnEffects((text) => { sent.push(text); });
+	const seqKey = Symbol.for("dotpi.on-halt.spawn-seq");
+	const seq = globalThis as Record<symbol, number | undefined>;
+	const before = seq[seqKey];
+	const idA = a.nextId();
+	const idB = b.nextId();
+	expect(idA).toMatch(/^halt-\d+$/);
+	expect(idB).toMatch(/^halt-\d+$/);
+	expect(idA).not.toBe(idB);
+	// The carrier is the globalThis key, and it climbed by exactly the two
+	// calls: a module-local counter leaves the key untouched.
+	expect(seq[seqKey]).toBe((before ?? 0) + 2);
+	expect(seq[seqKey]).toBeGreaterThanOrEqual(2);
+	// nextId() is a pure id generator: no spawn, no wake.
+	expect(sent).toEqual([]);
+});
+
 
 // ---------------------------------------------------------------------------
 // Real-process integration — the `bash -c` contract against live processes.
