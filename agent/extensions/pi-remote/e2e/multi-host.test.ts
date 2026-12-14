@@ -435,6 +435,11 @@ function bootChild(host: string, targets?: string[]): Child {
 				PI_REMOTE_E2E_SSH_CONFIG: process.env.PI_REMOTE_E2E_SSH_CONFIG!,
 				E2E_DRIVER_OUT: out,
 				E2E_DRIVER_HOST: host,
+				// The environment axis (plan 2026-12-13): the child's OWN host — its
+				// config names only its own (the merge test's name both), so the
+				// inherited value would not validate against it and the child would
+				// fall back to local (initEnv's validation).
+				PI_REMOTE_ENV: host,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		},

@@ -304,6 +304,14 @@ export PI_REMOTE_E2E=1
 export PI_CODING_AGENT_DIR="$TMP/agent"
 export PI_REMOTE_E2E_PROJECT="$TMP/project"
 export PI_REMOTE_E2E_SSH_CONFIG="$SSH_CONFIG"
+# The environment axis (plan 2026-12-13): a configured `remoteAgent` now starts
+# LOCAL (decision 1 — no settings key). The six suites keep their REMOTE premise
+# by switching environment, not by a settings key: PI_REMOTE_ENV seeds every
+# child's slot at its first read (lib/remote-env.ts's lazy init, validated at
+# initEnv). e2e/env.test.ts clears it for the local-first pin and restores it
+# per test; multi-host's pi children get their OWN host's value (bootChild),
+# since each child's config names only its own.
+export PI_REMOTE_ENV=dev
 # The children's states files land HERE, not in the operator's live dir: the
 # suite's cross-process merge assertions are about THESE children, and a reader
 # that also publishes would be reading itself. 0700, like the runtime dirs.
