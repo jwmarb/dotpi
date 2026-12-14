@@ -41,6 +41,7 @@ import {
 	pushCommandFor,
 	readRemoteConfig,
 	resolveHost,
+	restoreLocalSearchTools,
 	sshArgs,
 	statusLineText,
 	trackCwd,
@@ -372,6 +373,22 @@ describe("ssh argv, askpass, staleness, ownership", () => {
 		expect(pruneLocalSearchTools(active, [])).toEqual(active);
 		expect(pruneLocalSearchTools(active, ["grep", "find"])).toEqual(active);
 	});
+
+	test("restoreLocalSearchTools puts the saved search names back — deduped, order kept, bash alone", () => {
+		const active = ["bash", "read", "edit", "grep", "find"];
+		const saved = ["bash", "read", "edit", "grep", "find", "ffgrep", "fffind", "todo"];
+		// The inverse of pruneLocalSearchTools: the saved LOCAL_SEARCH_NAMES return;
+		// everything that was never pruned (bash, read, edit, todo) is untouched.
+		expect(restoreLocalSearchTools(active, saved)).toEqual(["bash", "read", "edit", "grep", "find", "ffgrep", "fffind"]);
+		// Deduped: a name already active is not doubled.
+		expect(restoreLocalSearchTools(["bash", "ffgrep"], ["bash", "ffgrep", "fffind"])).toEqual(["bash", "ffgrep", "fffind"]);
+		// An empty saved set changes nothing; the prune/restore round trip returns the family.
+		expect(restoreLocalSearchTools(active, [])).toEqual(active);
+		const pruned = pruneLocalSearchTools(saved, ["grep", "find"]);
+		const restored = restoreLocalSearchTools(pruned, saved);
+		expect(restored).toContain("ffgrep");
+		expect(restored).toContain("fffind");
+	});
 });
 
 describe("trackCwd (the extension decides the cwd from the command text)", () => {
@@ -496,22 +513,30 @@ describe("trackCwd (the extension decides the cwd from the command text)", () =>
 });
 
 describe("prompt/status over the mirror", () => {
-	test("hostsPromptSection reads the cwd mirror and marks the default", () => {
-		const section = hostsPromptSection(cfg(), { devbox: "/home/joseph", prodbox: "/ops" });
+	test("hostsPromptSection leads with the environment headline and reads the cwd mirror", () => {
+		const section = hostsPromptSection(cfg(), "local", { devbox: "/home/joseph", prodbox: "/ops" });
+		// The first line IS the env module's headline (the every-turn channel's source).
+		expect(section.startsWith("Current environment: LOCAL machine (/home/joe/pi)")).toBe(true);
 		expect(section).toContain("devbox joseph@devbox:/home/joseph");
 		expect(section).toContain("prodbox ops@prodbox:/ops");
 		expect(section).toMatch(/devbox[^\n]*\(default\)/);
 		expect(section).not.toMatch(/prodbox[^\n]*\(default\)/);
+		// A remote environment: the headline names it and its live cwd.
+		const remote = hostsPromptSection(cfg(), "devbox", { devbox: "/home/joseph" });
+		expect(remote.startsWith("Current environment: REMOTE devbox (joseph@devbox:/home/joseph)")).toBe(true);
 	});
 
-	test("statusLineText reads the mirror; a down host is marked with its state", () => {
+	test("statusLineText prefixes the environment token; a down host is marked with its state", () => {
 		const c = cfg();
-		const ready = statusLineText(c, [
+		const ready = statusLineText(c, "local", [
 			{ name: "devbox", state: "ready", cwd: "/home/joseph" },
 			{ name: "prodbox", state: "ready", cwd: "/ops" },
 		]);
-		expect(ready).toBe("remote: devbox joseph@devbox:/home/joseph · prodbox ops@prodbox:/ops");
-		const down = statusLineText(c, [
+		expect(ready).toBe("env: local remote: devbox joseph@devbox:/home/joseph · prodbox ops@prodbox:/ops");
+		// A remote environment prefixes its own token.
+		const dev = statusLineText(c, "devbox", [{ name: "devbox", state: "ready", cwd: "/home/joseph" }]);
+		expect(dev).toBe("env: devbox remote: devbox joseph@devbox:/home/joseph · prodbox ops@prodbox idle");
+		const down = statusLineText(c, "local", [
 			{ name: "devbox", state: "ready", cwd: "/home/joseph" },
 			{ name: "prodbox", state: "down", detail: "connection refused" },
 		]);
@@ -522,15 +547,17 @@ describe("prompt/status over the mirror", () => {
 	test("a ready host's detail and the prompt's notices surface (W3)", () => {
 		const c = cfg();
 		// The status line shows a ready host's detail (the refused cwd replay).
-		const line = statusLineText(c, [{ name: "devbox", state: "ready", cwd: "/srv/a", detail: "cwd replay refused (/srv/gone)" }]);
+		const line = statusLineText(c, "local", [{ name: "devbox", state: "ready", cwd: "/srv/a", detail: "cwd replay refused (/srv/gone)" }]);
 		expect(line).toContain("devbox joseph@devbox:/srv/a");
 		expect(line).toContain("cwd replay refused");
-		// The prompt section carries the notice where the model reads its routing.
-		const section = hostsPromptSection(c, { devbox: "/srv/a" }, { devbox: "cwd replay refused (/srv/gone)" });
+		// The prompt section carries the notice where the model reads its routing —
+		// and the env module's headline carries the CURRENT environment's notice (W3).
+		const section = hostsPromptSection(c, "devbox", { devbox: "/srv/a" }, { devbox: "cwd replay refused (/srv/gone)" });
 		expect(section).toContain("cwd replay refused (/srv/gone)");
+		expect(section.startsWith("Current environment: REMOTE devbox (joseph@devbox:/srv/a) — cwd replay refused (/srv/gone)")).toBe(true);
 		// Without a notice the line is unchanged: the existing format stands.
 		// Without a detail the ready host renders no mark: the existing format stands.
-		const plain = statusLineText(c, [{ name: "devbox", state: "ready", cwd: "/srv/a" }]);
+		const plain = statusLineText(c, "local", [{ name: "devbox", state: "ready", cwd: "/srv/a" }]);
 		expect(plain).toContain("devbox joseph@devbox:/srv/a ·");
 		expect(plain).not.toContain("(");
 	});

@@ -41,6 +41,7 @@ import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
 import { SENTINEL, type ToolInfoLike } from "./remote-protocol.js";
 import { commandWord, tokenize } from "./shell-tokens.js";
+import { envHeadline, statusEnvToken } from "./remote-env.js";
 
 export { SENTINEL };
 export type { ToolInfoLike };
@@ -510,6 +511,23 @@ export function pruneLocalSearchTools(active: string[], ownedRemotely: string[])
 	return active.filter((name) => !LOCAL_SEARCH_NAMES.includes(name) || ownedRemotely.includes(name));
 }
 
+/**
+ * The active-set rule's inverse (the environment axis): when the environment
+ * is local again, the search tools a remote switch deactivated come BACK —
+ * the union that puts `saved ∩ LOCAL_SEARCH_NAMES` into `active`, deduped,
+ * the added names in `saved`'s order. `saved` is the pre-prune active set,
+ * captured once at `session_start`; everything that was never pruned (bash,
+ * read, edit, todo) is untouched, because this is the same membership test
+ * `pruneLocalSearchTools` applied in reverse.
+ */
+export function restoreLocalSearchTools(active: string[], saved: string[]): string[] {
+	const out = [...active];
+	for (const name of saved) {
+		if (LOCAL_SEARCH_NAMES.includes(name) && !out.includes(name)) out.push(name);
+	}
+	return out;
+}
+
 /** The cd tracker's answer: a move, an untracked reason, or null (no cd). */
 export type TrackCwdResult = { kind: "move"; cwd: string } | { kind: "untracked"; untracked: string } | null;
 
@@ -673,8 +691,13 @@ export function trackCwd(command: string, currentCwd: string, home: string): Tra
 	return result;
 }
 
-/** The `<remote_agents>` system-prompt section: every host as `name target:cwd`, default marked, routing stated. */
-export function hostsPromptSection(cfg: RemoteConfig, cwds: Record<string, string | undefined>, notices?: Record<string, string | undefined>): string {
+/**
+ * The `<remote_agents>` system-prompt section: it LEADS with the environment
+ * headline (the env module's first line — the section's reader must see which
+ * environment routes before the host list), then the routing rule and every
+ * host as `name target:cwd`, the primary marked, notices riding their lines.
+ */
+export function hostsPromptSection(cfg: RemoteConfig, env: string, cwds: Record<string, string | undefined>, notices?: Record<string, string | undefined>): string {
 	const lines = Object.values(cfg.hosts).map((h) => {
 		const cwd = cwds[h.name];
 		const mark = h.name === cfg.default ? " (default)" : "";
@@ -685,19 +708,23 @@ export function hostsPromptSection(cfg: RemoteConfig, cwds: Record<string, strin
 		return cwd ? `- ${h.name} ${h.target}:${cwd}${mark}${tail}` : `- ${h.name} ${h.target}${mark}${tail}`;
 	});
 	return [
-		`Commands and file operations run on remote hosts. Pass host="${cfg.default}" or another name to route a call; paths under the session cwd map into the target host's current cwd. Hosts:`,
+		envHeadline(cfg, env, cwds, notices),
+		"",
+		`Commands and file operations route by the current environment; pass host="${cfg.default}" or another name to route this call only — it never moves the environment. Paths under the session cwd map into the target host's current cwd; \`set_environment\`/\`/remote-env\` moves the environment. Hosts:`,
 		...lines,
 	].join("\n");
 }
 
 /**
- * The status line: `remote: devbox user@devhost:/srv/a · prodbox user@prodhost:/opt/a`,
- * each host's cwd from the mirror; any host not ready marked with its state
- * (and detail) — down hosts must be visible in the same glance that shows the
- * healthy ones.
+ * The status line: `env: local remote: devbox user@devhost:/srv/a · prodbox …` —
+ * the environment token leads (the footer's first fact), then each host's
+ * row with its cwd from the mirror; any host not ready is marked with its
+ * state (and detail) — down hosts must be visible in the same glance that
+ * shows the healthy ones.
  */
 export function statusLineText(
 	cfg: RemoteConfig,
+	env: string,
 	states: { name: string; state: string; detail?: string; cwd?: string }[],
 ): string {
 	const byName = new Map(states.map((s) => [s.name, s]));
@@ -711,5 +738,5 @@ export function statusLineText(
 		const cwd = s?.cwd;
 		return `${h.name} ${h.target}${cwd ? `:${cwd}` : ""}${mark}`;
 	});
-	return `remote: ${parts.join(" · ")}`;
+	return `${statusEnvToken(cfg, env)} remote: ${parts.join(" · ")}`;
 }

@@ -56,6 +56,7 @@ import { Type } from "typebox";
 
 import { SENTINEL, type GrepMatch, type RemoteOps } from "../lib/remote-protocol.js";
 import { TUNNEL_STATE_EVENT } from "../lib/tunnel-states.js";
+import { currentEnv } from "../lib/remote-env.js";
 import {
 	hostsPromptSection,
 	mapPath,
@@ -451,7 +452,7 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		const setStatus = (): void => {
-			ctx.ui.setStatus(STATUS_KEY, statusLineText(cfg, tunnelStates()));
+			ctx.ui.setStatus(STATUS_KEY, statusLineText(cfg, currentEnv(), tunnelStates()));
 		};
 		const onState = (s: TunnelState): void => {
 			// A refusal outranks every tunnel state: the REFUSED line stays put.
@@ -493,7 +494,7 @@ export default function (pi: ExtensionAPI): void {
 		// model must see it where its routing decision reads (the status line and the
 		// board show it too).
 		const cwdNotices = Object.fromEntries(tunnelStates().filter((s) => s.state === "ready" && s.detail !== undefined).map((s) => [s.name, s.detail as string]));
-		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg, remoteCwds(), cwdNotices);
+		event.systemPromptOptions.sections["remote_agents"] = hostsPromptSection(cfg, currentEnv(), remoteCwds(), cwdNotices);
 		// Best-effort refresh so the NEXT run sees a cwd a cd moved this one; never
 		// await it — a down tunnel must not stall the run. opsFor throws
 		// SYNCHRONOUSLY (not configured / refused / tunnel unavailable), so the throw
