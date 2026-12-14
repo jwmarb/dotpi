@@ -64,6 +64,10 @@ count_tools() {
 }
 
 # Pi-Bolt should run the JIT-free fff, not the one that breaks without the JIT.
+# fff_ok=0 when settings.json piBolt.packages swaps @ff-labs/pi-fff for
+# opensec-pi-fff — then ff-labs-pi-fff is NOT in the extension set, and the
+# --exclude below would name nothing (the compiler errors), so it is skipped.
+fff_ok=1
 if [ -f "$SETTINGS" ] && command -v python3 >/dev/null; then
 	fff_ok=0
 	python3 - "$SETTINGS" <<'PY' || fff_ok=$?
@@ -90,12 +94,12 @@ fi
 before=$(count_tools before)
 [ -n "$before" ] || die "the current pi-bolt does not start cleanly; fix that first (see: pi-bolt --no-session -p hi)"
 
-exclude=$(
-	IFS=,
-	echo "${EXCLUDE[*]}"
-)
-echo "pi-bolt-compile: compiling (excluding: $exclude; AOT limit: $AOT_LIMIT bytes; $before tools now)"
-if ! BUN_JSC_maximumAOTCandidateBytecodeSize="$AOT_LIMIT" pi-bolt compile --exclude "$exclude"; then
+# The exclude names @ff-labs/pi-fff only when the swap is absent: piBolt.packages
+# already removes it, and the compiler errors on an exclude that names nothing.
+compile_args=()
+[ "$fff_ok" -eq 0 ] || compile_args+=(--exclude "${EXCLUDE[*]}")
+echo "pi-bolt-compile: compiling (${compile_args[*]:-no exclude}; AOT limit: $AOT_LIMIT bytes; $before tools now)"
+if ! BUN_JSC_maximumAOTCandidateBytecodeSize="$AOT_LIMIT" pi-bolt compile "${compile_args[@]}"; then
 	die "the build failed and the installed executable is unchanged; the compiler's output is in ~/.pi-bolt/compile.log"
 fi
 
