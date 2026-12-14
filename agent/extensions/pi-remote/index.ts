@@ -56,11 +56,22 @@ import { Type } from "typebox";
 
 import { SENTINEL, type GrepMatch, type RemoteOps } from "../lib/remote-protocol.js";
 import { TUNNEL_STATE_EVENT } from "../lib/tunnel-states.js";
-import { currentEnv } from "../lib/remote-env.js";
+import {
+	LOCAL_ENV,
+	currentEnv,
+	currentEnvHost,
+	envLabel,
+	initEnv,
+	publishEnvVar,
+	resolveEnvName,
+	setEnv,
+} from "../lib/remote-env.js";
 import {
 	hostsPromptSection,
 	mapPath,
+	parseTarget,
 	pruneLocalSearchTools,
+	restoreLocalSearchTools,
 	resolveHost,
 	statusLineText,
 	trackCwd,
@@ -115,6 +126,53 @@ export const OWNED_HERE: readonly string[] = OWNED_NAMES;
 /** The search names this extension owns remotely — they stay active in remote mode. */
 const OWNED_SEARCH_NAMES = ["grep", "find"] as const;
 
+/**
+ * The pre-prune active set, captured ONCE at `session_start`: what
+ * `restoreLocalSearchTools` puts back when the environment moves to local.
+ * Once per process — a `/reload` must not capture a mid-prune set (the
+ * restore would have nothing to restore).
+ */
+let savedSearchTools: string[] = [];
+
+/**
+ * The active-set rule per environment (step 5c): local RESTORES the saved
+ * search tools, remote PRUNES them. Re-asserted at `session_start`, every
+ * `before_agent_start`, and after every environment switch.
+ */
+function applyActiveSet(pi: ExtensionAPI): void {
+	const active = pi.getActiveTools();
+	pi.setActiveTools(
+		currentEnvHost() === undefined
+			? restoreLocalSearchTools(active, savedSearchTools)
+			: pruneLocalSearchTools(active, [...OWNED_SEARCH_NAMES]),
+	);
+}
+
+/**
+ * The `[env …]` line (step 5h): where the call actually ran — the per-call
+ * `host` override when the call carried one, else the current environment's
+ * host, `local` when the environment is local.
+ */
+function envLine(config: RemoteConfig, target: string | undefined): string {
+	return `[env ${envLabel(config, target ?? LOCAL_ENV, remoteCwds())}]`;
+}
+
+/**
+ * Append text blocks to a tool result: every text block carries them (the
+ * bash funnel's notice behavior, reused for the `[env …]` line), or a new
+ * text block is pushed when the result carries none. Empty blocks drop.
+ */
+function appendResultText<T extends { content: ReadonlyArray<{ type: string; text?: string }> }>(result: T, blocks: Array<string | undefined>): T {
+	const text = blocks.filter((b): b is string => b !== undefined && b !== "").join("\n\n");
+	if (text === "") return result;
+	// SAFETY: the append only touches text blocks' `text`; the element type
+	// widens structurally, which the pi boundary revalidates.
+	return {
+		...result,
+		content: result.content.map((c) => (c.type === "text" ? { ...c, text: `${c.text ?? ""}\n\n${text}` } : c)),
+	} as T;
+}
+
 // pi's built-in defaults, mirrored because the package root does not export
 // them and its exports map blocks deep imports (measured 2026-12-12):
 // grep.js DEFAULT_LIMIT, find.js DEFAULT_LIMIT, truncate.ts
@@ -128,14 +186,14 @@ function hostParameter() {
 	return Type.Optional(Type.Union(hostNames().map((name) => Type.Literal(name))));
 }
 
-/** The description suffix: the ownership sentinel + the default-host sentence (plan Task 9 Step 2). */
+/** The description suffix: the ownership sentinel + the environment rule (step 5g). */
 function remoteDescription(src: string, config: RemoteConfig): string {
-	return `${src} ${SENTINEL} Optional \`host\` defaults to the primary \`${config.default}\`.`;
+	return `${src} ${SENTINEL} Routes to the current environment; \`host\` overrides this call only; \`set_environment\`/\`/remote-env\` moves the environment.`;
 }
 
-/** The one promptGuidelines bullet naming the host set. */
+/** The one promptGuidelines bullet: the environment rule + the host set (step 5g). */
 function hostGuideline(config: RemoteConfig): string {
-	return `Route this call to a remote host with the optional \`host\` parameter — configured hosts: ${hostNames().join(", ")} (default: ${config.default}).`;
+	return `This call routes to the current environment; the optional \`host\` parameter overrides this call only. Configured hosts: ${hostNames().join(", ")}. \`set_environment\` (tool) or \`/remote-env\` (human) moves the environment.`;
 }
 
 /** The cd-guidance bullet: how the remote cwd moves (plan decision 2: PARSE). */
@@ -276,22 +334,26 @@ function registerBash(pi: ExtensionAPI, config: RemoteConfig): void {
 		promptGuidelines: [...(src.promptGuidelines ?? []), hostGuideline(config), cwdGuideline()],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const { host, ...rest } = params;
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: the built-in bash over pi's LOCAL ops — no operations
+				// override, no trackCwd, no opsForHost: the local branch never touches
+				// the tunnel gate (step 5a).
+				const toolResult = await createBashToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx);
+				return appendResultText(toolResult, [envLine(config, undefined)]);
+			}
 			// The built-in bash reads only `exitCode` from the operations' result —
 			// the funnel's cwdNotice rides out through the callback and is appended
-			// to the text the model sees (plan T7: registerBash appends the notice).
+			// to the text the model sees (plan T7), together with the [env …] line.
 			let notice: string | undefined;
-			const operations = bashOperations(config, host, (n) => {
+			const operations = bashOperations(config, target, (n) => {
 				notice = n;
 			});
 			// The built-in bash implementation over this call's host tunnel. The
 			// definition's execute (not the wrapped tool's) keeps the fifth `ctx`
 			// argument, so the built-in's ctx?.cwd resolution is preserved.
 			const toolResult = await createBashToolDefinition(config.localCwd, { operations }).execute(toolCallId, rest, signal, onUpdate, ctx);
-			if (notice === undefined) return toolResult;
-			return {
-				...toolResult,
-				content: toolResult.content.map((c) => (c.type === "text" ? { ...c, text: `${c.text}\n\n${notice}` } : c)),
-			};
+			return appendResultText(toolResult, [notice, envLine(config, target)]);
 		},
 	});
 }
@@ -306,10 +368,17 @@ function registerWrite(pi: ExtensionAPI, config: RemoteConfig): void {
 		promptGuidelines: [...(src.promptGuidelines ?? []), hostGuideline(config)],
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const { host, ...rest } = params;
-			const { ops } = opsForHost(config, host);
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: pi's built-in write over pi's local ops (step 5a).
+				const toolResult = await createWriteToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx);
+				return appendResultText(toolResult, [envLine(config, undefined)]);
+			}
+			const { ops } = opsForHost(config, target);
 			// RemoteOps.writeFile/mkdir are structurally pi's WriteOperations;
 			// the gate maps every path through mapPath at call time.
-			return createWriteToolDefinition(config.localCwd, { operations: ops }).execute(toolCallId, rest, signal, onUpdate, ctx);
+			const toolResult = await createWriteToolDefinition(config.localCwd, { operations: ops }).execute(toolCallId, rest, signal, onUpdate, ctx);
+			return appendResultText(toolResult, [envLine(config, target)]);
 		},
 	});
 }
@@ -322,9 +391,17 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 		description: remoteDescription(src.description, config),
 		parameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const { host, pattern, path: searchDir, glob, ignoreCase, literal, context, limit } = params;
-			const { ops, host: target } = opsForHost(config, host);
-			const { searchPath, root } = searchRoot(config, target, ctx, searchDir);
+			const { host, ...rest } = params;
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: the built-in grep over pi's local ops (step 5a) —
+				// no searchRoot, no opsForHost, no tunnel gate.
+				const toolResult = await createGrepToolDefinition(config.localCwd).execute(_toolCallId, rest, signal, _onUpdate, ctx);
+				return appendResultText(toolResult, [envLine(config, undefined)]);
+			}
+			const { pattern, path: searchDir, glob, ignoreCase, literal, context, limit } = rest;
+			const { ops, host: hostCfg } = opsForHost(config, target);
+			const { searchPath, root } = searchRoot(config, hostCfg, ctx, searchDir);
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const contextLines = context && context > 0 ? context : 0;
 			const effectiveLimit = Math.max(1, limit ?? GREP_DEFAULT_LIMIT);
@@ -335,12 +412,12 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 				ignoreCase: ignoreCase ?? false,
 				literal: literal ?? false,
 				context: contextLines,
-			limit: effectiveLimit,
-			...(signal ? { signal } : {}),
-		});
+				limit: effectiveLimit,
+				...(signal ? { signal } : {}),
+			});
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.matches.length === 0) {
-				return { content: [{ type: "text", text: "No matches found" }], details: undefined };
+				return appendResultText({ content: [{ type: "text", text: "No matches found" }], details: undefined }, [envLine(config, target)]);
 			}
 			// Context lines per match window, as the built-in's formatBlock prints
 			// them: the agent returns matches and context as separate arrays, so
@@ -388,7 +465,7 @@ function registerGrep(pi: ExtensionAPI, config: RemoteConfig): void {
 				details.linesTruncated = true;
 			}
 			if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-			return { content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined };
+			return appendResultText({ content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined }, [envLine(config, target)]);
 		},
 	});
 }
@@ -401,15 +478,22 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 		description: remoteDescription(src.description, config),
 		parameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const { host, pattern, path: searchDir, limit } = params;
-			const { ops, host: target } = opsForHost(config, host);
-			const { searchPath, root } = searchRoot(config, target, ctx, searchDir);
+			const { host, ...rest } = params;
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: the built-in find over pi's local ops (step 5a).
+				const toolResult = await createFindToolDefinition(config.localCwd).execute(_toolCallId, rest, signal, _onUpdate, ctx);
+				return appendResultText(toolResult, [envLine(config, undefined)]);
+			}
+			const { pattern, path: searchDir, limit } = rest;
+			const { ops, host: hostCfg } = opsForHost(config, target);
+			const { searchPath, root } = searchRoot(config, hostCfg, ctx, searchDir);
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const effectiveLimit = limit ?? FIND_DEFAULT_LIMIT;
 			const result = await ops.find({ pattern, path: searchPath, limit: effectiveLimit, ...(signal ? { signal } : {}) });
 			if (signal?.aborted) throw new Error("Operation aborted");
 			if (result.paths.length === 0) {
-				return { content: [{ type: "text", text: "No files found matching pattern" }], details: undefined };
+				return appendResultText({ content: [{ type: "text", text: "No files found matching pattern" }], details: undefined }, [envLine(config, target)]);
 			}
 			const relativized = result.paths.map((p) => displayPath(root, searchPath, p));
 			const resultLimitReached = relativized.length >= effectiveLimit;
@@ -427,10 +511,140 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 				details.truncation = truncation;
 			}
 			if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-			return { content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined };
+			return appendResultText({ content: [{ type: "text", text: output }], details: Object.keys(details).length > 0 ? details : undefined }, [envLine(config, target)]);
 		},
 	});
 }
+
+/**
+ * The environment report (the `set_environment` no-argument form and
+ * `/remote-env` with no argument): the current environment, its cwd, and the
+ * host list — the three facts a reader needs before moving the environment.
+ */
+function environmentReport(config: RemoteConfig): string {
+	const env = currentEnv();
+	const cwds = remoteCwds();
+	const cwd = env === LOCAL_ENV ? config.localCwd : cwds[env] ?? config.seedCwds?.[env] ?? "(not established)";
+	return [
+		`Current environment: ${env}`,
+		`cwd: ${cwd}`,
+		`Hosts: ${Object.values(config.hosts).map((h) => `${h.name} ${h.target}`).join(", ")}`,
+		"Move it with `set_environment` (tool) or `/remote-env user@host /path/to/dir` (human); the per-call `host` parameter overrides one call only and never moves the environment.",
+	].join("\n");
+}
+
+/**
+ * The switch both movers perform (steps 5e/5f): the slot move, the two env
+ * publications (PI_REMOTE_ENV for the descendants, PI_REMOTE_CWD refreshed),
+ * the active-set change, and the status line. The caller has already gated a
+ * remote target behind its tunnel's readiness.
+ */
+function switchEnvironment(config: RemoteConfig, name: string, pi: ExtensionAPI, setStatus: (text: string) => void): void {
+	setEnv(name);
+	publishEnvVar();
+	publishRemoteCwdEnv();
+	applyActiveSet(pi);
+	setStatus(statusLineText(config, currentEnv(), tunnelStates()));
+}
+
+/**
+ * The environment switch tool (decision 2): with `environment`, move the axis
+ * every routed tool follows — validated via resolveEnvName, and for a remote
+ * target gated behind `opsFor(name).cwd()` so an unready tunnel throws the
+ * existing tunnelUnavailable grammar BEFORE the environment moves; an optional
+ * `cwd` moves the target's cwd as part of the switch. Without it, report.
+ */
+function registerSetEnvironment(pi: ExtensionAPI, config: RemoteConfig): void {
+	pi.registerTool({
+		name: "set_environment",
+		label: "Set Environment",
+		description:
+			"Show or move the session's environment — the axis every routed tool (bash, write, grep, find, read, edit, undo_last_edit, on_halt) follows. " +
+			"With `environment`: move it to \"local\" (this machine) or a configured host; an optional `cwd` sets a remote target's cwd as part of the switch. " +
+			"Without it: report the current environment, its cwd and the host list. The per-call `host` parameter never moves the environment.",
+		promptSnippet: "Show or move the session's environment (local or a named host) that every routed tool follows",
+		promptGuidelines: [
+			"Use `set_environment` to move the session's environment — `local` (this machine, the default) or a configured host; routed tools follow the environment, and the per-call `host` parameter overrides one call only.",
+		],
+		parameters: Type.Object({
+			environment: Type.Optional(Type.Union([Type.Literal(LOCAL_ENV), ...hostNames().map((name) => Type.Literal(name))])),
+			cwd: Type.Optional(Type.String({ description: "For a remote target: set the target's cwd to this directory as part of the switch." })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const raw = typeof params.environment === "string" ? params.environment : undefined;
+			if (raw === undefined) {
+				return { content: [{ type: "text", text: environmentReport(config) }], details: { environment: currentEnv() } };
+			}
+			const resolved = resolveEnvName(raw, [LOCAL_ENV, ...hostNames()]);
+			if ("error" in resolved) throw new Error(resolved.error);
+			const name = resolved.env;
+			if (name !== LOCAL_ENV) {
+				// The readiness gate BEFORE the move: an unready tunnel throws the
+				// existing tunnelUnavailable grammar and the environment stays put.
+				await opsFor(name).cwd();
+				if (typeof params.cwd === "string" && params.cwd !== "") await opsFor(name).setCwd(params.cwd);
+			}
+			switchEnvironment(config, name, pi, (text) => ctx.ui.setStatus(STATUS_KEY, text));
+			const where = name === LOCAL_ENV ? config.localCwd : remoteCwdOf(name) ?? "(not established)";
+			return {
+				content: [{ type: "text", text: `Environment → ${name} (${where}). Routed tools follow it; the per-call \`host\` parameter still overrides one call only.` }],
+				details: { environment: name },
+			};
+		},
+	});
+}
+
+/**
+ * The human's mover (decision 2): `/remote-env user@host /path/to/dir` or
+ * `/remote-env local`. The target is the ssh destination — its host part names
+ * the configured host — and the directory moves the target's cwd as part of
+ * the switch, through the same gates the tool performs. With no argument it
+ * reports the current environment.
+ */
+function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void {
+	pi.registerCommand("remote-env", {
+		description: "Show or move the session's environment: /remote-env user@host /path/to/dir, or /remote-env local",
+		handler: async (args, ctx) => {
+			const raw = (args ?? "").trim();
+			const setStatus = (text: string): void => ctx.ui.setStatus(STATUS_KEY, text);
+			if (raw === "") {
+				ctx.ui.notify(environmentReport(config), "info");
+				return;
+			}
+			if (raw === LOCAL_ENV) {
+				switchEnvironment(config, LOCAL_ENV, pi, setStatus);
+				ctx.ui.notify(`pi-remote: environment → local (${config.localCwd})`, "info");
+				return;
+			}
+			const [targetPart, dir] = raw.split(/\s+/);
+			const parsed = parseTarget(targetPart ?? "");
+			if ("problem" in parsed) {
+				ctx.ui.notify(`pi-remote: ${parsed.problem} — or /remote-env local (configured hosts: ${hostNames().join(", ")})`, "error");
+				return;
+			}
+			const resolved = resolveEnvName(parsed.name, [LOCAL_ENV, ...hostNames()]);
+			if ("error" in resolved) {
+				ctx.ui.notify(`pi-remote: ${resolved.error}`, "error");
+				return;
+			}
+			if (dir === undefined || dir === "") {
+				ctx.ui.notify(`pi-remote: /remote-env ${targetPart} needs a directory — /remote-env user@host /path/to/dir`, "error");
+				return;
+			}
+			try {
+				// The same gates the tool performs: readiness first, then the cwd.
+				await opsFor(resolved.env).cwd();
+				await opsFor(resolved.env).setCwd(dir);
+			} catch (err) {
+				ctx.ui.notify(`pi-remote: ${err instanceof Error ? err.message : String(err)}`, "error");
+				return;
+			}
+			switchEnvironment(config, resolved.env, pi, setStatus);
+			ctx.ui.notify(`pi-remote: environment → ${resolved.env} (${remoteCwdOf(resolved.env) ?? dir})`, "info");
+		},
+	});
+}
+
 
 export default function (pi: ExtensionAPI): void {
 	if (!cfg) {
@@ -449,8 +663,19 @@ export default function (pi: ExtensionAPI): void {
 	registerWrite(pi, cfg);
 	registerGrep(pi, cfg);
 	registerFind(pi, cfg);
+	registerSetEnvironment(pi, cfg);
+	registerRemoteEnvCommand(pi, cfg);
 
 	pi.on("session_start", (_event, ctx) => {
+		// The environment axis (step 5d): seed the slot from the config —
+		// PI_REMOTE_ENV when it names a known host (the subagent inheritance),
+		// else local (decision 1: no key, no notify — a new session is local
+		// first, unconditionally) — and publish it for the descendants.
+		initEnv(cfg);
+		publishEnvVar();
+		// The pre-prune active set, captured ONCE per process (a /reload must
+		// not capture a mid-prune set).
+		if (savedSearchTools.length === 0) savedSearchTools = pi.getActiveTools();
 		const setStatus = (): void => {
 			ctx.ui.setStatus(STATUS_KEY, statusLineText(cfg, currentEnv(), tunnelStates()));
 		};
@@ -473,9 +698,9 @@ export default function (pi: ExtensionAPI): void {
 		// PI_REMOTE_CWD: the child seeds its tunnel cwd from this at connect (plan
 		// decision — the subagent gate honors it). Published on every cwd change.
 		publishRemoteCwdEnv();
-		// The active-set mandate: no local-reading search tool stays active in
-		// remote mode. The fff family is deactivated; grep/find are ours and stay.
-		pi.setActiveTools(pruneLocalSearchTools(pi.getActiveTools(), [...OWNED_SEARCH_NAMES]));
+		// The active-set rule per environment (step 5c): local restores the saved
+		// search tools, remote prunes them (grep/find are ours and stay).
+		applyActiveSet(pi);
 		void startAll(onState);
 		runSelfCheck(pi, ctx, () => {
 			// A refusal at an earlier check blocked the install; a passing re-check
@@ -489,7 +714,13 @@ export default function (pi: ExtensionAPI): void {
 		// and /reload re-registers — ownership and the search mandate are
 		// re-asserted per run (Review Focus 4).
 		runSelfCheck(pi, ctx, undefined);
-		event.systemPromptOptions.cwd = remoteCwdOf(cfg.default) ?? cfg.localCwd;
+		// The cwd follows the ENVIRONMENT: a local environment leaves pi's own
+		// resolution untouched; a remote one shows the environment host's mirror
+		// (step 5c).
+		const envHost = currentEnvHost();
+		if (envHost !== undefined) {
+			event.systemPromptOptions.cwd = remoteCwdOf(envHost) ?? cfg.localCwd;
+		}
 		// W3: a ready tunnel can carry a detail — the cwd replay's refusal — and the
 		// model must see it where its routing decision reads (the status line and the
 		// board show it too).
@@ -508,12 +739,18 @@ export default function (pi: ExtensionAPI): void {
 				.then(() => publishRemoteCwdEnv())
 				.catch(() => {});
 		}
-		pi.setActiveTools(pruneLocalSearchTools(pi.getActiveTools(), [...OWNED_SEARCH_NAMES]));
+		applyActiveSet(pi);
 	});
 
-	// `!` commands ride the primary tunnel; a user command carries no `host`
-	// (noted, not fixed in v1). A refusal or a down tunnel throws loudly here.
-	pi.on("user_bash", () => ({ operations: bashOperations(cfg, cfg.default) }));
+	// `!` commands ride the CURRENT environment (step 5b): a local environment
+	// returns undefined so pi runs them locally; a remote one rides that host's
+	// tunnel. A user command carries no `host` (noted, not fixed in v1); a
+	// refusal or a down tunnel throws loudly.
+	pi.on("user_bash", () => {
+		const target = currentEnvHost();
+		if (target === undefined) return undefined;
+		return { operations: bashOperations(cfg, target) };
+	});
 
 	pi.on("session_shutdown", () => {
 		void stopAll();

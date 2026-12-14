@@ -31,6 +31,7 @@ import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
 import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { resetEnvForTesting, setEnv } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { opsFor, remoteCwdOf, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
@@ -102,6 +103,9 @@ function fakePi(tools: CapturedTool[], handlers: Map<string, Handler>): Record<s
 		registerTool: (tool: CapturedTool) => {
 			tools.push(tool);
 		},
+		// The /remote-env command registers on the real pi; the funnel drives no
+		// commands, so the registration is accepted and dropped.
+		registerCommand: () => {},
 		on: (name: string, fn: Handler) => {
 			handlers.set(name, fn);
 		},
@@ -216,6 +220,11 @@ async function bringUp(opts: { cwdRefuse?: boolean; refuseReplay?: string; seedC
 		throw new Error(`tunnel not ready: ${state?.state}${state?.detail ? ` — ${state.detail}` : ""}`);
 	}
 
+	// The routed funnel's premise is the REMOTE environment: the env axis made
+	// local the unconditional default (decision 1), so bringUp switches the
+	// session's environment to the fake host — the routed tools route as before.
+	setEnv("devhost");
+
 	const tools: CapturedTool[] = [];
 	const handlers = new Map<string, Handler>();
 	const mod = (await import(`./index.js?funnel=${importCounter++}`)) as { default: (pi: unknown) => void };
@@ -227,6 +236,7 @@ async function bringUp(opts: { cwdRefuse?: boolean; refuseReplay?: string; seedC
 
 	cleanup = async () => {
 		await stopAll().catch(() => {});
+		resetEnvForTesting();
 		setTunnelDepsForTesting(undefined);
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
