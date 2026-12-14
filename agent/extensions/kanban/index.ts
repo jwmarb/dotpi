@@ -103,6 +103,7 @@ import {
 	parseChangedFiles,
 } from "./lib.js";
 import { readRunInfos } from "./runs.js";
+import { currentEnvHost } from "../lib/remote-env.js";
 import { remoteConfig } from "../lib/remote-tunnel.js";
 import { RUN_TODOS_EVENT } from "../lib/todo.js";
 import { TUNNEL_STATE_EVENT, readMergedTunnelStates, tunnelStatesDir } from "../lib/tunnel-states.js";
@@ -392,10 +393,12 @@ export default function kanban(pi: ExtensionAPI) {
 			ownerPid: process.pid,
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionName: ctx.sessionManager.getSessionName(),
-			// The board draws the cwd the session actually works in: the merged
-			// default host's row (the live mirror), not the directory pi was
-			// launched in — a list-shaped config seeds nothing (W6).
-			cwd: effectiveCwd(remoteConfig(), process.cwd(), hosts),
+			// The board draws the cwd the session actually works in: the CURRENT
+			// ENVIRONMENT's host row (the live mirror), not the directory pi was
+			// launched in — and a LOCAL environment draws the local cwd whatever the
+			// config says (the bug the axis makes visible; W6: a list-shaped config
+			// seeds nothing).
+			cwd: effectiveCwd(remoteConfig(), process.cwd(), hosts, currentEnvHost()),
 			leafId: ctx.sessionManager.getLeafId(),
 			state,
 			changedFiles,

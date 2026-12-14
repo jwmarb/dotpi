@@ -319,12 +319,12 @@ const REMOTE_CFG: RemoteConfig = {
 };
 
 describe("the effective cwd", () => {
-	test("a remote session's cwd is its default host's seed cwd, not the local cwd", () => {
-		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi")).toBe("/srv/dev");
+	test("a remote session's cwd is its ENVIRONMENT host's seed cwd, not the local cwd", () => {
+		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi", [], "dev")).toBe("/srv/dev");
 	});
 
 	test("no remote configuration: the local cwd", () => {
-		expect(effectiveCwd(undefined, process.cwd())).toBe(process.cwd());
+		expect(effectiveCwd(undefined, process.cwd(), [], undefined)).toBe(process.cwd());
 	});
 
 	test("a list-shaped config's board cwd is the merged default row's, not the local cwd (W6)", () => {
@@ -341,10 +341,28 @@ describe("the effective cwd", () => {
 			projectPiDir: "/home/joe/pi/.pi",
 		};
 		const rows: HostInfo[] = [{ name: "dev", remote: "user@dev", cwd: "/srv/live", state: "ready", liveSessions: 1 }];
-		expect(effectiveCwd(listCfg, "/home/joe/pi", rows)).toBe("/srv/live");
+		expect(effectiveCwd(listCfg, "/home/joe/pi", rows, "dev")).toBe("/srv/live");
 		// No row yet (no live session published): the local cwd — never fabricated.
-		expect(effectiveCwd(listCfg, "/home/joe/pi")).toBe("/home/joe/pi");
+		expect(effectiveCwd(listCfg, "/home/joe/pi", [], "dev")).toBe("/home/joe/pi");
 	});
+	test("a LOCAL environment shows the local cwd even with a config (the bug the axis makes visible)", () => {
+		// Before the environment axis, effectiveCwd showed the DEFAULT host's cwd
+		// for every configured session — including one working locally. The required
+		// envHost is the fix: undefined ⇒ localCwd, whatever the config says.
+		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi", [], undefined)).toBe("/home/joe/pi");
+	});
+
+	test("the ENVIRONMENT's host's row answers — not the primary's", () => {
+		const rows: HostInfo[] = [
+			{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1 },
+			{ name: "ops", remote: "user@ops", cwd: "/srv/ops", state: "ready", liveSessions: 1 },
+		];
+		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi", rows, "ops")).toBe("/srv/ops");
+		// An environment name with no row and no seed: the local cwd, never fabricated.
+		expect(effectiveCwd(REMOTE_CFG, "/home/joe/pi", rows, "ghost")).toBe("/home/joe/pi");
+	});
+
+
 });
 describe("hosts in the projection", () => {
 	test("hosts round-trip through JSON", () => {
@@ -355,6 +373,27 @@ describe("hosts in the projection", () => {
 		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), hosts });
 		expect(p.hosts).toEqual(hosts);
 		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+	});
+
+	test("the (here) mark round-trips through JSON; a non-boolean drops the row", () => {
+		const hosts: HostInfo[] = [{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1, here: true }];
+		const p = buildProjection({ seq: 1, ownerPid: 1, sessionId: "s", leafId: null, state: board(), hosts });
+		expect(p.hosts).toEqual(hosts);
+		expect(parseProjection(JSON.parse(JSON.stringify(p)))).toEqual(p);
+		// The validation: `here` present and not a boolean drops the row.
+		const bad = buildProjection({
+			seq: 1,
+			ownerPid: 1,
+			sessionId: "s",
+			leafId: null,
+			state: board(),
+			hosts: [
+				{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1, here: true },
+				{ name: "bad", remote: "user@bad", cwd: "/srv/bad", state: "ready", liveSessions: 1, here: "yes" } as unknown as HostInfo,
+			],
+		});
+		const parsed = parseProjection(JSON.parse(JSON.stringify(bad)))?.hosts;
+		expect(parsed).toEqual(hosts);
 	});
 
 	test("a malformed host row is dropped and the rest kept", () => {
@@ -450,6 +489,16 @@ describe("hosts render", () => {
 		expect(frame([])).not.toContain("Hosts");
 	});
 
+	test("the (here) mark rides the current environment's row (decision 3)", () => {
+		const hosts: HostInfo[] = [
+			{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1, here: true },
+			{ name: "prod", remote: "user@prod", cwd: "/srv/prod", state: "ready", liveSessions: 1 },
+		];
+		const text = renderFrame({ state: board(), runs: {}, width: 80, height: 24, scroll: 0, hosts }, PLAIN_STYLE).lines.join("\n");
+		expect(text).toContain("dev  ready (here)");
+		expect(text).not.toContain("prod  ready (here)");
+	});
+
 	test("no line exceeds the width, however long the detail", () => {
 		const f = renderFrame(
 			{
@@ -523,6 +572,13 @@ describe("hosts render", () => {
 		expect(lines[0]).toContain("Kanban");
 		expect(lines[1]).toContain("hosts: dev ready 0.2.0 · prod down ×2");
 		expect(compactLines(board(), {}, 80, MARKED, 8)).not.toContain("hosts:");
+	});
+
+	test("the compact host summary leaves the (here) mark out", () => {
+		const hosts: HostInfo[] = [{ name: "dev", remote: "user@dev", cwd: "/srv/dev", state: "ready", liveSessions: 1, here: true }];
+		const text = compactLines(board(), {}, 80, PLAIN_STYLE, 8, hosts).join("\n");
+		expect(text).toContain("hosts: dev ready");
+		expect(text).not.toContain("(here)");
 	});
 });
 

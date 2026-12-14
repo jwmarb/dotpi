@@ -554,13 +554,17 @@ export interface HostInfo {
 	version?: string;
 	/** How many live sessions list this host; 1 when the publisher did not say. */
 	liveSessions: number;
+	/** Decision 3: at least one live session's environment names this host — the board's (here). */
+	here?: boolean;
 }
 
 /**
  * Validate a host list from an untrusted source, dropping malformed rows: a
  * name/remote/remoteCwd that is not a string, a state the grammar does not
- * know, a `liveSessions` that is present and not an integer. An absent
- * `liveSessions` defaults to 1 — the count is cosmetic, the row is not.
+ * name/remote/remoteCwd that is not a string, a state the grammar does not
+ * know, a `liveSessions` that is present and not an integer, or a `here` that
+ * is present and not a boolean. An absent `liveSessions` defaults to 1 — the
+ * count is cosmetic, the row is not.
  */
 export function parseHosts(value: unknown): HostInfo[] | undefined {
 	if (!Array.isArray(value)) return undefined;
@@ -572,9 +576,11 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 		const cwd = typeof v.cwd === "string" ? v.cwd : undefined;
 		if (!TUNNEL_STATE_NAMES.includes(v.state as TunnelStateName)) continue;
 		if (v.liveSessions !== undefined && !Number.isInteger(v.liveSessions)) continue;
+		if (v.here !== undefined && typeof v.here !== "boolean") continue;
 		const host: HostInfo = { name: v.name, remote: v.remote, cwd, state: v.state as TunnelStateName, liveSessions: (v.liveSessions as number | undefined) ?? 1 };
 		if (typeof v.detail === "string") host.detail = v.detail;
 		if (typeof v.version === "string") host.version = v.version;
+		if (typeof v.here === "boolean") host.here = v.here;
 		out.push(host);
 	}
 	return out;
@@ -582,21 +588,27 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 
 
 /**
+/**
  * The cwd the board shows for a session. The choice, not the plumbing: the
  * caller supplies the merged host rows — the live display mirror, each host's
  * cwd as the tunnel reports it (undefined when remote is not configured, or
- * when no live session has published a row yet) — and the local
- * `process.cwd()`, and this decides which one the board draws — a remote
- * session's files live on its host, so its cwd is not the directory pi was
- * launched in. The default host's row is the answer; the legacy map's seed
- * cwd is the fallback while no row exists. (W6: a list-shaped config
- * populates no seed, so reading the seed alone showed a remote session's row
- * as the LOCAL cwd — the very thing this function exists to prevent.)
+ * when no live session has published a row yet) — the local `process.cwd()`,
+ * and the CURRENT ENVIRONMENT's host name (the environment axis), and this
+ * decides which one the board draws — a remote session's files live on its
+ * host, so its cwd is not the directory pi was launched in.
+ *
+ * `envHost` is REQUIRED: `undefined` ⇒ the local cwd, whatever the config says
+ * (the bug the axis makes visible — before it, every configured session drew
+ * the DEFAULT host's cwd, including one working locally); a name ⇒ that row's
+ * cwd, the legacy map's seed as fallback, then the local cwd — never a
+ * fabricated path. (W6: a list-shaped config populates no seed, so reading the
+ * seed alone showed a remote session's row as the LOCAL cwd — the very thing
+ * this function exists to prevent.)
  */
-export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string, hosts: readonly HostInfo[] = []): string {
-	if (!config) return localCwd;
-	const row = hosts.find((h) => h.name === config.default);
-	return row?.cwd ?? config.seedCwds?.[config.default] ?? localCwd;
+export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string, hosts: readonly HostInfo[] = [], envHost: string | undefined): string {
+	if (!config || envHost === undefined) return localCwd;
+	const row = hosts.find((h) => h.name === envHost);
+	return row?.cwd ?? config.seedCwds?.[envHost] ?? localCwd;
 }
 
 export function buildProjection(args: {
@@ -1176,7 +1188,10 @@ export function hostsBody(hosts: readonly HostInfo[] | undefined, width: number,
 		// `liveSessions` is computed and transported but never drawn: render it, or
 		// the count is a claim nothing reads.
 		const sessions = h.liveSessions > 1 ? ` ×${h.liveSessions}` : "";
-		const row = `${style.fg(tone, HOST_GLYPH[h.state])} ${cleanText(h.name)}  ${style.fg(tone, h.state)}${sessions}${version}${detail}`;
+		// The (here) mark (decision 3): the row of the host a live session's
+		// environment names — appended to the row, never to the compact label.
+		const here = h.here ? " (here)" : "";
+		const row = `${style.fg(tone, HOST_GLYPH[h.state])} ${cleanText(h.name)}  ${style.fg(tone, h.state)}${sessions}${version}${detail}${here}`;
 		lines.push(fit(row, width));
 	}
 	if (hosts.length > shown.length) lines.push(fit(style.fg("dim", `  +${hosts.length - shown.length} more`), width));
