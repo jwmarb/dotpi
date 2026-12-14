@@ -8,7 +8,7 @@
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
 import { SENTINEL } from "../../lib/remote-protocol.js";
-import { hostParamSchema, remoteEnabled, withHost } from "./remote-ops.js";
+import { hostParamSchema, remoteEnabled, stampEnvLine, withHost } from "./remote-ops.js";
 import {
   prepareEditArguments,
   EDIT_DESCRIPTION,
@@ -137,7 +137,9 @@ export function buildToolDef(
       // Task 11 seam: the whole execute runs under the call's host, so every store key and
       // every byte is keyed/routed for THAT host (Review Focus 6). The EditTool's admission
       // is strict about the payload shape, so `host` is lifted out before it sees params.
-      return withHost((params as { host?: string }).host, async () => {
+      // Decision 4 (environment axis): the result carries the `[env …]` line — the
+      // routing is otherwise silent.
+      return stampEnvLine(await withHost((params as { host?: string }).host, async () => {
         try {
           const res = await tool.execute(
             withoutHost(params),
@@ -156,7 +158,7 @@ export function buildToolDef(
         } catch (error) {
           throw attributePayloadSubject(error, "edit");
         }
-      });
+      }));
     },
   };
 }

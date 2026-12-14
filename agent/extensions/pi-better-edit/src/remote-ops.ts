@@ -24,11 +24,18 @@
  * an `AsyncLocalStorage` (Task 14 carried finding 4), so a deep store operation that runs
  * after an `await` still sees the host the call named — and two overlapping calls for
  * different hosts never see each other's host.
+ *
+ * The environment axis (plan 2026-12-13): `remoteEnabled()` is configured AND the current
+ * environment routes remotely — a configured session in a LOCAL environment is local
+ * everywhere (decision 1), and `activeHost()` resolves the per-call `host` override
+ * (which never moves the environment) over the environment's host. `stampEnvLine` carries
+ * decision 4: the trio's results say where they ran with a `[env …]` line.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Type, type TSchema } from "typebox";
 
-import { hostNames, opsFor, remoteConfig } from "../../lib/remote-tunnel.js";
+import { hostNames, opsFor, remoteConfig, remoteCwds } from "../../lib/remote-tunnel.js";
+import { LOCAL_ENV, currentEnvHost, envLabel } from "../../lib/remote-env.js";
 import type { RemoteOps } from "../../lib/remote-protocol.js";
 
 let injected: RemoteOps | undefined;
@@ -50,9 +57,16 @@ export function remoteOps(): RemoteOps | undefined {
   return opsFor(host);
 }
 
-/** Configured at all — the one question the inertness rule turns on. */
+/**
+ * Configured AND the current environment routes remotely — the environment axis:
+ * a configured session in a LOCAL environment is local everywhere (decision 1:
+ * local is the unconditional default, so `currentEnvHost()`'s undefined is the
+ * signal). The trio's `host` parameter is declared only while this is true, so a
+ * local-environment session never offers it — a call cannot name a host the
+ * environment refuses to route to.
+ */
 export function remoteEnabled(): boolean {
-  return remoteConfig() !== undefined;
+  return remoteConfig() !== undefined && currentEnvHost() !== undefined;
 }
 
 /**
@@ -65,7 +79,7 @@ export function remoteEnabled(): boolean {
  * call's host. The slot is now an `AsyncLocalStorage`: each `withHost` run
  * carries its own host through every await inside `fn` (and through nested
  * runs), concurrent calls never see each other's host, and code outside the
- * run falls back to the configured default exactly as the restore did.
+ * run falls back to the current environment's host exactly as the restore did (undefined ⇒ local).
  */
 const hostSlot = new AsyncLocalStorage<string | undefined>();
 
@@ -73,9 +87,13 @@ export function withHost<T>(host: string | undefined, fn: () => T): T {
   return hostSlot.run(host, fn);
 }
 
-/** The ambient host: the innermost `withHost` run, else the configured default. */
+/**
+ * The ambient host: the innermost `withHost` run (the per-call `host` override,
+ * which never moves the environment), else the current environment's host —
+ * `undefined` for local.
+ */
 export function activeHost(): string | undefined {
-  return hostSlot.getStore() ?? remoteConfig()?.default;
+  return hostSlot.getStore() ?? currentEnvHost();
 }
 
 /** The store key for `path` (Review Focus 6): `host::path` in remote mode, `path` locally. */
@@ -109,4 +127,36 @@ export function hostOfKey(path: string): string | undefined {
 /** The `host` tool parameter: one literal per configured host. Called only when enabled. */
 export function hostParamSchema(): TSchema {
   return Type.Optional(Type.Union(hostNames().map((name) => Type.Literal(name))));
+}
+
+/**
+ * Decision 4 (environment axis): the `[env …]` line rides the trio's results — the
+ * vendored tools route by the environment silently, so the result says where it ran.
+ *
+ * Inert without configuration: the result is returned untouched (the Global Constraint,
+ * byte-identical). With a configuration the label names the call's EFFECTIVE routing — a
+ * remote environment routes the call (the `withHost` slot overrides per call, never
+ * moving the environment); a local environment is local everywhere, so the label says
+ * `local`. The line appends to the LAST text block (a new text block when the result
+ * carries none), so image blocks and every other field survive untouched.
+ */
+export function stampEnvLine<T extends { content: ReadonlyArray<{ type: string; text?: string }> }>(result: T): T {
+  const cfg = remoteConfig();
+  if (!cfg) return result; // inert without configuration: byte-identical
+  const host = remoteEnabled() ? activeHost() : undefined;
+  const line = `[env ${envLabel(cfg, host ?? LOCAL_ENV, remoteCwds())}]`;
+  const content = result.content.map((block) => ({ ...block }));
+  let stamped = false;
+  for (let i = content.length - 1; i >= 0; i--) {
+    const block = content[i]!;
+    if (block.type === "text") {
+      content[i] = { ...block, text: `${block.text ?? ""}\n\n${line}` };
+      stamped = true;
+      break;
+    }
+  }
+  if (!stamped) content.push({ type: "text", text: line });
+  // SAFETY: the stamp only appends a line to text blocks and copies every other field;
+  // the content array's element type widens structurally, which the pi boundary revalidates.
+  return { ...result, content } as unknown as T;
 }

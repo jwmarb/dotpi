@@ -4,7 +4,7 @@ import type { TruncationResult } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { SENTINEL } from "../../lib/remote-protocol.js";
-import { hostParamSchema, remoteEnabled, withHost } from "./remote-ops.js";
+import { hostParamSchema, remoteEnabled, stampEnvLine, withHost } from "./remote-ops.js";
 import { MAX_READ_WINDOWS, SERVED_MAX_LINES } from "./constants.js";
 import { HASH_LEN } from "./hashline/alphabet.js";
 import type { ServedRow } from "./served-session/serve-render.js";
@@ -471,7 +471,9 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         // Task 11 seam: the whole execute runs under the call's host, so every store key
         // and every byte the tunnel serves is keyed/routed for THAT host (Review Focus 6).
-        return withHost((params as { host?: string }).host, async () => {
+        // Decision 4 (environment axis): the result carries the `[env …]` line — the
+        // routing is otherwise silent.
+        return stampEnvLine(await withHost((params as { host?: string }).host, async () => {
         try {
           const request = admitReadRequest(params as RawReadParams);
           const cwd = ctx.cwd as string;
@@ -837,7 +839,7 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
         } catch (error) {
           throw withPayloadSubject(error, "read");
         }
-        });
+        }));
       },
     }),
   );

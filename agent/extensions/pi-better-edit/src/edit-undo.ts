@@ -1,8 +1,8 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { SENTINEL } from "../../lib/remote-protocol.js";
-import { hostParamSchema, remoteEnabled, withHost } from "./remote-ops.js";
+import { hostParamSchema, remoteEnabled, stampEnvLine, withHost } from "./remote-ops.js";
 import {
   readUndo,
   writeUndo,
@@ -566,7 +566,12 @@ export function regEditUndo(pi: ExtensionAPI): void {
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         // Task 11 seam: the whole execute runs under the call's host, so the undo lookup,
         // the restore write and every store key are keyed/routed for THAT host (Review Focus 6).
-        return withHost((params as { host?: string }).host, async () => {
+        // Decision 4 (environment axis): the result carries the `[env …]` line — the
+        // routing is otherwise silent.
+        // The annotation restores the contextual typing the stamp wrapper would strip:
+        // the callback's `type: "text"` literals stay literal, and the result remains
+        // pi's own `AgentToolResult`.
+        const result: AgentToolResult<unknown> = await withHost((params as { host?: string }).host, async () => {
         try {
           const path = params.path;
           const absolutePath = toCwd(path, ctx.cwd);
@@ -813,6 +818,7 @@ export function regEditUndo(pi: ExtensionAPI): void {
           throw withPayloadSubject(error, "undo_last_edit");
         }
         });
+        return stampEnvLine(result);
       },
     }),
   );
