@@ -1,6 +1,6 @@
 {
   "$schema": "../schemas/pi-settings.schema.json",
-  "lastChangelogVersion": "1.7.0",
+  "lastChangelogVersion": "1.10.0",
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
@@ -25,6 +25,7 @@
       "maxRetryDelayMs": 60000
     }
   },
+  "remoteAgent": ["joseph@hornet.lan"],
   "modelFallback": {
     "chain": [
       {
