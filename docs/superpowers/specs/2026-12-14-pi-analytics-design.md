@@ -24,11 +24,12 @@ are secondary axes that explain the headline.
 5. Two drivers over one engine: a one-off script generating an HTML report (A),
    and an `/analytics` extension command printing a compact in-session summary
    (B).
+6. The improvement loop: a fixture set of representative tasks, a replay driver under matched budget, a two-split acceptance gate (held-in resolves the weakness, held-out regresses nothing), and provenance per improvement (trigger + measured effect, stable ID, rollback).
 
 ## Non-goals
 
-- Changing pi's behavior; acting on findings is a follow-up.
-- Live trends / persistent store — revisit if the report proves its worth.
+- Acting on findings beyond the gate: the loop applies the smallest accepted edit; broader refactors are follow-ups.
+- A trends dashboard — the sidecar and fixture set are the store; a trend view is a follow-up.
 - Price accuracy beyond the cost blocks the transcripts already record.
 - New telemetry fields in pi itself.
 
@@ -78,6 +79,7 @@ The user chose A and B together (2026-12-14).
 - Time-to-complete-task is the headline; every other axis explains it.
 - Pi cannot pick the model; it must optimize for the model given, and the
   report compares task time across models.
+- v1 includes the full improvement loop — fixture set, replay driver, matched-budget baseline, two-split acceptance gate, provenance with IDs and rollback (2026-12-14).
 
 ## What I decided (my calls — a builder may revisit)
 
@@ -99,6 +101,13 @@ The user chose A and B together (2026-12-14).
   `model_change` entries mark mid-session switches (73 across the corpus) —
   noted, not dropped.
 - **Report.** Self-contained HTML with inline charts, generated to a gitignored
+- **Task = a genuine user request, merged across the wakes it causes** (subagent updates, `[on_halt]`, ralph/kanban injections; prefix-matched; the grammar lives in the analytics lib, one parser). The headline is the task's day, not dispatch latency.
+- **Segments = wall-clock interval union with precedence** (subagent > model > tool), not additive sums; Gap = unattributed wall time.
+- **Child time and cost roll up into the parent task**; the model-comparison chart attributes child segments to the child's model.
+- **No RHAE in the headline** — no human baseline on disk; time and cost side by side.
+- **`/analytics` runs the engine live** (seconds), prints summary + report path.
+- **Sample = everything on disk, rolling**; remote-tagged sessions included with a note; the run's own session excluded.
+- **`analytics.json` sidecar** (per-task table) next to the HTML — the provenance store and the diff input.
   directory, opened via `display_file`. `/analytics` prints a text summary
   (top segments, top opportunities, report path).
 
