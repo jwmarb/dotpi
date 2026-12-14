@@ -26,8 +26,10 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
   only what pi-remote ITSELF pruned (W6b): the every-turn re-assertion never resurrects a tool
   the user or a sibling removed mid-session.
 - **MEASURED RULING (W6a): the saved-set capture cannot precede a sibling's `session_start` tool
-  management.** pi loads extensions alphabetically and fires `session_start` handlers in
-  registration order, and `pi-fff` sorts before `pi-remote` — a sibling's pruning at
+management.** pi resolves extensions in package-manager order — `settings.packages` first, then
+  settings-local entries, then the auto-discovered project/user extension dirs (where `pi-remote`
+  lives), then builtins — and fires `session_start` handlers in that order, so `pi-fff` (a settings
+  package) resolves before `pi-remote` (an auto-discovered extension) — a sibling's pruning at
   `session_start` therefore always lands before pi-remote's capture, so the saved set is the
   post-sibling set by construction. No pi-remote-observable moment precedes it (the active set
   is only final once every extension has registered), and a full fix needs pi to expose the

@@ -106,7 +106,6 @@ const cfg = remoteConfig();
 /** The status-line key every pi-remote status write shares. */
 const STATUS_KEY = "pi-remote";
 
-
 /**
  * PI_REMOTE_CWD: the env a subagent child seeds its tunnel cwd from at connect
  * (plan decision — the subagent gate honors it). Published on every cwd change:
@@ -594,7 +593,6 @@ function switchEnvironment(config: RemoteConfig, name: string, pi: ExtensionAPI,
 	setStatus(statusLineText(config, currentEnv(), tunnelStates()));
 }
 
-
 /**
  * The environment switch tool (decision 2): with `environment`, move the axis
  * every routed tool follows — validated via resolveEnvName, and for a remote
@@ -717,7 +715,6 @@ export default function (pi: ExtensionAPI): void {
 	registerFind(pi, cfg);
 	registerSetEnvironment(pi, cfg);
 	registerRemoteEnvCommand(pi, cfg);
-
 
 	pi.on("session_start", (_event, ctx) => {
 		// The environment axis (step 5d): seed the slot from the config —
