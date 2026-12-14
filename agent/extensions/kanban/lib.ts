@@ -586,8 +586,6 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
 	return out;
 }
 
-
-/**
 /**
  * The cwd the board shows for a session. The choice, not the plumbing: the
  * caller supplies the merged host rows — the live display mirror, each host's
@@ -605,7 +603,7 @@ export function parseHosts(value: unknown): HostInfo[] | undefined {
  * seed alone showed a remote session's row as the LOCAL cwd — the very thing
  * this function exists to prevent.)
  */
-export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string, hosts: readonly HostInfo[] = [], envHost: string | undefined): string {
+export function effectiveCwd(config: RemoteConfig | undefined, localCwd: string, hosts: readonly HostInfo[], envHost: string | undefined): string {
 	if (!config || envHost === undefined) return localCwd;
 	const row = hosts.find((h) => h.name === envHost);
 	return row?.cwd ?? config.seedCwds?.[envHost] ?? localCwd;

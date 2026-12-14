@@ -1420,7 +1420,6 @@ describe("the ## Environment section (the environment axis)", () => {
   });
 });
 
-
 describe("caller-supplied text", () => {
   test("a custom prompt and an appended prompt both land", () => {
     const p = build({ customPrompt: "CUSTOM-MARK", appendSystemPrompt: "APPEND-MARK" });

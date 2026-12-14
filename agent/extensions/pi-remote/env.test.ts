@@ -25,12 +25,13 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
 import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { readMergedTunnelStates } from "../lib/tunnel-states.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting } from "../lib/remote-env.js";
@@ -115,9 +116,11 @@ interface Harness {
 	/** The stateful active set: pi.setActiveTools/getActiveTools over it. */
 	active: { list: string[] };
 	projDir: string;
+	/** The deps' states dir — the states file's home in this harness (W2's pin reads it). */
+	statesDir: string;
 	/** Every `pi.events.emit` the extension made, in order (the announce pin). */
 	emitted: Array<{ channel: string; data: unknown }>;
-	/** The fake event bus: emit dispatches to the registered listeners (the reverse pin). */
+	/** The fake event bus: emit dispatches to the registered listeners (the real pi.events is an EventEmitter). */
 	events: { emit: (channel: string, data: unknown) => void; on: (channel: string, handler: (data: unknown) => void) => () => void };
 	serveFor(host: "devhost" | "prodhost"): FakeChild;
 }
@@ -280,6 +283,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 		commands,
 		active,
 		projDir,
+		statesDir,
 		emitted,
 		events,
 		serveFor: (host) => {
@@ -300,6 +304,16 @@ async function waitReady(names: string[]): Promise<void> {
 	throw new Error(`tunnels never became ready: ${names.map((n) => `${n}=${tunnelStates().find((s) => s.name === n)?.state}`).join(", ")}`);
 }
 
+/** Drive one tool call with NO host override in a LOCAL environment; return the text (the built-in's local ops). */
+async function runLocalTool(h: Harness, name: string, params: Record<string, unknown>): Promise<string> {
+	const tool = h.tools.find((t) => t.name === name);
+	if (!tool) throw new Error(`the ${name} tool was not registered`);
+	const result = await tool.execute(`call-${name}`, params, undefined, undefined, {
+		cwd: h.projDir,
+		sessionManager: { getSessionId: () => "e2e-env", getSessionFile: () => undefined },
+	});
+	return textOf(result);
+}
 /** Drive one bash tool call; answer its exec frame on the named host; return the text. */
 async function runBash(
 	h: Harness,
@@ -499,4 +513,73 @@ describe("the environment axis (step 6)", () => {
 		expect(typeof last.at).toBe("string");
 	});
 
+	test("the LOCAL branch of write/grep/find runs pi's built-ins over local ops and carries [env local …] (W4a)", async () => {
+		const h = await bringUp();
+		// write: the built-in over pi's local ops — the bytes land HERE, and the
+		// label names the cwd the call resolved against (ctx.cwd, not the launch
+		// cwd — the /cd-staleness the reviewer flagged).
+		const wrote = await runLocalTool(h, "write", { path: "env-axis-local.txt", content: "local branch\n" });
+		expect(wrote).toContain("Successfully wrote");
+		expect(wrote).toContain(`[env local ${h.projDir}`);
+		expect(readFileSync(join(h.projDir, "env-axis-local.txt"), "utf8")).toBe("local branch\n");
+		// grep: the built-in over local ops — the file written above matches.
+		const found = await runLocalTool(h, "grep", { pattern: "local branch" });
+		expect(found).toContain("env-axis-local.txt");
+		expect(found).toContain("[env local");
+		// find: the built-in over local ops.
+		const located = await runLocalTool(h, "find", { pattern: "env-axis-local.txt" });
+		expect(located).toContain("env-axis-local.txt");
+		expect(located).toContain("[env local");
+		// The local branch never touched the tunnel gate.
+		expect(execFramesOn(h, "devhost")).toBe(0);
+		expect(execFramesOn(h, "prodhost")).toBe(0);
+	});
+
+	test("appendResultText stamps the LAST text block and pushes one when there is none (W3)", async () => {
+		const h = await bringUp();
+		const mod = (await import(`./index.js?append=${importCounter++}`)) as {
+			appendResultText: <T extends { content: ReadonlyArray<{ type: string; text?: string }> }>(result: T, blocks: Array<string | undefined>) => T;
+		};
+		// A result with several text blocks: the line rides the LAST one, once —
+		// not once per block (the old map stamped every text block).
+		const multi = mod.appendResultText(
+			{ content: [{ type: "text", text: "first" }, { type: "image" }, { type: "text", text: "last" }] },
+			["[env local x]"],
+		);
+		expect(multi.content.map((c) => c.text)).toEqual(["first", undefined, "last\n\n[env local x]"]);
+		// A result with no text block: the line is PUSHED as a new block — not
+		// dropped (the old map lost it entirely).
+		const none = mod.appendResultText({ content: [{ type: "image" }] }, ["[env local x]"]);
+		expect(none.content).toEqual([{ type: "image" }, { type: "text", text: "[env local x]" }]);
+		// An all-empty block list: the result is untouched.
+		const empty = mod.appendResultText({ content: [{ type: "text", text: "keep" }] }, [undefined, ""]);
+		expect(empty.content).toEqual([{ type: "text", text: "keep" }]);
+		expect(h.tools.length).toBeGreaterThan(0);
+	});
+
+	test("a tool removed mid-session in a LOCAL environment is not resurrected by the every-turn re-assertion (W6b)", async () => {
+		const h = await bringUp();
+		// The user (or pi) removes ffgrep mid-session.
+		h.active.list = h.active.list.filter((n) => n !== "ffgrep");
+		// The every-turn re-assertion runs (before_agent_start) — the removal stands.
+		h.handlers.get("before_agent_start")?.({ systemPromptOptions: { sections: {} } }, fakeCtx);
+		expect(h.active.list).not.toContain("ffgrep");
+		// A remote round-trip still restores the family (the mandate's inverse).
+		await setEnvironment(h, { environment: "devhost" });
+		await setEnvironment(h, { environment: "local" });
+		expect(h.active.list).toContain("ffgrep");
+	});
+
+	test("the switch republishes the states file under the NEW environment — the (here) mark is not one publish stale (W2)", async () => {
+		const h = await bringUp();
+		// The readiness gate's cwd refresh published BEFORE the slot moved; the
+		// switch's republishStates writes the snapshot under the NEW environment.
+		await setEnvironment(h, { environment: "devhost" });
+		const merged = readMergedTunnelStates(h.statesDir, { alive: (pid) => pid === process.pid });
+		expect(merged.find((r) => r.name === "devhost")?.here).toBe(true);
+		// And back to local: the republish names no host — the mark is gone.
+		await setEnvironment(h, { environment: "local" });
+		const after = readMergedTunnelStates(h.statesDir, { alive: (pid) => pid === process.pid });
+		expect(after.find((r) => r.name === "devhost")?.here).toBe(false);
+	});
 });

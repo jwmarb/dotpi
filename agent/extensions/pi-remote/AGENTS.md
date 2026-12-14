@@ -22,7 +22,19 @@ binary lands in `bin/pi-remote-agent` (the artifact's gitignore is Task 5's).
 - **Search mandate.** In a REMOTE environment the fff search family (`ffgrep`/`fffind`/…) is
   deactivated via `pi.setActiveTools` — on `pi`, never on an event's `ctx` (the probe measured
   it); `grep`/`find` are ours and stay active. In a LOCAL environment the saved family is
-  RESTORED (`restoreLocalSearchTools`, the saved set captured once at `session_start`).
+  RESTORED (`restoreLocalSearchTools`, the saved set captured once at `session_start`) — but
+  only what pi-remote ITSELF pruned (W6b): the every-turn re-assertion never resurrects a tool
+  the user or a sibling removed mid-session.
+- **MEASURED RULING (W6a): the saved-set capture cannot precede a sibling's `session_start` tool
+  management.** pi loads extensions alphabetically and fires `session_start` handlers in
+  registration order, and `pi-fff` sorts before `pi-remote` — a sibling's pruning at
+  `session_start` therefore always lands before pi-remote's capture, so the saved set is the
+  post-sibling set by construction. No pi-remote-observable moment precedes it (the active set
+  is only final once every extension has registered), and a full fix needs pi to expose the
+  pre-`session_start` set or a handler priority — out of scope. The bounded consequence: the
+  local restore can only fail to bring back names a sibling removed BEFORE the first capture;
+  those names are the sibling's to manage, and pi-remote's own prune/restore cycle (the mandate)
+  is unaffected.
 - **The cross-session states file.** Every process with `remoteAgent` publishes its whole registry
   (`lib/remote-tunnel.ts`'s `notify` funnel → `publishStates`, before `stateListener`) to
   `$XDG_RUNTIME_DIR/pi-remote/tunnels/<pid>.json` on every state change — the agent-dir
@@ -50,8 +62,12 @@ is the local signal every consumer understands).
   behind its tunnel's readiness (`opsFor(name).cwd()`) BEFORE the environment moves — an
   unready tunnel throws the existing `tunnelUnavailable` grammar and the environment stays
   put; an optional `cwd` moves the target's cwd as part of the switch. The switch
-  republishes `PI_REMOTE_ENV` + `PI_REMOTE_CWD`, changes the active set, and re-renders the
-  status line.
+  put; an optional `cwd` moves the target's cwd as part of the switch (a `cwd` with `local`
+  is ignored — the result says so; local rides this machine's own cwd). The switch
+  republishes `PI_REMOTE_ENV` + `PI_REMOTE_CWD`, republishes the states file under the NEW
+  environment (`republishStates` — W2: the readiness gate's cwd refresh published before the
+  slot moved, so without it the board's `(here)` mark would ride the next publish, one switch
+  stale), changes the active set, and re-renders the status line.
 - **Routing.** Every routed tool resolves `params.host ?? currentEnvHost()`. The per-call
   `host` parameter survives as a ONE-CALL override — it never moves the environment, and
   the environment never changes a registration (no `unregisterTool`; tools keep their
@@ -71,17 +87,21 @@ is the local signal every consumer understands).
   decision 4).
 - **The board.** The states file's schema v3 carries the writer's `env`; the merge marks
   the host a live session works in with `here` — the kanban board's `(here)` (decision 3).
-- **The session-environment announce/honour** (plan `2026-12-13-session-env`). Every move
-  funnels through `switchEnvironment`, which emits `SESSION_ENV_EVENT` (`session-env:changed`,
+- **The session-environment announce** (plan `2026-12-13-session-env`). Every move funnels
+  through `switchEnvironment`, which emits `SESSION_ENV_EVENT` (`session-env:changed`,
   `{env, host, at}`) — the one announce point; the `sessions` extension listens and stamps the
-  live session with the new environment (last touch wins). The reverse is honoured by a
-  `SESSION_ENV_SWITCH_REQUEST_EVENT` listener (`session-env:switch-request`, `{env}` — emitted by
-  `/sessions` when a resume's environment differs), registered in the config-present branch only:
-  `moveEnvironmentTo` validates via `resolveEnvName`, gates a remote target behind its tunnel's
-  readiness (`opsFor(name).cwd()`), then `switchEnvironment` + a notify. Decision 2: the session
-  is resumed FIRST, then the environment moves to it (switching first would stamp the session
-  being left with the destination). Both event names live in `lib/session-env.ts` — siblings must
-  not import each other for a name. Inert without `remoteAgent`.
+  live session with the new environment (last touch wins). The REVERSE direction needs no
+  event: a cross-environment `/sessions` resume moves the environment inside
+  `switchSession`'s `withSession` (pi is stale after the replacement — every `pi.*` method
+  throws on the stale runner), where `setEnv` + `publishEnvVar` + `tagLiveSessionEnv` run on
+  the replacement's own live ctx; pi-remote's own `session_start` re-seeds the slot from the
+  published `PI_REMOTE_ENV`. Decision 2 still holds — the session is resumed first, then the
+  environment moves to it (switching first would stamp the session being left with the
+  destination) — but the moved half rides the replacement, not the event bus, and the
+  `SESSION_ENV_SWITCH_REQUEST_EVENT` listener + `moveEnvironmentTo` that honoured it are gone
+  with it. The consequence a reader should know: the resume's move skips the readiness gate
+  (`opsFor(name).cwd()`) — a down tunnel surfaces loudly on the first routed call instead.
+  Inert without `remoteAgent`.
 
 
 ## The wire ops (protocol 3) + the cwd lifetime rule

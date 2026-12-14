@@ -27,6 +27,7 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { LOCAL_ENV } from "./remote-env.js";
 import { agentDir } from "./layout.js";
 
 /** The states a host's tunnel can be in, in registry order (not rank order). */
@@ -269,7 +270,7 @@ export function readMergedTunnelStates(dir: string, opts: { alive?: (pid: number
 		// The writer's environment (schema v3): a non-local env names its host's
 		// row for the (here) mark. A local-env file names no host — it contributes
 		// its rows but no mark.
-		if (file.env !== "" && file.env !== "local") envNames.add(file.env);
+		if (file.env !== "" && file.env !== LOCAL_ENV) envNames.add(file.env);
 		for (const raw of file.states) {
 			const row = readHostRow(raw);
 			if (!row) continue;

@@ -232,16 +232,16 @@ live("the environment axis over real tunnels", () => {
 	e2eTest("(vi) the merged states file's dev row carries `here` while the environment is dev", async () => {
 		localSlate();
 		const h = await bringUp();
+		// The switch itself republishes (W2): the readiness gate's cwd refresh
+		// published before the slot moved, and switchEnvironment's republishStates
+		// writes the snapshot under the NEW environment — no cwd op needed, so the
+		// test proves the switch, not the cwd op.
 		await callTool(h, "set_environment", { environment: DEV });
-		// The states file rides the notify funnel: the mirror update from a setCwd
-		// publishes the snapshot with the writer's env (schema v3).
-		await opsFor(DEV).setCwd("/srv/e2e-dev");
 		const dir = tunnelStatesDir();
 		const merged = readMergedTunnelStates(dir, { alive: (pid) => pid === process.pid });
 		expect(merged.find((r) => r.name === DEV)?.here).toBe(true);
-		// And back to local: the next publish names no host — the mark is gone.
+		// And back to local: the republish names no host — the mark is gone.
 		await callTool(h, "set_environment", { environment: "local" });
-		await opsFor(DEV).setCwd("/srv/e2e-dev");
 		const after = readMergedTunnelStates(dir, { alive: (pid) => pid === process.pid });
 		expect(after.find((r) => r.name === DEV)?.here).toBe(false);
 	});

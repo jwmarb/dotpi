@@ -295,6 +295,19 @@ function publishStates(): void {
 	}
 }
 
+/**
+ * Republish the states file WITHOUT a transition (W2): the environment switch
+ * moves the slot AFTER a cwd refresh already published — the readiness gate's
+ * `opsFor(name).cwd()` runs before `setEnv` — so the file's `env` (the (here)
+ * mark's source) would ride the NEXT publish, one switch stale, and the board
+ * would show the previous environment's mark until the session next refreshed
+ * a cwd. This writes the snapshot under the NEW environment the moment the
+ * slot moves.
+ */
+export function republishStates(): void {
+	publishStates();
+}
+
 function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?: string; version?: string }): void {
 	t.current = { ...t.current, state, ...extra };
 	// A recovery clears the failure detail — unless the transition CARRIES one

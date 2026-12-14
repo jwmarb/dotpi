@@ -164,17 +164,17 @@ export function readSessionEnvIndex(sessionDir: string): SessionEnvIndex {
 }
 
 /**
- * Write one row of the sidecar, atomically: `<path>.<pid>.tmp` +
- * `renameSync`, mode 0600, the row being written never pruned as its own
- * dead key, and every other key outside `liveKeys` dropped (the caller passes
- * the session dir's live `.jsonl` basenames). A write failure is swallowed —
- * the sidecar is a cache, and a cache is not worth a session.
+ * Write a WHOLE index of the sidecar, atomically: `<path>.<pid>.tmp` +
+ * `renameSync`, mode 0600, every key outside `liveKeys` dropped (the caller
+ * passes the session dir's live `.jsonl` basenames). A write failure is
+ * swallowed — the sidecar is a cache, and a cache is not worth a session.
+ *
+ * The batch form {@link writeSessionEnvTag} shares: one read, the rows filled
+ * in memory, ONE write — the backfill of a few hundred sessions must not be a
+ * few hundred full rewrites inside the /sessions open path (W5).
  */
-export function writeSessionEnvTag(sessionDir: string, key: string, tag: SessionEnvTag, liveKeys: readonly string[]): void {
-	const index = readSessionEnvIndex(sessionDir);
-	index.sessions[key] = tag;
+export function writeSessionEnvIndex(sessionDir: string, index: SessionEnvIndex, liveKeys: readonly string[]): void {
 	const live = new Set(liveKeys);
-	live.add(key);
 	for (const k of Object.keys(index.sessions)) {
 		if (!live.has(k)) delete index.sessions[k];
 	}
@@ -190,6 +190,22 @@ export function writeSessionEnvTag(sessionDir: string, key: string, tag: Session
 			// A temp file that cannot be removed is litter, not a second failure.
 		}
 	}
+}
+
+/**
+ * Write one row of the sidecar, atomically: a read of the index, the row set,
+ * then the batch writer ({@link writeSessionEnvIndex}) — the row being written
+ * never pruned as its own dead key, and every other key outside `liveKeys`
+ * dropped (the caller passes the session dir's live `.jsonl` basenames). A
+ * write failure is swallowed — the sidecar is a cache, and a cache is not
+ * worth a session.
+ */
+export function writeSessionEnvTag(sessionDir: string, key: string, tag: SessionEnvTag, liveKeys: readonly string[]): void {
+	const index = readSessionEnvIndex(sessionDir);
+	index.sessions[key] = tag;
+	const live = new Set(liveKeys);
+	live.add(key);
+	writeSessionEnvIndex(sessionDir, index, [...live]);
 }
 
 /**

@@ -174,7 +174,7 @@ describe("the display text", () => {
 	});
 
 	test("statusEnvToken: the status line's prefix, one per environment", () => {
-		expect(statusEnvToken(CFG, LOCAL_ENV)).toBe("env: local");
-		expect(statusEnvToken(CFG, "dev")).toBe("env: dev");
+		expect(statusEnvToken(LOCAL_ENV)).toBe("env: local");
+		expect(statusEnvToken("dev")).toBe("env: dev");
 	});
 });

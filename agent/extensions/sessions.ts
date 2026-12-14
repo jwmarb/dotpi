@@ -32,6 +32,7 @@ import {
 	readSessionEnvIndex,
 	recoverTagFromSessionFile,
 	resumePlanFor,
+	writeSessionEnvIndex,
 	writeSessionEnvTag,
 	type SessionEnvTag,
 } from "./lib/session-env.js";
@@ -418,20 +419,25 @@ export function tagLiveSessionEnv(ctx: ExtensionContext, env: string, host: stri
 /**
  * Backfill the sidecar index before listing (plan task 5): recover the tag
  * for each session the index has no row for — the last `pi-session-env`
- * entry in the file's tail wins; a file with no entry is legacy local. Rows
- * are written through `writeSessionEnvTag`, so the index stays atomic and
- * dead keys (session files gone) are pruned against the listing. An existing
- * row is left alone: the backfill fills misses, it does not reconcile.
+ * entry in the file's tail wins; a file with no entry is legacy local. ONE
+ * read, the misses filled in memory, ONE write (W5): the old per-miss rewrite
+ * was O(N²) synchronous I/O on the /sessions open path — a few hundred full
+ * rewrites plus a tail read per session on first use. The index stays atomic
+ * and dead keys (session files gone) are pruned against the listing through
+ * `writeSessionEnvIndex`. An existing row is left alone: the backfill fills
+ * misses, it does not reconcile.
  */
 export function backfillSessionEnvIndex(sessionDir: string, sessions: readonly { path: string }[]): void {
 	const liveKeys = sessions.map((s) => indexKeyFor(s.path));
 	const index = readSessionEnvIndex(sessionDir);
+	let dirty = false;
 	for (const s of sessions) {
 		const key = indexKeyFor(s.path);
 		if (index.sessions[key]) continue; // already cached — the backfill fills misses only
-		const recovered = recoverTagFromSessionFile(s.path);
-		writeSessionEnvTag(sessionDir, key, recovered ?? { env: LOCAL_ENV, legacy: true }, liveKeys);
+		index.sessions[key] = recoverTagFromSessionFile(s.path) ?? { env: LOCAL_ENV, legacy: true };
+		dirty = true;
 	}
+	if (dirty) writeSessionEnvIndex(sessionDir, index, liveKeys);
 }
 
 // ---------------------------------------------------------------------------

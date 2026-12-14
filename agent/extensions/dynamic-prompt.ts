@@ -990,7 +990,6 @@ ${opts.environmentSection.trim()}
 `
       : '';
 
-
   // --- MCP servers section ---
   // pi's own servers section, re-emitted because the forced prompt above left
   // core no place to render it. The text is pi's and stays pi's: it already

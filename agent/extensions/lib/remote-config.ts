@@ -738,5 +738,5 @@ export function statusLineText(
 		const cwd = s?.cwd;
 		return `${h.name} ${h.target}${cwd ? `:${cwd}` : ""}${mark}`;
 	});
-	return `${statusEnvToken(cfg, env)} remote: ${parts.join(" · ")}`;
+	return `${statusEnvToken(env)} remote: ${parts.join(" · ")}`;
 }

@@ -195,8 +195,7 @@ export function envPromptSection(
 	return lines.join("\n");
 }
 
-/** The status line's prefix: `env: local` / `env: dev`. */
-export function statusEnvToken(cfg: EnvConfig, env: string): string {
-	void cfg; // the token is the environment's name alone; the signature pairs it with the renderers above
+/** The status line's prefix: `env: local` / `env: dev` — the environment's name alone. */
+export function statusEnvToken(env: string): string {
 	return `env: ${env}`;
 }
