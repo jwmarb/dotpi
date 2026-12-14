@@ -10,14 +10,25 @@
  * Data comes from pi's own `SessionManager.list()`, which already extracts
  * first messages, session names, and mtimes — no re-parsing of JSONL here.
  */
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import { readdirSync } from "node:fs";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import {
 	type TUI,
 	Key,
 	matchesKey,
 } from "@earendil-works/pi-tui";
+import { currentEnv, currentEnvHost } from "./lib/remote-env.js";
+import { remoteConfig } from "./lib/remote-tunnel.js";
 import { cachedByWidth, frame, row } from "./lib/widget.js";
+import {
+	SESSION_ENV_CUSTOM_TYPE,
+	SESSION_ENV_EVENT,
+	encodeSessionEnvTag,
+	indexKeyFor,
+	writeSessionEnvTag,
+	type SessionEnvTag,
+} from "./lib/session-env.js";
 
 /** Hard cap (characters) for the first-message preview in the list. */
 export const FIRST_MESSAGE_MAX_CHARS = 200;
@@ -269,6 +280,53 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 }
 
 // ---------------------------------------------------------------------------
+// Environment tagging (plan 2026-12-13-session-env)
+// ---------------------------------------------------------------------------
+
+/**
+ * The context of the most recent `session_start` — the `SESSION_ENV_EVENT`
+ * listener stamps the live session through it (the event payload carries no
+ * ctx). Module-level: the start handler and the listener share it.
+ */
+let capturedCtx: ExtensionContext | undefined;
+
+/** The session dir's live `.jsonl` basenames — the sidecar row's pruning set. */
+function liveSessionKeys(sessionDir: string): string[] {
+	try {
+		return readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl"));
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Tag the live session with its environment: append the `pi-session-env`
+ * custom entry (the AUTHORITY, which lands with the session's first message)
+ * and write the `.session-env.json` sidecar row (the CACHE). INERT without a
+ * `remoteAgent` config — an unconfigured install keeps no sidecar, writes no
+ * entry, and shows no UI change.
+ *
+ * `appendCustomEntry` is not on the `ReadonlySessionManager` Pick the context
+ * is typed with (the documented gap, `model-fallback/footer.ts:147`): it is
+ * reached through a narrow cast behind a `typeof` guard, so a future pi that
+ * drops it degrades to the sidecar instead of taking the session down.
+ */
+export function tagLiveSessionEnv(ctx: ExtensionContext, env: string, host: string | undefined): void {
+	if (remoteConfig() === undefined) return; // inert without configuration
+	const file = ctx.sessionManager.getSessionFile();
+	const dir = ctx.sessionManager.getSessionDir();
+	const tag: SessionEnvTag = { env, at: new Date().toISOString() };
+	if (host !== undefined) tag.host = host;
+	const sm = ctx.sessionManager;
+	const append = (sm as unknown as { appendCustomEntry?: (customType: string, data?: unknown) => string }).appendCustomEntry;
+	if (typeof append === "function") {
+		append.call(sm, SESSION_ENV_CUSTOM_TYPE, encodeSessionEnvTag(tag));
+	}
+	if (file === undefined) return; // no session file yet: no key, nothing to cache
+	writeSessionEnvTag(dir, indexKeyFor(file), tag, liveSessionKeys(dir));
+}
+
+// ---------------------------------------------------------------------------
 // Extension
 // ---------------------------------------------------------------------------
 
@@ -283,6 +341,26 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
  * @param pi - The pi extension API.
  */
 export default function (pi: ExtensionAPI) {
+	// The environment tag's touch points (plan task 2): every session start
+	// (every reason), every shutdown (the sweep — the session being LEFT is
+	// stamped with the environment being left, last touch wins), and every
+	// environment move pi-remote announces. All INERT without a remoteAgent
+	// config (tagLiveSessionEnv returns immediately).
+	pi.on("session_start", (_event, ctx) => {
+		capturedCtx = ctx;
+		tagLiveSessionEnv(ctx, currentEnv(), currentEnvHost());
+	});
+	pi.on("session_shutdown", (_event, ctx) => {
+		tagLiveSessionEnv(ctx, currentEnv(), currentEnvHost());
+	});
+	pi.events?.on(SESSION_ENV_EVENT, (data: unknown) => {
+		if (capturedCtx === undefined) return;
+		const payload = data as { env?: unknown; host?: unknown } | undefined;
+		const env = typeof payload?.env === "string" ? payload.env : currentEnv();
+		const host = typeof payload?.host === "string" ? payload.host : currentEnvHost();
+		tagLiveSessionEnv(capturedCtx, env, host);
+	});
+
 	pi.registerCommand("sessions", {
 		description: "List previous sessions (first message preview) and resume one",
 		handler: async (_args, ctx) => {

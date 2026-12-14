@@ -1,10 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	FIRST_MESSAGE_MAX_CHARS,
 	formatSessionDate,
 	normalizePreview,
+	tagLiveSessionEnv,
 	truncatePreview,
 } from "../sessions.js";
+import { remoteConfig, setTunnelDepsForTesting } from "./remote-tunnel.js";
+import { readSessionEnvIndex } from "./session-env.js";
 
 describe("normalizePreview", () => {
 	test("strips control characters and collapses whitespace", () => {
@@ -54,5 +61,109 @@ describe("formatSessionDate", () => {
 	test("pads single-digit days", () => {
 		const year = new Date().getFullYear();
 		expect(formatSessionDate(new Date(year, 0, 5, 3, 2))).toBe("Jan 05 03:02");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// tagLiveSessionEnv — the environment tag's writer (plan 2026-12-13-session-env, task 2)
+// ---------------------------------------------------------------------------
+
+describe("tagLiveSessionEnv", () => {
+	let root = "";
+	let savedAgentDir: string | undefined;
+	let savedRemoteCwd: string | undefined;
+	let savedRemoteEnv: string | undefined;
+
+	afterEach(() => {
+		setTunnelDepsForTesting(undefined);
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+		else process.env.PI_REMOTE_CWD = savedRemoteCwd;
+		if (savedRemoteEnv === undefined) delete process.env.PI_REMOTE_ENV;
+		else process.env.PI_REMOTE_ENV = savedRemoteEnv;
+		if (root) rmSync(root, { recursive: true, force: true });
+		root = "";
+	});
+
+	/**
+	 * Isolate the config: PI_CODING_AGENT_DIR points at a temp agent dir (the
+	 * global settings come from there, never the real install) and the tunnel
+	 * deps' cwd at a temp project. `settings` is the agent dir's settings.json.
+	 */
+	function isolate(settings: Record<string, unknown> | undefined): { sessionDir: string } {
+		savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		savedRemoteCwd = process.env.PI_REMOTE_CWD;
+		savedRemoteEnv = process.env.PI_REMOTE_ENV;
+		delete process.env.PI_REMOTE_CWD;
+		delete process.env.PI_REMOTE_ENV;
+		root = mkdtempSync(join(tmpdir(), "pi-sessions-tag-"));
+		const agentDir = join(root, "agent");
+		const project = join(root, "proj");
+		const sessionDir = join(root, "sessions");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		mkdirSync(sessionDir, { recursive: true });
+		if (settings !== undefined) writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		setTunnelDepsForTesting({ cwd: project });
+		return { sessionDir };
+	}
+
+	/** A fake extension context over a session dir; `appended` records the entry calls. */
+	function fakeCtx(
+		sessionDir: string,
+		sessionFile: string | undefined,
+		appended: Array<{ customType: string; data: unknown }>,
+		withAppend = true,
+	): ExtensionContext {
+		const sm: Record<string, unknown> = {
+			getSessionFile: () => sessionFile,
+			getSessionDir: () => sessionDir,
+		};
+		if (withAppend) {
+			sm.appendCustomEntry = (customType: string, data: unknown): string => {
+				appended.push({ customType, data });
+				return "entry-id";
+			};
+		}
+		return { sessionManager: sm } as unknown as ExtensionContext;
+	}
+
+	test("INERT without a remoteAgent config: no entry, no sidecar", () => {
+		const { sessionDir } = isolate(undefined); // no settings key at all
+		expect(remoteConfig()).toBeUndefined();
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		tagLiveSessionEnv(fakeCtx(sessionDir, join(sessionDir, "s.jsonl"), appended), "local", undefined);
+		expect(appended).toEqual([]);
+		expect(readSessionEnvIndex(sessionDir).sessions).toEqual({});
+	});
+
+	test("configured: appends the pi-session-env entry and writes the sidecar row", () => {
+		const { sessionDir } = isolate({ remoteAgent: ["u@dev"] });
+		expect(remoteConfig()).toBeDefined();
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		tagLiveSessionEnv(fakeCtx(sessionDir, join(sessionDir, "s.jsonl"), appended), "dev", "dev");
+		expect(appended).toHaveLength(1);
+		expect(appended[0]!.customType).toBe("pi-session-env");
+		expect(appended[0]!.data).toEqual({ env: "dev", host: "dev", at: expect.any(String) });
+		expect(readSessionEnvIndex(sessionDir).sessions["s.jsonl"]).toEqual({ env: "dev", host: "dev", at: expect.any(String) });
+	});
+
+	test("the typeof guard: a session manager without appendCustomEntry does not throw, the row is still written", () => {
+		const { sessionDir } = isolate({ remoteAgent: ["u@dev"] });
+		expect(() => tagLiveSessionEnv(fakeCtx(sessionDir, join(sessionDir, "s.jsonl"), [], false), "dev", undefined)).not.toThrow();
+		expect(readSessionEnvIndex(sessionDir).sessions["s.jsonl"]).toEqual({ env: "dev", at: expect.any(String) });
+	});
+
+	test("a session with no file yet (never chatted) writes no row — the entry lands with the first message", () => {
+		const { sessionDir } = isolate({ remoteAgent: ["u@dev"] });
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		// getSessionFile() undefined: the --no-session / never-persisted shape.
+		tagLiveSessionEnv(fakeCtx(sessionDir, undefined, appended), "dev", "dev");
+		// The entry is still appended (it buffers; it lands with the first message).
+		expect(appended).toHaveLength(1);
+		// But no row: there is no key to cache.
+		expect(readSessionEnvIndex(sessionDir).sessions).toEqual({});
 	});
 });
