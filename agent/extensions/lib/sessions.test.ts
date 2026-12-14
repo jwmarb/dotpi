@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
+import { SessionManager, type ExtensionContext, type SessionInfo } from "@earendil-works/pi-coding-agent";
+import sessionsExtension, {
 	backfillSessionEnvIndex,
+	createSessionsModal,
 	envTokenCell,
 	FIRST_MESSAGE_MAX_CHARS,
 	formatSessionDate,
@@ -14,8 +15,8 @@ import {
 	truncatePreview,
 } from "../sessions.js";
 import { remoteConfig, setTunnelDepsForTesting } from "./remote-tunnel.js";
-import { readSessionEnvIndex, SESSION_ENV_CUSTOM_TYPE, writeSessionEnvTag } from "./session-env.js";
-import { LOCAL_ENV } from "./remote-env.js";
+import { indexKeyFor, readSessionEnvIndex, SESSION_ENV_CUSTOM_TYPE, writeSessionEnvTag, type SessionEnvTag } from "./session-env.js";
+import { currentEnv, currentEnvHost, LOCAL_ENV, resetEnvForTesting } from "./remote-env.js";
 
 describe("normalizePreview", () => {
 	test("strips control characters and collapses whitespace", () => {
@@ -221,5 +222,351 @@ describe("backfillSessionEnvIndex", () => {
 		writeFileSync(file, JSON.stringify({ type: "custom", customType: SESSION_ENV_CUSTOM_TYPE, data: { env: "dev", at: "new" } }) + "\n");
 		backfillSessionEnvIndex(dir, [{ path: file }]);
 		expect(readSessionEnvIndex(dir).sessions["a.jsonl"]).toEqual({ env: "prod", at: "old" });
+	});
+});
+
+// ---------------------------------------------------------------------------
+// The /sessions handler — the resume wiring (the Critical's pin, W4c), the
+// inert gate (W1), and the modal's environment-filtered view (W4b)
+// ---------------------------------------------------------------------------
+
+describe("the /sessions handler — the resume wiring", () => {
+	let root = "";
+	let savedAgentDir: string | undefined;
+	let savedRemoteCwd: string | undefined;
+	let savedRemoteEnv: string | undefined;
+
+	afterEach(() => {
+		setTunnelDepsForTesting(undefined);
+		resetEnvForTesting();
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+		else process.env.PI_REMOTE_CWD = savedRemoteCwd;
+		if (savedRemoteEnv === undefined) delete process.env.PI_REMOTE_ENV;
+		else process.env.PI_REMOTE_ENV = savedRemoteEnv;
+		if (root) rmSync(root, { recursive: true, force: true });
+		root = "";
+		savedAgentDir = undefined;
+		savedRemoteCwd = undefined;
+		savedRemoteEnv = undefined;
+	});
+
+	/**
+	 * Isolate the config AND lay a real session down: PI_CODING_AGENT_DIR points
+	 * at a temp agent dir, the tunnel deps' cwd at a temp project, and
+	 * `SessionManager.create(project)` lays a session in the DEFAULT session dir
+	 * the handler's `SessionManager.list(ctx.cwd)` reads (pi derives both from
+	 * the same agent dir + cwd, so the listing sees the session).
+	 */
+	function isolate(settings: Record<string, unknown> | undefined): { project: string; sessionDir: string; sessionFile: string } {
+		if (savedAgentDir === undefined) savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		if (savedRemoteCwd === undefined) savedRemoteCwd = process.env.PI_REMOTE_CWD;
+		if (savedRemoteEnv === undefined) savedRemoteEnv = process.env.PI_REMOTE_ENV;
+		delete process.env.PI_REMOTE_CWD;
+		delete process.env.PI_REMOTE_ENV;
+		root = mkdtempSync(join(tmpdir(), "pi-sessions-handler-"));
+		const agentDir = join(root, "agent");
+		const project = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		if (settings !== undefined) writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		setTunnelDepsForTesting({ cwd: project });
+		const sm = SessionManager.create(project);
+		sm.appendMessage({ role: "user", content: "the session to resume", timestamp: Date.now() });
+		const sessionFile = sm.getSessionFile();
+		if (sessionFile === undefined) throw new Error("the probe session has no file");
+		return { project, sessionDir: sm.getSessionDir(), sessionFile };
+	}
+
+	interface Harness {
+		/** What the fake `ui.custom` returns — set before `run`. */
+		selected: string | undefined;
+		run: () => Promise<void>;
+		notes: string[];
+		confirms: Array<{ title: string; message: string }>;
+		/** Every `switchSession` call: the path + whether withSession was offered. */
+		switches: Array<{ path: string; withSession: boolean }>;
+		/** The entries `appendCustomEntry` received on the REPLACED context. */
+		appended: Array<{ customType: string; data: unknown }>;
+		/** The lines the real modal rendered (when `exerciseFactory` is set). */
+		rendered: string[];
+		sessionDir: string;
+		sessionFile: string;
+	}
+
+	/**
+	 * The handler against a fake pi and a fake command ctx. The fake
+	 * `switchSession` honours pi's contract that matters here: it invokes
+	 * `withSession` exactly when the handler offered it, with the replaced
+	 * (resumed) session's context — the live ctx post-replacement work must
+	 * use. `exerciseFactory` runs the REAL modal factory inside the fake
+	 * `ui.custom`, so the title/inertness claims are pinned through the wiring.
+	 */
+	function bringUp(opts: { settings: Record<string, unknown> | undefined; confirmAnswer?: boolean; exerciseFactory?: boolean }): Harness {
+		const iso = isolate(opts.settings);
+		const commands = new Map<string, { description: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
+		const notes: string[] = [];
+		const confirms: Array<{ title: string; message: string }> = [];
+		const switches: Array<{ path: string; withSession: boolean }> = [];
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		const rendered: string[] = [];
+		const holder: { selected: string | undefined } = { selected: undefined };
+		// The REPLACED context withSession receives: the resumed session's live
+		// context (its sessionManager is the resumed session's).
+		const replacedCtx = {
+			sessionManager: {
+				getSessionFile: () => iso.sessionFile,
+				getSessionDir: () => iso.sessionDir,
+				appendCustomEntry: (customType: string, data: unknown): string => {
+					appended.push({ customType, data });
+					return "entry-id";
+				},
+			},
+			ui: { notify: (message: string) => void notes.push(message) },
+		} as unknown as ExtensionContext;
+		const fakeTui = { terminal: { rows: 24 }, requestRender: () => {} } as never;
+		const fakeTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never;
+		const ctx = {
+			hasUI: true,
+			cwd: iso.project,
+			sessionManager: { getSessionFile: () => undefined, getSessionDir: () => iso.sessionDir },
+			ui: {
+				notify: (message: string) => void notes.push(message),
+				confirm: async (title: string, message: string) => {
+					confirms.push({ title, message });
+					return opts.confirmAnswer ?? false;
+				},
+				custom: async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (path: string | undefined) => void) => { render: (width: number) => string[] }) => {
+					if (opts.exerciseFactory) rendered.push(...factory(fakeTui, fakeTheme, {}, () => {}).render(80));
+					return holder.selected;
+				},
+			},
+			switchSession: async (path: string, options?: { withSession?: (newCtx: ExtensionContext) => Promise<void> }) => {
+				switches.push({ path, withSession: options?.withSession !== undefined });
+				if (options?.withSession) await options.withSession(replacedCtx);
+				return { cancelled: false };
+			},
+		};
+		sessionsExtension({
+			on: () => {},
+			registerCommand: (name: string, def: { description: string; handler: (args: string, ctx: unknown) => Promise<void> }) => void commands.set(name, def),
+			events: { on: () => () => {}, emit: () => {} },
+		} as never);
+		const command = commands.get("sessions");
+		if (!command) throw new Error("the /sessions command was not registered");
+		return {
+			get selected() {
+				return holder.selected;
+			},
+			set selected(value: string | undefined) {
+				holder.selected = value;
+			},
+			run: () => command.handler("", ctx),
+			notes,
+			confirms,
+			switches,
+			appended,
+			rendered,
+			sessionDir: iso.sessionDir,
+			sessionFile: iso.sessionFile,
+		};
+	}
+
+	test("a cross-environment resume MOVES the environment — through withSession, and re-tags the resumed session (the Critical)", async () => {
+		resetEnvForTesting();
+		expect(currentEnv()).toBe(LOCAL_ENV);
+		const h = bringUp({ settings: { remoteAgent: ["u@dev"] } });
+		// The session is tagged dev: the sidecar row the handler's backfill leaves
+		// alone (it fills misses, it does not reconcile).
+		writeSessionEnvTag(h.sessionDir, indexKeyFor(h.sessionFile), { env: "dev", at: "t" }, [indexKeyFor(h.sessionFile)]);
+		h.selected = h.sessionFile;
+		await h.run();
+		// The move happened — through the replacement's own ctx, not through the
+		// pi that died with the old session.
+		expect(h.switches).toHaveLength(1);
+		expect(h.switches[0]!.withSession).toBe(true);
+		expect(currentEnv()).toBe("dev");
+		expect(currentEnvHost()).toBe("dev");
+		expect(process.env.PI_REMOTE_ENV).toBe("dev");
+		// The resumed session is re-tagged with the destination: the authority
+		// entry (last touch wins over the session_start stamp for the environment
+		// being left) and the sidecar row agree — the tag no longer lies.
+		expect(h.appended.at(-1)).toEqual({
+			customType: SESSION_ENV_CUSTOM_TYPE,
+			data: { env: "dev", host: "dev", at: expect.any(String) },
+		});
+		expect(readSessionEnvIndex(h.sessionDir).sessions[indexKeyFor(h.sessionFile)]).toEqual({
+			env: "dev",
+			host: "dev",
+			at: expect.any(String),
+		});
+		// A known environment never asks; the user hears the move.
+		expect(h.confirms).toEqual([]);
+		expect(h.notes.join("\n")).toContain("Resumed in the dev environment");
+	});
+
+	test("a same-environment resume switches without moving (today's path)", async () => {
+		resetEnvForTesting();
+		const h = bringUp({ settings: { remoteAgent: ["u@dev"] } });
+		writeSessionEnvTag(h.sessionDir, indexKeyFor(h.sessionFile), { env: LOCAL_ENV, at: "t" }, [indexKeyFor(h.sessionFile)]);
+		h.selected = h.sessionFile;
+		await h.run();
+		expect(h.switches).toHaveLength(1);
+		expect(h.switches[0]!.withSession).toBe(false);
+		expect(currentEnv()).toBe(LOCAL_ENV);
+		expect(h.confirms).toEqual([]);
+	});
+
+	test("an unknown environment asks; refusing switches nothing", async () => {
+		resetEnvForTesting();
+		const h = bringUp({ settings: { remoteAgent: ["u@dev"] }, confirmAnswer: false });
+		writeSessionEnvTag(h.sessionDir, indexKeyFor(h.sessionFile), { env: "ghost", at: "t" }, [indexKeyFor(h.sessionFile)]);
+		h.selected = h.sessionFile;
+		await h.run();
+		expect(h.confirms).toHaveLength(1);
+		expect(h.confirms[0]!.title).toBe("Unknown session environment");
+		expect(h.confirms[0]!.message).toContain("ghost");
+		expect(h.switches).toHaveLength(0);
+		expect(currentEnv()).toBe(LOCAL_ENV);
+	});
+
+	test("a confirmed unknown-environment resume takes today's path — switch, no move", async () => {
+		resetEnvForTesting();
+		const h = bringUp({ settings: { remoteAgent: ["u@dev"] }, confirmAnswer: true });
+		writeSessionEnvTag(h.sessionDir, indexKeyFor(h.sessionFile), { env: "ghost", at: "t" }, [indexKeyFor(h.sessionFile)]);
+		h.selected = h.sessionFile;
+		await h.run();
+		expect(h.confirms).toHaveLength(1);
+		expect(h.switches).toHaveLength(1);
+		expect(h.switches[0]!.withSession).toBe(false);
+		expect(currentEnv()).toBe(LOCAL_ENV);
+	});
+
+	test("an unconfigured install with PI_REMOTE_ENV set stays inert: the byte-identical title, no prompt (W1)", async () => {
+		const h = bringUp({ settings: undefined, exerciseFactory: true });
+		// The leak's premise: the var is inherited (pi started from inside a
+		// configured session's bash) and the slot seeds from it unvalidated.
+		process.env.PI_REMOTE_ENV = "dev";
+		resetEnvForTesting();
+		expect(currentEnv()).toBe("dev"); // the raw seed — the source of the leak
+		h.selected = h.sessionFile;
+		await h.run();
+		// The modal rendered through the REAL factory: the pre-feature title, no
+		// scope, no Ctrl-A hint — and no prompt on resume: local is the
+		// environment an unconfigured install acts on.
+		const text = h.rendered.join("\n");
+		expect(text).toContain("Sessions (1)");
+		expect(text).not.toContain("Sessions —");
+		expect(text).not.toContain("Ctrl-A");
+		expect(h.confirms).toEqual([]);
+		expect(h.switches).toHaveLength(1);
+		expect(h.switches[0]!.withSession).toBe(false);
+	});
+});
+
+describe("createSessionsModal — the environment-filtered view (W4b)", () => {
+	const fakeTui = { terminal: { rows: 24 }, requestRender: () => {} } as never;
+	const fakeTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never;
+
+	function session(path: string, firstMessage: string): SessionInfo {
+		const modified = new Date(2026, 11, 13, 10, 0);
+		return { path, id: path, cwd: "", created: modified, modified, messageCount: 3, firstMessage, allMessagesText: "" };
+	}
+
+	function modal(args: {
+		sessions: SessionInfo[];
+		tags: Record<string, SessionEnvTag>;
+		currentEnv: string;
+		showAllByDefault?: boolean;
+	}): { render: (width: number) => string[]; handleInput: (data: string) => void; done: Array<string | undefined> } {
+		const done: Array<string | undefined> = [];
+		const m = createSessionsModal({
+			sessions: args.sessions,
+			currentPath: undefined,
+			tags: args.tags,
+			currentEnv: args.currentEnv,
+			showAllByDefault: args.showAllByDefault ?? false,
+			tui: fakeTui,
+			theme: fakeTheme,
+			done: (path) => void done.push(path),
+		});
+		return { render: m.render, handleInput: m.handleInput, done };
+	}
+
+	const SESSIONS = [
+		session("/s/a.jsonl", "alpha one"),
+		session("/s/b.jsonl", "beta two"),
+		session("/s/d.jsonl", "dev gamma"),
+	];
+	const TAGS: Record<string, SessionEnvTag> = {
+		"a.jsonl": { env: LOCAL_ENV, at: "t" },
+		"b.jsonl": { env: LOCAL_ENV, at: "t" },
+		"d.jsonl": { env: "dev", at: "t" },
+	};
+
+	test("the default view is the current environment's sessions; the title names the scope", () => {
+		const m = modal({ sessions: SESSIONS, tags: TAGS, currentEnv: "dev" });
+		const text = m.render(80).join("\n");
+		expect(text).toContain("Sessions — dev (1/3)");
+		expect(text).toContain("dev gamma");
+		expect(text).not.toContain("alpha one");
+		expect(text).not.toContain("beta two");
+	});
+
+	test("the search filter never drops the environment filter — both applySearch branches start from baseList()", () => {
+		const m = modal({ sessions: SESSIONS, tags: TAGS, currentEnv: "dev" });
+		// A search matching only a LOCAL session: the list stays empty — the
+		// environment filter survives the search.
+		m.handleInput("alpha");
+		let text = m.render(80).join("\n");
+		expect(text).toContain("No matches for \"alpha\"");
+		expect(text).not.toContain("alpha one");
+		// Clearing the search (backspace) returns to the ENV-FILTERED list, not
+		// the full one — the empty-search branch re-filters from baseList().
+		for (let i = 0; i < "alpha".length; i++) m.handleInput("\x7f"); // backspace the filter away
+		text = m.render(80).join("\n");
+		expect(text).toContain("dev gamma");
+		expect(text).not.toContain("alpha one");
+	});
+
+	test("Ctrl-A toggles the scope: all sessions, the all title, the hint names the toggle target", () => {
+		const m = modal({ sessions: SESSIONS, tags: TAGS, currentEnv: "dev" });
+		m.handleInput("\x01"); // Ctrl-A
+		const text = m.render(80).join("\n");
+		expect(text).toContain("Sessions — all (3)");
+		expect(text).toContain("alpha one");
+		expect(text).toContain("Ctrl-A dev");
+	});
+
+	test("the empty state names the environment when the filter empties the list", () => {
+		const m = modal({ sessions: [session("/s/a.jsonl", "alpha one")], tags: { "a.jsonl": { env: LOCAL_ENV, at: "t" } }, currentEnv: "dev" });
+		expect(m.render(80).join("\n")).toContain("No previous sessions in the dev environment");
+	});
+
+	test("a pure-local list is byte-identical: no scope, no hint, no token column", () => {
+		const m = modal({ sessions: SESSIONS.slice(0, 2), tags: {}, currentEnv: LOCAL_ENV, showAllByDefault: true });
+		const text = m.render(80).join("\n");
+		expect(text).toContain("Sessions (2)");
+		expect(text).not.toContain("Ctrl-A");
+		expect(text).not.toMatch(/local/); // the token column renders at no width
+		const empty = modal({ sessions: [], tags: {}, currentEnv: LOCAL_ENV, showAllByDefault: true });
+		expect(empty.render(80).join("\n")).toContain("No previous sessions for this project");
+	});
+
+	test("Enter resumes the selected row", () => {
+		const m = modal({ sessions: SESSIONS, tags: TAGS, currentEnv: "dev" });
+		m.handleInput("\r"); // Enter
+		expect(m.done).toEqual(["/s/d.jsonl"]);
+	});
+
+	test("an over-long environment name truncates with an ellipsis at the cell width", () => {
+		const m = modal({
+			sessions: [session("/s/s.jsonl", "staging run")],
+			tags: { "s.jsonl": { env: "staging-box", at: "t" } },
+			currentEnv: "staging-box",
+		});
+		expect(m.render(80).join("\n")).toContain("stagin…"); // the 7-wide cell: 6 chars + the ellipsis
 	});
 });

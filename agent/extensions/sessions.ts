@@ -18,13 +18,12 @@ import {
 	Key,
 	matchesKey,
 } from "@earendil-works/pi-tui";
-import { LOCAL_ENV, currentEnv, currentEnvHost } from "./lib/remote-env.js";
+import { LOCAL_ENV, currentEnv, currentEnvHost, publishEnvVar, setEnv } from "./lib/remote-env.js";
 import { hostNames, remoteConfig } from "./lib/remote-tunnel.js";
 import { cachedByWidth, frame, row } from "./lib/widget.js";
 import {
 	SESSION_ENV_CUSTOM_TYPE,
 	SESSION_ENV_EVENT,
-	SESSION_ENV_SWITCH_REQUEST_EVENT,
 	encodeSessionEnvTag,
 	envColumnWanted,
 	envOfSessionFile,
@@ -85,6 +84,16 @@ const DATE_CELL_WIDTH = 19;
 
 /** Fixed width of the env-token cell; the cell is omitted entirely when only local (`envColumnWanted`). */
 const ENV_TOKEN_WIDTH = 7;
+
+/**
+ * Fit a cell to its fixed width: pad a short value, truncate a long one with
+ * an ellipsis — `padEnd` alone lets an over-long value (a host name past
+ * ENV_TOKEN_WIDTH) push the row's columns out of alignment.
+ */
+function fitCell(text: string, width: number): string {
+	if (text.length <= width) return text.padEnd(width);
+	return text.slice(0, Math.max(0, width - 1)) + "…";
+}
 
 /**
  * The row's environment token: the environment's name (`local` or a host
@@ -256,9 +265,9 @@ export function createSessionsModal({ sessions, currentPath, tags, currentEnv, s
 				row(
 					[
 						{ text: selected ? theme.fg("accent", "> ") : "  " },
-						{ text: theme.fg("muted", date.padEnd(DATE_CELL_WIDTH)) },
+						{ text: theme.fg("muted", fitCell(date, DATE_CELL_WIDTH)) },
 						...(envWanted
-							? [{ text: theme.fg("dim", envTokenCell(envOfSessionFile(s.path, tags)).padEnd(ENV_TOKEN_WIDTH)) }]
+							? [{ text: theme.fg("dim", fitCell(envTokenCell(envOfSessionFile(s.path, tags)), ENV_TOKEN_WIDTH)) }]
 							: []),
 						{ text: bodyText, flex: true, min: 10 },
 						{ text: theme.fg("dim", ` ${s.messageCount}`) },
@@ -482,6 +491,14 @@ export default function (pi: ExtensionAPI) {
 			// config: tags stay empty, the environment is local, and the modal
 			// renders byte-identically to the pre-feature list.
 			const cfg = remoteConfig();
+			// The environment a session-facing consumer acts on is the CONFIG's
+			// (W1): the slot's lazy seed reads the raw PI_REMOTE_ENV — unvalidated
+			// until initEnv, which only a configured install runs — so an
+			// unconfigured install launched with the var set (the realistic path:
+			// pi started from inside a configured session's bash inherits the
+			// published var) must still read local. The axis's "no config ⇒ local"
+			// rule, the same one envFromConfig applies.
+			const env = cfg ? currentEnv() : LOCAL_ENV;
 			const sessionDir = ctx.sessionManager.getSessionDir();
 			// Backfill the sidecar before listing (plan task 5): recover the tag
 			// for each session the index has no row for, so the modal's tags (and
@@ -491,7 +508,7 @@ export default function (pi: ExtensionAPI) {
 			const showAllByDefault = !cfg;
 			const selected = await ctx.ui.custom<string | undefined>(
 				(tui, theme, _kb, done) =>
-					createSessionsModal({ sessions, currentPath, tags, currentEnv: currentEnv(), showAllByDefault, tui, theme, done }),
+					createSessionsModal({ sessions, currentPath, tags, currentEnv: env, showAllByDefault, tui, theme, done }),
 				{
 					overlay: true,
 					overlayOptions: { anchor: "center", width: "85%", maxHeight: "90%" },
@@ -512,21 +529,42 @@ export default function (pi: ExtensionAPI) {
 			// resume.
 			const tag = tags[indexKeyFor(selected)];
 			const knownEnvs = cfg ? [LOCAL_ENV, ...hostNames()] : [];
-			const plan = resumePlanFor(tag, currentEnv(), knownEnvs);
+			const plan = resumePlanFor(tag, env, knownEnvs);
 			if (plan.action === "ask") {
+				// The text names what is unknown: a tag whose environment no config
+				// knows. An untagged session reads local — the assumption; the W1 gate
+				// above keeps that from reaching the ask, but the wording stays true
+				// for any caller that resumes with an empty known set.
+				const subject = plan.env === LOCAL_ENV ? "no environment tag (assumed local)" : `the "${plan.env}" environment`;
 				const ok = await ctx.ui.confirm(
 					"Unknown session environment",
-					`This session was conducted in "${plan.env}", which is no longer a known environment. Resume it anyway?`,
+					`This session was conducted in ${subject}, which is no longer a known environment. Resume it anyway?`,
 				);
 				if (!ok) return;
 			} else if (plan.action === "switch-then-resume") {
-				const { cancelled } = await ctx.switchSession(selected);
+				// The move rides the replacement itself. `pi` and the command `ctx`
+				// are STALE once switchSession has torn the old session down (pi's
+				// contract: post-replacement work goes into withSession, and the ctx
+				// it hands over is the NEW session's live context) — so nothing here
+				// touches them after the call. The slot is per-process module state
+				// and PI_REMOTE_ENV is published for the descendants; pi-remote's own
+				// session_start re-seeds from the published var, so no event is
+				// needed for the routing to follow. The resumed session is re-tagged
+				// with the destination HERE — last touch wins over the session_start
+				// stamp for the environment being left — so the tag never lies about
+				// the session it marks.
+				const { cancelled } = await ctx.switchSession(selected, {
+					withSession: async (newCtx) => {
+						setEnv(plan.env);
+						publishEnvVar();
+						tagLiveSessionEnv(newCtx, plan.env, plan.env === LOCAL_ENV ? undefined : plan.env);
+						newCtx.ui.notify(`Resumed in the ${plan.env} environment`, "info");
+					},
+				});
 				if (cancelled) {
 					ctx.ui.notify("Session switch cancelled", "warning");
 					return;
 				}
-				pi.events?.emit(SESSION_ENV_SWITCH_REQUEST_EVENT, { env: plan.env });
-				ctx.ui.notify(`Resumed in the ${plan.env} environment`, "info");
 				return;
 			}
 			// resume (and the confirmed ask): today's path — switch, no move.

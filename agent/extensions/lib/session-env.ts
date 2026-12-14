@@ -51,9 +51,6 @@ export const SESSION_ENV_SCHEMA_VERSION = 1;
 /** `pi.events` channel: pi-remote → sessions, payload `{env, host, at}` — the environment moved. */
 export const SESSION_ENV_EVENT = "session-env:changed";
 
-/** `pi.events` channel: sessions → pi-remote, payload `{env}` — resume this session in that environment. */
-export const SESSION_ENV_SWITCH_REQUEST_EVENT = "session-env:switch-request";
-
 /** The sidecar read cap: a file past it is refused, never parsed (load-safe). */
 export const MAX_SESSION_ENV_FILE_BYTES = 256 * 1024;
 

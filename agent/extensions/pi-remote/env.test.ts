@@ -35,7 +35,7 @@ import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
-import { SESSION_ENV_EVENT, SESSION_ENV_SWITCH_REQUEST_EVENT } from "../lib/session-env.js";
+import { SESSION_ENV_EVENT } from "../lib/session-env.js";
 
 interface FakeChild extends EventEmitter {
 	stdin: {
@@ -214,8 +214,8 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 	const listeners = new Map<string, Array<(data: unknown) => void>>();
 	// The fake event bus: emit records AND dispatches to the registered
 	// listeners (the real pi.events is an EventEmitter), so the announce pin can
-	// read what the extension emitted and the reverse pin can drive its
-	// SESSION_ENV_SWITCH_REQUEST listener.
+	// read what the extension emitted; `on` keeps the bus shaped like the real
+	// one (a sibling extension may subscribe at load).
 	const events = {
 		emit: (channel: string, data: unknown): void => {
 			emitted.push({ channel, data });
@@ -499,13 +499,4 @@ describe("the environment axis (step 6)", () => {
 		expect(typeof last.at).toBe("string");
 	});
 
-	test("the reverse: a SESSION_ENV_SWITCH_REQUEST_EVENT moves the environment (the resume's honour)", async () => {
-		const h = await bringUp();
-		// /sessions resumed a session whose environment is prodhost and asked
-		// pi-remote to move there; the move is async (the readiness gate, then
-		// the switch), so wait for it to land.
-		h.events.emit(SESSION_ENV_SWITCH_REQUEST_EVENT, { env: "prodhost" });
-		for (let i = 0; i < 100 && currentEnv() !== "prodhost"; i++) await tick();
-		expect(currentEnv()).toBe("prodhost");
-	});
 });

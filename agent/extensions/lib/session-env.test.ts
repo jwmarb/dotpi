@@ -19,7 +19,6 @@ import {
 	SESSION_ENV_EVENT,
 	SESSION_ENV_INDEX_NAME,
 	SESSION_ENV_SCHEMA_VERSION,
-	SESSION_ENV_SWITCH_REQUEST_EVENT,
 	SESSION_ENV_TAIL_BYTES,
 	decodeSessionEnvTag,
 	encodeSessionEnvTag,
@@ -61,7 +60,6 @@ describe("the grammar's names", () => {
 		expect(SESSION_ENV_INDEX_NAME).toBe(".session-env.json");
 		expect(SESSION_ENV_SCHEMA_VERSION).toBe(1);
 		expect(SESSION_ENV_EVENT).toBe("session-env:changed");
-		expect(SESSION_ENV_SWITCH_REQUEST_EVENT).toBe("session-env:switch-request");
 		expect(MAX_SESSION_ENV_FILE_BYTES).toBeGreaterThan(0);
 		expect(SESSION_ENV_TAIL_BYTES).toBeGreaterThan(0);
 	});
