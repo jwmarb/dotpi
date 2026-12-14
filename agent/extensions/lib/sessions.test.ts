@@ -4,14 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	envTokenCell,
 	FIRST_MESSAGE_MAX_CHARS,
 	formatSessionDate,
 	normalizePreview,
+	sessionsTitleText,
 	tagLiveSessionEnv,
 	truncatePreview,
 } from "../sessions.js";
 import { remoteConfig, setTunnelDepsForTesting } from "./remote-tunnel.js";
 import { readSessionEnvIndex } from "./session-env.js";
+import { LOCAL_ENV } from "./remote-env.js";
 
 describe("normalizePreview", () => {
 	test("strips control characters and collapses whitespace", () => {
@@ -165,5 +168,27 @@ describe("tagLiveSessionEnv", () => {
 		expect(appended).toHaveLength(1);
 		// But no row: there is no key to cache.
 		expect(readSessionEnvIndex(sessionDir).sessions).toEqual({});
+	});
+});
+
+describe("envTokenCell", () => {
+	test("the row token is the environment's name", () => {
+		expect(envTokenCell({ env: LOCAL_ENV, at: "t" })).toBe("local");
+		expect(envTokenCell({ env: "dev", host: "dev", at: "t" })).toBe("dev");
+		// A legacy session is local — the token reads local, like a tagged one.
+		expect(envTokenCell({ env: LOCAL_ENV, at: "t", legacy: true })).toBe("local");
+	});
+});
+
+describe("sessionsTitleText", () => {
+	test("no environment context: byte-identical to the pre-feature title", () => {
+		expect(sessionsTitleText(3, 3, LOCAL_ENV, false, false, false)).toBe("Sessions (3)");
+		expect(sessionsTitleText(2, 5, LOCAL_ENV, false, false, true)).toBe("Sessions (2/5)");
+	});
+	test("an environment context names the scope — the current environment, or all", () => {
+		expect(sessionsTitleText(3, 5, LOCAL_ENV, false, true, false)).toBe("Sessions — local (3/5)");
+		expect(sessionsTitleText(3, 5, "dev", false, true, false)).toBe("Sessions — dev (3/5)");
+		expect(sessionsTitleText(5, 5, "dev", true, true, false)).toBe("Sessions — all (5)");
+		expect(sessionsTitleText(2, 5, "dev", true, true, true)).toBe("Sessions — all (2/5)");
 	});
 });

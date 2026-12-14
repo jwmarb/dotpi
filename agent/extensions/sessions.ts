@@ -18,14 +18,18 @@ import {
 	Key,
 	matchesKey,
 } from "@earendil-works/pi-tui";
-import { currentEnv, currentEnvHost } from "./lib/remote-env.js";
+import { LOCAL_ENV, currentEnv, currentEnvHost } from "./lib/remote-env.js";
 import { remoteConfig } from "./lib/remote-tunnel.js";
 import { cachedByWidth, frame, row } from "./lib/widget.js";
 import {
 	SESSION_ENV_CUSTOM_TYPE,
 	SESSION_ENV_EVENT,
 	encodeSessionEnvTag,
+	envColumnWanted,
+	envOfSessionFile,
+	filterSessionsByEnv,
 	indexKeyFor,
+	readSessionEnvIndex,
 	writeSessionEnvTag,
 	type SessionEnvTag,
 } from "./lib/session-env.js";
@@ -76,6 +80,39 @@ export function formatSessionDate(d: Date): string {
  */
 const DATE_CELL_WIDTH = 19;
 
+/** Fixed width of the env-token cell; the cell is omitted entirely when only local (`envColumnWanted`). */
+const ENV_TOKEN_WIDTH = 7;
+
+/**
+ * The row's environment token: the environment's name (`local` or a host
+ * name). A legacy session reads `local`, like a tagged one — the `legacy`
+ * flag marks the assumption, it does not change the token.
+ */
+export function envTokenCell(tag: SessionEnvTag): string {
+	return tag.env;
+}
+
+/**
+ * The modal's title. With no environment context (`envActive` false — a
+ * pure-local or unconfigured list) it is byte-identical to the pre-feature
+ * title; with one it names the scope in view — the current environment, or
+ * `all` when Ctrl-A is on — and keeps the count grammar (`(N)`, or `(F/T)`
+ * while a search or the environment filter narrows it).
+ */
+export function sessionsTitleText(
+	filtered: number,
+	total: number,
+	currentEnv: string,
+	showAll: boolean,
+	envActive: boolean,
+	searching: boolean,
+): string {
+	if (!envActive) return `Sessions ${searching ? `(${filtered}/${total})` : `(${total})`}`;
+	const scope = showAll ? "all" : currentEnv;
+	const counts = searching || !showAll ? `(${filtered}/${total})` : `(${total})`;
+	return `Sessions — ${scope} ${counts}`;
+}
+
 // ---------------------------------------------------------------------------
 // Modal
 // ---------------------------------------------------------------------------
@@ -84,6 +121,12 @@ interface SessionsModalArgs {
 	sessions: SessionInfo[];
 	/** Path of the session currently open, marked with ● in the list. */
 	currentPath: string | undefined;
+	/** The per-session environment tags, keyed by session-file basename. */
+	tags: Record<string, SessionEnvTag>;
+	/** The current environment's name — the default view's filter. */
+	currentEnv: string;
+	/** Whether the list starts showing all environments (Ctrl-A's initial state). */
+	showAllByDefault: boolean;
 	tui: TUI;
 	theme: Theme;
 	done: (path: string | undefined) => void;
@@ -96,8 +139,9 @@ interface SessionsModalArgs {
  * scroll offset. The frame, row fitting and width-cached render all come
  * from `lib/widget.js` — this decides only what is shown.
  */
-export function createSessionsModal({ sessions, currentPath, tui, theme, done }: SessionsModalArgs) {
-	let filtered = sessions;
+export function createSessionsModal({ sessions, currentPath, tags, currentEnv, showAllByDefault, tui, theme, done }: SessionsModalArgs) {
+	let showAll = showAllByDefault;
+	let filtered = baseList();
 	let search = "";
 	let selectedIndex = 0;
 	let listScroll = 0;
@@ -116,14 +160,29 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 		tui.requestRender();
 	}
 
-	/** Re-filter the list from the current search string. */
+	/**
+	 * The list before the search filter: the current environment's sessions, or
+	 * all of them when Ctrl-A is on. A session with no tag is legacy local, so
+	 * it belongs to the `local` environment only.
+	 */
+	function baseList(): SessionInfo[] {
+		if (showAll) return sessions;
+		return filterSessionsByEnv(sessions, tags, currentEnv);
+	}
+
+	/**
+	 * Re-filter the list from the current search string. BOTH branches start
+	 * from `baseList()` — the empty-search branch must not reset to the full
+	 * list, or the environment filter would be silently dropped.
+	 */
 	function applySearch(): void {
+		const base = baseList();
 		if (!search) {
-			filtered = sessions;
+			filtered = base;
 			return;
 		}
 		const q = search.toLowerCase();
-		filtered = sessions.filter((s) => {
+		filtered = base.filter((s) => {
 			const hay = (s.name ? `${s.name} ` : "") + normalizePreview(s.firstMessage);
 			return hay.toLowerCase().includes(q);
 		});
@@ -147,11 +206,19 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 	function build(width: number): string[] {
 		const innerW = Math.max(1, Math.floor(width) - 4);
 		const body: string[] = [];
+		// The environment context: the token column appears when any session is
+		// non-local; the env-aware title/hint/empty-state when there is an
+		// environment context at all. A pure-local or unconfigured list keeps
+		// both false and renders byte-identically to the pre-feature modal.
+		const envWanted = envColumnWanted(tags);
+		const envActive = envWanted || currentEnv !== LOCAL_ENV;
 
 		if (filtered.length === 0) {
 			const msg = search
 				? `No matches for "${search}"`
-				: "No previous sessions for this project";
+				: envActive && !showAll
+					? `No previous sessions in the ${currentEnv} environment`
+					: "No previous sessions for this project";
 			body.push(theme.fg("muted", msg));
 			body.push("");
 			body.push(theme.fg("dim", " Esc close"));
@@ -162,9 +229,7 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 			});
 		}
 
-		const title = search
-			? `Sessions (${filtered.length}/${sessions.length})`
-			: `Sessions (${sessions.length})`;
+		const title = sessionsTitleText(filtered.length, sessions.length, currentEnv, showAll, envActive, Boolean(search));
 
 		// Keep the selection in view.
 		const visible = visibleRows();
@@ -189,6 +254,9 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 					[
 						{ text: selected ? theme.fg("accent", "> ") : "  " },
 						{ text: theme.fg("muted", date.padEnd(DATE_CELL_WIDTH)) },
+						...(envWanted
+							? [{ text: theme.fg("dim", envTokenCell(envOfSessionFile(s.path, tags)).padEnd(ENV_TOKEN_WIDTH)) }]
+							: []),
 						{ text: bodyText, flex: true, min: 10 },
 						{ text: theme.fg("dim", ` ${s.messageCount}`) },
 					],
@@ -201,6 +269,9 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 
 		if (search) {
 			body.push(theme.fg("dim", ` filter: "${search}" · Esc clears`));
+		}
+		if (envActive) {
+			body.push(theme.fg("dim", ` Ctrl-A ${showAll ? currentEnv : "all"}`));
 		}
 		body.push(theme.fg("dim", " ↑↓ navigate · PgUp/PgDn jump · Enter resume · Esc close"));
 
@@ -241,6 +312,12 @@ export function createSessionsModal({ sessions, currentPath, tui, theme, done }:
 			done(undefined);
 		} else if (matchesKey(data, Key.backspace)) {
 			search = search.slice(0, -1);
+			applySearch();
+			refresh();
+		} else if (matchesKey(data, Key.ctrl("a"))) {
+			// Ctrl-A toggles the environment scope: the current environment's
+			// sessions, or all of them. Plain `a` stays in the search filter.
+			showAll = !showAll;
 			applySearch();
 			refresh();
 		} else {
@@ -378,9 +455,16 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const currentPath = ctx.sessionManager.getSessionFile();
+			// The environment context (plan task 4): the session tags + the
+			// current environment + whether to start in show-all. INERT without a
+			// config: tags stay empty, the environment is local, and the modal
+			// renders byte-identically to the pre-feature list.
+			const cfg = remoteConfig();
+			const tags: Record<string, SessionEnvTag> = cfg ? readSessionEnvIndex(ctx.sessionManager.getSessionDir()).sessions : {};
+			const showAllByDefault = !cfg;
 			const selected = await ctx.ui.custom<string | undefined>(
 				(tui, theme, _kb, done) =>
-					createSessionsModal({ sessions, currentPath, tui, theme, done }),
+					createSessionsModal({ sessions, currentPath, tags, currentEnv: currentEnv(), showAllByDefault, tui, theme, done }),
 				{
 					overlay: true,
 					overlayOptions: { anchor: "center", width: "85%", maxHeight: "90%" },
