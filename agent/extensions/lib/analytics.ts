@@ -37,7 +37,7 @@
  * @module lib/analytics
  */
 import { readFileSync } from "node:fs";
-import { readExitSidecarAt, runDir, runsDir } from "../subagent-herdr/rundir.js";
+import { readExitSidecarAt, runDir } from "../subagent-herdr/rundir.js";
 import { agentDir } from "./layout.js";
 
 /** The cost block an assistant message records: kept only when every field here is present and of its declared type (see `costOf`). */
@@ -418,10 +418,11 @@ interface Interval {
  * not cover; the five values tile it exactly.
  *
  * @param task — the task whose entries are walked.
- * @param runsDirPath — the runs dir the child `.exit` sidecars are read from
- *   (the one rule `rundir.ts` owns). Defaults to this process's own.
+ * @param agentDirPath — the agent dir whose `subagent-runs/<runId>` holds the
+ *   child's `.exit` sidecar (the one rule `rundir.ts` owns). Defaults to this
+ *   process's own.
  */
-export function segmentTime(task: Task, runsDirPath: string = runsDir(agentDir())): Segments {
+export function segmentTime(task: Task, agentDirPath: string = agentDir()): Segments {
 	const lo = task.startTs;
 	const hi = task.endTs;
 	const wallMs = Number.isFinite(lo) && Number.isFinite(hi) ? Math.max(0, hi - lo) : 0;
@@ -447,7 +448,7 @@ export function segmentTime(task: Task, runsDirPath: string = runsDir(agentDir()
 			if (typeof entry.durationMs === "number") push(ts - entry.durationMs, ts, RANK.tool);
 			if (entry.runId !== undefined && entry.toolCallId !== undefined) {
 				const start = callTsOf.get(entry.toolCallId);
-				if (start !== undefined) push(start, readExitSidecarAt(runDir(runsDirPath, entry.runId), entry.runId) ?? hi, RANK.subagent);
+				if (start !== undefined) push(start, readExitSidecarAt(runDir(agentDirPath, entry.runId), entry.runId) ?? hi, RANK.subagent);
 			}
 		} else if (entry.kind === "compaction") {
 			if (lastTs !== undefined && ts > lastTs) push(lastTs, ts, RANK.compaction);

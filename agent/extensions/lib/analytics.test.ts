@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { parseTranscript, segmentTasks, segmentTime, type Task, WAKE_PREFIXES } from "./analytics.js";
-import { exitPath, formatExitSidecar, runsDir } from "../subagent-herdr/rundir.js";
+import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -451,10 +451,10 @@ const toolResultMsg = (ts: string, extra: { toolCallId?: string; runId?: string;
 const compactionMsg = (ts: string): string =>
 	JSON.stringify({ type: "compaction", id: `c-${ts}`, parentId: "s1", timestamp: ts, summary: "x" });
 
-/** A runs dir holding one run dir for `runId`: the child's session file, and its `.exit` sidecar when `exitAt` is given. */
-const runsDirFixture = (runId: string, exitAt: number | undefined): string => {
+/** An agent dir holding one run dir for `runId`: the child's session file, and its `.exit` sidecar when `exitAt` is given. */
+const agentDirFixture = (runId: string, exitAt: number | undefined): string => {
 	const parent = join(tmpdir(), `analytics-runs-${runId}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-	const dir = join(runsDir(parent), runId);
+	const dir = runDir(parent, runId);
 	mkdirSync(dir, { recursive: true });
 	const sessionFile = join(dir, `2026-12-01T00-00-00-000Z_${runId}.jsonl`);
 	writeFileSync(sessionFile, "");
@@ -479,9 +479,9 @@ describe("segmentTime", () => {
 			compactionMsg(T(17)),
 			assistantMsg(T(20)),
 		]);
-		const runsDir = runsDirFixture("sub-ab12", Date.parse(T(10)));
+		const agentDir = agentDirFixture("sub-ab12", Date.parse(T(10)));
 
-		const segments = segmentTime(firstTask(path), runsDir);
+		const segments = segmentTime(firstTask(path), agentDir);
 
 		// The subagent's [T(1), T(10)] wins the overlaps: the model's [T(1), T(3)]
 		// and the tool's [T(4), T(5)] sit inside it and add nothing. What remains:
@@ -501,10 +501,9 @@ describe("segmentTime", () => {
 			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ff99" }),
 			assistantMsg(T(20)),
 		]);
-		const runsDir = runsDirFixture("sub-ff99", undefined);
+		const agentDir = agentDirFixture("sub-ff99", undefined);
 
-		const segments = segmentTime(firstTask(path), runsDir);
-
+		const segments = segmentTime(firstTask(path), agentDir);
 		expect(segments).toStrictEqual({ modelMs: 0, toolMs: 0, subagentMs: 19000, compactionMs: 0, gapMs: 1000 });
 	});
 
@@ -516,10 +515,31 @@ describe("segmentTime", () => {
 			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ff99" }),
 			assistantMsg(T(20)),
 		]);
-		const runsDir = runsDirFixture("sub-ff99", Date.parse(T(30)));
+		const agentDir = agentDirFixture("sub-ff99", Date.parse(T(30)));
 
-		const segments = segmentTime(firstTask(path), runsDir);
-
+		const segments = segmentTime(firstTask(path), agentDir);
 		expect(segments).toStrictEqual({ modelMs: 0, toolMs: 0, subagentMs: 19000, compactionMs: 0, gapMs: 1000 });
 	});
+	test("the default agent dir honours the child's `.exit` sidecar", () => {
+		const path = fixture("segment-time-default-agent-dir", [
+			sessionRecord("2026-11-30T23:59:59.000Z", "/home/joseph/market"),
+			userMsg(T(0), "do X"),
+			subagentCallMsg(T(1), "c1"),
+			toolResultMsg(T(2), { toolCallId: "c1", runId: "sub-ff99" }),
+			assistantMsg(T(20)),
+		]);
+		const agentDir = agentDirFixture("sub-ff99", Date.parse(T(10)));
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		try {
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			const segments = segmentTime(firstTask(path));
+			// The sidecar's T(10) is honoured, not the T(20) cap a missing sidecar
+			// gives: [T(1), T(10)] counts whole and the rest is gap.
+			expect(segments).toStrictEqual({ modelMs: 0, toolMs: 0, subagentMs: 9000, compactionMs: 0, gapMs: 11000 });
+		} finally {
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		}
+	});
+
 });
