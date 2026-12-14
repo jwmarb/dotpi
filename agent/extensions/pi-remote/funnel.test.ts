@@ -30,7 +30,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
-import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { OWNED_NAMES } from "../lib/remote-tunnel.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { opsFor, remoteCwdOf, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 
@@ -83,21 +84,34 @@ function reply(child: FakeChild, frame: Frame): void {
 /** Let queued setTimeout(…, 1) fake events and the write chain land. */
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 
+interface HandlerEvent {
+	systemPromptOptions: { sections: Record<string, string>; cwd?: string };
+}
+type Handler = (event: HandlerEvent, ctx: { ui: { notify: () => void; setStatus: () => void } }) => void;
+
+/** The ctx shape the handlers touch: notify/setStatus only. */
+const fakeCtx = { ui: { notify: () => {}, setStatus: () => {} } };
 /** One registered tool as captured from the fake pi. */
 interface CapturedTool {
 	name: string;
 	execute: (toolCallId: string, params: Record<string, unknown>, signal?: undefined, onUpdate?: undefined, ctx?: undefined) => Promise<unknown>;
 }
 
-function fakePi(tools: CapturedTool[]): Record<string, unknown> {
+function fakePi(tools: CapturedTool[], handlers: Map<string, Handler>): Record<string, unknown> {
 	return {
 		registerTool: (tool: CapturedTool) => {
 			tools.push(tool);
 		},
-		on: () => {},
+		on: (name: string, fn: Handler) => {
+			handlers.set(name, fn);
+		},
 		setActiveTools: () => {},
 		getActiveTools: () => [],
-		getAllTools: () => [],
+		// The self-check reads the OWNER rows: every routed name must be present
+		// with the vendored sentinel, or before_agent_start refuses the whole mode
+		// (a real pi session has them registered by this extension/the vendored
+		// edit trio).
+		getAllTools: () => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } })),
 		events: { emit: () => {} },
 	};
 }
@@ -106,8 +120,8 @@ interface Funnel {
 	bash: CapturedTool;
 	serve: FakeChild;
 	projDir: string;
+	handlers: Map<string, Handler>;
 }
-
 let cleanup: (() => Promise<void>) | undefined;
 let importCounter = 0;
 
@@ -115,8 +129,10 @@ let importCounter = 0;
  * Bring up one host's tunnel and load the extension through it: settings →
  * deps → startAll → the default export against a fake pi → the bash tool.
  * `cwdRefuse` makes the fake agent refuse every cwd set (W1's trigger).
+ * `refuseReplay` refuses one set value (the connect replay's, W4's trigger);
+ * `seedCwd` seeds PI_REMOTE_CWD before connect (so the connect REPLAYS it).
  */
-async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
+async function bringUp(opts: { cwdRefuse?: boolean; refuseReplay?: string; seedCwd?: string } = {}): Promise<Funnel> {
 	const root = mkdtempSync(join(tmpdir(), "pi-remote-funnel-"));
 	const agentDir = join(root, "agent");
 	const projDir = join(root, "proj");
@@ -134,6 +150,9 @@ async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
 
 	const serveChildren: FakeChild[] = [];
 	const cwdRefuse = opts.cwdRefuse === true;
+	// W4's trigger: refuse ONE set value (the connect replay's) and let every
+	// later move through — the state a refused replay leaves behind.
+	const refuseReplay = opts.refuseReplay;
 	// The fake agent's cwd: a set moves it, a get answers where it is — the real
 	// agent's contract, so the mirror and the agent's copy agree after a setCwd
 	// (a stateless "get always answers /srv/a" would falsify the move).
@@ -155,7 +174,7 @@ async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
 						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
 					} else if (frame.op === "cwd") {
 						if (frame.set !== undefined) {
-							if (cwdRefuse) {
+							if (cwdRefuse || frame.set === refuseReplay) {
 								reply(child, { id: frame.id, type: "error", code: "not_found", message: `cwd: ${frame.set}: not found` } as Frame);
 							} else {
 								agentCwd = frame.set;
@@ -181,9 +200,8 @@ async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedRemoteCwd = process.env.PI_REMOTE_CWD;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	// A leaked PI_REMOTE_CWD would seed the tunnel (inheritedCwd) and mask the
-	// adopt this suite pins.
-	delete process.env.PI_REMOTE_CWD;
+	if (opts.seedCwd !== undefined) process.env.PI_REMOTE_CWD = JSON.stringify({ devhost: opts.seedCwd });
+	else delete process.env.PI_REMOTE_CWD;
 	setTunnelDepsForTesting({
 		spawn: spawn as unknown as (c: string, a: string[], o: SpawnOptions) => never,
 		cwd: projDir,
@@ -199,8 +217,9 @@ async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
 	}
 
 	const tools: CapturedTool[] = [];
+	const handlers = new Map<string, Handler>();
 	const mod = (await import(`./index.js?funnel=${importCounter++}`)) as { default: (pi: unknown) => void };
-	mod.default(fakePi(tools));
+	mod.default(fakePi(tools, handlers));
 	const bash = tools.find((t) => t.name === "bash");
 	if (!bash) throw new Error("the bash tool was not registered");
 	const serve = serveChildren.at(-1);
@@ -215,14 +234,16 @@ async function bringUp(opts: { cwdRefuse?: boolean } = {}): Promise<Funnel> {
 		else process.env.PI_REMOTE_CWD = savedRemoteCwd;
 		rmSync(root, { recursive: true, force: true });
 	};
-	return { bash, serve, projDir };
+	return { bash, serve, projDir, handlers };
 }
 
 /** Drive one bash tool call; answer its exec frame; return the tool result's text. */
 async function runBash(f: Funnel, command: string, exitCode: number, output = "ran ok\n"): Promise<string> {
 	const pending = f.bash.execute("call-1", { command }, undefined, undefined, undefined);
 	await tick();
-	const execFrame = writtenFrames(f.serve).find((x) => "op" in x && x.op === "exec") as { id: number } | undefined;
+	// The LAST exec frame: a test may drive more than one call through the same
+	// tunnel, and the first frame's id is already settled.
+	const execFrame = writtenFrames(f.serve).filter((x) => "op" in x && x.op === "exec").at(-1) as { id: number } | undefined;
 	if (!execFrame) throw new Error("the exec frame was never written");
 	reply(f.serve, { id: execFrame.id, type: "data", stream: "stdout", data: encodeB64(output) });
 	reply(f.serve, { id: execFrame.id, type: "done", exitCode, signal: null, pid: 9, timedOut: false, stdoutBytes: output.length });
@@ -275,5 +296,47 @@ describe("the routed bash funnel (T7)", () => {
 		// The refusal is the notice channel's, not a throw:
 		expect(text).toContain("remote cwd not moved: the target refused /srv/refused");
 		expect(await opsFor("devhost").cwd()).toBe("/srv/a");
+	});
+
+	test("`cd ~` and a bare `cd` move the agent to ITS home, not the local cwd", async () => {
+		const f = await bringUp();
+		// The shipped guideline: "a bare cd or ~ returns to the agent's home". The
+		// home is the ping's answer cached on the tunnel (/home/u here); the LOCAL
+		// project dir is a different machine's path and must never be the answer.
+		expect(await opsFor("devhost").cwd()).toBe("/srv/a");
+		const tilde = await runBash(f, "cd ~", 0);
+		expect(tilde).toContain("remote cwd → /home/u");
+		expect(await opsFor("devhost").cwd()).toBe("/home/u");
+		const bare = await runBash(f, "cd", 0);
+		expect(bare).toContain("remote cwd → /home/u");
+		expect(await opsFor("devhost").cwd()).toBe("/home/u");
+		expect(remoteCwdOf("devhost")).not.toBe(f.projDir);
+	});
+
+	test("before_agent_start: a READY detail rides the prompt, a cleared one does not (W4); the refresh republishes PI_REMOTE_CWD (W2)", async () => {
+		const f = await bringUp({ seedCwd: "/srv/gone", refuseReplay: "/srv/gone" });
+		const start = f.handlers.get("before_agent_start");
+		if (!start) throw new Error("the extension registered no before_agent_start handler");
+		const run = (): HandlerEvent => {
+			const event: HandlerEvent = { systemPromptOptions: { sections: {} } };
+			start(event, fakeCtx);
+			return event;
+		};
+		// The refused replay is a READY tunnel's detail: the model must see it in
+		// the section its routing decision reads (the W4 guard is `state ===
+		// "ready" && detail !== undefined`).
+		expect(run().systemPromptOptions.sections["remote_agents"]).toContain("cwd replay refused (/srv/gone)");
+		// The remedy: a cd away from the bad target. Its setCwd landed, so the
+		// refusal describes a cwd that no longer exists — the next run's prompt
+		// must stop promising it.
+		await runBash(f, "cd /srv/b", 0);
+		expect(run().systemPromptOptions.sections["remote_agents"]).not.toContain("cwd replay refused");
+		// The post-refresh publish: the handler's best-effort `opsFor(name).cwd()`
+		// republishes the map a subagent seeds from, so a stale env cannot hand a
+		// child a pre-refresh cwd.
+		process.env.PI_REMOTE_CWD = JSON.stringify({ devhost: "/srv/stale" });
+		run();
+		await tick();
+		expect(JSON.parse(process.env.PI_REMOTE_CWD ?? "{}")).toEqual({ devhost: "/srv/b" });
 	});
 });

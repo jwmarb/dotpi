@@ -267,8 +267,9 @@ function notify(t: HostTunnel): void {
 
 /**
  * The cross-session states file: the whole registry, written on EVERY
- * transition — the reader is another pi process (the kanban board), and the
- * file is the only channel between them.
+ * transition — and on every cwd refresh (a setCwd/get, W5): the reader is
+ * another pi process (the kanban board), and the file is the only channel
+ * between them.
  *
  * `notify` is the funnel every transition passes through (`stateListener` is a
  * single slot, so `pi-remote/index.ts`'s `onState` cannot be it). A publish
@@ -296,6 +297,20 @@ function setState(t: HostTunnel, state: TunnelState["state"], extra?: { detail?:
 	// (W3: a ready tunnel whose cwd replay was refused keeps the refusal visible).
 	if (state === "ready" && extra?.detail === undefined) t.current.detail = undefined;
 	notify(t);
+}
+
+/**
+ * The mirror update every successful cwd op goes through. W4: a replay refusal
+ * names a cwd that no longer exists once a cwd op re-establishes the mirror, so
+ * the stale detail must not survive the remedy it recommended. W5: `notify`
+ * publishes the move, so the states FILE (the board's only channel from another
+ * process) carries it before the next state transition.
+ */
+function mirrorCwd(t: HostTunnel, cwd: string): string {
+	t.cwd = cwd;
+	if (t.current.detail?.startsWith("cwd replay refused")) t.current.detail = undefined;
+	notify(t);
+	return cwd;
 }
 
 /** A snapshot of every configured host's tunnel state. */
@@ -566,7 +581,6 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 	if (first.code === 255 && t.host.password !== undefined) {
 		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
 		// The states dir may not exist yet — installs run in parallel and the
-		// The states dir may not exist yet — installs run in parallel and the
 		// first publishStates to create it can lose this race — so the writer
 		// owns its directory's existence, exactly like writeStatesFile does.
 		// The per-pid subdir (W10) is what makes the sweep able to reclaim it.
@@ -782,19 +796,19 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 		);
 	}
 	t.attempt = 0;
-	// The cwd client (T5): cache the agent's home (the ping's answer), then
+	// The cwd client (T5): cache the agent's home (the ping's answer) — the `~`
+	// and bare-`cd` base trackCwd resolves against, and its only writer — then
 	// adopt (a get) or replay (a set with the pre-drop value). The mirror is
 	// `t.cwd`; the agent's own copy dies with the agent (finding 2), so the
 	// reconnect replays what the mirror knows.
 	//
-	// The replay is best-effort (W3): a refused set — the mirror names a directory
-	// this host no longer has — must not down-host the tunnel forever. opFrame
-	// rejects, openServeChannel throws, failTunnel marks the host down, and every
-	// reconnect replays the same refusal while mapPath's "run a command, its first
-	// cd moves the agent" remedy stays unreachable (opsFor throws for a down
-	// tunnel). Fall back to a get, adopt the agent's real cwd, and carry the
-	// refusal as the state's detail — the status line, the board and the prompt
-	// section all read it.
+	// The replay is best-effort (W3) for a REFUSAL only: an error frame carries a
+	// code (not_found/bad_request/not_a_directory) and names a directory this
+	// host no longer has — downing the tunnel forever would leave mapPath's "run a
+	// command, its first cd moves the agent" remedy unreachable. Transport death
+	// is not a refusal: failTunnel already marked the host down and scheduled the
+	// reconnect, so swallowing it here would report a dead host ready.
+	t.home = result.home;
 	let cwdDetail: string | undefined;
 	const adopt = async (): Promise<void> => {
 		const frame = await opFrame(t, { op: "cwd" }, { timeoutMs: PING_TIMEOUT_MS });
@@ -805,18 +819,21 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 			const frame = await opFrame(t, { op: "cwd", set: t.cwd }, { timeoutMs: PING_TIMEOUT_MS });
 			if (frame.type === "result" && typeof frame.cwd === "string") t.cwd = frame.cwd;
 		} catch (err) {
+			if (!isAgentRefusal(err)) throw err;
 			cwdDetail = `cwd replay refused (${t.cwd}): ${errMessage(err)}`;
 			appendLog(`${t.host.name}: ${cwdDetail} — adopting the agent's cwd instead`);
 			try {
 				await adopt();
-			} catch {
-				t.cwd = undefined; // even the get failed: the mirror stays unestablished
+			} catch (adoptErr) {
+				if (!isAgentRefusal(adoptErr)) throw adoptErr;
+				t.cwd = undefined; // even the get was refused: the mirror stays unestablished
 			}
 		}
 	} else {
 		try {
 			await adopt();
-		} catch {
+		} catch (err) {
+			if (!isAgentRefusal(err)) throw err;
 			t.cwd = undefined;
 		}
 	}
@@ -1075,6 +1092,11 @@ async function opFrame(
 	}
 	if (terminal.type !== "result") throw new Error(`unexpected terminal frame for ${frame.op}: ${terminal.type}`);
 	return terminal as ResultFrame;
+}
+
+/** W3's discriminator: an error frame carries a code; transport death and a timeout do not. */
+function isAgentRefusal(err: unknown): boolean {
+	return typeof err === "object" && err !== null && typeof (err as { code?: unknown }).code === "string";
 }
 
 /** The wire's cancel frame for one request id (W11: abort ⇒ cancel). */
@@ -1434,14 +1456,12 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 	cwd: async () => {
 		const r = await opFrame(t, { op: "cwd" });
 		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
-		t.cwd = r.cwd;
-		return r.cwd;
+		return mirrorCwd(t, r.cwd);
 	},
 	setCwd: async (p: string) => {
 		const r = await opFrame(t, { op: "cwd", set: p });
 		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
-		t.cwd = r.cwd;
-		return r.cwd;
+		return mirrorCwd(t, r.cwd);
 	},
 };
 }

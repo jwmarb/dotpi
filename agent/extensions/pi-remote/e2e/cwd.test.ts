@@ -158,6 +158,27 @@ live("the dynamic cwd against a real remote", () => {
 		expect(await opsFor(PROD).cwd()).toBe(prodBefore);
 	});
 
+	// The shipped guideline: "a bare cd or ~ returns to the agent's home". The
+	// ping's answer is the ONLY writer of the tunnel's home, and `remoteHomeOf`
+	// is the funnel's only reader of it — if the cache is never written, the
+	// funnel's `?? config.localCwd` fallback sends the LOCAL project dir to the
+	// remote `cwd set`, which is a path on the other machine.
+	e2eTest("the ping's home is the `~` base: remoteHomeOf names the AGENT's home", async () => {
+		await ensureReady();
+		const realHome = (await execCollect(DEV, "echo $HOME")).trim();
+		const home = remoteHomeOf(DEV);
+		expect(home, "the ping cached the agent's home").toBeTruthy();
+		expect(home).toBe(realHome);
+		const current = await opsFor(DEV).cwd();
+		const tracked = trackCwd("cd ~", current, home ?? "");
+		if (tracked === null || tracked.kind !== "move") {
+			throw new Error(`expected a move, got ${JSON.stringify(tracked)}`);
+		}
+		expect(tracked.cwd).toBe(realHome);
+		expect(await opsFor(DEV).setCwd(tracked.cwd)).toBe(realHome);
+		expect((await execCollect(DEV, "pwd")).trim()).toBe(realHome);
+	});
+
 	e2eTest("the reconnect replay: kill the master — the fresh agent comes back at the mirror's cwd", async () => {
 		await ensureReady();
 		await opsFor(DEV).setCwd("/srv/e2e-dev");

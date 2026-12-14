@@ -74,6 +74,22 @@ export interface ConfigProblem {
 /** `user@host`-shaped: an ssh target with an explicit user, the key-only contract. */
 const REMOTE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** REMOTE_SHAPE's host part — a legacy map's host NAME rides the same class (one gate, both surfaces). */
+const HOST_NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * The settings element with any `user:password@` password masked. A problem
+ * message names the input so it can be fixed, but must never echo the secret
+ * into `ctx.ui.notify` or the logs (W6).
+ */
+function redactTarget(raw: string): string {
+	const at = raw.lastIndexOf("@");
+	const end = at < 0 ? raw.length : at;
+	const colon = raw.indexOf(":");
+	if (colon < 0 || colon > end) return raw;
+	return `${raw.slice(0, colon)}:***${raw.slice(end)}`;
+}
+
 /**
  * Split one list element: the host part is the last `@`'s right side, the
  * local part splits at the first `:` into user/password. `user@host` → the
@@ -83,14 +99,14 @@ const REMOTE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export function parseTarget(raw: string): { name: string; target: string; password?: string } | { problem: string } {
 	const at = raw.lastIndexOf("@");
 	if (at <= 0 || at === raw.length - 1) {
-		return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host")` };
+		return { problem: `remoteAgent target ${JSON.stringify(redactTarget(raw))} must be "user@host" (or "user:password@host")` };
 	}
 	const local = raw.slice(0, at);
 	const host = raw.slice(at + 1);
 	const colon = local.indexOf(":");
 	const user = colon < 0 ? local : local.slice(0, colon);
 	const password = colon < 0 ? undefined : local.slice(colon + 1);
-	if (!user || !host) return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host")` };
+	if (!user || !host) return { problem: `remoteAgent target ${JSON.stringify(redactTarget(raw))} must be "user@host" (or "user:password@host")` };
 	// The same shape gate the legacy map applies to `remote` (C1): the target rides
 	// ssh's argv in OPTION position, so a leading `-` is consumed by ssh's getopt as
 	// an option — `-oProxyCommand=…` execs LOCALLY, automatically at session_start.
@@ -99,7 +115,7 @@ export function parseTarget(raw: string): { name: string; target: string; passwo
 	// and metachars must not pass either. One gate, both surfaces.
 	const target = `${user}@${host}`;
 	if (!REMOTE_SHAPE.test(target)) {
-		return { problem: `remoteAgent target ${JSON.stringify(raw)} must be "user@host" (or "user:password@host"), got ${JSON.stringify(target)}` };
+		return { problem: `remoteAgent target ${JSON.stringify(target)} must be "user@host" (or "user:password@host") — user and host are plain names` };
 	}
 	return { name: host, target, password };
 }
@@ -158,6 +174,14 @@ export function parseRemoteAgent(raw: unknown, opts: { localCwd: string; agentDi
 		return { problem: "remoteAgent.hosts must be an object of host entries" };
 	}
 	const names = Object.keys(rawHosts);
+	// The name reaches display rows, the settings/log surfaces and the tool's host
+	// parameter; the target's host part is already gated, so gate the map's NAME
+	// with the same class (C1: one gate, both surfaces).
+	for (const name of names) {
+		if (!HOST_NAME_SHAPE.test(name)) {
+			return { problem: `remoteAgent.hosts keys name the host and must be plain names ([A-Za-z0-9._-], starting alphanumeric), got ${JSON.stringify(name)}` };
+		}
+	}
 	if (names.length === 0) return { config: undefined }; // inert by absence
 
 	const hosts: Record<string, RemoteHostConfig> = {};
@@ -505,6 +529,21 @@ export type TrackCwdResult = { kind: "move"; cwd: string } | { kind: "untracked"
 const DIR_STACK_CMDS = new Set(["pushd", "popd"]);
 
 /**
+ * How the trackCwd reader finds the command word (W2). A wrapper runs its
+ * argument (`sudo cd /x`, `builtin cd /x`), a control word commands nothing
+ * itself (`do`, `then`, `if`, `!`) — the shell's own vocabulary, so a `cd` in
+ * that seat is a real move the reader must not silently skip. Crucially this is
+ * a WALK, not a scan: a `cd` in an argument position (`grep -rn cd src`,
+ * `echo cd`) is data, not a wrapper.
+ */
+const CD_WRAPPERS = new Set(["sudo", "time", "nice", "nohup", "command", "builtin", "env", "exec"]);
+const CD_CONTROL_WORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "for", "case", "{", "(", "!"]);
+const CD_WORD_OPTIONS = { wrappers: CD_WRAPPERS, isNoise: CD_CONTROL_WORDS };
+
+/** The cd options this reader models. `--` ends the options; `-P`/`-L`/`-e`/`-s` take a target. */
+const CD_OPTIONS = new Set(["-P", "-L", "-e", "-s"]);
+
+/**
  * Does the command background anything with a bare `&` (not `&&`) outside
  * quotes? A backgrounded `cd` runs in a subshell: bash does not move, and
  * which cd moves the agent is not this reader's to guess (W9).
@@ -527,7 +566,13 @@ function hasBareAmpersand(command: string): boolean {
 		else if (ch === '"') inDouble = true;
 		else if (ch === "\\") i++;
 		else if (ch === "&") {
-			if (command[i + 1] === "&") i++; // `&&` — a separator run, not a background
+			const next = command[i + 1];
+			const prev = command[i - 1];
+			// `&&` is a separator run, not a background.
+			if (next === "&") i++;
+			// A redirection's ampersand is not a control operator: `2>&1`, `>&2`,
+			// `&>file`, `&>>file` and the `|&` pipe all leave the shell in place.
+			else if (next === ">" || next === "<" || prev === ">" || prev === "|") continue;
 			else return true;
 		}
 	}
@@ -539,24 +584,46 @@ export function trackCwd(command: string, currentCwd: string, home: string): Tra
 	if (segments === null) return { kind: "untracked", untracked: "the quoting never closed" };
 	let result: TrackCwdResult = null;
 	for (const segment of segments) {
-		const word = commandWord(segment).word;
+		const { word, at } = commandWord(segment, CD_WORD_OPTIONS);
 		if (word === undefined) continue;
 		if (word.text !== "cd") {
-			// A `cd` that is not this segment's command word — control flow
-			// (`if cd /x; then`, `do cd x`, `! cd x`), a wrapper (`builtin cd`) —
-			// or a dir-stack move (`pushd`/`popd`): the mirror cannot be trusted
-			// to stay current, so say so instead of going stale in silence (W9).
-			if (segment.some((t) => t.text === "cd")) {
-				return { kind: "untracked", untracked: "a `cd` that is not the command (control flow or a wrapper) — the move is the shell's, not this reader's" };
-			}
+			// A dir-stack move (`pushd`/`popd`): the mirror cannot be trusted to
+			// stay current, so say so instead of going stale in silence (W9). A
+			// `cd` in an ARGUMENT position (`grep -rn cd src`, `echo cd`) is data,
+			// not a wrapper — the walk never lands on it, and no notice is owed.
 			if (DIR_STACK_CMDS.has(word.text)) {
 				return { kind: "untracked", untracked: `${word.text} moves the cwd through the dir stack — this reader does not track it` };
 			}
 			continue;
 		}
-		const arg = segment[1];
+		if (at > 0) {
+			// The walk stepped over control flow (`if cd /x; then`, `do cd x`,
+			// `! cd x`), a wrapper (`builtin cd`) or an assignment prefix to find
+			// the cd: the move is the shell's, not this reader's (W9).
+			return { kind: "untracked", untracked: "a `cd` that is not the command (control flow or a wrapper) — the move is the shell's, not this reader's" };
+		}
+		// `cd`'s own options are not the target: `cd -- /x`, `cd -P /x`, `cd -L /x`
+		// read the option as a path and fabricated `/srv/a/--` (W9). Walk the
+		// modelled options; `--` ends them, so what follows is literal.
+		let argIndex = 1;
+		let optionsEnded = false;
+		while (argIndex < segment.length) {
+			const token = segment[argIndex]!;
+			if (token.text === "--") {
+				optionsEnded = true;
+				argIndex++;
+				break;
+			}
+			if (!CD_OPTIONS.has(token.text)) break;
+			argIndex++;
+		}
+		const arg = segment[argIndex];
 		if (arg === undefined) {
-			result = { kind: "move", cwd: home }; // bare `cd` → home
+			result = { kind: "move", cwd: home }; // bare `cd` (or options alone) → home
+			continue;
+		}
+		if (!optionsEnded && arg.text.startsWith("-") && arg.text !== "-") {
+			result = { kind: "untracked", untracked: "a cd option this reader does not model — which directory it moves to is the shell's" };
 			continue;
 		}
 		if (arg.expanded) {

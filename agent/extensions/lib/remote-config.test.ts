@@ -426,6 +426,63 @@ describe("trackCwd (the extension decides the cwd from the command text)", () =>
 		expect(trackCwd("echo a & echo b", "/srv/a", "/home/joe")).toBeNull();
 	});
 
+	test("a `cd` in an argument position is not a wrapper: the move stands (W2)", () => {
+		// The W9 predicate must ask the command-word walk, not scan for the token:
+		// `grep -rn cd src` and `echo cd` are ordinary arguments, and treating them
+		// as a wrapper abandoned a legitimate move AND printed a spurious notice.
+		expect(trackCwd("cd /x && grep -rn cd src", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		expect(trackCwd("cd /x && echo cd", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		// A command with no cd at all stays silent (null, no notice).
+		expect(trackCwd("grep -rn cd src", "/srv/a", "/home/joe")).toBeNull();
+		expect(trackCwd("echo cd", "/srv/a", "/home/joe")).toBeNull();
+	});
+
+	test("a redirection's `&` is not a background: `2>&1`, `&>` and `|&` keep the move (W3)", () => {
+		// hasBareAmpersand saw the `&` of every redirection as a backgrounding
+		// control operator, so `cd /x && make 2>&1` abandoned the move.
+		for (const command of ["cd /x && make 2>&1", "cd /x && make &> log", "cd /x && make |& tail", "cd /x && make >/dev/null 2>&1"]) {
+			expect(trackCwd(command, "/srv/a", "/home/joe"), command).toEqual({ kind: "move", cwd: "/x" });
+		}
+		// A real background is still a subshell: the move is not the agent's.
+		expect(trackCwd("cd /x & make", "/srv/a", "/home/joe")!.untracked).toContain("background");
+	});
+
+	test("cd options are resolved or refused — never fabricated into a path (W9)", () => {
+		// The first token after `cd` was read as the target: `cd -- /x` became
+		// `/srv/a/--`, a path the model never named.
+		expect(trackCwd("cd -- /x", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		expect(trackCwd("cd -P /x", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		expect(trackCwd("cd -L /x", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/x" });
+		// An option with no target is bash's bare cd → home.
+		expect(trackCwd("cd -P", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/home/joe" });
+		// An option this reader does not model is untracked, not a guess.
+		expect(trackCwd("cd -z /x", "/srv/a", "/home/joe")!.kind).toBe("untracked");
+		// `--` ends the options: the next token is literal, even if it looks like one.
+		expect(trackCwd("cd -- -P", "/srv/a", "/home/joe")).toEqual({ kind: "move", cwd: "/srv/a/-P" });
+	});
+
+	test("a target problem never echoes the password (W6)", () => {
+		// The shape gate's message carried the raw settings value — including the
+		// `user:password@` prefix — into ctx.ui.notify and the logs.
+		const badHost = parseRemoteAgent(["ops:s3cr3t@bad host"], OPTS);
+		expect(badHost.problem).toBeDefined();
+		expect(badHost.problem).not.toContain("s3cr3t");
+		expect(badHost.problem).toContain("ops@bad host");
+		const noAt = parseRemoteAgent(["ops:s3cr3t"], OPTS);
+		expect(noAt.problem).toBeDefined();
+		expect(noAt.problem).not.toContain("s3cr3t");
+		// parseTarget is public too: the same no-leak rule.
+		expect(parseTarget("ops:s3cr3t@bad host")).toHaveProperty("problem");
+		expect((parseTarget("ops:s3cr3t@bad host") as { problem: string }).problem).not.toContain("s3cr3t");
+	});
+
+	test("legacy map host keys are shape-gated with the same class as the target (C1)", () => {
+		const parsed = parseRemoteAgent({ hosts: { "bad name": { remote: "u@d", remoteCwd: "/x" } } }, OPTS);
+		expect(parsed.config).toBeUndefined();
+		expect(parsed.problem).toContain("remoteAgent.hosts");
+	});
+
+
 	test("a cd the reader cannot resolve is untracked, never a fabricated path", () => {
 		// A relative cd with no base would fabricate `/x`.
 		expect(trackCwd("cd src", "", "/home/joe")!.untracked).toContain("not established");

@@ -44,6 +44,7 @@ import {
 	primaryHostName,
 	remoteConfig,
 	remoteCwdOf,
+	remoteHomeOf,
 	restartHost,
 	selfCheck,
 	setRefusal,
@@ -132,7 +133,7 @@ interface Env {
 	 *  echoes it), "no-cwd" (a result WITHOUT the cwd field: the mirror stays
 	 *  empty and the gate's not-established path is the only way through), or
 	 *  "refuse-set" (a set answers an error frame — the W3 refused replay). */
-	cwdAnswer?: "auto" | "no-cwd" | "refuse-set";
+	cwdAnswer?: "auto" | "no-cwd" | "refuse-set" | "silence";
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
 	probeOutputs: string[];
@@ -272,6 +273,10 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 					// not-established path (a real agent always answers one).
 					if (env.cwdAnswer === "no-cwd") {
 						reply(child, { id: frame.id, type: "result" } as Frame);
+					} else if (env.cwdAnswer === "silence") {
+						// W3: no answer at all — the request stays in flight while a test
+						// kills the child, so the replay sees transport death (code-less),
+						// not an error frame's refusal.
 					} else if (env.cwdAnswer === "refuse-set" && frame.set !== undefined) {
 						// W3: the agent refuses the replayed cwd — the directory is
 						// gone. The error frame is what opFrame rejects on.
@@ -1002,6 +1007,69 @@ describe("the cwd client (Task 5)", () => {
 			expect(detail).toContain("/srv/gone");
 			// And opsFor works again: the remedy path is reachable.
 			expect(() => opsFor("d")).not.toThrow();
+		} finally {
+			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
+			else process.env.PI_REMOTE_CWD = saved;
+		}
+	});
+
+	test("the ping's home is cached: remoteHomeOf names the AGENT's home, not the local cwd", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		// The ping's answer is the ONLY writer of `t.home`, and the funnel's `~`
+		// fallback is its only reader: `cd ~` in a bash call resolves against THIS,
+		// never against the local project dir (index.ts's `?? config.localCwd` is a
+		// last resort for an unconnected tunnel, not the answer for a connected one).
+		expect(remoteHomeOf("d")).toBe("/home/u");
+		expect(remoteHomeOf("d")).not.toBe(env.projDir);
+	});
+
+	test("the serve child dying mid-replay marks the host DOWN, not ready (the W3 catch)", async () => {
+		env = makeEnv({ withConfig: "list" });
+		// "silence": the agent never answers the cwd op, so the request stays in
+		// flight while the child dies. failTunnel rejects it with a code-LESS error
+		// (transport death, not an error frame), the replay's catch must rethrow it,
+		// and the state stays down with the reconnect scheduled. Swallowing it here
+		// would report a dead host ready until the backoff lands.
+		env.cwdAnswer = "silence";
+		const installing = startAll(() => {});
+		await tick();
+		const serve = serveOf(env, "u@d");
+		serve.emit("exit", 255, null);
+		await installing;
+		const state = tunnelStates()[0]!;
+		expect(state.state).toBe("down");
+		expect(state.detail).toContain("agent channel closed");
+		expect(remoteCwdOf("d") ?? "").toBe(""); // the mirror was never established
+	});
+
+	test("a cwd op that lands clears the stale replay-refusal detail (W4) and publishes it (W5)", async () => {
+		const saved = process.env.PI_REMOTE_CWD;
+		process.env.PI_REMOTE_CWD = JSON.stringify({ d: "/srv/gone" });
+		try {
+			env = makeEnv({ withConfig: "list" });
+			env.cwdAnswer = "refuse-set";
+			await startReady(env);
+			expect(tunnelStates()[0]!.detail).toContain("cwd replay refused");
+			const statesFile = join(env.statesDir, `${process.pid}.json`);
+			const published = (): StatesFile => JSON.parse(readFileSync(statesFile, "utf8")) as StatesFile;
+			expect(published().states[0]!.detail).toContain("cwd replay refused");
+			// The remedy the refusal's own advice points at: run a command, its cd
+			// moves the agent. Once a cwd op re-establishes the mirror the detail
+			// describes a cwd that no longer exists — the status line, the board and
+			// the prompt section must stop saying "cwd replay refused (/srv/gone)".
+			env.cwdAnswer = "auto";
+			await opsFor("d").setCwd("/srv/moved");
+			expect(remoteCwdOf("d")).toBe("/srv/moved");
+			expect(tunnelStates()[0]!.detail).toBeUndefined();
+			// W5: the mirror is live for the FILE's reader (the board in another
+			// process), not only at a state transition — the set published it.
+			expect(published().states[0]!.cwd).toBe("/srv/moved");
+			expect(published().states[0]!.detail).toBeUndefined();
+			// A get that lands refreshes the file the same way (the fake's get
+			// answers /srv/a — a stateless answer, this harness's contract).
+			expect(await opsFor("d").cwd()).toBe("/srv/a");
+			expect(published().states[0]!.cwd).toBe("/srv/a");
 		} finally {
 			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
 			else process.env.PI_REMOTE_CWD = saved;
