@@ -14,13 +14,14 @@
  * `<corpus>/analytics`) and notifies the compact summary: the sample size and
  * cost, the top wall-time segments, the opportunities (the first
  * {@link SUMMARY_OPPORTUNITY_CAP}, the rest pointed at the report), and the
- * report path. The driver writes the artifacts on every invocation — its
- * documented job, and the outputs are gitignored — so `--report` is the
- * explicit form of the same action, not a second behaviour.
+ * report path. The driver writes its artifacts (report HTML + sidecar) only
+ * when `--report` names it (`writeArtifacts: true`): a plain lookup leaves the
+ * improvement loop's sidecar baseline untouched — the next report diffs
+ * against the last written one, not the last lookup.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { generateReport, parseDriverArgs } from "../../scripts/analytics-report.js";
+import { generateReport, parseDriverArgs, type DriverOptions, type DriverResult } from "../../scripts/analytics-report.js";
 import { opportunities, type Metrics, type Opportunity, type Segments } from "./lib/analytics.js";
 
 /** The segment labels in the engine's segment order — the summary's top-segment ranking walks them. */
@@ -87,6 +88,50 @@ export function analyticsSummary(metrics: Metrics, opps: readonly Opportunity[],
 	].join("\n");
 }
 
+/** The ctx slice the handler reads: the notify channel and the session file the run's own session excludes. */
+export interface AnalyticsContext {
+	ui: { notify: (message: string, type?: "info" | "warning" | "error") => void };
+	sessionManager: { getSessionFile: () => string | undefined };
+}
+
+/** The driver seam: {@link generateReport}, the handler's default; the test injects a fake through it. */
+export type DriverRun = (options: DriverOptions) => DriverResult;
+
+/**
+ * The handler's body, extracted for the test: validate the argument, run the
+ * driver over the corpus — artifacts only when `--report` names it, so a plain
+ * lookup leaves the improvement loop's sidecar baseline untouched — and notify
+ * the driver's notes and the compact summary in one message. The ctx and the
+ * run are the seams; everything else is the driver's defaults.
+ *
+ * @param arg — the command's argument, trimmed: "" or "--report".
+ * @param ctx — the notify channel and the session file.
+ * @param run — the driver; {@link generateReport} by default.
+ */
+export function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun = generateReport): void {
+	if (arg !== "" && arg !== "--report") {
+		ctx.ui.notify("usage: /analytics [--report]", "warning");
+		return;
+	}
+	// The driver's own defaults: corpus = this agent dir, out = <corpus>/analytics.
+	const parsed = parseDriverArgs([]);
+	if (typeof parsed === "string") {
+		// Unreachable with the empty argv (the defaults branch) — the type
+		// demands the branch; the driver's entry point shapes it the same way.
+		ctx.ui.notify(parsed, "error");
+		return;
+	}
+	const notes: string[] = [];
+	const result = run({
+		...parsed,
+		excludeSessionFile: ctx.sessionManager.getSessionFile(),
+		log: (line) => notes.push(line),
+		writeArtifacts: arg === "--report",
+	});
+	const opps = opportunities(result.metrics);
+	ctx.ui.notify([...notes, analyticsSummary(result.metrics, opps, result.reportPath)].join("\n"), "info");
+}
+
 export default function (pi: ExtensionAPI) {
 	// The orchestrator has the session view; a child neither needs it nor
 	// should spend its tokens on it (the inverse of todo.ts's guard).
@@ -95,27 +140,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("analytics", {
 		description: "Print the analytics summary: top segments, top opportunities, report path",
 		handler: async (args, ctx) => {
-			const arg = args.trim();
-			if (arg !== "" && arg !== "--report") {
-				ctx.ui.notify("usage: /analytics [--report]", "warning");
-				return;
-			}
-			// The driver's own defaults: corpus = this agent dir, out = <corpus>/analytics.
-			const parsed = parseDriverArgs([]);
-			if (typeof parsed === "string") {
-				// Unreachable with the empty argv (the defaults branch) — the type
-				// demands the branch; the driver's entry point shapes it the same way.
-				ctx.ui.notify(parsed, "error");
-				return;
-			}
-			const notes: string[] = [];
-			const result = generateReport({
-				...parsed,
-				excludeSessionFile: ctx.sessionManager.getSessionFile(),
-				log: (line) => notes.push(line),
-			});
-			const opps = opportunities(result.metrics);
-			ctx.ui.notify([...notes, analyticsSummary(result.metrics, opps, result.reportPath)].join("\n"), "info");
+			runAnalytics(args.trim(), ctx);
 		},
 	});
 }

@@ -10,6 +10,9 @@
  * `<out>/report-<date>.html` + `<out>/analytics.json`, and prints both
  * paths. Defaults: the corpus is this agent dir, the out dir
  * `<corpus>/analytics` (gitignored).
+ * The writes are gated on {@link DriverOptions.writeArtifacts} (true by
+ * default): a read-only lookup computes the same metrics and writes neither
+ * artifact, so the sidecar's provenance baseline survives.
  *
  * The child's physical model is derived from the child's own transcript
  * through `parseTranscript` — the run record's `model` names the router the
@@ -57,6 +60,8 @@ export interface DriverOptions {
 	excludeSessionFile?: string;
 	/** Where the driver's notes go; stdout by default. The artifact paths are the entry point's to print. */
 	log?: (line: string) => void;
+	/** Whether the driver writes its artifacts — the report HTML and the sidecar; true by default. False is a read-only lookup (the `/analytics` summary): the sidecar is the improvement loop's baseline, and a summary lookup must not rewrite it. */
+	writeArtifacts?: boolean;
 }
 
 /** The driver's result: the two artifact paths and the run's metrics (the `/analytics` summary's input). */
@@ -107,7 +112,8 @@ export function parseDriverArgs(argv: readonly string[]): DriverOptions | string
  * `.exit` lookups read the corpus's run dirs, not this process's.
  *
  * @param options — the corpus to read, the dir to write, the session to
- *   exclude, and where the notes go (stdout by default).
+ *   exclude, where the notes go (stdout by default), and whether to write the
+ *   artifacts at all ({@link DriverOptions.writeArtifacts}, true by default).
  * @returns the two artifact paths and the run's metrics.
  */
 export function generateReport(options: DriverOptions): DriverResult {
@@ -134,14 +140,18 @@ export function generateReport(options: DriverOptions): DriverResult {
 	const metrics = computeMetrics(tasks, runs, { agentDirPath: corpusDir, entries });
 	const opps = opportunities(metrics);
 
-	const sidecarPath = join(outDir, SIDECAR_NAME);
-	const prior = readPriorSidecar(sidecarPath);
-	const html = renderReport(metrics, opps, diffOpportunities(prior, opps));
-
-	mkdirSync(outDir, { recursive: true });
 	const reportPath = join(outDir, `report-${new Date().toISOString().slice(0, 10)}.html`);
-	writeFileSync(reportPath, html);
-	writeSidecar(sidecarPath, metrics, opps);
+	const sidecarPath = join(outDir, SIDECAR_NAME);
+	if (options.writeArtifacts !== false) {
+		// The artifact writes — skipped on a read-only lookup (the plain
+		// `/analytics`): the sidecar is the improvement loop's baseline, and a
+		// summary lookup must not rewrite it.
+		const prior = readPriorSidecar(sidecarPath);
+		const html = renderReport(metrics, opps, diffOpportunities(prior, opps));
+		mkdirSync(outDir, { recursive: true });
+		writeFileSync(reportPath, html);
+		writeSidecar(sidecarPath, metrics, opps);
+	}
 
 	const remote = remoteTagsOf(sessionFiles);
 	if (remote.length > 0) log(`note: ${remote.length} session(s) tagged remote (envs: ${remote.join(", ")}) — included.`);

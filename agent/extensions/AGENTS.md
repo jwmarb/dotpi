@@ -9,7 +9,7 @@ have their own AGENTS.md.
 
 | File | Registers / owns |
 |---|---|
-| `analytics.ts` | `/analytics`: the engine's compact in-session summary — sample size + cost, the top wall-time segments, the opportunities (the first 3, the rest pointed at the report), the report path. Runs the driver (`scripts/analytics-report.ts`'s `generateReport`) every invocation — the artifacts are gitignored, so `--report` is the explicit form of the same action. **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:93` — the inverse of `todo.ts`) |
+| `analytics.ts` | `/analytics`: the engine's compact in-session summary — sample size + cost, the top wall-time segments, the opportunities (the first 3, the rest pointed at the report), the report path. Runs the driver (`scripts/analytics-report.ts`'s `generateReport`) every invocation; `--report` is the artifact-writing form (`writeArtifacts: true`) — a plain lookup writes nothing, leaving the sidecar's baseline untouched. **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:138` — the inverse of `todo.ts`) |
 | `ask-user.ts` | `questionnaire` tool: TUI option list + free-text fallback |
 | `changed-files.ts` | `/changed-files`, `/diff`: session change widget (emits the event kanban listens to) |
 | `display-file.ts` | `display_file` tool: spawns the platform opener detached |

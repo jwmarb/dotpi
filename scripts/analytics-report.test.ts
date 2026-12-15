@@ -3,7 +3,7 @@
  * over a fixture corpus in a tmp dir — both artifacts exist, the report is
  * HTML, the sidecar is the sidecar's shape; the run's own session excluded;
  * the child's model derived from the child's transcript, not the run record;
- * the remote-tagged note; the defaults and the usage error.
+ * the remote-tagged note; the artifact writes gated on `writeArtifacts`; the defaults and the usage error.
  *
  * Run from the repo root: `bun test scripts/analytics-report.test.ts` —
  * check.sh's discovery covers `scripts/` (its tsconfig scope and
@@ -231,6 +231,28 @@ describe("generateReport", () => {
 
 		expect(lines.some((line) => line.includes("index-host"))).toBe(true);
 		expect(lines.some((line) => line.includes("hornet"))).toBe(false);
+	});
+
+	test("writeArtifacts false writes neither artifact", () => {
+		const { root } = corpusFixture();
+		const out = join(root, "out");
+
+		const result = generateReport({ corpusDir: root, outDir: out, writeArtifacts: false });
+
+		expect(existsSync(result.reportPath)).toBe(false);
+		expect(existsSync(result.sidecarPath)).toBe(false);
+		expect(result.metrics.samples.tasks).toBe(2);
+	});
+
+	test("a writeArtifacts false lookup leaves the prior sidecar's baseline untouched", () => {
+		const { root } = corpusFixture();
+		const out = join(root, "out");
+
+		const first = generateReport({ corpusDir: root, outDir: out });
+		const before = readFileSync(first.sidecarPath, "utf8");
+		generateReport({ corpusDir: root, outDir: out, writeArtifacts: false });
+
+		expect(readFileSync(first.sidecarPath, "utf8")).toBe(before);
 	});
 });
 

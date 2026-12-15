@@ -5,7 +5,7 @@
  * its task splitter, its wall-time segmenter, the per-task totals +
  * named-threshold findings that build on them, and the provenance store the
  * improvement loop diffs against — plus the `/analytics` command
- * (agent/extensions/analytics.ts): its summary builder and its registration.
+ * (agent/extensions/analytics.ts): its summary builder, its registration, and the handler body's seams.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
@@ -36,8 +36,9 @@ import {
 	WAKE_PREFIXES,
 	writeSidecar,
 } from "./analytics.js";
-import analyticsExtension, { analyticsSummary } from "../analytics.js";
+import analyticsExtension, { analyticsSummary, runAnalytics, type AnalyticsContext } from "../analytics.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
+import type { DriverOptions, DriverResult } from "../../scripts/analytics-report.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -854,6 +855,31 @@ describe("/analytics", () => {
 		return commands;
 	};
 
+	/** The fake run's metrics: a sample with no tasks — `opportunities` fires nothing on it. */
+	const fakeSummaryMetrics: Metrics = {
+		samples: { tasks: 0, runs: 0 },
+		window: { startTs: 0, endTs: 0 },
+		perTask: [],
+		modelRows: [],
+		projectRows: [],
+		totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		cacheReadShare: 0,
+		residualEntries: [],
+	};
+
+	/** The handler body's seams: the captured notifies and driver options, the fake ctx, and the fake run — the driver, not the corpus, is what the test reads. */
+	const handlerHarness = (): { notifies: Array<[string, string]>; runOptions: DriverOptions[]; ctx: AnalyticsContext; run: (options: DriverOptions) => DriverResult } => {
+		const notifies: Array<[string, string]> = [];
+		const runOptions: DriverOptions[] = [];
+		const run = (options: DriverOptions): DriverResult => {
+			runOptions.push(options);
+			options.log?.("note: from the driver");
+			return { reportPath: "/tmp/analytics/report.html", sidecarPath: "/tmp/analytics/analytics.json", metrics: fakeSummaryMetrics };
+		};
+		const ctx: AnalyticsContext = { ui: { notify: (message, type) => void notifies.push([message, type ?? "info"]) }, sessionManager: { getSessionFile: () => undefined } };
+		return { notifies, runOptions, ctx, run };
+	};
+
 	test("the summary contains the top segment and the opportunity count", () => {
 		const metrics = metricsOf(metricsFixture());
 		const summary = analyticsSummary(metrics, opportunities(metrics), "/tmp/analytics/report.html");
@@ -888,5 +914,33 @@ describe("/analytics", () => {
 			else process.env.PI_SUBAGENT_RUN_ID = saved;
 		}
 		expect(commands.has("analytics")).toBe(true);
+	});
+
+	test("an unknown argument notifies the usage warning and never runs the driver", () => {
+		const h = handlerHarness();
+		runAnalytics("--bogus", h.ctx, h.run);
+		expect(h.notifies).toEqual([["usage: /analytics [--report]", "warning"]]);
+		expect(h.runOptions).toHaveLength(0);
+	});
+
+	test("a plain run notifies the driver's notes before the summary, and asks for no artifacts", () => {
+		const h = handlerHarness();
+		runAnalytics("", h.ctx, h.run);
+		expect(h.runOptions).toHaveLength(1);
+		expect(h.runOptions[0]!.writeArtifacts).toBe(false);
+		expect(h.notifies).toHaveLength(1);
+		const [message, type] = h.notifies[0]!;
+		expect(type).toBe("info");
+		const noteIdx = message.indexOf("note: from the driver");
+		expect(noteIdx).toBeGreaterThanOrEqual(0);
+		expect(message.indexOf("Analytics —")).toBeGreaterThan(noteIdx);
+		expect(message).toContain("Report: /tmp/analytics/report.html");
+	});
+
+	test("--report runs the driver with the artifacts on", () => {
+		const h = handlerHarness();
+		runAnalytics("--report", h.ctx, h.run);
+		expect(h.runOptions).toHaveLength(1);
+		expect(h.runOptions[0]!.writeArtifacts).toBe(true);
 	});
 });
