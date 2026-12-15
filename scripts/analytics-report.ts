@@ -25,7 +25,7 @@
  * @module scripts/analytics-report
  */
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
 	computeMetrics,
@@ -44,7 +44,7 @@ import {
 import { renderReport } from "../agent/extensions/lib/analytics-report.js";
 import { agentDir } from "../agent/extensions/lib/layout.js";
 import { LOCAL_ENV } from "../agent/extensions/lib/remote-env.js";
-import { recoverTagFromSessionFile } from "../agent/extensions/lib/session-env.js";
+import { envOfSessionFile, readSessionEnvIndex, recoverTagFromSessionFile, type SessionEnvIndex } from "../agent/extensions/lib/session-env.js";
 import { isSessionFileFor, listRunCandidates, runDir, runsDir } from "../agent/extensions/subagent-herdr/rundir.js";
 
 /** The driver's options: what to read, what to write, what to exclude, where the notes go. */
@@ -100,7 +100,9 @@ export function parseDriverArgs(argv: readonly string[]): DriverOptions | string
  * The sample is everything on disk, rolling: every session file under
  * `<corpus>/sessions/` (sorted — the walk is deterministic), except the run's
  * own when named; every run dir under `<corpus>/subagent-runs/`; and the
- * corpus's crashes (read and counted — the engine has no crash input).
+ * corpus's crashes (read and counted — the engine has no crash input). A file
+ * that cannot be read is a note and a skip: one vanished session must not
+ * take the whole run down.
  * `computeMetrics` takes the corpus as the agent dir, so the children's
  * `.exit` lookups read the corpus's run dirs, not this process's.
  *
@@ -117,12 +119,18 @@ export function generateReport(options: DriverOptions): DriverResult {
 	const entries: TranscriptEntry[] = [];
 	const tasks: Task[] = [];
 	for (const file of sessionFiles) {
-		const fileEntries = parseTranscript(file);
+		let fileEntries: TranscriptEntry[];
+		try {
+			fileEntries = parseTranscript(file);
+		} catch (err) {
+			log(`note: skipped ${file} — transcript unreadable: ${String(err)}`);
+			continue;
+		}
 		entries.push(...fileEntries);
 		tasks.push(...segmentTasks(fileEntries));
 	}
 
-	const runs = runsOf(corpusDir);
+	const runs = runsOf(corpusDir, log);
 	const metrics = computeMetrics(tasks, runs, { agentDirPath: corpusDir, entries });
 	const opps = opportunities(metrics);
 
@@ -179,20 +187,24 @@ function sortedEntries(dir: string): string[] {
  * Every run on disk under the corpus's runs dir, sorted by run id, each with
  * the child's physical model and cost from the child's own transcript: the
  * {@link SubagentRun} contract. The record is read through
- * {@link listRunCandidates} (the one reader of `meta.json`); the child's
- * transcript through the engine's parser.
+ * transcript through the engine's parser. A child whose transcript cannot be
+ * read is a note and a run without model or cost — the walk continues.
  */
-function runsOf(corpusDir: string): SubagentRun[] {
+function runsOf(corpusDir: string, log: (line: string) => void): SubagentRun[] {
 	const candidates = listRunCandidates([runsDir(corpusDir)]).sort((a, b) => a.rec.runId.localeCompare(b.rec.runId));
 	return candidates.map(({ rec, dir }) => {
 		const run: SubagentRun = { runId: rec.runId };
 		const sessionFile = sessionFileOfRun(dir, rec.runId);
 		if (sessionFile !== undefined) {
-			const childEntries = parseTranscript(sessionFile);
-			const model = childModelOf(childEntries);
-			if (model !== undefined) run.model = model;
-			const cost = childCostOf(childEntries);
-			if (cost !== undefined) run.cost = cost;
+			try {
+				const childEntries = parseTranscript(sessionFile);
+				const model = childModelOf(childEntries);
+				if (model !== undefined) run.model = model;
+				const cost = childCostOf(childEntries);
+				if (cost !== undefined) run.cost = cost;
+			} catch (err) {
+				log(`note: run ${rec.runId} — child transcript unreadable, no model or cost: ${String(err)}`);
+			}
 		}
 		return run;
 	});
@@ -246,11 +258,21 @@ const addCost = (a: UsageCost, b: UsageCost): UsageCost => ({
 	totalFromProvider: a.totalFromProvider && b.totalFromProvider,
 });
 
-/** The distinct environment names the sample's sessions are tagged with that are not `local` — the remote axis, for the note. */
+/** The distinct environment names the sample's sessions are tagged with that are not `local` — the remote axis, for the note. The per-project-dir sidecar index is the primary; the file's own tail recovers a tag only on an index miss. */
 function remoteTagsOf(files: readonly string[]): string[] {
 	const envs = new Set<string>();
+	const indexes = new Map<string, SessionEnvIndex>();
 	for (const file of files) {
-		const env = recoverTagFromSessionFile(file)?.env ?? LOCAL_ENV;
+		const dir = dirname(file);
+		let index = indexes.get(dir);
+		if (index === undefined) {
+			index = readSessionEnvIndex(dir);
+			indexes.set(dir, index);
+		}
+		const tag = envOfSessionFile(file, index.sessions);
+		// An index miss (the cache is gone): the file's own entries are the
+		// authority — the tail recovery, then local.
+		const env = tag.legacy === true ? recoverTagFromSessionFile(file)?.env ?? tag.env : tag.env;
 		if (env !== LOCAL_ENV) envs.add(env);
 	}
 	return [...envs].sort();
@@ -272,6 +294,10 @@ if (import.meta.main) {
 		process.stderr.write(`${parsed}\n`);
 		process.exit(2);
 	}
+	// The own-session exclusion is the environment's, not the CLI's:
+	// `PI_SESSION_FILE` when set. An explicit option would win where one
+	// exists — `parseDriverArgs` has no such flag today.
+	parsed.excludeSessionFile = process.env.PI_SESSION_FILE ?? parsed.excludeSessionFile;
 	const result = generateReport(parsed);
 	process.stdout.write(`${result.reportPath}\n${result.sidecarPath}\n`);
 }

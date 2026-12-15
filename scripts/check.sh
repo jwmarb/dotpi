@@ -171,15 +171,15 @@ done < <(
 # ---------------------------------------------------------------------------
 # 2. Every typecheck scope passes
 # ---------------------------------------------------------------------------
-# There is no root tsconfig; each subdirectory extension with one owns its own
-# scope. Discovered rather than listed, so a fourth scope is covered the day it
-# is added — the drift that let `rundir.ts` sit outside the declared scope of the
-# module it belongs to.
+# There is no root tsconfig; each scope — every subdirectory extension, and
+# `scripts/` — with one owns its own. Discovered rather than listed, so a new
+# scope is covered the day it is added — the drift that let `rundir.ts` sit
+# outside the declared scope of the module it belongs to.
 #
 # Skipped in staged mode: tsc needs the real node_modules and the running pi's
 # bundle, and the scratch index copy resolves neither reliably.
 echo
-echo "${bold}Type-checking every scope${off} ${dim}(no root tsconfig — one per subdirectory extension)${off}"
+echo "${bold}Type-checking every scope${off} ${dim}(no root tsconfig — one per scope)${off}"
 TSC="$REPO/agent/extensions/subagent-herdr/node_modules/.bin/tsc"
 if [ ! -x "$TSC" ]; then
 	note "$dim" "skip " "tsc not installed (run: bash scripts/setup-deps.sh)"
@@ -195,7 +195,7 @@ else
 			note "$red" "FAIL" "$dir"
 			printf '%s' "$err" | head -5 | while IFS= read -r line; do printf '        %s\n' "$line"; done
 		fi
-	done < <(find agent/extensions -name tsconfig.json -type f -not -path '*/node_modules/*' | sort)
+	done < <(find agent/extensions scripts -name tsconfig.json -type f -not -path '*/node_modules/*' | sort)
 fi
 
 # ---------------------------------------------------------------------------
@@ -223,7 +223,7 @@ echo "${bold}Running this repo's tests${off} ${dim}(agent/git is vendored and gi
 # bun honours before this walk-up (Bun 1.4.4); the skew argument above holds either
 # way, since it is about *which* copy the walk-up reaches.
 cd "$REPO" || exit 1
-mapfile -t tests < <(find agent/extensions -name '*.test.ts' -type f -not -path '*/node_modules/*' | sort)
+mapfile -t tests < <(find agent/extensions scripts -name '*.test.ts' -type f -not -path '*/node_modules/*' | sort)
 if [ ${#tests[@]} -eq 0 ]; then
 	# Not "nothing to do": this repo has suites, so finding none means the
 	# discovery broke.
