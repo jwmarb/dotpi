@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { parseTranscript, segmentTasks, type Task } from "./analytics.js";
-import { loopPaths, type EvaluatorRequest, type ProposerRequest } from "./harness-loop.js";
+import { DEFAULT_WEIGHTS, loopPaths, scoreLive, type EvaluatorRequest, type IterationRecord, type ProposerRequest } from "./harness-loop.js";
 import { HARNESS_FIXTURES, harnessFixtureId } from "./harness-loop-fixtures.js";
 import { agentDir } from "./layout.js";
 import {
@@ -432,6 +432,31 @@ const stageTranscript = (agentDir: string): void => {
 	]);
 };
 
+/** An assistant message with a NON-zero cost block: the trial's charged cost is its usage cost block's total. */
+const costedUsageMsg = (ts: string, total: number): string =>
+	JSON.stringify({
+		type: "message",
+		id: `a-${ts}`,
+		parentId: "s1",
+		timestamp: ts,
+		message: {
+			role: "assistant",
+			content: [],
+			provider: "p1",
+			model: "m1",
+			usage: { input: 1, output: 2, cacheRead: 3, cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total, totalFromProvider: false } },
+		},
+	});
+
+/** Stage the child's transcript with a charged cost: one session `<file>` under `<agentDir>/sessions/proj/`, 10 tokens and `total` cost. */
+const stageCostedTranscript = (agentDir: string, file: string): void => {
+	writeSession(join(agentDir, "sessions"), "proj", file, [
+		sessionRecord("2026-12-01T00:00:00.000Z", "/p"),
+		userMsg("2026-12-01T00:00:01.000Z", "build the parser properly"),
+		costedUsageMsg("2026-12-01T00:00:02.000Z", 7),
+	]);
+};
+
 describe("replayArgs", () => {
 	test("-p, the frozen model, the staged prompt file, never the prompt text on argv", () => {
 		const args = replayArgs(RP_FIXTURE, "/tmp/p/prompt.md", "m1", ["read", "bash"]);
@@ -770,6 +795,34 @@ describe("piProposer", () => {
 		expect(res.touched).toHaveLength(1);
 		expect(existsSync(join(req.sessionLogDir, "proposer.jsonl"))).toBe(true);
 	});
+
+	test("piProposer: touched is the child's output paths, never the prompt's echoed history (no self-poisoning)", async () => {
+		const spawn: SpawnPi = async () => ({ stdout: "read agent/extensions/lib/analytics.ts\nMECHANISM: wake guard\n", stderr: "", code: 0, killed: false });
+		const req = PROPOSER_REQ();
+		const record: IterationRecord = {
+			iteration: 1,
+			slug: "iter01-probe",
+			mechanism: "wake guard",
+			candidateDir: req.candidateDir,
+			changed: [],
+			gateAccepted: false,
+			audit: { clean: false, violations: ["leakage: agent/analytics/meta-harness/fixtures/held-out/abc123.json"] },
+			liveScore: null,
+			incumbentScore: 0,
+			verdict: "rejected",
+			reasons: ["leakage: agent/analytics/meta-harness/fixtures/held-out/abc123.json"],
+			cost: 0,
+		};
+
+		const res = await piProposer({ spawn })({ ...req, history: [record] });
+
+		// The prompt echoes the prior reasons — the leakage path IS in the prompt
+		// record; touched must never read it back.
+		expect(readFileSync(join(req.candidateDir, ".harness", "proposer_prompt.md"), "utf8")).toContain("agent/analytics/meta-harness/fixtures/held-out/abc123.json");
+		expect(res.touched).not.toContain("agent/analytics/meta-harness/fixtures/held-out/abc123.json");
+		expect(res.touched).toEqual(["agent/extensions/lib/analytics.ts"]);
+	});
+
 });
 
 describe("pathsTouchedInLog", () => {
@@ -781,6 +834,12 @@ describe("pathsTouchedInLog", () => {
 		const log = `${JSON.stringify({ type: "prompt", text: "read agent\\extensions\\lib\\analytics.ts" })}\n`;
 		expect(pathsTouchedInLog(log)).toEqual(["agent/extensions/lib/analytics.ts"]);
 	});
+
+	test("pathsTouchedInLog strips quotes and trailing punctuation and rejects URL tokens", () => {
+		const log = "read https://example.com/docs.md\n`agent/extensions/lib/agent.ts`, extensions/lib/beta.ts. (extensions/lib/gamma.ts)";
+		expect(pathsTouchedInLog(log)).toEqual(["agent/extensions/lib/agent.ts", "agent/extensions/lib/beta.ts", "agent/extensions/lib/gamma.ts"]);
+	});
+
 });
 
 describe("REPLAY_TOOLS", () => {
@@ -819,6 +878,23 @@ describe("piEvaluator", () => {
 		expect(result.trials).toHaveLength(3);
 		expect(result.live!.score).toBeGreaterThan(0);
 		expect(result.cost).toBe(0);
+	});
+
+
+	test("piEvaluator: two fixtures aggregate every trial, sum the cost, and score across all trials", async () => {
+		let spawns = 0;
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			stageCostedTranscript(o.env.PI_CODING_AGENT_DIR!, `child-${++spawns}.jsonl`);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const second: ReplayFixture = { ...RP_FIXTURE, id: harnessFixtureId("replay", "rp-2") };
+
+		const result = await piEvaluator({ spawn })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE, second], trials: 2, deterministic: HARNESS_FIXTURES });
+
+		expect(result.gate.accepted).toBe(true);
+		expect(result.trials).toHaveLength(4); // 2 fixtures × 2 trials
+		expect(result.cost).toBe(28); // 4 trials × the 7 each one's cost block charges
+		expect(result.live!.score).toBe(scoreLive(result.trials, DEFAULT_WEIGHTS).score); // scored across ALL trials
 	});
 
 	test("piEvaluator: the frozen model ref is the live settings' model, for every spawn", async () => {

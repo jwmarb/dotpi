@@ -651,9 +651,11 @@ export const REPLAY_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "b
  * The repo-relative `agent/`-prefixed paths a session log names: every
  * path-shaped token in the log's text. JSONL entries are parsed first — a
  * record's string values are the text the child actually saw, escaped
- * backslashes included — then backslashes and a leading `./` normalize, and a
- * bare relative path that carries a separator is prefixed `agent/`. Absolute,
- * `@file`, and `~` tokens are not repo paths. Deduped and sorted.
+ * backslashes included — then backslashes and a leading `./` normalize,
+ * quotes/backticks/brackets and trailing punctuation strip, and a bare
+ * relative path is prefixed `agent/` only when its last segment carries an
+ * extension (ends with `\.[A-Za-z0-9]+`): URL (`://`) tokens, bare words, absolute
+ * paths, `@file`, and `~` tokens are not repo paths. Deduped and sorted.
  */
 export function pathsTouchedInLog(logText: string): string[] {
 	const texts: string[] = [];
@@ -676,10 +678,14 @@ export function pathsTouchedInLog(logText: string): string[] {
 	const found = new Set<string>();
 	for (const text of texts) {
 		for (const token of text.split(/\s+/)) {
-			const path = token.replace(/\\/g, "/").replace(/^\.\//, "");
-			if (path === "" || path.startsWith("/") || path.startsWith("@") || path.startsWith("~") || /^[A-Za-z]:/.test(path)) continue;
+			const path = token
+				.replace(/\\/g, "/")
+				.replace(/^\.\//, "")
+				.replace(/^["'`(\[]+/, "")
+				.replace(/[.,;)\]}'"`]+$/, "");
+			if (path === "" || path.includes("://") || path.startsWith("/") || path.startsWith("@") || path.startsWith("~") || /^[A-Za-z]:/.test(path)) continue;
 			if (path.startsWith("agent/")) found.add(path);
-			else if (path.includes("/")) found.add(`agent/${path}`);
+			else if (path.includes("/") && /\.[A-Za-z0-9]+$/.test(path)) found.add(`agent/${path}`);
 		}
 	}
 	return [...found].sort();
@@ -690,7 +696,9 @@ export function pathsTouchedInLog(logText: string): string[] {
  * left at the live tree — the child edits the candidate copy on disk (the
  * prompt names its path), and its own session belongs to the live tree. The
  * run's record lands in `<sessionLogDir>/proposer.jsonl` (the prompt, the
- * child's events, its reply) and `touched` is read from that log. The prompt
+ * child's events, its reply) and `touched` is read from the log's event and
+ * stderr records — never from the prompt record, which echoes the frozen list
+ * and the history's reasons. The prompt
  * crosses as a staged file (`-- @path`), never argv text; the agent
  * definition's prompt body (default `worker`, resolved through `parseAgentFile`
  * — one parser per format) crosses the same way when its file parses. A
@@ -725,8 +733,16 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_RUN_ID: undefined };
 		const res = await run(piExecutable(), args, { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
 		const lines = [JSON.stringify({ type: "prompt", text: prompt })];
-		for (const line of res.stdout.split("\n")) if (line !== "") lines.push(JSON.stringify({ type: "event", text: line }));
-		if (res.stderr !== "") lines.push(JSON.stringify({ type: "stderr", text: res.stderr }));
+		const output: string[] = [];
+		for (const line of res.stdout.split("\n")) {
+			if (line === "") continue;
+			lines.push(JSON.stringify({ type: "event", text: line }));
+			output.push(line);
+		}
+		if (res.stderr !== "") {
+			lines.push(JSON.stringify({ type: "stderr", text: res.stderr }));
+			output.push(res.stderr);
+		}
 		lines.push(JSON.stringify({ type: "reply", text: res.stdout }));
 		if (res.killed) lines.push(JSON.stringify({ type: "killed", text: "killed: true" }));
 		mkdirSync(req.sessionLogDir, { recursive: true });
@@ -739,8 +755,10 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 				.find((line) => line.startsWith("MECHANISM:"))
 				?.slice("MECHANISM:".length)
 				.trim() ?? "";
-		const touched = res.killed ? ["killed: true"] : pathsTouchedInLog(readFileSync(logPath, "utf8"));
-		// The driver's own change-set rule: the snapshot surface only — the
+		// touched comes from the child's own output records (event/stderr) only —
+		// never the prompt record, which echoes the frozen list and the history's
+		// reasons: one leakage rejection would self-poison every later iteration.
+		const touched = res.killed ? ["killed: true"] : pathsTouchedInLog(output.join("\n"));
 		// staged prompt and the session log are not snapshot paths, and the
 		// real diff must not read them as edits.
 		const changed = diffTrees(req.frontierDir, req.candidateDir)
