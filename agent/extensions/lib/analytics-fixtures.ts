@@ -5,21 +5,26 @@
  * cases guard the other segment behaviours; each records its expected segment
  * outcome under the baseline config ({@link BASELINE}).
  *
- * The metric: the task count a spec segments into — the fragmentation the
- * gate's headline (time-to-complete-task) measures. A wake miscounted as a
- * task start splits the task and its completion is reported at the first
- * boundary, so the count is the comparison quantity; lower is better. The
- * replay is {@link segmentTasks}'s walk with the grammar as a parameter — the
- * config is opaque to the gate, each fixture's {@link Fixture.evaluate}
- * interprets it (the replay driver's job); a malformed config falls to the
- * empty prefix list, every user message a task start — the failure side,
- * fails closed.
+ * The metric: the distance between the task count a spec segments into and
+ * its recorded expected count — |count − expected|, 0 when the candidate
+ * reproduces the expectation; lower is better. The distance so the gate's
+ * "worse = larger" rule fires in both directions: a grammar that swallows
+ * every message (overcount) regresses the guards exactly as an injected wake
+ * splitting a task (undercount) does. The recorded baseline is the failure
+ * side's distance from the expected — the held-in fixture's recorded failure
+ * (3 tasks from one request + two wakes, expected 1) is the distance 2; the
+ * held-out fixtures record 0, their expected outcome reproducing itself
+ * under the baseline. The replay is {@link segmentTasks}'s walk with the
+ * grammar as a parameter — the config is opaque to the gate, each fixture's
+ * {@link Fixture.evaluate} interprets it (the replay driver's job); a
+ * malformed config falls to the empty prefix list, every user message a task
+ * start — the failure side, fails closed.
  *
  * @module lib/analytics-fixtures
  */
 import { createHash } from "node:crypto";
 
-import type { Config, Fixture } from "./analytics-gate.js";
+import type { Config, Fixture, Split } from "./analytics-gate.js";
 import { isWake, WAKE_PREFIXES, type TranscriptEntry } from "./analytics.js";
 
 /** The baseline config: the engine's wake grammar — the candidate the held-in fixtures must strictly beat. */
@@ -111,44 +116,90 @@ function countTasks(entries: readonly TranscriptEntry[], prefixes: readonly stri
 // ---------------------------------------------------------------------------
 
 /**
- * The fixture suite: the held-in weakness — the wake-grammar boundary, the
- * known failure — and the held-out regression guards over the other segment
- * behaviours, each with its recorded outcome under the baseline config.
+ * One fixture's definition: its split, its provenance trigger, its spec, and
+ * the two counts the distance encoding reads — `expected`, the task count
+ * under the engine's grammar, and `failCount`, the recorded failure-side
+ * count (the empty prefix list, every user message a task start). The
+ * recorded baseline is the failure's distance from the expected: the held-in
+ * fixture records its failure (3 tasks from one request + two wakes,
+ * expected 1 → distance 2); the held-out fixtures record 0 — their expected
+ * outcome reproduces itself under the baseline.
  */
-export const FIXTURES: Fixture[] = [
+interface FixtureDef {
+	readonly split: Split;
+	readonly scope: string;
+	readonly trigger: string;
+	readonly spec: readonly TranscriptEntry[];
+	readonly expected: number;
+	readonly failCount: number;
+}
+
+const FIXTURE_DEFS: readonly FixtureDef[] = [
 	{
 		split: "held-in",
-		id: fixtureId("wake-grammar", "injected-wake-boundary"),
+		scope: "injected-wake-boundary",
 		trigger: "an injected wake miscounted as a task start: [subagent update] and [on_halt] messages split the task at their boundaries",
-		baseline: { metric: 3, resolvedIds: [] },
-		evaluate: (config) => ({ metric: countTasks(WAKE_BOUNDARY_SPEC, prefixesOf(config)), resolvedIds: [] }),
+		spec: WAKE_BOUNDARY_SPEC,
+		expected: 1,
+		failCount: 3,
 	},
 	{
 		split: "held-out",
-		id: fixtureId("wake-grammar", "mid-delegation-request"),
+		scope: "mid-delegation-request",
 		trigger: "a genuine new user request mid-delegation starts a new task — the wake grammar must not swallow it",
-		baseline: { metric: 2, resolvedIds: [] },
-		evaluate: (config) => ({ metric: countTasks(MID_DELEGATION_SPEC, prefixesOf(config)), resolvedIds: [] }),
+		spec: MID_DELEGATION_SPEC,
+		expected: 2,
+		failCount: 2,
 	},
 	{
 		split: "held-out",
-		id: fixtureId("wake-grammar", "pre-first-request-wakes"),
+		scope: "pre-first-request-wakes",
 		trigger: "entries before the first genuine request — wakes and the session header — belong to no task",
-		baseline: { metric: 1, resolvedIds: [] },
-		evaluate: (config) => ({ metric: countTasks(PRE_FIRST_REQUEST_SPEC, prefixesOf(config)), resolvedIds: [] }),
+		spec: PRE_FIRST_REQUEST_SPEC,
+		expected: 1,
+		failCount: 1,
 	},
 	{
 		split: "held-out",
-		id: fixtureId("wake-grammar", "capped-child-interval"),
+		scope: "capped-child-interval",
 		trigger: "a child run whose .exit sidecar is missing caps at the task end — the task still counts once",
-		baseline: { metric: 1, resolvedIds: [] },
-		evaluate: (config) => ({ metric: countTasks(CAPPED_CHILD_SPEC, prefixesOf(config)), resolvedIds: [] }),
+		spec: CAPPED_CHILD_SPEC,
+		expected: 1,
+		failCount: 1,
 	},
 	{
 		split: "held-out",
-		id: fixtureId("wake-grammar", "wakes-only-session"),
+		scope: "wakes-only-session",
 		trigger: "a session with only injected messages is zero tasks",
-		baseline: { metric: 0, resolvedIds: [] },
-		evaluate: (config) => ({ metric: countTasks(WAKES_ONLY_SPEC, prefixesOf(config)), resolvedIds: [] }),
+		spec: WAKES_ONLY_SPEC,
+		expected: 0,
+		failCount: 0,
 	},
 ];
+
+/**
+ * The suite: each fixture's {@link Fixture.evaluate} the distance between its
+ * candidate count and its expected count — |count − expected|, 0 when the
+ * candidate reproduces the expectation — so the gate's "worse = larger" rule
+ * fires in both directions: overcount and undercount alike regress.
+ */
+export const FIXTURES: Fixture[] = FIXTURE_DEFS.map((def) => ({
+	split: def.split,
+	id: fixtureId("wake-grammar", def.scope),
+	trigger: def.trigger,
+	baseline: { metric: Math.abs(def.failCount - def.expected), resolvedIds: [] },
+	evaluate: (config: Config) => ({ metric: Math.abs(countTasks(def.spec, prefixesOf(config)) - def.expected), resolvedIds: [] }),
+}));
+
+/** The pin's input: one fixture's spec with its expected task count under the engine's grammar. */
+export interface FixtureSpec {
+	/** The fixture's scope — the pin test's name. */
+	readonly scope: string;
+	/** The fixture's spec. */
+	readonly spec: readonly TranscriptEntry[];
+	/** The task count `segmentTasks` must produce — the engine pins the replay's recorded expectation. */
+	readonly expected: number;
+}
+
+/** The pin: every fixture's spec with its expected count — the engine test asserts `segmentTasks(spec).length === expected` per entry, replay == engine. */
+export const FIXTURE_SPECS: readonly FixtureSpec[] = FIXTURE_DEFS.map(({ scope, spec, expected }) => ({ scope, spec, expected }));

@@ -2,9 +2,11 @@
  * Tests for the fixture suite (lib/analytics-fixtures.ts): the improvement
  * loop's acceptance inputs — `gate(FIXTURES, BASELINE)` accepts (the baseline
  * config reproduces the recorded expectations: the held-in weakness resolves,
- * the held-out guards do not regress), and a candidate that breaks the wake
+ * the held-out guards do not regress), a candidate that breaks the wake
  * grammar fails held-in (the known failure — an injected wake miscounted as a
- * task start — is not resolved).
+ * task start — is not resolved), and a candidate that swallows every message
+ * fails held-out (the overcount direction the raw-count metric never fired
+ * in: the distance encoding makes "worse = larger" bidirectional).
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics-fixtures.test.ts`
  */
@@ -31,5 +33,16 @@ describe("the fixture suite", () => {
 		const result = gate(FIXTURES, { wakePrefixes: [] });
 		expect(result.accepted).toBe(false);
 		expect(result.heldInResolved).toBe(false);
+	});
+
+	test("a candidate that swallows every message is rejected — the guards fire on overcount", () => {
+		// `text.startsWith("")` is true for every message: the swallow candidate
+		// still resolves held-in (distance 1 < baseline 2) — the rejection comes
+		// from the guards, the overcount direction the raw-count metric never
+		// fired in.
+		const result = gate(FIXTURES, { wakePrefixes: [""] });
+		expect(result.accepted).toBe(false);
+		expect(result.heldInResolved).toBe(true);
+		expect(result.heldOutRegressed).toBe(true);
 	});
 });

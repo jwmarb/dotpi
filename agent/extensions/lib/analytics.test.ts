@@ -37,6 +37,7 @@ import {
 	writeSidecar,
 } from "./analytics.js";
 import analyticsExtension, { analyticsSummary, runAnalytics, type AnalyticsContext } from "../analytics.js";
+import { FIXTURE_SPECS } from "./analytics-fixtures.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
 import type { DriverOptions, DriverResult } from "../../scripts/analytics-report.js";
 
@@ -482,6 +483,20 @@ describe("segmentTasks", () => {
 	});
 
 });
+
+// ---------------------------------------------------------------------------
+// The fixture specs pin the engine: segmentTasks must produce the counts the
+// fixtures record — the replay == the engine.
+// ---------------------------------------------------------------------------
+
+describe("fixture specs pin the engine", () => {
+	for (const { scope, spec, expected } of FIXTURE_SPECS) {
+		test(`${scope}: segmentTasks produces ${expected} task(s)`, () => {
+			expect(segmentTasks(spec).length).toBe(expected);
+		});
+	}
+});
+
 
 // ---------------------------------------------------------------------------
 // segmentTime
