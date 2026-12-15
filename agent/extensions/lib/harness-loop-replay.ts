@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
+import { KILL_GRACE_MS } from "../on-halt.js";
 import { computeMetrics, isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
 import type { Split } from "./analytics-gate.js";
 import { DEFAULT_WEIGHTS, MAX_WALL_MS, scoreLive, type CriterionOutcome, type LoopPaths, type TrialResult } from "./harness-loop.js";
@@ -319,10 +320,11 @@ export type SpawnPi = (
 	options: { cwd: string; env: Readonly<Record<string, string | undefined>>; timeoutMs: number },
 ) => Promise<PiRunResult>;
 
-/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs`. */
+/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. */
 export const defaultSpawn: SpawnPi = (program, args, options) =>
 	new Promise((resolve) => {
-		const child = spawn(program, [...args], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv });
+		const detached = process.platform !== "win32";
+		const child = spawn(program, [...args], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached });
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
@@ -334,12 +336,33 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 		child.stderr?.on("data", (chunk: string) => {
 			stderr += chunk;
 		});
+		// on-halt's kill ruling: signal the whole process group when there is one
+		// (POSIX, detached), so grandchildren die with the child; Windows and the
+		// no-pid race fall back to the direct child.
+		const killGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+			try {
+				if (detached && child.pid !== undefined) {
+					process.kill(-child.pid, signal);
+					return;
+				}
+			} catch {
+				// Died race: the group may be gone; the direct kill below hits the same ESRCH.
+			}
+			try {
+				child.kill(signal);
+			} catch {
+				// Same race.
+			}
+		};
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill();
+			killGroup("SIGTERM");
+			killTimer = setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS);
 		}, options.timeoutMs);
 		const settle = (code: number | null): void => {
 			clearTimeout(timer);
+			clearTimeout(killTimer);
 			resolve({ stdout, stderr, code: code ?? 1, killed: timedOut });
 		};
 		child.on("close", settle);
@@ -358,10 +381,12 @@ export function replayArgs(spec: ReplayFixture, promptPath: string, modelRef: st
 }
 
 /**
- * The judge's verdict parse: the first JSON object in stdout, one key per
- * rubric criterion, `true`/`false`. A criterion the reply omits — or a reply
- * that is not a JSON object at all — is a FAIL, never a pass: the judge's
- * silence fails closed (Review Focus #3).
+ * The judge's verdict parse: the first JSON object in stdout, one boolean key
+ * per rubric line — the judge answers `{"1": true, "2": false}`, keyed by the
+ * line's NUMBER, never its prose (quotes, backslashes and paths in the
+ * criterion text need no echo). A criterion the reply omits — or a reply that
+ * is not a JSON object at all — is a FAIL, never a pass: the judge's silence
+ * fails closed (Review Focus #3).
  */
 export function parseJudgeReply(stdout: string, rubric: readonly string[]): CriterionOutcome[] {
 	const trimmed = stdout.trim();
@@ -381,7 +406,7 @@ export function parseJudgeReply(stdout: string, rubric: readonly string[]): Crit
 		const close = trimmed.lastIndexOf("}");
 		if (open !== -1 && close > open) attempt(trimmed.slice(open, close + 1));
 	}
-	return rubric.map((id) => ({ id, pass: verdict !== undefined && verdict[id] === true }));
+	return rubric.map((id, index) => ({ id, pass: verdict !== undefined && verdict[String(index + 1)] === true }));
 }
 
 /**
@@ -412,23 +437,19 @@ export function metricsOfRun(transcriptPath: string, agentDirPath: string): { to
 	return { tokens: tokensOfTranscript(entries), cost: metrics.totals.total, taskCount: tasks.length };
 }
 
-/**
- * The filesystem's mtime granularity (Windows' clock interrupt is ~15.6 ms):
- * a file's recorded mtime can sit slightly below its actual write time, so a
- * measurement window floors at `startedAt` minus this much — a child that
- * wrote its session within the same tick as its start is not missed.
- */
-const MTIME_GRANULARITY_MS = 100;
 
 /**
  * The newest session file under `candidateDir/sessions` written at or after
- * `sinceMs` — the child's own transcript to measure. Undefined when none
- * exists (a killed child that wrote nothing): the caller charges zero, never
- * throws.
+ * `sinceMs`, and not in `exclude` — the child's own transcript to measure.
+ * `exclude` is the pre-spawn snapshot of the directory: on the live tree the
+ * orchestrator's own session file grows during the run and must never be
+ * attributed to a trial. Undefined when none exists (a killed child that
+ * wrote nothing): the caller charges zero, never throws.
  */
-export function newestSessionFile(candidateDir: string, sinceMs: number): string | undefined {
+export function newestSessionFile(candidateDir: string, sinceMs: number, exclude?: ReadonlySet<string>): string | undefined {
 	let best: { file: string; mtimeMs: number } | undefined;
 	for (const file of sessionsUnder(join(candidateDir, "sessions"))) {
+		if (exclude?.has(file)) continue;
 		try {
 			const mtimeMs = statSync(file).mtimeMs;
 			if (mtimeMs >= sinceMs && (best === undefined || mtimeMs > best.mtimeMs)) best = { file, mtimeMs };
@@ -478,7 +499,7 @@ function stagePromptFile(workdir: string, seed: ReplaySeed): string {
 	return promptPath;
 }
 
-/** The judge's prompt: the rubric, the child's transcript path, and the verdict format. */
+/** The judge's prompt: the numbered rubric, the child's transcript path, and the verdict format. */
 function judgePromptOf(spec: ReplayFixture, transcriptPath: string | undefined): string {
 	return [
 		"Judge this replay run against the fixture's rubric.",
@@ -486,9 +507,9 @@ function judgePromptOf(spec: ReplayFixture, transcriptPath: string | undefined):
 		`The child's transcript: ${transcriptPath ?? "(none — the run wrote no session file)"}`,
 		"",
 		"Rubric:",
-		...spec.rubric.map((criterion) => `- ${criterion}`),
+		...spec.rubric.map((criterion, index) => `${index + 1}. ${criterion}`),
 		"",
-		'Reply with ONE JSON object, no prose: {"<criterion>": true|false} for every criterion, keyed by the criterion text.',
+		'Reply with ONE JSON object, no prose: {"1": true, "2": false} — one boolean per numbered rubric line, keyed by its number.',
 	].join("\n");
 }
 
@@ -504,11 +525,14 @@ function writeJudgePrompt(workdir: string, spec: ReplayFixture, transcriptPath: 
  * never the live tree's), the prompt staged as a file, `PI_CODING_AGENT_DIR`
  * pointed at the candidate dir and `PI_SUBAGENT_RUN_ID` cleared, so the child
  * writes its session INTO the candidate dir and `--no-session` stays off.
- * Then the judge: a second headless `pi -p` call, read-only, given the rubric
- * and the child's transcript path, asked for one JSON object
- * `{"<criterion>": true|false}`. A killed or non-zero child is
- * `completed: false` with every criterion failed — its tokens still charged
- * (Review Focus #3).
+ * Attribution is a pre-spawn snapshot of the candidate's session files: only
+ * a file the trial itself creates measures the trial — the live tree's
+ * pre-existing ones (the orchestrator's own session) never do.
+ * Then the judge: a second headless `pi -p --no-session` call (its transcript
+ * is never read), read-only, given the numbered rubric and the child's
+ * transcript path, asked for one JSON object `{"1": true|false}` keyed by the
+ * rubric line's number. A killed or non-zero child is `completed: false` with
+ * every criterion failed — its tokens still charged (Review Focus #3).
  */
 export async function runReplay(spec: ReplayFixture, candidateDir: string, options: RunReplayOptions): Promise<TrialResult[]> {
 	const program = piExecutable();
@@ -520,28 +544,37 @@ export async function runReplay(spec: ReplayFixture, candidateDir: string, optio
 		const workdir = mkdtempSync(join(tmpdir(), "harness-replay-"));
 		try {
 			const promptPath = stagePromptFile(workdir, spec.seed);
-			const startedAt = Date.now();
+			// The attribution snapshot: the candidate's session files as they are
+			// BEFORE the spawn — a pre-existing file never attributes to this trial.
+			const existingSessions = new Set(sessionsUnder(join(candidateDir, "sessions")));
 			const run = await options.spawn(program, replayArgs(spec, promptPath, options.modelRef, tools), { cwd: workdir, env, timeoutMs: maxWallMs });
-			// the mtime floor: a same-tick write can sit below `startedAt` (see MTIME_GRANULARITY_MS)
-			const transcriptPath = newestSessionFile(candidateDir, startedAt - MTIME_GRANULARITY_MS);
+			const transcriptPath = newestSessionFile(candidateDir, 0, existingSessions);
 			const measured = transcriptPath !== undefined ? metricsOfRun(transcriptPath, candidateDir) : { tokens: 0, cost: 0, taskCount: 0 };
 			const completed = !run.killed && run.code === 0;
-			const criteria = completed
-				? parseJudgeReply(
-						(await options
-							.spawn(program, replayArgs(spec, writeJudgePrompt(workdir, spec, transcriptPath), options.modelRef, JUDGE_TOOLS), {
-								cwd: workdir,
-								env,
-								timeoutMs: maxWallMs,
-							})
-						).stdout,
-						spec.rubric,
-					)
-				: spec.rubric.map((id) => ({ id, pass: false }));
+			let criteria: CriterionOutcome[];
+			if (completed) {
+				// The judge's transcript is never read: `--no-session` keeps its
+				// session out of the candidate dir (the gate's own flag order).
+				const judgePath = writeJudgePrompt(workdir, spec, transcriptPath);
+				const verdict = await options.spawn(program, ["-p", "--no-session", "--model", options.modelRef, "--tools", JUDGE_TOOLS.join(","), "--", `@${judgePath}`], {
+					cwd: workdir,
+					env,
+					timeoutMs: maxWallMs,
+				});
+				criteria = parseJudgeReply(verdict.stdout, spec.rubric);
+			} else {
+				criteria = spec.rubric.map((id) => ({ id, pass: false }));
+			}
 			results.push({ fixtureId: spec.id, trial, criteria, tokens: measured.tokens, cost: measured.cost, completed });
 			options.log?.(`trial ${trial}/${options.trials}: ${spec.id} — ${completed ? "completed" : "failed"} (${measured.tokens} tokens)`);
 		} finally {
-			rmSync(workdir, { recursive: true, force: true });
+			try {
+				rmSync(workdir, { recursive: true, force: true });
+			} catch (err) {
+				// Cleanup must never outlive the measurement: a killed child holding
+				// the cwd (EBUSY/EPERM on Windows) costs a log line, never the trials.
+				options.log?.(`trial ${trial}/${options.trials}: workdir cleanup failed (${err instanceof Error ? err.message : String(err)}) — ${workdir} left behind`);
+			}
 		}
 	}
 	return results;

@@ -4,10 +4,13 @@
  * replays out — selection, the seed's shape (wakes dropped), the corpus
  * round-trip, the held-out refs the leakage audit reads, and the no-throw
  * empty corpus. Plus Task 6's runner surface: `replayArgs`' argv shape, the
- * judge parse (omitted = fail, unparseable = all fail), the metrics adapter
- * (tokens/cost/taskCount), `newestSessionFile`, `frozenModelRef`,
- * `defaultSpawn`, `runReplay` (isolation, killed/non-zero fail-closed) and
- * `recordBaselines` — all against a fake `SpawnPi`, never a live model call.
+ * judge parse (ordinal keys; omitted = fail, unparseable = all fail), the
+ * metrics adapter (tokens/cost/taskCount), `newestSessionFile` (the pre-spawn
+ * snapshot keeps a pre-existing session out of the attribution),
+ * `frozenModelRef`, `defaultSpawn` (process-group kill, on-halt's ruling),
+ * `runReplay` (isolation, argv + staged prompt, judge invocation,
+ * killed/non-zero fail-closed) and `recordBaselines` — all against a fake
+ * `SpawnPi`, never a live model call.
  *
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-replay.test.ts`
  */
@@ -343,6 +346,19 @@ describe("writeCorpus / readCorpus", () => {
 		expect(readCorpus(paths)).toEqual([]);
 	});
 
+	test("readCorpus skips a manifest row that fails the row gate", () => {
+		const dir = mkdtempSync(join(tmpdir(), "corpus-row-"));
+		const paths = loopPaths(dir);
+		const file = writeSession(join(dir, "sessions"), "p", "s1.jsonl", oneTaskLines("/p"));
+		const fixture = replaySpecFromTask(tasksOf(file)[0]!, "held-in", "t1");
+		writeCorpus(paths, [fixture], [file]);
+		const manifestPath = join(paths.fixturesDir, "manifest.json");
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { fixtures: Record<string, unknown>[] };
+		manifest.fixtures.push({ id: "ghost", split: "held-in", trigger: "no baselineScore" }); // fails isManifestRow
+		writeFileSync(manifestPath, JSON.stringify(manifest));
+
+		expect(readCorpus(paths)).toEqual([fixture]);
+	});
 });
 
 describe("heldOutRefs", () => {
@@ -380,8 +396,8 @@ const RP_FIXTURE: ReplayFixture = {
 	baseline: { score: 0, criteria: baselineCriteria(RP_SEED), cost: 0 },
 	rubric: baselineCriteria(RP_SEED),
 };
-/** The judge's passing verdict: one `true` per rubric criterion. */
-const JUDGE_OK = JSON.stringify(Object.fromEntries(RP_FIXTURE.rubric.map((criterion) => [criterion, true])));
+/** The judge's passing verdict: one `true` per rubric line, keyed by the line's number. */
+const JUDGE_OK = JSON.stringify(Object.fromEntries(RP_FIXTURE.rubric.map((_criterion, index) => [String(index + 1), true])));
 
 /** An assistant message with a full usage block: the transcript's token source. */
 const usageMsg = (ts: string, input: number, output: number, cacheRead: number): string =>
@@ -421,7 +437,7 @@ describe("replayArgs", () => {
 
 describe("parseJudgeReply", () => {
 	test("a criterion the reply omits is a fail", () => {
-		expect(parseJudgeReply('{"c1":true}', ["c1", "c2"])).toEqual([{ id: "c1", pass: true }, { id: "c2", pass: false }]);
+		expect(parseJudgeReply('{"1":true}', ["c1", "c2"])).toEqual([{ id: "c1", pass: true }, { id: "c2", pass: false }]);
 	});
 
 	test("an unparseable reply fails every criterion", () => {
@@ -429,7 +445,7 @@ describe("parseJudgeReply", () => {
 	});
 
 	test("a verdict inside a fenced block is found", () => {
-		expect(parseJudgeReply('Verdict:\n```json\n{"c1": true, "c2": false}\n```', ["c1", "c2"])).toEqual([
+		expect(parseJudgeReply('Verdict:\n```json\n{"1": true, "2": false}\n```', ["c1", "c2"])).toEqual([
 			{ id: "c1", pass: true },
 			{ id: "c2", pass: false },
 		]);
@@ -473,6 +489,17 @@ describe("newestSessionFile", () => {
 		expect(newestSessionFile(dir, 0)).toBe(newer);
 		expect(newestSessionFile(dir, statSync(older).mtimeMs + 1)).toBe(newer);
 		expect(newestSessionFile(dir, statSync(newer).mtimeMs + 1)).toBeUndefined();
+	});
+
+	test("exclude drops the named files: a pre-spawn session never attributes", () => {
+		const dir = mkdtempSync(join(tmpdir(), "newest-excl-"));
+		const sessionsDir = join(dir, "sessions");
+		const older = writeSession(sessionsDir, "p", "old.jsonl", oneTaskLines("/p", "s1"));
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30); // the mtimes must differ
+		const newer = writeSession(sessionsDir, "q", "new.jsonl", oneTaskLines("/q", "s2"));
+
+		expect(newestSessionFile(dir, 0, new Set([newer]))).toBe(older);
+		expect(newestSessionFile(dir, 0, new Set([older, newer]))).toBeUndefined();
 	});
 });
 
@@ -542,6 +569,85 @@ describe("runReplay", () => {
 
 		expect(trials[0]!.completed).toBe(true);
 		expect(trials[0]!.criteria.every((c) => !c.pass)).toBe(true);
+	});
+
+	test("the child gets replayArgs' argv and a staged prompt file: seed.request + numbered userTurns", async () => {
+		const captured: { args: readonly string[]; prompt: string }[] = [];
+		const spawn: SpawnPi = async (_p, args) => {
+			captured.push({ args, prompt: readFileSync(args.at(-1)!.slice(1), "utf8") });
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+
+		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1" });
+
+		const childArgs = captured[0]!.args;
+		const promptPath = childArgs.at(-1)!.slice(1);
+		expect(childArgs[0]).toBe("-p");
+		expect(childArgs).toEqual(replayArgs(RP_FIXTURE, promptPath, "m1")); // the gate's exact argv, default tools
+		expect(childArgs.join(" ")).not.toContain(RP_SEED.request); // the request crossed as a file
+		const prompt = captured[0]!.prompt;
+		expect(prompt).toContain(RP_SEED.request);
+		RP_SEED.userTurns.forEach((turn, index) => expect(prompt).toContain(`${index + 1}. ${turn}`));
+	});
+
+	test("the judge is a second pi -p call: read-only tools, --no-session, ordinal verdicts", async () => {
+		const calls: readonly string[][] = [];
+		const spawn: SpawnPi = async (_p, args) => {
+			calls.push(args);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
+
+		expect(calls).toHaveLength(2);
+		const judge = calls[1]!;
+		expect(judge.slice(0, 6)).toEqual(["-p", "--no-session", "--model", "m1", "--tools", "read"]);
+		expect(judge.at(-1)).toMatch(/^@/);
+		// The verdict parses by ordinal: JUDGE_OK keys every rubric line true.
+		expect(trials[0]!.criteria.map((c) => c.id)).toEqual(RP_FIXTURE.rubric);
+		expect(trials[0]!.criteria.every((c) => c.pass)).toBe(true);
+	});
+
+	test("a killed trial still charges the tokens of the transcript it wrote (Review Focus #3)", async () => {
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			stageTranscript(o.env.PI_CODING_AGENT_DIR!);
+			return { stdout: "", stderr: "", code: -1, killed: true };
+		};
+
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
+
+		expect(trials[0]).toMatchObject({ completed: false, tokens: 150, criteria: RP_FIXTURE.rubric.map((id) => ({ id, pass: false })) });
+	});
+
+	test("a non-zero exit with killed:false fails closed, never a pass", async () => {
+		const spawn: SpawnPi = async () => ({ stdout: JUDGE_OK, stderr: "", code: 1, killed: false });
+
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
+
+		expect(trials[0]!.completed).toBe(false);
+		expect(trials[0]!.criteria.every((c) => !c.pass)).toBe(true);
+	});
+
+	test("a pre-existing session file in the candidate dir is never attributed to the trial", async () => {
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+		// recordBaselines runs against liveAgentDir: the orchestrator's own
+		// session file predates every trial and grows during them.
+		writeSession(join(candidateDir, "sessions"), "live", "orchestrator.jsonl", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/live"),
+			usageMsg("2026-12-01T00:00:01.000Z", 900, 900, 900),
+		]);
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			stageTranscript(o.env.PI_CODING_AGENT_DIR!);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1" });
+
+		expect(trials[0]!.tokens).toBe(150); // the trial's own file, never the pre-existing one
+		// A child that writes nothing is charged zero even with a pre-existing file.
+		const silent = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn: async () => ({ stdout: "", stderr: "", code: 0, killed: false }), modelRef: "m1" });
+		expect(silent[0]!.tokens).toBe(0);
 	});
 });
 
