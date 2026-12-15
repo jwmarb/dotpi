@@ -34,6 +34,14 @@
  * grammar), the settings read is {@link readAgentSettings} on the
  * directory's own file — never a global merge.
  *
+ * ## The loop driver
+ *
+ * `runLoop` drives the loop end to end over two injected seams — the
+ * {@link Proposer} and the {@link Evaluator} — so a suite pays for neither a
+ * model call nor a spawn. The corpus and the leakage refs come through the
+ * {@link CorpusSeam} option, not an import: the replay module imports this
+ * one, and a direct import would close the lib cycle.
+
  * @module lib/harness-loop
  */
 
@@ -43,7 +51,10 @@ import type { Dirent } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import { parseAgentFile } from "./agents.js";
-import type { GateResult } from "./analytics-gate.js";
+import type { Fixture, GateResult } from "./analytics-gate.js";
+import type { Opportunity } from "./analytics.js";
+import { HARNESS_FIXTURES } from "./harness-loop-fixtures.js";
+import { agentDir } from "./layout.js";
 import { readAgentSettings } from "./settings.js";
 
 // ---------------------------------------------------------------------------
@@ -966,4 +977,285 @@ export function rollbackProvenance(paths: LoopPaths, id: string, liveAgentDir?: 
   const files = hasSnapshot ? walkFiles(snapshotDir, { onUnreadable: "throw" }).filter(isSnapshotPath).map((rel) => `agent/${rel}`) : [];
   const restored = liveAgentDir === undefined ? files : applyToLiveTree(snapshotDir, liveAgentDir, files);
   return { restored, frontierId: id };
+}
+
+// ---------------------------------------------------------------------------
+// The loop driver: the proposer and evaluator seams, runLoop, the prompt, the summary
+// ---------------------------------------------------------------------------
+
+/** One corpus fixture as the loop sees it: the replay module's `ReplayFixture` is structural here — importing its type would close the lib cycle (the replay module imports this one), so the driver injects the real fixtures through {@link CorpusSeam}. */
+export interface CorpusFixture {
+  readonly id: string;
+  readonly split: "held-in" | "held-out";
+  readonly trigger: string;
+}
+
+/**
+ * The corpus seam: the driver wires the replay module's `readCorpus` and
+ * `heldOutRefs` into it; without it the loop replays an empty corpus and the
+ * audit knows no leakage refs. Injected because the replay module imports this
+ * one — a direct import would close the lib cycle.
+ */
+export interface CorpusSeam {
+  readonly readCorpus: (paths: LoopPaths) => readonly CorpusFixture[];
+  readonly heldOutRefs: (paths: LoopPaths) => readonly string[];
+}
+
+/** The default corpus seam: nothing on disk is read, no leakage ref is known. */
+const EMPTY_CORPUS: CorpusSeam = { readCorpus: () => [], heldOutRefs: () => [] };
+
+/** What the proposer is given: its iteration, its working dirs, the dev split, the history, and the findings. */
+export interface ProposerRequest {
+  readonly iteration: number;
+  readonly slug: string;
+  readonly frontierDir: string;
+  readonly candidateDir: string;
+  readonly devFixturesDir: string;
+  readonly sessionLogDir: string;
+  readonly history: readonly IterationRecord[];
+  readonly findings: readonly Opportunity[];
+}
+
+/** What the proposer returns: the mechanism it built, the repo-relative POSIX paths it changed, and the strings its sessions touched (the leakage audit's input). */
+export interface ProposerResult {
+  readonly mechanism: string;
+  readonly changed: readonly string[];
+  readonly touched: readonly string[];
+}
+
+/** The proposer seam: one candidate over the frontier, its mechanism named, the edit done. */
+export type Proposer = (req: ProposerRequest) => Promise<ProposerResult>;
+
+/** What the evaluator is given: the candidate dir, the replay corpus, the trial count, and the deterministic fixtures the gate replays. */
+export interface EvaluatorRequest {
+  readonly candidateDir: string;
+  readonly fixtures: readonly CorpusFixture[];
+  readonly trials: number;
+  readonly deterministic: readonly Fixture[];
+}
+
+/** What the evaluator returns: the gate verdict, the live split's score (`null` when the gate is red and no spawn ran), every trial, and the summed cost. */
+export interface EvaluatorResult {
+  readonly gate: GateResult;
+  readonly live: LiveScore | null;
+  readonly trials: readonly TrialResult[];
+  readonly cost: number;
+}
+
+/** The evaluator seam: the deterministic gate first, the live split only when the gate is green. */
+export type Evaluator = (req: EvaluatorRequest) => Promise<EvaluatorResult>;
+
+/** The loop's knobs: the dirs it runs over, the iteration/trial counts, the weights, the budget, and the two seams. */
+export interface RunLoopOptions {
+  readonly agentDirPath?: string;
+  readonly liveAgentDir?: string;
+  readonly iterations?: number;
+  readonly trials?: number;
+  readonly weights?: Weights;
+  readonly apply?: boolean;
+  readonly restart?: boolean;
+  readonly maxBudgetUsd?: number;
+  readonly corpus?: CorpusSeam;
+  readonly proposer: Proposer;
+  readonly evaluator: Evaluator;
+  readonly log?: (line: string) => void;
+}
+
+/** One run's summary: how it stopped, where the frontier stands, every iteration record it wrote, and the ids it promoted. */
+export interface LoopSummary {
+  readonly startedAt: string;
+  readonly stoppedBy: "iterations" | "budget" | "model-ref-changed" | "error";
+  readonly frontierId: string;
+  readonly frontierScore: number;
+  readonly iterations: IterationRecord[];
+  readonly promoted: string[];
+}
+
+/** Write `frontier.json`: the frontier record of the current frontier. */
+function writeFrontierRecord(paths: LoopPaths, record: FrontierRecord): void {
+  mkdirSync(dirname(paths.frontierFile), { recursive: true });
+  writeFileSync(paths.frontierFile, JSON.stringify(record, null, 2) + "\n");
+}
+
+/**
+ * The loop driver: seed-or-resume the state, then per iteration — snapshot the
+ * frontier into the candidate dir, run the proposer, audit, run the evaluator
+ * (only on a clean audit: a rule violation costs no tokens), decide against
+ * the RESCORED incumbent, promote (snapshot, provenance, apply when opted in)
+ * or record, and flush the state before the next iteration so an interrupted
+ * loop resumes. Stops on the iteration cap, the budget, a model ref that
+ * changed (names `--restart`), or a thrown error (logged as a rejection).
+ *
+ * @param options - the dirs, the counts, the budget, and the two seams.
+ * @returns the run's summary.
+ */
+export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
+  const startedAt = new Date().toISOString();
+  const agentDirPath = options.agentDirPath ?? agentDir();
+  const liveAgentDir = options.liveAgentDir ?? agentDirPath;
+  const paths = loopPaths(agentDirPath);
+  const log = options.log ?? ((): void => {});
+  const wanted = options.iterations ?? 1;
+  const corpus = options.corpus ?? EMPTY_CORPUS;
+  let spent = 0;
+  let stoppedBy: LoopSummary["stoppedBy"] = "iterations";
+  const records: IterationRecord[] = [];
+  const promoted: string[] = [];
+  if (options.restart) {
+    const archive = archiveForRestart(paths, new Date());
+    log(`restart: the previous run is archived at ${archive}`);
+  }
+  let state = readState(paths);
+  if (state === null) {
+    // Seed the frontier at "base": the live tree's own snapshot and the live
+    // tree's own live evidence — the evaluator runs on the live dir itself.
+    const weights = options.weights ?? DEFAULT_WEIGHTS;
+    const frontierDir = join(paths.frontierDir, "base");
+    snapshotTree(liveAgentDir, frontierDir);
+    const baseline = await options.evaluator({ candidateDir: liveAgentDir, fixtures: corpus.readCorpus(paths), trials: options.trials ?? TRIALS, deterministic: HARNESS_FIXTURES });
+    spent += baseline.cost;
+    const evidence = baseline.trials;
+    const score = scoreLive(evidence, weights).score;
+    state = { iteration: 0, frontierId: "base", modelRefHash: modelRefHash(agentDirPath), weights, startedAt, frontierScore: score, frontierEvidence: evidence };
+    writeState(paths, state);
+    writeFrontierRecord(paths, { id: "base", iteration: 0, candidateDir: frontierDir, score, createdAt: startedAt });
+    log(`seeded the frontier at base (score ${score})`);
+  } else if (modelRefHash(agentDirPath) !== state.modelRefHash) {
+    log("the model ref changed since the last run — the frozen model moved; re-run with --restart");
+    return { startedAt, stoppedBy: "model-ref-changed", frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
+  }
+  const trials = options.trials ?? TRIALS;
+  const effectiveWeights = options.weights ?? state.weights;
+  for (let i = 0; i < wanted; i += 1) {
+    const iteration = state.iteration + 1;
+    const frontierSnapshot = join(paths.frontierDir, state.frontierId);
+    // The candidate dir carries a provisional name until the mechanism names
+    // its real one — the proposer needs a dir to edit before the mechanism exists.
+    const candidateDir = join(paths.iterationsDir, iterationSlug(iteration, "candidate"));
+    snapshotTree(frontierSnapshot, candidateDir);
+    const history = readHistory(paths);
+    let proposal: ProposerResult;
+    try {
+      proposal = await options.proposer({ iteration, slug: iterationSlug(iteration, "candidate"), frontierDir: frontierSnapshot, candidateDir, devFixturesDir: join(paths.fixturesDir, "dev"), sessionLogDir: join(candidateDir, "proposer_sessions"), history, findings: [] });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`iteration ${iteration} threw: ${message} — rejected`);
+      const record: IterationRecord = { iteration, slug: iterationSlug(iteration, "candidate"), mechanism: "", candidateDir, changed: [], gateAccepted: false, audit: { clean: true, violations: [] }, liveScore: null, incumbentScore: scoreLive(state.frontierEvidence, effectiveWeights).score, verdict: "rejected", reasons: [message], cost: 0, at: new Date().toISOString() };
+      appendHistory(paths, record);
+      writeState(paths, { ...state, iteration, weights: effectiveWeights });
+      records.push(record);
+      stoppedBy = "error";
+      break;
+    }
+    const slug = iterationSlug(iteration, proposal.mechanism);
+    const finalDir = iterationDir(paths, iteration, proposal.mechanism);
+    renameSync(candidateDir, finalDir);
+    // The model-ref surface of the changed paths, before and after, for the audit.
+    let modelRefBefore: string | undefined;
+    let modelRefAfter: string | undefined;
+    const refSurface = proposal.changed.find((p) => {
+      const n = normalizeRepoPath(p);
+      return n === "agent/settings.json" || /^agent\/agents\/[^/]+\.md$/.test(n);
+    });
+    if (refSurface !== undefined) {
+      const rel = normalizeRepoPath(refSurface).replace(/^agent\//, "");
+      try {
+        modelRefBefore = readFileSync(join(liveAgentDir, ...rel.split("/")), "utf-8");
+        modelRefAfter = readFileSync(join(finalDir, ...rel.split("/")), "utf-8");
+      } catch {
+        // one unreadable file costs the audit its model-ref check
+      }
+    }
+    const audit = auditCandidate({ changed: proposal.changed, touched: proposal.touched, heldOutRefs: corpus.heldOutRefs(paths), modelRefBefore, modelRefAfter });
+    const incumbent = scoreLive(state.frontierEvidence, effectiveWeights);
+    // The evaluator runs only on a clean audit: a rule violation costs no tokens.
+    const evaluation = audit.clean ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
+    if (evaluation !== null) spent += evaluation.cost;
+    const at = new Date().toISOString();
+    let record: IterationRecord;
+    if (evaluation === null) {
+      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: 0, at };
+    } else if (evaluation.live === null) {
+      // A red gate: no live spawn ran, the loop reads it as a rejection.
+      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: evaluation.gate.accepted, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["gate"], cost: evaluation.cost, at };
+    } else {
+      const decision = decidePromotion({ gate: evaluation.gate, audit, candidate: evaluation.live, incumbent, weights: effectiveWeights });
+      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: evaluation.gate.accepted, audit, liveScore: evaluation.live, incumbentScore: incumbent.score, verdict: decision.promote ? "promoted" : "rejected", reasons: decision.reasons, cost: evaluation.cost, at };
+      if (decision.promote) {
+        const newId = slug;
+        const snapshot = join(paths.frontierDir, newId);
+        snapshotTree(finalDir, snapshot);
+        appendProvenance(paths, [{ id: newId, trigger: proposal.mechanism, effect: `${incumbent.score} → ${evaluation.live.score}`, filesChanged: proposal.changed, before: String(incumbent.score), after: String(evaluation.live.score), at }]);
+        writeFrontierRecord(paths, { id: newId, iteration, candidateDir: snapshot, score: evaluation.live.score, createdAt: at });
+        if (options.apply) applyToLiveTree(snapshot, liveAgentDir, proposal.changed);
+        state = { iteration, frontierId: newId, modelRefHash: state.modelRefHash, weights: effectiveWeights, startedAt: state.startedAt, frontierScore: evaluation.live.score, frontierEvidence: evaluation.trials };
+        promoted.push(newId);
+        log(`promoted ${newId} (score ${evaluation.live.score})`);
+      }
+    }
+    appendHistory(paths, record);
+    writeState(paths, { ...state, iteration, weights: effectiveWeights });
+    records.push(record);
+    if (options.maxBudgetUsd !== undefined && spent > options.maxBudgetUsd) {
+      stoppedBy = "budget";
+      log(`budget exhausted (${spent} > ${options.maxBudgetUsd}) — stopping after iteration ${iteration}`);
+      break;
+    }
+  }
+  return { startedAt, stoppedBy, frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
+}
+
+/**
+ * The proposer's brief: the dev split's path (the held-out split is the
+ * proposer's to find — its ids and paths never appear here), the frozen-path
+ * list and the model-ref freeze, the iteration history, and the findings. One
+ * mechanism: name it, build exactly it.
+ *
+ * @param req - the proposer's request.
+ * @param corpusPaths - the corpus's dirs; only `devDir` is named — the
+ *   held-out split stays out of the prompt by construction.
+ */
+export function renderProposerPrompt(req: ProposerRequest, corpusPaths: { devDir: string }): string {
+  const lines: string[] = [
+    `Iteration ${req.iteration}: propose ONE mechanism for the frozen harness.`,
+    "",
+    `Dev fixtures: ${corpusPaths.devDir} — replay the dev split only; the held-out split is yours to find, never to read.`,
+    "",
+    "Rules:",
+    "- one mechanism: name it, build exactly it, nothing else",
+    "- the model refs are frozen: settings.json's model keys and every agents/*.md model: line",
+    "- frozen paths — you may never edit:",
+    ...FROZEN_PATTERNS.map((pattern) => `  - ${pattern}`),
+    "",
+  ];
+  if (req.history.length > 0) {
+    lines.push("History:");
+    for (const record of req.history) {
+      lines.push(`- iter${String(record.iteration).padStart(2, "0")} ${record.mechanism} — ${record.verdict}${record.reasons.length > 0 ? ` (${record.reasons.join(", ")})` : ""}`);
+    }
+    lines.push("");
+  }
+  if (req.findings.length > 0) {
+    lines.push("Findings:");
+    for (const finding of req.findings) lines.push(`- ${finding.id} ${finding.rule} on ${finding.scope}: ${finding.detail}`);
+    lines.push("");
+  }
+  lines.push(`Your candidate tree: ${req.candidateDir}`);
+  lines.push(`Write your session log to ${req.sessionLogDir}.`);
+  return lines.join("\n");
+}
+
+/**
+ * The run's summary: one line per iteration record, the frontier's score, and
+ * the provenance ids.
+ *
+ * @param summary - the run's summary.
+ * @param paths - the loop's paths; the provenance ids are read from disk.
+ */
+export function summarizeLoop(summary: LoopSummary, paths: LoopPaths): string {
+  const lines = summary.iterations.map((record) => `iter${String(record.iteration).padStart(2, "0")} ${record.mechanism} — ${record.verdict}${record.reasons.length > 0 ? ` (${record.reasons.join(", ")})` : ""}`);
+  lines.push(`frontier ${summary.frontierId} — score ${summary.frontierScore}`);
+  const ids = readProvenance(paths).map((record) => record.id);
+  if (ids.length > 0) lines.push(`provenance: ${ids.join(", ")}`);
+  return lines.join("\n");
 }

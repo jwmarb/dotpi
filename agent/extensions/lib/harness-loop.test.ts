@@ -1,8 +1,10 @@
 /**
  * Tests for the pure core of the meta-harness loop (lib/harness-loop.ts): the
  * blended live score, the loop-state paths, the model-ref hash, and the
- * verbatim scoring constants. The command-level suite (`../harness-loop.ts`)
- * comes with the later tasks; this one is the core's.
+ * verbatim scoring constants — plus the loop driver (`runLoop`,
+ * `renderProposerPrompt`, `summarizeLoop`) over its injectable proposer and
+ * evaluator seams. The command-level suite (`../harness-loop.ts`) comes with
+ * the later tasks; this one is the core's.
  *
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop.test.ts`
  */
@@ -18,10 +20,12 @@ import {
   applyToLiveTree,
   archiveForRestart,
   auditCandidate,
+  CorpusSeam,
   COST_LAMBDA,
   decidePromotion,
   DEFAULT_WEIGHTS,
   diffTrees,
+  Evaluator,
   FROZEN_PATTERNS,
   isFrozenPath,
   isSnapshotPath,
@@ -31,24 +35,34 @@ import {
   LiveScore,
   loopPaths,
   LoopState,
+  LoopSummary,
   MAX_BUDGET_USD,
   MAX_TURNS,
   MAX_WALL_MS,
   MIN_DELTA,
   modelRefHash,
   modelRefChanged,
+  Proposer,
+  ProposerRequest,
   PromotionProvenance,
   readHistory,
   readProvenance,
   readState,
+  renderProposerPrompt,
   rollbackProvenance,
+  runLoop,
   scoreLive,
   SNAPSHOT_EXCLUDE,
   SNAPSHOT_INCLUDE,
   snapshotTree,
+  summarizeLoop,
+  TrialResult,
   TRIALS,
+  Weights,
   writeState,
 } from "./harness-loop.js";
+import type { Opportunity } from "./analytics.js";
+import { heldOutRefs } from "./harness-loop-replay.js";
 
 /** Scratch dirs are removed after each test; the array is the cleanup list. */
 const made: string[] = [];
@@ -654,5 +668,247 @@ describe("archiveForRestart and rollbackProvenance", () => {
     expect(existsSync(join(archive, "fixtures"))).toBe(false);
     expect(readFileSync(join(paths.fixturesDir, "manifest.json"), "utf-8")).toBe("{}");
     expect(readState(paths)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 7: the loop driver — runLoop over the injectable proposer and evaluator
+// seams, and the prompt and the summary renderers
+// ---------------------------------------------------------------------------
+
+/** The accepted candidate's mechanism: slugs to `iter01-add-a-wake-guard`. */
+const MECHANISM = "add a wake guard";
+
+/** The accepted candidate's edit: one file under the candidate tree. */
+const EDITED = "agent/extensions/lib/analytics.ts";
+
+const GREEN_GATE = { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] };
+
+/** The incumbent's evidence: score 0 — one failed criterion, no tokens. */
+const incumbentTrials: readonly TrialResult[] = [{ fixtureId: "base", trial: 1, criteria: [{ id: "c", pass: false }], tokens: 0, cost: 0, completed: true }];
+
+/** The candidate's trials at exactly `score` under DEFAULT_WEIGHTS: one all-pass trial, tokens = (1.5 − score) · 2·10⁸. */
+const candidateTrials = (score: number): readonly TrialResult[] => [{ fixtureId: "cand", trial: 1, criteria: [{ id: "c", pass: true }], tokens: (1.5 - score) * 2e8, cost: 0, completed: true }];
+
+/** The fake evaluator: the candidate's trials at `score` for the candidate dir, the incumbent's evidence for the seed baseline call (candidateDir = the live dir); the baseline call is free, `cost` for every iteration call. */
+const evaluatorAt = (liveDir: string, score: number, weights: Weights = DEFAULT_WEIGHTS, cost = 0): Evaluator => (req) => {
+  const base = req.candidateDir === liveDir;
+  const trials = base ? incumbentTrials : candidateTrials(score);
+  return { gate: GREEN_GATE, live: scoreLive(trials, weights), trials, cost: base ? 0 : cost };
+};
+
+/** The accepted proposer: edits one file in the candidate tree, writes its session log, names its mechanism. */
+const acceptedProposer: Proposer = async (req) => {
+  mkdirSync(join(req.candidateDir, "proposer_sessions"), { recursive: true });
+  writeFileSync(join(req.candidateDir, "proposer_sessions", "session.jsonl"), `{"iteration":${req.iteration}}\n`);
+  writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
+  return { mechanism: MECHANISM, changed: [EDITED], touched: [] };
+};
+
+/** The frozen-path violator: names a frozen edit, writes nothing. */
+const proposerEditing = (path: string): Proposer => async () => ({ mechanism: `edit ${path}`, changed: [path], touched: [] });
+
+/** The leakage violator: its session log mentions a held-out fixture ref. */
+const touchedProposer = (refs: readonly string[]): Proposer => async (req) => {
+  mkdirSync(join(req.candidateDir, "proposer_sessions"), { recursive: true });
+  writeFileSync(join(req.candidateDir, "proposer_sessions", "session.jsonl"), `read ${refs[0] ?? ""}\n`);
+  return { mechanism: "leaky probe", changed: [], touched: [...refs] };
+};
+
+/** One held-out replay fixture, and the manifest that mints its refs. */
+const heldOutFixture = { id: "held-out-7", split: "held-out" as const, trigger: "t", seed: { request: "r", project: "p", userTurns: [] }, baseline: { score: 0, criteria: [] as readonly string[], cost: 0 }, rubric: [] as readonly string[] };
+const heldOutManifest = { builtAt: "t", sourceSessions: [] as readonly string[], fixtures: [{ id: "held-out-7", split: "held-out" as const, trigger: "t", baselineScore: 0 }] };
+
+/** The harness's opts: the two seams plus the loop's knobs. */
+interface HarnessOpts {
+  readonly proposer: Proposer;
+  readonly evaluator: (liveDir: string) => Evaluator;
+  readonly iterations?: number;
+  readonly apply?: boolean;
+  readonly restart?: boolean;
+  readonly maxBudgetUsd?: number;
+  readonly weights?: Weights;
+  readonly corpus?: CorpusSeam;
+}
+
+/** The harness's result: the summary, the paths, the log lines, every evaluator call's candidateDir, the final state. */
+interface HarnessResult {
+  readonly summary: LoopSummary;
+  readonly paths: ReturnType<typeof loopPaths>;
+  readonly agentDir: string;
+  readonly log: string[];
+  readonly calls: string[];
+  readonly state: LoopState | null;
+}
+
+/** A scratch agent dir for the driver's tests: its own settings.json model keys, one agents/worker.md, one surface file the candidate edits, one held-out fixture corpus file. */
+function freshLoopDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "harness-loop-run-"));
+  made.push(dir);
+  mkdirSync(join(dir, "agents"), { recursive: true });
+  writeFileSync(join(dir, "agents", "worker.md"), "---\nname: worker\ndescription: w\n---\nbody\n");
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "p1", defaultModel: "m1" }));
+  mkdirSync(join(dir, "extensions", "lib"), { recursive: true });
+  writeFileSync(join(dir, "extensions", "lib", "analytics.ts"), "original\n");
+  mkdirSync(join(dir, "fixtures", "held-out"), { recursive: true });
+  writeFileSync(join(dir, "fixtures", "held-out", "held-out-7.json"), "{}\n");
+  return dir;
+}
+
+/** One run of the loop over one dir: the evaluator wrapper records every call's candidateDir; the seed baseline is one of them. */
+async function runHarness(dir: string, opts: HarnessOpts): Promise<HarnessResult> {
+  const paths = loopPaths(dir);
+  const log: string[] = [];
+  const calls: string[] = [];
+  const evaluator: Evaluator = (req) => {
+    calls.push(req.candidateDir);
+    return opts.evaluator(dir)(req);
+  };
+  const summary = await runLoop({
+    agentDirPath: dir,
+    proposer: opts.proposer,
+    evaluator,
+    log: (line) => {
+      log.push(line);
+    },
+    iterations: opts.iterations,
+    apply: opts.apply,
+    restart: opts.restart,
+    maxBudgetUsd: opts.maxBudgetUsd,
+    weights: opts.weights,
+    corpus: opts.corpus,
+  });
+  return { summary, paths, agentDir: dir, log, calls, state: readState(paths) };
+}
+
+/** A fresh scratch dir plus one run over it. */
+async function harness(opts: HarnessOpts): Promise<HarnessResult> {
+  return runHarness(freshLoopDir(), opts);
+}
+
+/** One more run over an existing dir — the resume case. */
+async function harnessWith(dir: string, opts: HarnessOpts): Promise<HarnessResult> {
+  return runHarness(dir, opts);
+}
+
+/** The live tree's surface file the accepted candidate edits: "original" until `apply:true` installs the diff. */
+const liveFileOf = (dir: string): string => readFileSync(join(dir, "extensions", "lib", "analytics.ts"), "utf-8").trim();
+
+describe("runLoop over the injectable seams", () => {
+  test("an accepted candidate promotes: history, provenance, frontier and state all move", async () => {
+    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]).toMatchObject({ iteration: 1, verdict: "promoted", gateAccepted: true });
+    expect(readHistory(r.paths)).toHaveLength(1);
+    const provenance = readProvenance(r.paths);
+    expect(provenance).toHaveLength(1);
+    expect(provenance[0]).toEqual({ id: expect.any(String), trigger: expect.any(String), effect: expect.any(String), filesChanged: [EDITED], before: expect.any(String), after: expect.any(String), at: expect.any(String) });
+    expect(existsSync(join(r.paths.frontierDir, r.state!.frontierId))).toBe(true);
+    expect(existsSync(join(r.paths.iterationsDir, "iter01-add-a-wake-guard", "proposer_sessions"))).toBe(true);
+  });
+
+  test("without --apply the live tree is untouched; with apply:true the accepted diff is installed (spec: --apply is opt-in)", async () => {
+    const plain = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(liveFileOf(plain.agentDir)).toBe("original");
+    const applied = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8), apply: true });
+    expect(liveFileOf(applied.agentDir)).toBe("patched");
+  });
+
+  test("a rejection records a reason, leaves the frontier and the live tree alone", async () => {
+    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0) });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("min_delta");
+    expect(liveFileOf(r.agentDir)).toBe("original");
+    expect(r.state!.frontierId).toBe("base");
+  });
+
+  test("a frozen-path edit is rejected before the evaluator runs (Review Focus #1)", async () => {
+    const r = await harness({ proposer: proposerEditing("agent/extensions/lib/analytics-gate.ts"), evaluator: (live) => evaluatorAt(live, 0.99) });
+    expect(r.calls.filter((c) => c !== r.agentDir)).toHaveLength(0);
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("frozen");
+  });
+
+  test("a proposer that touched the held-out split is rejected before the evaluator runs (Review Focus #2)", async () => {
+    const refs = heldOutRefs(heldOutManifest, loopPaths(tmpDir()));
+    const r = await harness({
+      proposer: touchedProposer(refs),
+      evaluator: (live) => evaluatorAt(live, 0.8),
+      corpus: { readCorpus: () => [heldOutFixture], heldOutRefs: () => refs },
+    });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("leakage");
+    expect(r.calls.filter((c) => c !== r.agentDir)).toHaveLength(0);
+  });
+
+  test("the incumbent is rescored under the current weights: a weight change cannot promote a worse harness", async () => {
+    const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8, { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 }), weights: { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 } });
+    expect(second.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(second.summary.iterations[0]!.reasons.join("|")).toContain("min_delta");
+  });
+
+  test("a resumed run continues the iteration number and frontier (Review Focus #5)", async () => {
+    const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.9) });
+    expect(second.summary.iterations[0]!.iteration).toBe(2);
+    expect(readState(first.paths)!.iteration).toBe(2);
+  });
+
+  test("--restart archives and re-numbers from 1 (Review Focus #5)", async () => {
+    const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.9), restart: true });
+    expect(second.summary.iterations[0]!.iteration).toBe(1);
+    expect(existsSync(join(first.paths.root, "archive"))).toBe(true);
+    expect(readState(first.paths)!.iteration).toBe(1);
+  });
+
+  test("a changed model ref stops the loop with stoppedBy: model-ref-changed and names --restart", async () => {
+    const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    writeFileSync(join(first.agentDir, "settings.json"), JSON.stringify({ defaultProvider: "p1", defaultModel: "m2" }));
+    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(second.summary.stoppedBy).toBe("model-ref-changed");
+    expect(second.log.join("\n")).toContain("--restart");
+  });
+
+  test("budget exhaustion stops the loop after the iteration that passes it", async () => {
+    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8, DEFAULT_WEIGHTS, 8), iterations: 2, maxBudgetUsd: 10 });
+    expect(r.summary.stoppedBy).toBe("budget");
+    expect(r.summary.iterations).toHaveLength(2);
+    expect(r.summary.iterations[1]!.iteration).toBe(2);
+  });
+
+  test("a proposer throw is logged as a rejection and stops the loop", async () => {
+    const throwing: Proposer = async () => {
+      throw new Error("boom");
+    };
+    const r = await harness({ proposer: throwing, evaluator: (live) => evaluatorAt(live, 0.8), iterations: 2 });
+    expect(r.summary.stoppedBy).toBe("error");
+    expect(r.log.join("\n")).toContain("boom");
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+  });
+});
+
+describe("renderProposerPrompt and summarizeLoop", () => {
+  test("renderProposerPrompt: dev split in, held-out refs never in, one mechanism, frozen paths, model frozen, history and findings", () => {
+    const record = recordOf(1);
+    const finding: Opportunity = { id: "fnd1", rule: "wake-boundary", scope: "global", detail: "a wake miscounted", value: 1, threshold: 2 };
+    const req: ProposerRequest = { iteration: 1, slug: "iter01-x", frontierDir: "/f", candidateDir: "/c", devFixturesDir: "/p/fixtures/dev", sessionLogDir: "/c/proposer_sessions", history: [record], findings: [finding] };
+    const text = renderProposerPrompt(req, { devDir: "/p/fixtures/dev" });
+    expect(text).toContain("/p/fixtures/dev");
+    for (const ref of heldOutRefs(heldOutManifest, loopPaths(tmpDir()))) expect(text).not.toContain(ref);
+    expect(text).toContain("one mechanism");
+    expect(text).toContain("frozen");
+    expect(text).toContain("model");
+    expect(text).toContain(record.mechanism);
+    expect(text).toContain(finding.id);
+  });
+
+  test("summarizeLoop: one line per iteration, the frontier score, the provenance ids", async () => {
+    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    const text = summarizeLoop(r.summary, r.paths);
+    expect(text).toContain("iter01");
+    expect(text).toContain("promoted");
+    expect(text).toContain("frontier");
+    expect(text).toContain(r.summary.frontierId);
   });
 });
