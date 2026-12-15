@@ -97,7 +97,7 @@
 
 **Interfaces:**
 - Consumes: `Task`, `Segments` (Tasks 2–3); subagent runs via `subagent-herdr/rundir.ts`.
-- Produces: `computeMetrics(tasks: Task[], runs: SubagentRun[]): Metrics` — per-task totals with child time/cost rolled into the parent, model-comparison rows attributing child segments to the child's model, cost, cacheRead share, per-project rows, sample sizes; and `opportunities(metrics: Metrics): Opportunity[]` with stable IDs (sha1 of rule + scope + window) and named threshold constants (`GAP_SHARE_MAX`, `TOOL_SHARE_MAX`, `CACHE_READ_MIN`, …).
+- Produces: `computeMetrics(tasks: Task[], runs: SubagentRun[]): Metrics` — per-task totals with child time/cost rolled into the parent, model-comparison rows attributing child segments to the child's model, cost, cacheRead share, per-project rows, sample sizes; and `opportunities(metrics: Metrics): Opportunity[]` with stable IDs (sha1 of rule + scope — the sample window rides on the row as sidecar data, so a rolling sample's endTs does not rotate every id) and named threshold constants (`GAP_SHARE_MAX`, `TOOL_SHARE_MAX`, `CACHE_READ_MIN`, …).
 
 - [ ] **Step 1: Write the failing test** — fixture tasks/runs → expected metric values (child rollup, model attribution) and expected opportunity IDs; second run with identical input → same IDs (stability).
 - [ ] **Step 2: Run it to verify it fails.**

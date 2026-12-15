@@ -540,15 +540,22 @@ function unionByRank(intervals: readonly Interval[]): { byRank: number[]; total:
 // ---------------------------------------------------------------------------
 
 /**
- * One delegated child run, as the metrics consume it: the identity and model
- * `subagent-herdr/rundir.ts`'s record carries, plus the cost the driver summed
- * from the child's own transcript (the same parser reads it — one reader of
- * the format). The driver projects a `RunRecord` through this shape; the
- * metrics never see the record itself.
+ * One delegated child run, as the metrics consume it: the identity, plus the
+ * model and cost the driver derived from the child's own transcript (the same
+ * parser reads it — one reader of the format). The driver projects a
+ * `RunRecord` through this shape; the metrics never see the record itself.
  */
 export interface SubagentRun {
 	runId: string;
-	/** The child's model — the key the model-attribution rows give its spans to. Absent → the `unknown` row. */
+	/**
+	 * The child's physical model — the key the model-attribution rows give its
+	 * spans to, which the headline model-comparison chart compares against the
+	 * parents' message models. The driver must derive it from the child's own
+	 * transcript through {@link parseTranscript} (the child's assistant messages
+	 * name their physical model), NOT from `RunRecord.model`: the record's
+	 * `model` names the router the attempt ran on, not a physical model.
+	 * Absent → the `unknown` row.
+	 */
 	model?: string;
 	/** The child's cost totals, rolled into the parent task that dispatched it. */
 	cost?: UsageCost;
@@ -606,7 +613,7 @@ export interface ProjectRow {
 /** The sample: per-task totals, the comparison rows, and the aggregates the opportunities read. */
 export interface Metrics {
 	samples: { tasks: number; runs: number };
-	/** The sample's window: the earliest task start to the latest task end; `{0, 0}` with no tasks. The opportunity ids hash it, so the window is part of the stable-id contract. */
+	/** The sample's window: the earliest task start to the latest task end; `{0, 0}` with no tasks. Recorded for the sidecar's provenance — the opportunity ids no longer hash it: a rolling sample's endTs would rotate every id on every run. */
 	window: { startTs: number; endTs: number };
 	perTask: TaskMetrics[];
 	modelRows: ModelRow[];
@@ -787,14 +794,15 @@ const addCost = (a: CostTotals, b: CostTotals): CostTotals => ({
 export const GAP_SHARE_MAX = 0.25;
 export const TOOL_SHARE_MAX = 0.4;
 export const CACHE_READ_MIN = 0.05;
-export const COMPACTION_COUNT_MAX = 5;
+export const COMPACTIONS_PER_TASK_MAX = 0.2;
 export const MODEL_TIME_DELTA_MAX = 0.25;
 
 /**
  * One finding: a rule that fired, on what scope, with the measured value
- * against the threshold. The id is the sha1 of `rule|scope|window` — stable
- * across runs while the rule, its scope and the sample window are unchanged,
- * which is what the sidecar's diff keys on.
+ * against the threshold. The id is the sha1 of `rule|scope` — stable across
+ * runs while the rule and its scope are unchanged, which is what the sidecar's
+ * diff keys on; the sample window rides on the row as sidecar data, so an id
+ * does not rotate with a rolling sample's advancing endTs.
  */
 export interface Opportunity {
 	id: string;
@@ -809,16 +817,15 @@ export interface Opportunity {
 /**
  * The named-threshold rules over the metrics: high gap share (idle/waiting),
  * high tool share (tool latency or retries), low cache-read share
- * (prompt-cache config), high compaction count (context pressure), and
+ * (prompt-cache config), per-project compaction rate (context pressure), and
  * per-model task-time deltas (model choice). A rule fires on the sample, not
  * on a trend: the two-runs-before-deltas-mean-anything caveat is the report's,
  * not the rule's.
  */
 export function opportunities(metrics: Metrics): Opportunity[] {
 	const out: Opportunity[] = [];
-	const window = `${metrics.window.startTs}..${metrics.window.endTs}`;
 	const push = (rule: string, scope: string, detail: string, value: number, threshold: number): void => {
-		out.push({ id: createHash("sha1").update(`${rule}|${scope}|${window}`).digest("hex"), rule, scope, detail, value, threshold });
+		out.push({ id: createHash("sha1").update(`${rule}|${scope}`).digest("hex"), rule, scope, detail, value, threshold });
 	};
 	const sum = (pick: (tm: TaskMetrics) => number): number => metrics.perTask.reduce((acc, tm) => acc + pick(tm), 0);
 	const wall = sum((tm) => tm.segments.modelMs + tm.segments.toolMs + tm.segments.subagentMs + tm.segments.compactionMs + tm.segments.gapMs);
@@ -831,8 +838,20 @@ export function opportunities(metrics: Metrics): Opportunity[] {
 	if (metrics.totals.input + metrics.totals.cacheRead > 0 && metrics.cacheReadShare < CACHE_READ_MIN) {
 		push("low-cache-read-share", "global", `prompt-cache config: ${(100 * metrics.cacheReadShare).toFixed(0)}% of the input tokens are cache reads`, metrics.cacheReadShare, CACHE_READ_MIN);
 	}
-	const compactions = sum((tm) => tm.compactions);
-	if (compactions > COMPACTION_COUNT_MAX) push("high-compaction-count", "global", `context pressure: ${compactions} compactions in the sample`, compactions, COMPACTION_COUNT_MAX);
+	// Per-project rate: an absolute count over a rolling sample can only ever
+	// grow, so the rule reads compactions per task within each project — it can
+	// turn off.
+	const byProject = new Map<string, { tasks: number; compactions: number }>();
+	for (const tm of metrics.perTask) {
+		const row = byProject.get(tm.projectId) ?? { tasks: 0, compactions: 0 };
+		row.tasks++;
+		row.compactions += tm.compactions;
+		byProject.set(tm.projectId, row);
+	}
+	for (const [projectId, row] of [...byProject].sort((a, b) => b[1].compactions / b[1].tasks - a[1].compactions / a[1].tasks || a[0].localeCompare(b[0]))) {
+		const rate = row.compactions / row.tasks;
+		if (rate > COMPACTIONS_PER_TASK_MAX) push("high-compaction-rate", projectId, `${projectId}: ${rate.toFixed(2)} compactions per task (${row.compactions} compactions over ${row.tasks} tasks)`, rate, COMPACTIONS_PER_TASK_MAX);
+	}
 	const durations = metrics.perTask.map((tm) => tm.durationMs);
 	const overall = durations.length > 0 ? durations.reduce((a, b) => a + b, 0) / durations.length : 0;
 	if (overall > 0) {

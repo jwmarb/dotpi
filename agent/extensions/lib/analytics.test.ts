@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	COMPACTIONS_PER_TASK_MAX,
 	computeMetrics,
 	GAP_SHARE_MAX,
 	isWake,
@@ -714,8 +715,8 @@ describe("computeMetrics", () => {
 
 describe("opportunities", () => {
 	test("fires the named-threshold rules with stable ids, stable across identical input", () => {
-		const opps = opportunities(metricsOf(metricsFixture()));
-		const window = `${Date.parse(T(1))}..${Date.parse(T(13))}`;
+		const metrics = metricsOf(metricsFixture());
+		const opps = opportunities(metrics);
 		// The fixture fires three: the gap share (2500/8000 > GAP_SHARE_MAX), the
 		// zero cache-read share (< CACHE_READ_MIN), and m2's task-time delta
 		// (7 s against the sample's 4 s mean > MODEL_TIME_DELTA_MAX).
@@ -724,16 +725,17 @@ describe("opportunities", () => {
 			["low-cache-read-share", "global"],
 			["model-time-delta", "m2"],
 		]);
-		// The id is the sha1 of rule + scope + window: pinned by literal, and
-		// stable — a fresh parse of the same fixture yields the same ids.
+		// The id is the sha1 of rule + scope: pinned by literal, and stable — a
+		// fresh parse of the same fixture yields the same ids, and an advancing
+		// rolling window does not rotate them.
 		const sha1 = (s: string): string => createHash("sha1").update(s).digest("hex");
 		expect(opps.map((o) => o.id)).toEqual([
-			sha1(`high-gap-share|global|${window}`),
-			sha1(`low-cache-read-share|global|${window}`),
-			sha1(`model-time-delta|m2|${window}`),
+			sha1("high-gap-share|global"),
+			sha1("low-cache-read-share|global"),
+			sha1("model-time-delta|m2"),
 		]);
 		expect(opps[0]).toStrictEqual({
-			id: "b495a5f054e1cd9cfec80494a56c16c70a4c0f65",
+			id: "9aeea8fc22c72e3aae3b4b06edca3ba6f2cc001a",
 			rule: "high-gap-share",
 			scope: "global",
 			detail: "idle/waiting: 31% of the wall time is unattributed",
@@ -742,5 +744,22 @@ describe("opportunities", () => {
 		});
 		const fx2 = metricsFixture();
 		expect(opportunities(metricsOf(fx2)).map((o) => o.id)).toEqual(opps.map((o) => o.id));
+		const shifted: Metrics = { ...metrics, window: { startTs: 0, endTs: metrics.window.endTs + 86_400_000 } };
+		expect(opportunities(shifted).map((o) => o.id)).toEqual(opps.map((o) => o.id));
+	});
+
+	test("the compaction rule is a per-project rate: it fires, and it can turn off", () => {
+		const mkMetrics = (taskCount: number, compactions: number): Metrics => {
+			const lines = [sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market")];
+			for (let i = 1; i <= taskCount; i++) lines.push(userMsg(T(i * 10), `do ${i}`));
+			for (let i = 0; i < compactions; i++) lines.push(compactionMsg(T(10 + i)));
+			return computeMetrics(segmentTasks(parseTranscript(fixture(`compaction-rate-${taskCount}-${compactions}`, lines))), []);
+		};
+		const fired = opportunities(mkMetrics(1, 1)).filter((o) => o.rule === "high-compaction-rate");
+		expect(fired).toHaveLength(1);
+		expect(fired[0]!.scope).toBe("/home/joseph/market");
+		expect(fired[0]!.value).toBe(1);
+		expect(fired[0]!.threshold).toBe(COMPACTIONS_PER_TASK_MAX);
+		expect(opportunities(mkMetrics(10, 1)).some((o) => o.rule === "high-compaction-rate")).toBe(false);
 	});
 });
