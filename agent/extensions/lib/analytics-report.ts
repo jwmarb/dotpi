@@ -110,12 +110,12 @@ function segmentTotals(metrics: Metrics): Segments {
 	return sum;
 }
 
-/** The key findings: one bullet per current opportunity; the empty sample says so. */
+/** The key findings: the first 5 of the current opportunities (REPORT.md's 3–5 bullets), the overflow pointed at the Opportunities section; the empty sample says so. */
 function keyFindingsSection(opportunities: readonly Opportunity[]): string {
-	const items =
-		opportunities.length === 0
-			? `  <li class="finding">No rule fired on this sample.</li>`
-			: opportunities.map((o) => `  <li class="finding"><strong>${escapeHtml(o.rule)}</strong> on ${escapeHtml(o.scope)}: ${escapeHtml(o.detail)}</li>`).join("\n");
+	const CAP = 5;
+	const bullets = opportunities.slice(0, CAP).map((o) => `  <li class="finding"><strong>${escapeHtml(o.rule)}</strong> on ${escapeHtml(o.scope)}: ${escapeHtml(o.detail)}</li>`);
+	if (opportunities.length > CAP) bullets.push(`  <li class="finding">…and ${opportunities.length - CAP} more — see Opportunities</li>`);
+	const items = opportunities.length === 0 ? `  <li class="finding">No rule fired on this sample.</li>` : bullets.join("\n");
 	return `<h2>Key findings</h2>
 <ul>
 ${items}

@@ -132,4 +132,22 @@ describe("renderReport", () => {
 		expect(html).toContain("s&amp;&lt;g&gt;");
 		expect(html).toContain("d&lt;b&gt;&amp;amp;&lt;/b&gt;");
 	});
+
+	test("caps key findings at 5 bullets, the overflow pointing at Opportunities", () => {
+		const { metrics } = fixture();
+		const many: Opportunity[] = Array.from({ length: 8 }, (_, i) => ({
+			id: `r${i}`, rule: `rule-${i}`, scope: "global", detail: `detail ${i}`, value: 1, threshold: 0,
+		}));
+		const html = renderReport(metrics, many, { open: many, closed: [], fresh: [] });
+
+		// Key findings carry the first 5, then an overflow pointer — REPORT.md's 3–5 bullets.
+		const findings = html.slice(html.indexOf("<h2>Key findings</h2>"), html.indexOf("<h2>Headline"));
+		expect(findings).toContain("rule-0");
+		expect(findings).toContain("rule-4");
+		expect(findings).not.toContain("rule-5");
+		expect(findings).toContain("…and 3 more — see Opportunities");
+
+		// The full set stays visible in the Opportunities section.
+		expect(html).toContain("rule-7");
+	});
 });
