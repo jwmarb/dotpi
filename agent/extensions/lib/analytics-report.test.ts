@@ -64,6 +64,7 @@ const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: Oppo
 		totals: total,
 		cacheReadShare: 0,
 		residualEntries: [],
+		stopReasons: { messages: 0, errorAborted: 0 },
 	};
 	return { metrics, opportunities: [open, fresh], diff: { open: [open], closed: [closed], fresh: [fresh] } };
 };
@@ -112,6 +113,7 @@ describe("renderReport", () => {
 			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			cacheReadShare: 0,
 			residualEntries: [],
+			stopReasons: { messages: 0, errorAborted: 0 },
 		};
 		const html = renderReport(empty, [], { open: [], closed: [], fresh: [] });
 

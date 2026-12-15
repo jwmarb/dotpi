@@ -193,7 +193,7 @@
 
 **Interfaces:**
 - Consumes: Tasks 4, 5, 9.
-- Produces: `FIXTURES: Fixture[]` — held-in cases targeting one known failure (the wake-grammar boundary: an injected wake miscounted as a task start) and held-out cases covering the other segment behaviors, each with expected segment outcomes under the baseline config; the report's opportunities section shows open/closed/fresh from the sidecar diff.
+- Produces: `FIXTURES: Fixture[]` — held-in cases targeting one known failure (the wake-grammar boundary: an injected wake miscounted as a task start) and held-out cases covering the other segment behaviors, each with its expected task count under the baseline config (v1's gate metric is the wake-grammar distance — the task count; `segmentTime`'s segments are carried by the spec, not measured); the report's opportunities section shows open/closed/fresh from the sidecar diff.
 
 - [ ] **Step 1: Write the failing test** — `gate(FIXTURES, BASELINE)` accepts (baseline matches expectations); a candidate breaking the wake grammar fails held-in.
 - [ ] **Step 2: Run it to verify it fails.**

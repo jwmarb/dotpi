@@ -5,8 +5,10 @@
  * the held-out guards do not regress), a candidate that breaks the wake
  * grammar fails held-in (the known failure — an injected wake miscounted as a
  * task start — is not resolved), and a candidate that swallows every message
- * fails held-out (the overcount direction the raw-count metric never fired
- * in: the distance encoding makes "worse = larger" bidirectional).
+ * task start — is not resolved), and a candidate that swallows every message
+ * fails both splits (overcount: held-in unresolved, the guards regress — the
+ * overcount direction the raw-count metric never fired in: the distance
+ * encoding makes "worse = larger" bidirectional).
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics-fixtures.test.ts`
  */
@@ -37,12 +39,12 @@ describe("the fixture suite", () => {
 
 	test("a candidate that swallows every message is rejected — the guards fire on overcount", () => {
 		// `text.startsWith("")` is true for every message: the swallow candidate
-		// still resolves held-in (distance 1 < baseline 2) — the rejection comes
-		// from the guards, the overcount direction the raw-count metric never
-		// fired in.
+		// overcounts every spec — held-in unresolved (distance 1 against the
+		// recorded baseline's 0) AND the guards regress (distance > 0) — the
+		// overcount direction the raw-count metric never fired in.
 		const result = gate(FIXTURES, { wakePrefixes: [""] });
 		expect(result.accepted).toBe(false);
-		expect(result.heldInResolved).toBe(true);
+		expect(result.heldInResolved).toBe(false);
 		expect(result.heldOutRegressed).toBe(true);
 	});
 });

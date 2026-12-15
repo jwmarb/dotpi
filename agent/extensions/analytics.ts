@@ -60,9 +60,10 @@ const segmentTotals = (metrics: Metrics): Segments => {
  *
  * @param metrics — the run's metrics: the sample, its totals.
  * @param diff — the sidecar diff: the findings' open/closed/fresh lists.
- * @param reportPath — where the driver wrote the report.
+ * @param reportPath — where the driver wrote the report — or would: `written` says which, and the Report line reads accordingly.
+ * @param written — whether the run wrote the artifacts: the Report line reads "wrote" or names the `--report` form.
  */
-export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, reportPath: string): string {
+export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, reportPath: string, written: boolean): string {
 	const seg = segmentTotals(metrics);
 	const ranked = SEGMENT_LABELS
 		.map((label) => ({ label, ms: seg[`${label}Ms`] }))
@@ -89,7 +90,7 @@ export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, report
 		`Analytics — ${metrics.samples.tasks} task(s), ${metrics.samples.runs} child run(s), cost $${metrics.totals.total.toFixed(2)}`,
 		`Top segments: ${segments}`,
 		`Opportunities (${diff.open.length + diff.closed.length + diff.fresh.length}: ${diff.open.length} open, ${diff.closed.length} closed, ${diff.fresh.length} fresh): ${findings}`,
-		`Report: ${reportPath}`,
+		written ? `Report: ${reportPath}` : `Report (run /analytics --report to write): ${reportPath}`,
 	].join("\n");
 }
 
@@ -133,7 +134,7 @@ export function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun 
 		log: (line) => notes.push(line),
 		writeArtifacts: arg === "--report",
 	});
-	ctx.ui.notify([...notes, analyticsSummary(result.metrics, result.diff, result.reportPath)].join("\n"), "info");
+	ctx.ui.notify([...notes, analyticsSummary(result.metrics, result.diff, result.reportPath, arg === "--report")].join("\n"), "info");
 }
 
 export default function (pi: ExtensionAPI) {

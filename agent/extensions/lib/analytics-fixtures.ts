@@ -1,33 +1,47 @@
 /**
+/**
  * analytics-fixtures — the fixture suite: the improvement loop's acceptance
  * inputs. One held-in case targets the loop's known failure — the wake-grammar
  * boundary: an injected wake miscounted as a task start — and the held-out
- * cases guard the other segment behaviours; each records its expected segment
- * outcome under the baseline config ({@link BASELINE}).
+ * cases guard the other segment behaviours.
  *
  * The metric: the distance between the task count a spec segments into and
  * its recorded expected count — |count − expected|, 0 when the candidate
  * reproduces the expectation; lower is better. The distance so the gate's
  * "worse = larger" rule fires in both directions: a grammar that swallows
  * every message (overcount) regresses the guards exactly as an injected wake
- * splitting a task (undercount) does. The recorded baseline is the failure
- * side's distance from the expected — the held-in fixture's recorded failure
- * (3 tasks from one request + two wakes, expected 1) is the distance 2; the
- * held-out fixtures record 0, their expected outcome reproducing itself
- * under the baseline. The replay is {@link segmentTasks}'s walk with the
- * grammar as a parameter — the config is opaque to the gate, each fixture's
- * {@link Fixture.evaluate} interprets it (the replay driver's job); a
- * malformed config falls to the empty prefix list, every user message a task
- * start — the failure side, fails closed.
+ * splitting a task (undercount) does.
+ *
+ * The recorded baseline is 0 for every fixture — the baseline config
+ * ({@link BASELINE}, the engine's grammar) reproduces every spec's expected
+ * count — and the gate resolves a held-in fixture when the candidate's
+ * distance matches it: a candidate that merely beats the recorded failure
+ * distance still miscounts. The failure side is recorded separately
+ * (`failDistance`): the empty-prefix walk's distance from expected — 2 for
+ * the held-in spec (3 tasks from one request + two wakes, expected 1); the
+ * held-out specs' failure sides are 0, except the two that overcount by one
+ * (the pre-first wakes and the wakes-only session — the labels the old
+ * `failCount` field got wrong).
+ *
+ * Scope (v1): the gate covers the wake-grammar distance only — the task
+ * count. {@link segmentTime}'s segment outcomes are not measured: the
+ * capped-child spec carries the interval-cap behaviour and its count is the
+ * regression guard.
+ *
+ * The replay is {@link segmentTasks}'s walk with the grammar as a parameter —
+ * the config is opaque to the gate, each fixture's {@link Fixture.evaluate}
+ * interprets it (the replay driver's job); the grammar itself is the engine's
+ * {@link isWakeWith} with the candidate's prefixes — one implementation, never
+ * re-derived. A malformed config falls to the empty prefix list, every user
+ * message a task start — the failure side, fails closed.
  *
  * @module lib/analytics-fixtures
  */
 import { createHash } from "node:crypto";
 
 import type { Config, Fixture, Split } from "./analytics-gate.js";
-import { isWake, WAKE_PREFIXES, type TranscriptEntry } from "./analytics.js";
-
-/** The baseline config: the engine's wake grammar — the candidate the held-in fixtures must strictly beat. */
+import { isWakeWith, WAKE_PREFIXES, type TranscriptEntry } from "./analytics.js";
+/** The baseline config: the engine's wake grammar — the recorded outcome: every fixture's distance 0 under it. */
 export const BASELINE: Config = { wakePrefixes: WAKE_PREFIXES };
 
 /** A fixture's id — the opportunity-id shape (sha1 of `rule|scope`), the provenance's fallback key. */
@@ -92,21 +106,11 @@ function prefixesOf(config: Config): readonly string[] {
 	return prefixes.filter((prefix): prefix is string => typeof prefix === "string");
 }
 
-/** The engine's {@link isWake} with the grammar as a parameter: kanban-reminder customs are wakes by kind, a user message is a wake when its text starts with one of `prefixes`. */
-function isWakeUnder(entry: TranscriptEntry, prefixes: readonly string[]): boolean {
-	if (entry.kind === "custom") return isWake(entry);
-	if (entry.kind === "message" && entry.role === "user") {
-		const text = entry.text ?? "";
-		return prefixes.some((prefix) => text.startsWith(prefix));
-	}
-	return false;
-}
-
-/** The replay: segment the spec under the candidate's wake grammar and count the tasks — the suite's metric. */
+/** The replay: segment the spec under the candidate's wake grammar — the engine's {@link isWakeWith} — and count the tasks; the suite's metric. */
 function countTasks(entries: readonly TranscriptEntry[], prefixes: readonly string[]): number {
 	let count = 0;
 	for (const entry of entries) {
-		if (entry.kind === "message" && entry.role === "user" && !isWakeUnder(entry, prefixes)) count++;
+		if (entry.kind === "message" && entry.role === "user" && !isWakeWith(entry, prefixes)) count++;
 	}
 	return count;
 }
@@ -116,14 +120,15 @@ function countTasks(entries: readonly TranscriptEntry[], prefixes: readonly stri
 // ---------------------------------------------------------------------------
 
 /**
+/**
  * One fixture's definition: its split, its provenance trigger, its spec, and
  * the two counts the distance encoding reads — `expected`, the task count
- * under the engine's grammar, and `failCount`, the recorded failure-side
- * count (the empty prefix list, every user message a task start). The
- * recorded baseline is the failure's distance from the expected: the held-in
- * fixture records its failure (3 tasks from one request + two wakes,
- * expected 1 → distance 2); the held-out fixtures record 0 — their expected
- * outcome reproduces itself under the baseline.
+ * under the engine's grammar, and `failDistance`, the recorded failure side's
+ * distance from it (the empty prefix list, every user message a task start:
+ * 2 for the held-in spec, 0/1/0/1 for the held-out ones — the two overcount
+ * labels the old `failCount` field got wrong). The recorded baseline is 0 for
+ * every fixture — the baseline config reproduces the expectations — and the
+ * failure distance is the record of the failure, not the comparison.
  */
 interface FixtureDef {
 	readonly split: Split;
@@ -131,7 +136,7 @@ interface FixtureDef {
 	readonly trigger: string;
 	readonly spec: readonly TranscriptEntry[];
 	readonly expected: number;
-	readonly failCount: number;
+	readonly failDistance: number;
 }
 
 const FIXTURE_DEFS: readonly FixtureDef[] = [
@@ -141,7 +146,7 @@ const FIXTURE_DEFS: readonly FixtureDef[] = [
 		trigger: "an injected wake miscounted as a task start: [subagent update] and [on_halt] messages split the task at their boundaries",
 		spec: WAKE_BOUNDARY_SPEC,
 		expected: 1,
-		failCount: 3,
+		failDistance: 2,
 	},
 	{
 		split: "held-out",
@@ -149,7 +154,7 @@ const FIXTURE_DEFS: readonly FixtureDef[] = [
 		trigger: "a genuine new user request mid-delegation starts a new task — the wake grammar must not swallow it",
 		spec: MID_DELEGATION_SPEC,
 		expected: 2,
-		failCount: 2,
+		failDistance: 0,
 	},
 	{
 		split: "held-out",
@@ -157,7 +162,7 @@ const FIXTURE_DEFS: readonly FixtureDef[] = [
 		trigger: "entries before the first genuine request — wakes and the session header — belong to no task",
 		spec: PRE_FIRST_REQUEST_SPEC,
 		expected: 1,
-		failCount: 1,
+		failDistance: 1,
 	},
 	{
 		split: "held-out",
@@ -165,7 +170,7 @@ const FIXTURE_DEFS: readonly FixtureDef[] = [
 		trigger: "a child run whose .exit sidecar is missing caps at the task end — the task still counts once",
 		spec: CAPPED_CHILD_SPEC,
 		expected: 1,
-		failCount: 1,
+		failDistance: 0,
 	},
 	{
 		split: "held-out",
@@ -173,24 +178,25 @@ const FIXTURE_DEFS: readonly FixtureDef[] = [
 		trigger: "a session with only injected messages is zero tasks",
 		spec: WAKES_ONLY_SPEC,
 		expected: 0,
-		failCount: 0,
+		failDistance: 1,
 	},
 ];
 
 /**
  * The suite: each fixture's {@link Fixture.evaluate} the distance between its
  * candidate count and its expected count — |count − expected|, 0 when the
- * candidate reproduces the expectation — so the gate's "worse = larger" rule
- * fires in both directions: overcount and undercount alike regress.
+ * candidate reproduces the expectation — and the recorded baseline 0: the
+ * gate resolves a held-in fixture when the candidate's distance matches it
+ * (the expectation reproduced), so the failure side (`failDistance`) is a
+ * record, not the comparison.
  */
 export const FIXTURES: Fixture[] = FIXTURE_DEFS.map((def) => ({
 	split: def.split,
 	id: fixtureId("wake-grammar", def.scope),
 	trigger: def.trigger,
-	baseline: { metric: Math.abs(def.failCount - def.expected), resolvedIds: [] },
+	baseline: { metric: 0, resolvedIds: [] },
 	evaluate: (config: Config) => ({ metric: Math.abs(countTasks(def.spec, prefixesOf(config)) - def.expected), resolvedIds: [] }),
 }));
-
 /** The pin's input: one fixture's spec with its expected task count under the engine's grammar. */
 export interface FixtureSpec {
 	/** The fixture's scope — the pin test's name. */

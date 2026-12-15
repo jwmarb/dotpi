@@ -23,9 +23,12 @@ import {
 	isWake,
 	opportunities,
 	parseTranscript,
+	PROJECT_COST_OUTLIER_MAX,
 	readPriorSidecar,
 	segmentTasks,
 	segmentTime,
+	STOP_REASON_ERROR_MAX,
+	TOOL_SHARE_MAX,
 	type Metrics,
 	type Opportunity,
 	type PriorReport,
@@ -39,7 +42,7 @@ import {
 import analyticsExtension, { analyticsSummary, runAnalytics, type AnalyticsContext } from "../analytics.js";
 import { FIXTURE_SPECS } from "./analytics-fixtures.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
-import type { DriverOptions, DriverResult } from "../../scripts/analytics-report.js";
+import type { DriverOptions, DriverResult } from "../../../scripts/analytics-report.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -729,6 +732,7 @@ describe("computeMetrics", () => {
 			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			cacheReadShare: 0,
 			residualEntries: [],
+			stopReasons: { messages: 0, errorAborted: 0 },
 		});
 		expect(opportunities(metrics)).toEqual([]);
 		// With the transcript given, every entry is residual when nothing is in a task.
@@ -786,6 +790,59 @@ describe("opportunities", () => {
 		expect(fired[0]!.threshold).toBe(COMPACTIONS_PER_TASK_MAX);
 		expect(opportunities(mkMetrics(10, 1)).some((o) => o.rule === "high-compaction-rate")).toBe(false);
 	});
+	test("high-tool-share fires when tools dominate the wall time", () => {
+		const path = fixture("tool-share", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg(T(1), "do X"),
+			assistantMsgDur(T(2), 500),
+			toolResultMsg(T(8), { toolCallId: "c1", durationMs: 6000 }),
+			assistantMsgDur(T(9), 100),
+		]);
+		const metrics = computeMetrics(segmentTasks(parseTranscript(path)), []);
+		const fired = opportunities(metrics).filter((o) => o.rule === "high-tool-share");
+		expect(fired).toHaveLength(1);
+		expect(fired[0]!.scope).toBe("global");
+		expect(fired[0]!.value).toBe(0.75);
+		expect(fired[0]!.threshold).toBe(TOOL_SHARE_MAX);
+	});
+
+	test("the stopReason rate rule reads the reliability axis", () => {
+		const stopMsg = (ts: string, stopReason: string): string =>
+			JSON.stringify({ type: "message", id: `a-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [], stopReason } });
+		const path = fixture("stop-reason", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg(T(1), "do X"),
+			stopMsg(T(2), "error"),
+			stopMsg(T(3), "stop"),
+			stopMsg(T(4), "aborted"),
+		]);
+		const metrics = computeMetrics(segmentTasks(parseTranscript(path)), []);
+		expect(metrics.stopReasons).toEqual({ messages: 3, errorAborted: 2 });
+		const fired = opportunities(metrics).filter((o) => o.rule === "stop-reason-error-rate");
+		expect(fired).toHaveLength(1);
+		expect(fired[0]!.scope).toBe("global");
+		expect(fired[0]!.value).toBe(2 / 3);
+		expect(fired[0]!.threshold).toBe(STOP_REASON_ERROR_MAX);
+	});
+
+	test("the per-project cost outlier rule fires on a dominant project", () => {
+		const costMsg = (ts: string, total: number): string =>
+			JSON.stringify({ type: "message", id: `a-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [], provider: "p1", model: "m1", usage: { input: 1, output: 1, cacheRead: 0, cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, totalFromProvider: false } } } });
+		const taskIn = (cwd: string, total: number): Task[] => {
+			const entries = parseTranscript(fixture(`cost-${cwd.replaceAll("/", "-")}`, [
+				sessionRecord("2026-12-01T00:00:00.000Z", cwd),
+				userMsg(T(1), "do X"),
+				costMsg(T(2), total),
+			]));
+			return segmentTasks(entries);
+		};
+		const metrics = computeMetrics([...taskIn("/proj-a", 10), ...taskIn("/proj-b", 1), ...taskIn("/proj-c", 1)], []);
+		const fired = opportunities(metrics).filter((o) => o.rule === "project-cost-outlier");
+		expect(fired.map((o) => o.scope)).toEqual(["/proj-a"]);
+		expect(fired[0]!.value).toBe(2.5);
+		expect(fired[0]!.threshold).toBe(PROJECT_COST_OUTLIER_MAX);
+	});
+
 });
 
 // ---------------------------------------------------------------------------
@@ -880,6 +937,7 @@ describe("/analytics", () => {
 		totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		cacheReadShare: 0,
 		residualEntries: [],
+	stopReasons: { messages: 0, errorAborted: 0 },
 	};
 
 	/** The handler body's seams: the captured notifies and driver options, the fake ctx, and the fake run — the driver, not the corpus, is what the test reads. */
@@ -898,7 +956,7 @@ describe("/analytics", () => {
 	test("the summary contains the top segment and the opportunity count", () => {
 		const metrics = metricsOf(metricsFixture());
 		const opps = opportunities(metrics);
-		const summary = analyticsSummary(metrics, { open: opps, closed: [], fresh: [] }, "/tmp/analytics/report.html");
+		const summary = analyticsSummary(metrics, { open: opps, closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
 		// The fixture's top segment: the child's 3 s subagent span beats the
 		// parent's 2.5 s model time; the fixture fires three opportunities.
 		expect(summary).toContain("subagent");
@@ -911,13 +969,13 @@ describe("/analytics", () => {
 		const open = { id: "o1", rule: "gap-share", scope: "global", detail: "open detail", value: 0.4, threshold: 0.25 };
 		const closed = { id: "o2", rule: "tool-share", scope: "global", detail: "closed detail", value: 0.5, threshold: 0.4 };
 		const fresh = { id: "o3", rule: "cache-read", scope: "global", detail: "fresh detail", value: 0.01, threshold: 0.05 };
-		const summary = analyticsSummary(metrics, { open: [open], closed: [closed], fresh: [fresh] }, "/tmp/analytics/report.html");
+		const summary = analyticsSummary(metrics, { open: [open], closed: [closed], fresh: [fresh] }, "/tmp/analytics/report.html", true);
 		expect(summary).toContain("Opportunities (3: 1 open, 1 closed, 1 fresh)");
 		expect(summary).toContain("open detail");
 		expect(summary).toContain("fresh detail");
 		// The closed row is gone — the summary lists the live ones only.
 		expect(summary).not.toContain("closed detail");
-		const quiet = analyticsSummary(metrics, { open: [], closed: [closed], fresh: [] }, "/tmp/analytics/report.html");
+		const quiet = analyticsSummary(metrics, { open: [], closed: [closed], fresh: [] }, "/tmp/analytics/report.html", true);
 		expect(quiet).toContain("Opportunities (1: 0 open, 1 closed, 0 fresh)");
 		expect(quiet).toContain("1 closed since the prior run");
 	});
@@ -966,7 +1024,7 @@ describe("/analytics", () => {
 		const noteIdx = message.indexOf("note: from the driver");
 		expect(noteIdx).toBeGreaterThanOrEqual(0);
 		expect(message.indexOf("Analytics —")).toBeGreaterThan(noteIdx);
-		expect(message).toContain("Report: /tmp/analytics/report.html");
+		expect(message).toContain("Report (run /analytics --report to write): /tmp/analytics/report.html");
 		expect(message).toContain("Opportunities (0: 0 open, 0 closed, 0 fresh)");
 	});
 

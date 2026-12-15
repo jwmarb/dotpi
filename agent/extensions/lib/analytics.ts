@@ -322,7 +322,7 @@ export interface Task {
  * with the wakes it causes, up to the next genuine request or session end.
  * Zero genuine user messages → `[]`.
  */
-export function segmentTasks(entries: TranscriptEntry[]): Task[] {
+export function segmentTasks(entries: readonly TranscriptEntry[]): Task[] {
 	const tasks: Task[] = [];
 	let current: TranscriptEntry[] = [];
 	let projectId = "";
@@ -350,17 +350,23 @@ export function segmentTasks(entries: TranscriptEntry[]): Task[] {
 }
 
 /** True when the entry is an injected wake, not a genuine user request: a
- * user message whose text starts with a `WAKE_PREFIXES` entry, or a
- * kanban-reminder `custom` entry. Exported because the metrics count a task's
- * wake entries through it — the whole grammar, prefixes AND kinds, not the
- * prefix array alone. */
-export function isWake(entry: TranscriptEntry): boolean {
+ * user message whose text starts with one of `prefixes`, or a
+ * kanban-reminder `custom` entry. {@link isWake} is this grammar against the
+ * engine's own {@link WAKE_PREFIXES}; the fixture replay passes the
+ * candidate's grammar through {@link isWakeWith} — one implementation,
+ * prefixes AND kinds, never re-derived. */
+export function isWakeWith(entry: TranscriptEntry, prefixes: readonly string[]): boolean {
 	if (entry.kind === "custom") return entry.customType === KANBAN_WAKE_TYPE;
 	if (entry.kind === "message" && entry.role === "user") {
 		const text = entry.text ?? "";
-		return WAKE_PREFIXES.some((prefix) => text.startsWith(prefix));
+		return prefixes.some((prefix) => text.startsWith(prefix));
 	}
 	return false;
+}
+
+/** The engine's wake grammar: {@link isWakeWith} against {@link WAKE_PREFIXES}. Exported because the metrics count a task's wake entries through it — the whole grammar, not the prefix array alone. */
+export function isWake(entry: TranscriptEntry): boolean {
+	return isWakeWith(entry, WAKE_PREFIXES);
 }
 
 /** The task for one slice of entries: the first entry is the request; the
@@ -623,6 +629,8 @@ export interface Metrics {
 	cacheReadShare: number;
 	/** The transcript's entries in no task (the session header, wakes before the first request) — surfaced, not dropped, when the caller passes `entries`. */
 	residualEntries: TranscriptEntry[];
+	/** The reliability axis: the messages carrying a `stopReason`, and how many of those ended in `error`/`aborted` — the rate the `stop-reason-error-rate` rule reads. */
+	stopReasons: { messages: number; errorAborted: number };
 }
 
 /** `computeMetrics`'s optional inputs. */
@@ -713,6 +721,18 @@ export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: Metr
 		window.endTs = Math.max(...ends);
 	}
 
+	// The reliability axis: the messages carrying a stopReason, and how many
+	// of those ended in error/aborted (the spec's error/aborted stopReason rate).
+	let stopMessages = 0;
+	let stopErrorAborted = 0;
+	for (const task of tasks) {
+		for (const entry of task.entries) {
+			if (entry.kind !== "message" || entry.stopReason === undefined) continue;
+			stopMessages++;
+			if (entry.stopReason === "error" || entry.stopReason === "aborted") stopErrorAborted++;
+		}
+	}
+
 	const inTask = new Set<TranscriptEntry>();
 	for (const task of tasks) {
 		for (const entry of task.entries) inTask.add(entry);
@@ -727,6 +747,7 @@ export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: Metr
 		totals,
 		cacheReadShare: totals.cacheRead + totals.input > 0 ? totals.cacheRead / (totals.cacheRead + totals.input) : 0,
 		residualEntries: options.entries !== undefined ? options.entries.filter((entry) => !inTask.has(entry)) : [],
+		stopReasons: { messages: stopMessages, errorAborted: stopErrorAborted },
 	};
 }
 
@@ -796,6 +817,8 @@ export const TOOL_SHARE_MAX = 0.4;
 export const CACHE_READ_MIN = 0.05;
 export const COMPACTIONS_PER_TASK_MAX = 0.2;
 export const MODEL_TIME_DELTA_MAX = 0.25;
+export const STOP_REASON_ERROR_MAX = 0.05;
+export const PROJECT_COST_OUTLIER_MAX = 2;
 
 /**
  * One finding: a rule that fired, on what scope, with the measured value
@@ -815,12 +838,14 @@ export interface Opportunity {
 }
 
 /**
+/**
  * The named-threshold rules over the metrics: high gap share (idle/waiting),
- * high tool share (tool latency or retries), low cache-read share
- * (prompt-cache config), per-project compaction rate (context pressure), and
- * per-model task-time deltas (model choice). A rule fires on the sample, not
- * on a trend: the two-runs-before-deltas-mean-anything caveat is the report's,
- * not the rule's.
+ * high tool share (tool latency or retries), the error/aborted stopReason
+ * rate (the reliability axis), low cache-read share (prompt-cache config),
+ * per-project cost outliers, per-project compaction rate (context pressure),
+ * and per-model task-time deltas (model choice). A rule fires on the sample,
+ * not on a trend: the two-runs-before-deltas-mean-anything caveat is the
+ * report's, not the rule's.
  */
 export function opportunities(metrics: Metrics): Opportunity[] {
 	const out: Opportunity[] = [];
@@ -838,6 +863,27 @@ export function opportunities(metrics: Metrics): Opportunity[] {
 	if (metrics.totals.input + metrics.totals.cacheRead > 0 && metrics.cacheReadShare < CACHE_READ_MIN) {
 		push("low-cache-read-share", "global", `prompt-cache config: ${(100 * metrics.cacheReadShare).toFixed(0)}% of the input tokens are cache reads`, metrics.cacheReadShare, CACHE_READ_MIN);
 	}
+	// The reliability axis: the error/aborted stopReason rate over the messages
+	// that carry one.
+	if (metrics.stopReasons.messages > 0) {
+		const rate = metrics.stopReasons.errorAborted / metrics.stopReasons.messages;
+		if (rate > STOP_REASON_ERROR_MAX) {
+			push("stop-reason-error-rate", "global", `reliability: ${(100 * rate).toFixed(1)}% of the ${metrics.stopReasons.messages} messages carrying a stopReason ended in error/aborted`, rate, STOP_REASON_ERROR_MAX);
+		}
+	}
+	// Per-project cost outliers: a project's cost against the sample's mean
+	// project cost — a single-project sample never fires (its ratio is 1).
+	const projectCosts = metrics.projectRows.map((row) => row.cost.total);
+	const meanProjectCost = projectCosts.length > 0 ? projectCosts.reduce((a, b) => a + b, 0) / projectCosts.length : 0;
+	if (meanProjectCost > 0) {
+		for (const row of metrics.projectRows) {
+			const ratio = row.cost.total / meanProjectCost;
+			if (ratio > PROJECT_COST_OUTLIER_MAX) {
+				push("project-cost-outlier", row.projectId, `${row.projectId}: $${row.cost.total.toFixed(2)} against the sample's $${meanProjectCost.toFixed(2)} mean project cost`, ratio, PROJECT_COST_OUTLIER_MAX);
+			}
+		}
+	}
+
 	// Per-project rate: an absolute count over a rolling sample can only ever
 	// grow, so the rule reads compactions per task within each project — it can
 	// turn off.
