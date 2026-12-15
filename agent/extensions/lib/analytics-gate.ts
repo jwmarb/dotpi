@@ -7,7 +7,7 @@
  * ACCEPTED only when the held-in fixtures resolve — every held-in fixture's
  * candidate metric STRICTLY beats its recorded baseline (lower is better:
  * time-to-complete-task is the headline) — AND the held-out fixtures show no
- * regression: no held-out fixture gets worse. A rejected candidate is logged
+ * regression: no held-out fixture gets worse — a non-finite metric counts as worse. A rejected candidate is logged
  * and the baseline is never touched: the gate is pure — it reads the fixtures'
  * recorded baselines and calls each fixture's {@link Fixture.evaluate} exactly
  * once, with the candidate.
@@ -66,9 +66,9 @@ export interface ProvenanceEntry {
 export interface GateResult {
 	/** `accepted = heldInResolved && !heldOutRegressed`. */
 	accepted: boolean;
-	/** Every held-in fixture strictly improves under the candidate; vacuously true with no held-in fixtures. */
+	/** Every held-in fixture's candidate metric is finite and strictly beats its baseline; vacuously true with no held-in fixtures. */
 	heldInResolved: boolean;
-	/** Some held-out fixture gets worse under the candidate; false with no held-out fixtures. */
+	/** Some held-out fixture's candidate metric is non-finite or strictly worse than its baseline; false with no held-out fixtures. */
 	heldOutRegressed: boolean;
 	/** One record per resolved id of each held-in fixture that strictly improves, in fixture order — the record of what the candidate did, accepted or rejected. */
 	provenance: ProvenanceEntry[];
@@ -92,9 +92,9 @@ export function gate(fixtures: readonly Fixture[], candidate: Config, log?: (lin
 	const evaluated = fixtures.map((fixture) => ({ fixture, outcome: fixture.evaluate(candidate) }));
 	const heldIn = evaluated.filter(({ fixture }) => fixture.split === "held-in");
 	const heldOut = evaluated.filter(({ fixture }) => fixture.split === "held-out");
-	const improved = (entry: { fixture: Fixture; outcome: FixtureOutcome }): boolean => entry.outcome.metric < entry.fixture.baseline.metric;
+	const improved = (entry: { fixture: Fixture; outcome: FixtureOutcome }): boolean => Number.isFinite(entry.outcome.metric) && entry.outcome.metric < entry.fixture.baseline.metric;
 	const heldInResolved = heldIn.every(improved);
-	const heldOutRegressed = heldOut.some((entry) => entry.outcome.metric > entry.fixture.baseline.metric);
+	const heldOutRegressed = heldOut.some((entry) => !Number.isFinite(entry.outcome.metric) || entry.outcome.metric > entry.fixture.baseline.metric);
 	const provenance: ProvenanceEntry[] = [];
 	for (const entry of heldIn.filter(improved)) {
 		const ids = entry.outcome.resolvedIds.length > 0 ? entry.outcome.resolvedIds : [entry.fixture.id];

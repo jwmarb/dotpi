@@ -62,6 +62,29 @@ describe("gate", () => {
 		expect(result.provenance).toEqual([]);
 	});
 
+	test("a non-finite held-in metric leaves the candidate unresolved", () => {
+		const fixtures: Fixture[] = [
+			fixture({ id: "h1", evaluate: () => ({ metric: Number.NaN, resolvedIds: ["o1"] }) }),
+			fixture({ split: "held-out", id: "h2", baseline: { metric: 5, resolvedIds: [] }, evaluate: () => ({ metric: 5, resolvedIds: [] }) }),
+		];
+		const result = gate(fixtures, {});
+		expect(result.heldInResolved).toBe(false);
+		expect(result.heldOutRegressed).toBe(false);
+		expect(result.accepted).toBe(false);
+		expect(result.provenance).toEqual([]);
+	});
+
+	test("a non-finite held-out metric counts as a regression — the guard fails closed", () => {
+		const fixtures: Fixture[] = [
+			fixture({ id: "h1", evaluate: () => ({ metric: 8, resolvedIds: ["o1"] }) }),
+			fixture({ split: "held-out", id: "h2", baseline: { metric: 5, resolvedIds: [] }, evaluate: () => ({ metric: Number.NaN, resolvedIds: [] }) }),
+		];
+		const result = gate(fixtures, {});
+		expect(result.heldInResolved).toBe(true);
+		expect(result.heldOutRegressed).toBe(true);
+		expect(result.accepted).toBe(false);
+	});
+
 	test("a rejected candidate is logged; an accepted one is not", () => {
 		const lines: string[] = [];
 		const log = (line: string): void => lines.push(line);
