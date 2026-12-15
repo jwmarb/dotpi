@@ -1,9 +1,8 @@
 /**
  * The pure core of the meta-harness loop: the state/candidate types, the
  * loop's paths, the blended live score, and the model-ref hash — the parts
- * every other layer (the CLI driver, the `/harness-loop` command, the fixture
- * suite) sits on. Pure: no pi import, no writes, no I/O beyond the reads the
- * functions name, so it loads from any top level and is trivially testable
+ * suite) sits on. Pure: no pi import; every read and every write belongs to
+ * the function that does it, so it loads from any top level and is trivially
  * against a scratch dir.
  *
  * ## What is scored, and why it blends
@@ -39,8 +38,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { Dirent } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import { parseAgentFile } from "./agents.js";
 import type { GateResult } from "./analytics-gate.js";
@@ -531,4 +531,384 @@ export interface FrontierRecord {
   readonly candidateDir: string;
   readonly score: number;
   readonly createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, diffs, and apply — the candidate tree surface
+// ---------------------------------------------------------------------------
+
+/** Top-level names a snapshot copies: the candidate's editable harness surface. */
+export const SNAPSHOT_INCLUDE: readonly string[] = ["agents", "skills", "extensions", "prompts", "settings.json", "mcp.json"];
+
+/** Top-level names a snapshot drops: machine state, caches, and secrets. */
+export const SNAPSHOT_EXCLUDE: readonly string[] = ["sessions", "analytics", "subagent-runs", "pi-blackhole", "cache", "crashes.json", ".env", ".session-env.json"];
+
+/** Basenames a snapshot never copies even under an included top level. */
+const SNAPSHOT_SECRET_BASENAMES = new Set(["auth.json", "models-store.json"]);
+
+/** Basename prefixes a snapshot never copies (the `mcp-auth*` secret files). */
+const SNAPSHOT_SECRET_PREFIXES = ["mcp-auth"];
+
+/** Whether a relative path names a secret file the copy must still drop. */
+function isSnapshotSecret(relPath: string): boolean {
+  const base = basename(relPath);
+  return SNAPSHOT_SECRET_BASENAMES.has(base) || SNAPSHOT_SECRET_PREFIXES.some((p) => base.startsWith(p));
+}
+
+/**
+ * Whether an agent-dir-relative path is snapshot surface: its top-level name
+ * is in {@link SNAPSHOT_INCLUDE}, not in {@link SNAPSHOT_EXCLUDE}, not a
+ * secret, and not frozen — `agent/` + the path is checked against
+ * {@link isFrozenPath}, and a snapshot never carries a frozen file, since a
+ * candidate may never edit one.
+ *
+ * @param relPath - the path relative to an agent dir, POSIX form.
+ */
+export function isSnapshotPath(relPath: string): boolean {
+  const path = normalizeRepoPath(relPath);
+  const head = path.split("/")[0];
+  return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !isFrozenPath(`agent/${path}`);
+}
+
+/** Every file under a directory as an agent-dir-relative POSIX path, sorted. An unreadable dir contributes nothing. */
+function walkFiles(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (abs: string, rel: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const child = rel === "" ? entry.name : `${rel}/${entry.name}`;
+      if (entry.isDirectory()) walk(join(abs, entry.name), child);
+      else if (entry.isFile()) out.push(child);
+    }
+  };
+  walk(dir, "");
+  out.sort();
+  return out;
+}
+
+/**
+ * Copy the snapshot surface from one agent dir to another: every file whose
+ * relative path passes {@link isSnapshotPath} is copied with its layout
+ * preserved (directories created as needed); machine state, excluded names,
+ * secrets, and frozen paths stay behind.
+ *
+ * @param srcAgentDir - the source agent dir.
+ * @param destAgentDir - the destination agent dir.
+ * @returns the copied paths, agent-dir-relative POSIX, sorted.
+ */
+export function snapshotTree(srcAgentDir: string, destAgentDir: string): string[] {
+  const copied: string[] = [];
+  for (const rel of walkFiles(srcAgentDir)) {
+    if (!isSnapshotPath(rel)) continue;
+    const src = join(srcAgentDir, ...rel.split("/"));
+    const dest = join(destAgentDir, ...rel.split("/"));
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+    copied.push(rel);
+  }
+  return copied;
+}
+
+/** A dir's files by agent-dir-relative POSIX path, for set comparison. */
+function fileIndex(dir: string): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const rel of walkFiles(dir)) index.set(rel, join(dir, ...rel.split("/")));
+  return index;
+}
+
+/**
+ * The repo-relative POSIX paths that differ between two agent dirs: added
+ * (only in b), removed (only in a), and changed (in both, different bytes —
+ * size first, then a byte compare). Sorted and `agent/`-prefixed, the shape
+ * the audit's `changed` contract expects.
+ *
+ * @param aDir - the baseline agent dir.
+ * @param bDir - the candidate agent dir.
+ */
+export function diffTrees(aDir: string, bDir: string): string[] {
+  const a = fileIndex(aDir);
+  const b = fileIndex(bDir);
+  const changed: string[] = [];
+  for (const [rel, abs] of a) {
+    const other = b.get(rel);
+    if (other === undefined) {
+      changed.push(`agent/${rel}`);
+      continue;
+    }
+    if (statSync(abs).size !== statSync(other).size || !readFileSync(abs).equals(readFileSync(other))) changed.push(`agent/${rel}`);
+  }
+  for (const rel of b.keys()) {
+    if (!a.has(rel)) changed.push(`agent/${rel}`);
+  }
+  changed.sort();
+  return changed;
+}
+
+/**
+ * Install named files from a frontier snapshot into the live tree. A path
+ * may carry the audit's `agent/`-prefixed shape (the {@link diffTrees}
+ * output) or the snapshot's own agent-relative shape; a leading `agent/`
+ * segment is stripped for resolution. A file the snapshot lacks is skipped —
+ * a rollback never invents a file.
+ *
+ * @param frontierSnapshot - the snapshot agent dir to copy from.
+ * @param liveAgentDir - the live agent dir to install into.
+ * @param files - the paths to install, either shape.
+ * @returns the paths actually written, in the shapes given.
+ */
+export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, files: readonly string[]): string[] {
+  const written: string[] = [];
+  for (const file of files) {
+    const rel = normalizeRepoPath(file).replace(/^agent\//, "");
+    const src = join(frontierSnapshot, ...rel.split("/"));
+    if (!existsSync(src)) continue;
+    const dest = join(liveAgentDir, ...rel.split("/"));
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+    written.push(file);
+  }
+  return written;
+}
+
+// ---------------------------------------------------------------------------
+// Iteration records and promotion provenance
+// ---------------------------------------------------------------------------
+
+/** One iteration's record: what ran, what it cost, and the verdict it earned. */
+export interface IterationRecord {
+  readonly iteration: number;
+  readonly slug: string;
+  readonly mechanism: string;
+  readonly candidateDir: string;
+  readonly changed: readonly string[];
+  readonly gateAccepted: boolean;
+  readonly audit: AuditResult;
+  readonly liveScore: LiveScore | null;
+  readonly incumbentScore: number;
+  readonly verdict: "promoted" | "rejected";
+  readonly reasons: readonly string[];
+  readonly cost: number;
+  readonly at: string;
+}
+
+/** One promotion's provenance: the change, its numbers, and its rollback. */
+export interface PromotionProvenance {
+  readonly id: string;
+  readonly trigger: string;
+  readonly effect: string;
+  readonly filesChanged: readonly string[];
+  readonly before: string;
+  readonly after: string;
+  readonly at: string;
+}
+
+/**
+ * The iteration's directory name: `iterNN` plus the mechanism slugified to
+ * `[a-z0-9-]` and trimmed; past 40 characters it is cut back to the last
+ * dash so a truncated slug never ends mid-word. An empty slug yields the
+ * bare padded number.
+ *
+ * @param iteration - the iteration number, zero-padded to two digits.
+ * @param mechanism - the mechanism's description.
+ */
+export function iterationSlug(iteration: number, mechanism: string): string {
+  const full = mechanism
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "");
+  const head = full.slice(0, 40);
+  const cut = head.lastIndexOf("-");
+  const trimmed = full.length > 40 && cut > 0 ? full.slice(0, cut) : head;
+  const prefix = `iter${String(iteration).padStart(2, "0")}`;
+  return trimmed === "" ? prefix : `${prefix}-${trimmed}`;
+}
+
+/**
+ * The iteration's directory under {@link LoopPaths.iterationsDir}:
+ * `iterations/iterNN-<slug>` ({@link iterationSlug}).
+ *
+ * @param paths - the loop's paths.
+ * @param iteration - the iteration number.
+ * @param mechanism - the mechanism's description.
+ */
+export function iterationDir(paths: LoopPaths, iteration: number, mechanism: string): string {
+  return join(paths.iterationsDir, iterationSlug(iteration, mechanism));
+}
+
+// ---------------------------------------------------------------------------
+// State, history, and provenance I/O
+// ---------------------------------------------------------------------------
+
+/** The shape check of a persisted state: an object carrying iteration, frontierId, and weights. */
+function isLoopState(parsed: unknown): parsed is LoopState {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const record = parsed as Record<string, unknown>;
+  return typeof record.iteration === "number" && typeof record.frontierId === "string" && typeof record.weights === "object" && record.weights !== null;
+}
+
+/**
+ * The loop's state, or `null` when the file is missing, unreadable, or not a
+ * recognizable state — a resumed run reads the state file and never trusts a
+ * corrupt one. Never throws.
+ *
+ * @param paths - the loop's paths.
+ */
+export function readState(paths: LoopPaths): LoopState | null {
+  let text: string;
+  try {
+    text = readFileSync(paths.stateFile, "utf-8");
+  } catch {
+    return null; // missing or unreadable: no state yet
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isLoopState(parsed) ? parsed : null;
+  } catch {
+    return null; // corrupt: no state yet
+  }
+}
+
+/**
+ * Write the state atomically: `<file>.<pid>.tmp` then `renameSync` into
+ * place, mirroring `lib/settings.ts`'s one write rule — a half-written state
+ * file must not cost the loop its next run. The temp file is removed on
+ * failure and the error rethrown.
+ *
+ * @param paths - the loop's paths.
+ * @param state - the state to persist.
+ */
+export function writeState(paths: LoopPaths, state: LoopState): void {
+  const tmp = `${paths.stateFile}.${process.pid}.tmp`;
+  mkdirSync(dirname(paths.stateFile), { recursive: true });
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+    renameSync(tmp, paths.stateFile);
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // A temp file that cannot be removed is litter, not a second failure.
+    }
+    throw error;
+  }
+}
+
+/** Append one JSONL record to a file, creating its directory. */
+function appendJsonl(file: string, record: unknown): void {
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, JSON.stringify(record) + "\n");
+}
+
+/** Parse a JSONL file into its parsed lines, skipping malformed ones, in order. */
+function readJsonl(file: string): unknown[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf-8");
+  } catch {
+    return []; // no history yet
+  }
+  const out: unknown[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    try {
+      out.push(JSON.parse(trimmed));
+    } catch {
+      // a malformed line is skipped, not fatal
+    }
+  }
+  return out;
+}
+
+/**
+ * Append one iteration record to `history.jsonl` (JSONL, one record per
+ * line).
+ *
+ * @param paths - the loop's paths.
+ * @param record - the record to append.
+ */
+export function appendHistory(paths: LoopPaths, record: IterationRecord): void {
+  appendJsonl(paths.historyFile, record);
+}
+
+/**
+ * The iteration history in order; a malformed line is skipped, and a missing
+ * file is an empty history.
+ *
+ * @param paths - the loop's paths.
+ */
+export function readHistory(paths: LoopPaths): IterationRecord[] {
+  return readJsonl(paths.historyFile).filter((r): r is IterationRecord => r !== null && typeof r === "object");
+}
+
+/**
+ * Append promotion records to `provenance.jsonl` (JSONL, one record per
+ * line).
+ *
+ * @param paths - the loop's paths.
+ * @param records - the records to append.
+ */
+export function appendProvenance(paths: LoopPaths, records: readonly PromotionProvenance[]): void {
+  for (const record of records) appendJsonl(paths.provenanceFile, record);
+}
+
+/**
+ * The promotion provenance in order; a malformed line is skipped, and a
+ * missing file is an empty list.
+ *
+ * @param paths - the loop's paths.
+ */
+export function readProvenance(paths: LoopPaths): PromotionProvenance[] {
+  return readJsonl(paths.provenanceFile).filter((r): r is PromotionProvenance => r !== null && typeof r === "object");
+}
+
+/** The state pieces a restart archives; the fixture corpus stays, reusable. */
+const ARCHIVE_MOVED = ["loop_state.json", "frontier.json", "history.jsonl", "provenance.jsonl", "iterations", "frontier"] as const;
+
+/**
+ * Archive the run for a restart: `loop_state.json`, `frontier.json`,
+ * `history.jsonl`, `provenance.jsonl`, `iterations/`, and `frontier/` move
+ * into `archive/<ISO-stamp>/` (colons become dashes so the name survives
+ * Windows); `fixtures/` stays — a corpus is split metadata, reusable. The
+ * loop's state is gone afterwards: a fresh {@link readState} is `null`.
+ *
+ * @param paths - the loop's paths.
+ * @param at - the archive timestamp.
+ * @returns the archive dir.
+ */
+export function archiveForRestart(paths: LoopPaths, at: Date): string {
+  const dest = join(paths.root, "archive", at.toISOString().replace(/:/g, "-"));
+  mkdirSync(dest, { recursive: true });
+  for (const name of ARCHIVE_MOVED) {
+    const src = join(paths.root, name);
+    if (existsSync(src)) renameSync(src, join(dest, name));
+  }
+  return dest;
+}
+
+/**
+ * Roll back to a provenance id: the files of `frontier/<id>/` (the
+ * iteration's snapshot) are the restore set, and when `liveAgentDir` is
+ * given they are installed into the live tree via {@link applyToLiveTree}.
+ * Throws `rollback: unknown id "<id>"` when the id is in no provenance
+ * record and its snapshot dir is absent — a rollback never invents state.
+ * The frontier record itself is left to the caller's state write.
+ *
+ * @param paths - the loop's paths.
+ * @param id - the provenance id to roll back to.
+ * @param liveAgentDir - the live agent dir to install into, when given.
+ */
+export function rollbackProvenance(paths: LoopPaths, id: string, liveAgentDir?: string): { restored: string[]; frontierId: string } {
+  const known = readProvenance(paths).some((record) => record.id === id);
+  const snapshotDir = join(paths.frontierDir, id);
+  const hasSnapshot = existsSync(snapshotDir);
+  if (!known && !hasSnapshot) throw new Error(`rollback: unknown id "${id}"`);
+  const files = hasSnapshot ? walkFiles(snapshotDir).map((rel) => `agent/${rel}`) : [];
+  const restored = liveAgentDir === undefined ? files : applyToLiveTree(snapshotDir, liveAgentDir, files);
+  return { restored, frontierId: id };
 }

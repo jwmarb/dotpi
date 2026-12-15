@@ -7,28 +7,47 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop.test.ts`
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   ALLPASS_WEIGHT,
+  appendHistory,
+  appendProvenance,
+  applyToLiveTree,
+  archiveForRestart,
   auditCandidate,
   COST_LAMBDA,
   decidePromotion,
   DEFAULT_WEIGHTS,
+  diffTrees,
   FROZEN_PATTERNS,
   isFrozenPath,
+  isSnapshotPath,
+  iterationDir,
+  iterationSlug,
+  IterationRecord,
   LiveScore,
   loopPaths,
+  LoopState,
   MAX_BUDGET_USD,
   MAX_TURNS,
   MAX_WALL_MS,
   MIN_DELTA,
   modelRefHash,
   modelRefChanged,
+  PromotionProvenance,
+  readHistory,
+  readProvenance,
+  readState,
+  rollbackProvenance,
   scoreLive,
+  SNAPSHOT_EXCLUDE,
+  SNAPSHOT_INCLUDE,
+  snapshotTree,
   TRIALS,
+  writeState,
 } from "./harness-loop.js";
 
 /** Scratch dirs are removed after each test; the array is the cleanup list. */
@@ -73,7 +92,6 @@ function agentDirWith(settings: {
   }
   return dir;
 }
-
 describe("the verbatim constants", () => {
   test("the scoring weights and limits are the spec's exact values", () => {
     expect(ALLPASS_WEIGHT).toBe(0.5);
@@ -341,5 +359,220 @@ describe("modelRefChanged: real settings keys and frontmatter", () => {
   test("unrecognizable texts fail closed: any raw difference is a change", () => {
     expect(modelRefChanged("random", "other")).toBe(true);
     expect(modelRefChanged("random", "random")).toBe(false);
+  });
+});
+
+/** A fresh scratch dir, cleaned up with the others. */
+function tmpDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "harness-loop-test-"));
+  made.push(dir);
+  return dir;
+}
+
+/** A loop-state record for the I/O tests: iteration <n>, frozen at <n>. */
+function stateOf(iteration: number): LoopState {
+  return {
+    iteration,
+    frontierId: `f${iteration}`,
+    modelRefHash: "a".repeat(64),
+    weights: DEFAULT_WEIGHTS,
+    startedAt: "2026-12-14T00:00:00.000Z",
+    frontierScore: 0.5,
+    frontierEvidence: [],
+  };
+}
+
+function recordOf(iteration: number): IterationRecord {
+  return {
+    iteration,
+    slug: iterationSlug(iteration, `mechanism ${iteration}`),
+    mechanism: `mechanism ${iteration}`,
+    candidateDir: `iterations/iter${String(iteration).padStart(2, "0")}-mechanism-${iteration}`,
+    changed: ["agent/extensions/lib/analytics.ts"],
+    gateAccepted: true,
+    audit: { clean: true, violations: [] },
+    liveScore: null,
+    incumbentScore: 0.4,
+    verdict: "rejected",
+    reasons: ["min_delta"],
+    cost: 0.1,
+    at: "2026-12-14T00:00:00.000Z",
+  };
+}
+
+const provenanceOf = (id: string): PromotionProvenance => ({
+  id,
+  trigger: "fixture guard-7",
+  effect: "0.40 → 0.55",
+  filesChanged: ["agent/extensions/lib/analytics.ts"],
+  before: "0.40",
+  after: "0.55",
+  at: "2026-12-14T00:00:00.000Z",
+});
+
+describe("iterationSlug and iterationDir", () => {
+  test("iterationSlug pads and slugifies", () => {
+    expect(iterationSlug(3, "Add a wake-grammar guard to the kanban reminder path!")).toBe("iter03-add-a-wake-grammar-guard-to-the-kanban");
+  });
+
+  test("a mechanism with no slug characters yields the bare padded number", () => {
+    expect(iterationSlug(7, "!!!")).toBe("iter07");
+  });
+
+  test("iterationDir sits under paths.iterationsDir with the slug as its name", () => {
+    const paths = loopPaths(tmpDir());
+    expect(iterationDir(paths, 3, "wake-grammar guard")).toBe(join(paths.iterationsDir, "iter03-wake-grammar-guard"));
+  });
+});
+
+describe("isSnapshotPath and the snapshot lists", () => {
+  test("the snapshot lists are the brief's verbatim", () => {
+    expect(SNAPSHOT_INCLUDE).toStrictEqual(["agents", "skills", "extensions", "prompts", "settings.json", "mcp.json"]);
+    expect(SNAPSHOT_EXCLUDE).toStrictEqual(["sessions", "analytics", "subagent-runs", "pi-blackhole", "cache", "crashes.json", ".env", ".session-env.json"]);
+  });
+
+  test("isSnapshotPath keeps the harness surface and drops machine state and frozen paths", () => {
+    for (const p of ["agents/worker.md", "skills/finance/fundamental-analysis/SKILL.md", "extensions/lib/analytics.ts", "settings.json"]) expect(isSnapshotPath(p)).toBe(true);
+    for (const p of ["sessions/proj-a/s.jsonl", "analytics/meta-harness/loop_state.json", "subagent-runs/sub-1/exit", ".env", "crashes.json",
+                     "extensions/lib/harness-loop.ts", "extensions/lib/analytics-gate.ts"]) expect(isSnapshotPath(p)).toBe(false);
+  });
+
+  test("isSnapshotPath drops secrets the include list never names", () => {
+    expect(isSnapshotPath("mcp-auth.json")).toBe(false);
+    expect(isSnapshotPath("agents/auth.json")).toBe(false);
+    expect(isSnapshotPath("agents/models-store.json")).toBe(false);
+  });
+});
+
+describe("snapshotTree, diffTrees, applyToLiveTree", () => {
+  test("snapshotTree copies the surface, skips state and frozen files; diffTrees sees a one-file edit", () => {
+    const src = tmpDir();
+    const dest = tmpDir();
+    mkdirSync(join(src, "agents"), { recursive: true });
+    mkdirSync(join(src, "skills", "x"), { recursive: true });
+    mkdirSync(join(src, "extensions", "lib"), { recursive: true });
+    mkdirSync(join(src, "analytics", "meta-harness"), { recursive: true });
+    writeFileSync(join(src, "agents", "worker.md"), "---\nname: worker\ndescription: d\n---\n");
+    writeFileSync(join(src, "skills", "x", "SKILL.md"), "# x\n");
+    writeFileSync(join(src, "extensions", "lib", "analytics.ts"), "export const a = 1;\n");
+    writeFileSync(join(src, "extensions", "lib", "harness-loop.ts"), "// frozen\n");
+    writeFileSync(join(src, "settings.json"), "{}");
+    writeFileSync(join(src, "analytics", "meta-harness", "loop_state.json"), "{}");
+    writeFileSync(join(src, ".env"), "K=V\n");
+    const copied = snapshotTree(src, dest);
+    expect(copied).toEqual(["agents/worker.md", "extensions/lib/analytics.ts", "settings.json", "skills/x/SKILL.md"]);
+    expect(readFileSync(join(dest, "agents", "worker.md"), "utf-8")).toBe("---\nname: worker\ndescription: d\n---\n");
+    expect(existsSync(join(dest, "extensions", "lib", "harness-loop.ts"))).toBe(false);
+    expect(existsSync(join(dest, "analytics"))).toBe(false);
+    expect(existsSync(join(dest, ".env"))).toBe(false);
+    // edit one surface file in src: diffTrees names every difference, agent/-prefixed POSIX
+    writeFileSync(join(src, "skills", "x", "SKILL.md"), "# x v2\n");
+    // plus the state and frozen files the snapshot left behind — and identical trees, no diff
+    expect(diffTrees(src, dest)).toEqual([
+      "agent/.env",
+      "agent/analytics/meta-harness/loop_state.json",
+      "agent/extensions/lib/harness-loop.ts",
+      "agent/skills/x/SKILL.md",
+    ]);
+    expect(diffTrees(dest, dest)).toEqual([]);
+  });
+
+  test("diffTrees names adds, removals, and content changes, sorted", () => {
+    const a = tmpDir();
+    const b = tmpDir();
+    writeFileSync(join(a, "keep.txt"), "k");
+    writeFileSync(join(a, "gone.txt"), "g");
+    writeFileSync(join(b, "keep.txt"), "k2");
+    writeFileSync(join(b, "new.txt"), "n");
+    expect(diffTrees(a, b)).toEqual(["agent/gone.txt", "agent/keep.txt", "agent/new.txt"]);
+  });
+
+  test("applyToLiveTree installs only the named files and skips what the snapshot lacks", () => {
+    const snap = tmpDir();
+    const live = tmpDir();
+    mkdirSync(join(snap, "skills", "x"), { recursive: true });
+    mkdirSync(join(live, "agents"), { recursive: true });
+    writeFileSync(join(snap, "skills", "x", "SKILL.md"), "v2\n");
+    writeFileSync(join(live, "agents", "worker.md"), "keep\n");
+    const wrote = applyToLiveTree(snap, live, ["agent/skills/x/SKILL.md", "agent/agents/other.md", "skills/x/SKILL.md"]);
+    expect(wrote).toEqual(["agent/skills/x/SKILL.md", "skills/x/SKILL.md"]);
+    expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v2\n");
+    expect(readFileSync(join(live, "agents", "worker.md"), "utf-8")).toBe("keep\n");
+    expect(existsSync(join(live, "agents", "other.md"))).toBe(false);
+  });
+});
+
+describe("loop state, history, and provenance I/O", () => {
+  test("writeState → readState round-trips; a corrupt state file reads as null", () => {
+    const paths = loopPaths(tmpDir());
+    writeState(paths, stateOf(2));
+    expect(readState(paths)).toEqual(stateOf(2));
+    writeFileSync(paths.stateFile, "not json");
+    expect(readState(paths)).toBeNull();
+    expect(readState(loopPaths(tmpDir()))).toBeNull();
+  });
+
+  test("appendHistory skips a malformed line and keeps order", () => {
+    const paths = loopPaths(tmpDir());
+    appendHistory(paths, recordOf(1));
+    appendHistory(paths, recordOf(2));
+    appendFileSync(paths.historyFile, "not json\n");
+    const history = readHistory(paths);
+    expect(history.length).toBe(2);
+    expect(history[0].iteration).toBe(1);
+    expect(history[1].iteration).toBe(2);
+    expect(readHistory(loopPaths(tmpDir()))).toEqual([]);
+  });
+
+  test("appendProvenance → readProvenance round-trips", () => {
+    const paths = loopPaths(tmpDir());
+    appendProvenance(paths, [provenanceOf("p1"), provenanceOf("p2")]);
+    expect(readProvenance(paths)).toEqual([provenanceOf("p1"), provenanceOf("p2")]);
+    expect(readProvenance(loopPaths(tmpDir()))).toEqual([]);
+  });
+});
+
+describe("archiveForRestart and rollbackProvenance", () => {
+  test("archiveForRestart moves history and state, keeps fixtures, and a fresh readState is null", () => {
+    const paths = loopPaths(tmpDir());
+    writeState(paths, stateOf(4));
+    appendHistory(paths, recordOf(4));
+    appendProvenance(paths, [provenanceOf("f4")]);
+    writeFileSync(paths.frontierFile, JSON.stringify({ id: "f4", iteration: 4, candidateDir: "x", score: 0.5, createdAt: "t" }));
+    mkdirSync(join(paths.iterationsDir, "iter04-x"), { recursive: true });
+    writeFileSync(join(paths.iterationsDir, "iter04-x", "results.json"), "{}");
+    mkdirSync(join(paths.frontierDir, "f4"), { recursive: true });
+    writeFileSync(join(paths.frontierDir, "f4", "marker.txt"), "m");
+    mkdirSync(paths.fixturesDir, { recursive: true });
+    writeFileSync(join(paths.fixturesDir, "manifest.json"), "{}");
+    const archive = archiveForRestart(paths, new Date("2026-12-15T10:20:30.678Z"));
+    expect(archive).toBe(join(paths.root, "archive", "2026-12-15T10-20-30.678Z"));
+    expect(readState(paths)).toBeNull();
+    expect(existsSync(paths.historyFile)).toBe(false);
+    expect(readFileSync(join(archive, "history.jsonl"), "utf-8")).toContain("\"iteration\":4");
+    expect(existsSync(join(archive, "iterations", "iter04-x", "results.json"))).toBe(true);
+    expect(existsSync(join(archive, "frontier", "f4", "marker.txt"))).toBe(true);
+    expect(existsSync(join(archive, "frontier.json"))).toBe(true);
+    expect(existsSync(join(paths.fixturesDir, "manifest.json"))).toBe(true);
+  });
+
+  test("rollbackProvenance restores that provenance id's snapshot and reports the files", () => {
+    const paths = loopPaths(tmpDir());
+    const snapshot = join(paths.frontierDir, "f7");
+    mkdirSync(join(snapshot, "skills", "x"), { recursive: true });
+    writeFileSync(join(snapshot, "skills", "x", "SKILL.md"), "v7\n");
+    appendProvenance(paths, [provenanceOf("f7")]);
+    const live = tmpDir();
+    mkdirSync(join(live, "skills", "x"), { recursive: true });
+    writeFileSync(join(live, "skills", "x", "SKILL.md"), "v9\n");
+    const result = rollbackProvenance(paths, "f7", live);
+    expect(result.frontierId).toBe("f7");
+    expect(result.restored).toEqual(["agent/skills/x/SKILL.md"]);
+    expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v7\n");
+  });
+
+  test("rollbackProvenance throws on an id in no provenance record and no snapshot", () => {
+    const paths = loopPaths(tmpDir());
+    expect(() => rollbackProvenance(paths, "nope")).toThrow('rollback: unknown id "nope"');
   });
 });
