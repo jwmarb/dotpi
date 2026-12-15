@@ -3,8 +3,8 @@
  * blended live score, the loop-state paths, the model-ref hash, and the
  * verbatim scoring constants — plus the loop driver (`runLoop`,
  * `renderProposerPrompt`, `summarizeLoop`) over its injectable proposer and
- * evaluator seams. The command-level suite (`../harness-loop.ts`) comes with
- * the later tasks; this one is the core's.
+ * evaluator seams — plus the `/harness-loop` command (`../harness-loop.ts`):
+ * its orchestrator-only registration, and the handler body's seams.
  *
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop.test.ts`
  */
@@ -65,6 +65,8 @@ import {
 import type { Opportunity } from "./analytics.js";
 import { heldOutRefs } from "./harness-loop-replay.js";
 
+import harnessLoopExtension, { runHarnessLoop, type CliDriver, type HarnessLoopContext } from "../harness-loop.js";
+import { type CliOptions } from "../../../scripts/harness-loop.js";
 /** Scratch dirs are removed after each test; the array is the cleanup list. */
 const made: string[] = [];
 
@@ -1109,4 +1111,91 @@ describe("renderProposerPrompt and summarizeLoop", () => {
     expect(text).toContain("frontier");
     expect(text).toContain(r.summary.frontierId);
   });
+});
+
+// ---------------------------------------------------------------------------
+// /harness-loop command (agent/extensions/harness-loop.ts)
+// ---------------------------------------------------------------------------
+
+describe("/harness-loop", () => {
+	type Command = { description?: string; handler: (args: string, ctx: never) => Promise<void> };
+
+	/** The fake pi `analytics.test.ts` uses: `registerCommand` captures, and the registration is the whole contract the child-bail test reads. */
+	const register = (): Map<string, Command> => {
+		const commands = new Map<string, Command>();
+		harnessLoopExtension({ registerCommand: (name: string, def: Command) => void commands.set(name, def) } as never);
+		return commands;
+	};
+
+	/** The handler body's seams: the captured notifies and driver calls, the fake ctx, and the recording driver — the driver, not the corpus, is what the test reads. */
+	const handlerHarness = (): { notifies: Array<[string, string]>; calls: CliOptions[]; ctx: HarnessLoopContext; run: CliDriver } => {
+		const notifies: Array<[string, string]> = [];
+		const calls: CliOptions[] = [];
+		const run: CliDriver = async (options) => {
+			calls.push(options);
+			return "status text";
+		};
+		const ctx: HarnessLoopContext = { ui: { notify: (message, type) => void notifies.push([message, type ?? "info"]) } };
+		return { notifies, calls, ctx, run };
+	};
+
+	test("a child context (PI_SUBAGENT_RUN_ID) registers nothing", () => {
+		const saved = process.env.PI_SUBAGENT_RUN_ID;
+		process.env.PI_SUBAGENT_RUN_ID = "sub-test";
+		let commands: Map<string, Command>;
+		try {
+			commands = register();
+		} finally {
+			if (saved === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = saved;
+		}
+		expect(commands.size).toBe(0);
+	});
+
+	test("the orchestrator registers /harness-loop", () => {
+		const saved = process.env.PI_SUBAGENT_RUN_ID;
+		delete process.env.PI_SUBAGENT_RUN_ID;
+		let commands: Map<string, Command>;
+		try {
+			commands = register();
+		} finally {
+			if (saved === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = saved;
+		}
+		expect(commands.has("harness-loop")).toBe(true);
+		expect(commands.get("harness-loop")!.description).toBe("Evolve the harness: run | status | rollback <id> | audit | fixtures (orchestrator only)");
+	});
+
+	test("a bare /harness-loop shows status and never runs the loop", async () => {
+		const h = handlerHarness();
+		await runHarnessLoop("", h.ctx, h.run);
+		expect(h.calls.map((c) => c.command)).toEqual(["status"]);
+		expect(h.notifies).toEqual([["status text", "info"]]);
+	});
+
+	test("/harness-loop run --apply passes apply through to the driver", async () => {
+		const h = handlerHarness();
+		await runHarnessLoop("run --apply", h.ctx, h.run);
+		expect(h.calls).toHaveLength(1);
+		expect(h.calls[0]!.apply).toBe(true);
+		expect(h.notifies).toEqual([["status text", "info"]]);
+	});
+
+	test("an unknown argument notifies the usage warning and never runs the driver", async () => {
+		const h = handlerHarness();
+		await runHarnessLoop("--bogus", h.ctx, h.run);
+		expect(h.notifies).toEqual([[expect.stringContaining("usage: /harness-loop"), "warning"]]);
+		expect(h.calls).toHaveLength(0);
+	});
+
+	test("a driver rejection notifies the error and does not throw out of the command", async () => {
+		const h = handlerHarness();
+		const failing: CliDriver = async () => {
+			throw new Error("driver died");
+		};
+		await runHarnessLoop("status", h.ctx, failing);
+		expect(h.notifies[0]![0]).toContain("harness-loop: driver died");
+		expect(h.notifies[0]![1]).toBe("error");
+		expect(h.notifies[0]![0]).toContain("loop state");
+	});
 });
