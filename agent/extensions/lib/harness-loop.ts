@@ -547,7 +547,11 @@ export const SNAPSHOT_EXCLUDE: readonly string[] = ["sessions", "analytics", "su
 const SNAPSHOT_SECRET_BASENAMES = new Set(["auth.json", "models-store.json"]);
 
 /** Basename prefixes a snapshot never copies (the `mcp-auth*` secret files). */
+/** Basename prefixes a snapshot never copies (the `mcp-auth*` secret files). */
 const SNAPSHOT_SECRET_PREFIXES = ["mcp-auth"];
+
+/** Basenames a snapshot drops at every depth: build artifacts and VCS state. */
+const SNAPSHOT_EXCLUDED_BASENAMES = new Set(["node_modules", "target", ".git"]);
 
 /** Whether a relative path names a secret file the copy must still drop. */
 function isSnapshotSecret(relPath: string): boolean {
@@ -555,35 +559,46 @@ function isSnapshotSecret(relPath: string): boolean {
   return SNAPSHOT_SECRET_BASENAMES.has(base) || SNAPSHOT_SECRET_PREFIXES.some((p) => base.startsWith(p));
 }
 
+/** Whether any segment of a relative path is a basename a snapshot never copies. */
+function hasSnapshotExcludedSegment(relPath: string): boolean {
+  return normalizeRepoPath(relPath).split("/").some((segment) => SNAPSHOT_EXCLUDED_BASENAMES.has(segment));
+}
 /**
  * Whether an agent-dir-relative path is snapshot surface: its top-level name
  * is in {@link SNAPSHOT_INCLUDE}, not in {@link SNAPSHOT_EXCLUDE}, not a
- * secret, and not frozen — `agent/` + the path is checked against
- * {@link isFrozenPath}, and a snapshot never carries a frozen file, since a
- * candidate may never edit one.
+ * secret, carries no {@link SNAPSHOT_EXCLUDED_BASENAMES} segment (build
+ * artifacts, VCS state), and not frozen — `agent/` + the path is checked
+ * against {@link isFrozenPath}, and a snapshot never carries a frozen file,
+ * since a candidate may never edit one.
  *
  * @param relPath - the path relative to an agent dir, POSIX form.
  */
 export function isSnapshotPath(relPath: string): boolean {
   const path = normalizeRepoPath(relPath);
   const head = path.split("/")[0];
-  return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !isFrozenPath(`agent/${path}`);
+  return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !hasSnapshotExcludedSegment(path) && !isFrozenPath(`agent/${path}`);
 }
-
-/** Every file under a directory as an agent-dir-relative POSIX path, sorted. An unreadable dir contributes nothing. */
-function walkFiles(dir: string): string[] {
+/**
+ * Every file under a directory as an agent-dir-relative POSIX path, sorted.
+ * An unreadable dir contributes nothing by default; `onUnreadable: "throw"`
+ * rethrows instead — the diff and the restore walk need that: a subtree that
+ * cannot be read must not report false equality.
+ */
+function walkFiles(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onUnreadable: "skip" }): string[] {
   const out: string[] = [];
   const walk = (abs: string, rel: string): void => {
     let entries: Dirent[];
     try {
       entries = readdirSync(abs, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (opts.onUnreadable === "throw") throw error;
       return;
     }
     for (const entry of entries) {
       const child = rel === "" ? entry.name : `${rel}/${entry.name}`;
-      if (entry.isDirectory()) walk(join(abs, entry.name), child);
-      else if (entry.isFile()) out.push(child);
+      if (entry.isDirectory()) {
+        if (!SNAPSHOT_EXCLUDED_BASENAMES.has(entry.name)) walk(join(abs, entry.name), child);
+      } else if (entry.isFile()) out.push(child);
     }
   };
   walk(dir, "");
@@ -595,7 +610,8 @@ function walkFiles(dir: string): string[] {
  * Copy the snapshot surface from one agent dir to another: every file whose
  * relative path passes {@link isSnapshotPath} is copied with its layout
  * preserved (directories created as needed); machine state, excluded names,
- * secrets, and frozen paths stay behind.
+ * preserved (directories created as needed); machine state, excluded names,
+ * secrets, build artifacts, and frozen paths stay behind.
  *
  * @param srcAgentDir - the source agent dir.
  * @param destAgentDir - the destination agent dir.
@@ -615,12 +631,11 @@ export function snapshotTree(srcAgentDir: string, destAgentDir: string): string[
 }
 
 /** A dir's files by agent-dir-relative POSIX path, for set comparison. */
-function fileIndex(dir: string): Map<string, string> {
+function fileIndex(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onUnreadable: "skip" }): Map<string, string> {
   const index = new Map<string, string>();
-  for (const rel of walkFiles(dir)) index.set(rel, join(dir, ...rel.split("/")));
+  for (const rel of walkFiles(dir, opts)) index.set(rel, join(dir, ...rel.split("/")));
   return index;
 }
-
 /**
  * The repo-relative POSIX paths that differ between two agent dirs: added
  * (only in b), removed (only in a), and changed (in both, different bytes —
@@ -631,8 +646,8 @@ function fileIndex(dir: string): Map<string, string> {
  * @param bDir - the candidate agent dir.
  */
 export function diffTrees(aDir: string, bDir: string): string[] {
-  const a = fileIndex(aDir);
-  const b = fileIndex(bDir);
+  const a = fileIndex(aDir, { onUnreadable: "throw" });
+  const b = fileIndex(bDir, { onUnreadable: "throw" });
   const changed: string[] = [];
   for (const [rel, abs] of a) {
     const other = b.get(rel);
@@ -650,11 +665,14 @@ export function diffTrees(aDir: string, bDir: string): string[] {
 }
 
 /**
+/**
  * Install named files from a frontier snapshot into the live tree. A path
  * may carry the audit's `agent/`-prefixed shape (the {@link diffTrees}
  * output) or the snapshot's own agent-relative shape; a leading `agent/`
- * segment is stripped for resolution. A file the snapshot lacks is skipped —
- * a rollback never invents a file.
+ * segment is stripped for resolution. A path that is not repo-relative —
+ * empty, absolute, or carrying a `..` segment — throws rather than writing
+ * outside the live dir. A file the snapshot lacks is skipped — a rollback
+ * never invents a file.
  *
  * @param frontierSnapshot - the snapshot agent dir to copy from.
  * @param liveAgentDir - the live agent dir to install into.
@@ -665,6 +683,7 @@ export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, 
   const written: string[] = [];
   for (const file of files) {
     const rel = normalizeRepoPath(file).replace(/^agent\//, "");
+    if (!isRepoRelativePath(rel)) throw new Error(`applyToLiveTree: not repo-relative: "${file}"`);
     const src = join(frontierSnapshot, ...rel.split("/"));
     if (!existsSync(src)) continue;
     const dest = join(liveAgentDir, ...rel.split("/"));
@@ -674,7 +693,6 @@ export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, 
   }
   return written;
 }
-
 // ---------------------------------------------------------------------------
 // Iteration records and promotion provenance
 // ---------------------------------------------------------------------------
@@ -867,15 +885,45 @@ export function readProvenance(paths: LoopPaths): PromotionProvenance[] {
   return readJsonl(paths.provenanceFile).filter((r): r is PromotionProvenance => r !== null && typeof r === "object");
 }
 
-/** The state pieces a restart archives; the fixture corpus stays, reusable. */
-const ARCHIVE_MOVED = ["loop_state.json", "frontier.json", "history.jsonl", "provenance.jsonl", "iterations", "frontier"] as const;
+/** The state pieces a restart archives, directories first; the fixture corpus stays, reusable. */
+const ARCHIVE_MOVED = ["iterations", "frontier", "loop_state.json", "frontier.json", "history.jsonl", "provenance.jsonl"] as const;
+
+/** The Windows transient-rename backoff: EPERM/EBUSY/EACCES retry at 25/50/100 ms. */
+const RENAME_RETRY_DELAYS_MS = [25, 50, 100] as const;
+
+/** A synchronous sleep (the store-kernel `busy.ts` pattern). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 /**
- * Archive the run for a restart: `loop_state.json`, `frontier.json`,
- * `history.jsonl`, `provenance.jsonl`, `iterations/`, and `frontier/` move
- * into `archive/<ISO-stamp>/` (colons become dashes so the name survives
- * Windows); `fixtures/` stays — a corpus is split metadata, reusable. The
- * loop's state is gone afterwards: a fresh {@link readState} is `null`.
+ * Rename, retrying the Windows transient failures: EPERM/EBUSY/EACCES retry
+ * at 25/50/100 ms, any other error throws at once. A mid-archive failure
+ * must not strand a directory while the state file it belongs to moves on.
+ */
+function renameWithRetry(from: string, to: string): void {
+  let lastError: unknown;
+  for (const delay of [0, ...RENAME_RETRY_DELAYS_MS]) {
+    if (delay > 0) sleepSync(delay);
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Archive the run for a restart: `iterations/` and `frontier/` move first,
+ * then `loop_state.json`, `frontier.json`, `history.jsonl`, and
+ * `provenance.jsonl`, into `archive/<ISO-stamp>/` (colons become dashes so
+ * the name survives Windows); renames retry the Windows transient failures
+ * (25/50/100 ms); `fixtures/` stays — a corpus is split metadata, reusable.
+ * The loop's state is gone afterwards: a fresh {@link readState} is `null`.
  *
  * @param paths - the loop's paths.
  * @param at - the archive timestamp.
@@ -886,18 +934,19 @@ export function archiveForRestart(paths: LoopPaths, at: Date): string {
   mkdirSync(dest, { recursive: true });
   for (const name of ARCHIVE_MOVED) {
     const src = join(paths.root, name);
-    if (existsSync(src)) renameSync(src, join(dest, name));
+    if (existsSync(src)) renameWithRetry(src, join(dest, name));
   }
   return dest;
 }
-
 /**
  * Roll back to a provenance id: the files of `frontier/<id>/` (the
- * iteration's snapshot) are the restore set, and when `liveAgentDir` is
- * given they are installed into the live tree via {@link applyToLiveTree}.
- * Throws `rollback: unknown id "<id>"` when the id is in no provenance
- * record and its snapshot dir is absent — a rollback never invents state.
- * The frontier record itself is left to the caller's state write.
+ * iteration's snapshot) are the restore set, filtered through
+ * {@link isSnapshotPath} — a hand-planted file the filter rejects is not
+ * restored — and when `liveAgentDir` is given they are installed into the
+ * live tree via {@link applyToLiveTree}. Throws `rollback: unknown id
+ * "<id>"` when the id is in no provenance record and its snapshot dir is
+ * absent — a rollback never invents state. The frontier record itself is
+ * left to the caller's state write.
  *
  * @param paths - the loop's paths.
  * @param id - the provenance id to roll back to.
@@ -908,7 +957,7 @@ export function rollbackProvenance(paths: LoopPaths, id: string, liveAgentDir?: 
   const snapshotDir = join(paths.frontierDir, id);
   const hasSnapshot = existsSync(snapshotDir);
   if (!known && !hasSnapshot) throw new Error(`rollback: unknown id "${id}"`);
-  const files = hasSnapshot ? walkFiles(snapshotDir).map((rel) => `agent/${rel}`) : [];
+  const files = hasSnapshot ? walkFiles(snapshotDir, { onUnreadable: "throw" }).filter(isSnapshotPath).map((rel) => `agent/${rel}`) : [];
   const restored = liveAgentDir === undefined ? files : applyToLiveTree(snapshotDir, liveAgentDir, files);
   return { restored, frontierId: id };
 }

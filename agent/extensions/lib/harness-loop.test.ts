@@ -437,6 +437,13 @@ describe("isSnapshotPath and the snapshot lists", () => {
                      "extensions/lib/harness-loop.ts", "extensions/lib/analytics-gate.ts"]) expect(isSnapshotPath(p)).toBe(false);
   });
 
+
+  test("isSnapshotPath drops build artifacts at any depth — node_modules, target, .git", () => {
+    expect(isSnapshotPath("extensions/x/node_modules/pkg/index.js")).toBe(false);
+    expect(isSnapshotPath("extensions/x/target/debug/x")).toBe(false);
+    expect(isSnapshotPath("extensions/x/.git/HEAD")).toBe(false);
+    expect(isSnapshotPath("extensions/lib/analytics.ts")).toBe(true);
+  });
   test("isSnapshotPath drops secrets the include list never names", () => {
     expect(isSnapshotPath("mcp-auth.json")).toBe(false);
     expect(isSnapshotPath("agents/auth.json")).toBe(false);
@@ -499,6 +506,39 @@ describe("snapshotTree, diffTrees, applyToLiveTree", () => {
     expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v2\n");
     expect(readFileSync(join(live, "agents", "worker.md"), "utf-8")).toBe("keep\n");
     expect(existsSync(join(live, "agents", "other.md"))).toBe(false);
+  });
+
+  test("snapshotTree skips nested node_modules, target, and .git directories", () => {
+    const src = tmpDir();
+    const dest = tmpDir();
+    mkdirSync(join(src, "extensions", "x", "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(src, "extensions", "x", "target", "debug"), { recursive: true });
+    mkdirSync(join(src, "extensions", "x", ".git"), { recursive: true });
+    mkdirSync(join(src, "skills", "x"), { recursive: true });
+    writeFileSync(join(src, "extensions", "x", "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    writeFileSync(join(src, "extensions", "x", "target", "debug", "x"), "bin\n");
+    writeFileSync(join(src, "extensions", "x", ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(src, "skills", "x", "SKILL.md"), "# x\n");
+    expect(snapshotTree(src, dest)).toEqual(["skills/x/SKILL.md"]);
+    expect(existsSync(join(dest, "extensions"))).toBe(false);
+  });
+
+  test("applyToLiveTree refuses a path that escapes the live dir", () => {
+    const snap = tmpDir();
+    const live = tmpDir();
+    mkdirSync(join(snap, "skills"), { recursive: true });
+    writeFileSync(join(snap, "skills", "x.md"), "x\n");
+    expect(() => applyToLiveTree(snap, live, ["skills/x.md", "agent/../../x.md"])).toThrow('applyToLiveTree: not repo-relative: "agent/../../x.md"');
+    expect(existsSync(join(live, "..", "..", "x.md"))).toBe(false);
+    expect(existsSync(join(live, "skills", "x.md"))).toBe(true);
+  });
+
+  test("diffTrees throws on an unreadable subtree; copies skip it", () => {
+    const a = tmpDir();
+    const b = tmpDir();
+    writeFileSync(join(b, "keep.txt"), "k");
+    expect(() => diffTrees(join(a, "missing"), b)).toThrow(/ENOENT/);
+    expect(snapshotTree(join(a, "missing"), b)).toEqual([]);
   });
 });
 
@@ -571,8 +611,41 @@ describe("archiveForRestart and rollbackProvenance", () => {
     expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v7\n");
   });
 
+  test("rollbackProvenance restores only isSnapshotPath-filtered files — a frozen file in the snapshot is not restored", () => {
+    const paths = loopPaths(tmpDir());
+    const snapshot = join(paths.frontierDir, "f8");
+    mkdirSync(join(snapshot, "skills", "x"), { recursive: true });
+    mkdirSync(join(snapshot, "extensions", "lib"), { recursive: true });
+    writeFileSync(join(snapshot, "skills", "x", "SKILL.md"), "v8\n");
+    writeFileSync(join(snapshot, "extensions", "lib", "harness-loop.ts"), "// frozen\n");
+    appendProvenance(paths, [provenanceOf("f8")]);
+    const live = tmpDir();
+    const result = rollbackProvenance(paths, "f8", live);
+    expect(result.restored).toEqual(["agent/skills/x/SKILL.md"]);
+    expect(existsSync(join(live, "extensions", "lib", "harness-loop.ts"))).toBe(false);
+  });
+
   test("rollbackProvenance throws on an id in no provenance record and no snapshot", () => {
     const paths = loopPaths(tmpDir());
     expect(() => rollbackProvenance(paths, "nope")).toThrow('rollback: unknown id "nope"');
+  });
+
+  test("archiveForRestart moves all six pieces into the archive; fixtures stay", () => {
+    const paths = loopPaths(tmpDir());
+    writeState(paths, stateOf(1));
+    appendHistory(paths, recordOf(1));
+    appendProvenance(paths, [provenanceOf("f1")]);
+    writeFileSync(paths.frontierFile, "{}");
+    mkdirSync(paths.iterationsDir, { recursive: true });
+    mkdirSync(paths.frontierDir, { recursive: true });
+    mkdirSync(paths.fixturesDir, { recursive: true });
+    writeFileSync(join(paths.fixturesDir, "manifest.json"), "{}");
+    const archive = archiveForRestart(paths, new Date("2026-12-15T00:00:00.000Z"));
+    for (const name of ["iterations", "frontier", "loop_state.json", "frontier.json", "history.jsonl", "provenance.jsonl"]) {
+      expect(existsSync(join(archive, name))).toBe(true);
+    }
+    expect(existsSync(join(archive, "fixtures"))).toBe(false);
+    expect(readFileSync(join(paths.fixturesDir, "manifest.json"), "utf-8")).toBe("{}");
+    expect(readState(paths)).toBeNull();
   });
 });
