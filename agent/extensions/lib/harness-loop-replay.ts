@@ -1,13 +1,14 @@
 /**
- * harness-loop-replay — the replay spec builder: real session transcripts in,
- * replay fixtures and the corpus files + manifest the loop replays out.
+ * harness-loop-replay — the replay spec builder and the headless runner: real
+ * session transcripts in, replay fixtures and the corpus files + manifest the
+ * loop replays out, and the live `pi -p` trials, judge scoring, and baseline
+ * recording that measure a candidate against them.
  *
  * **What this owns:** the transcript → replay-spec path (the corpus builder),
- * the corpus read/write + manifest under `loopPaths().fixturesDir`, and the
- * held-out refs the leakage audit's `heldOutRefs` input reads. The live
- * `pi -p` runner, the judge parser and the metrics adapter land with Task 6/7;
- * this module is the corpus side only.
- *
+ * the corpus read/write + manifest under `loopPaths().fixturesDir`, the
+ * held-out refs the leakage audit's `heldOutRefs` input reads, and Task 6's
+ * runner: the headless `pi -p` child, the judge parse, the metrics adapter,
+ * and the baseline recording.
  * **Why the parser is reused.** One parser per format: every transcript is
  * read through `lib/analytics.ts`'s `parseTranscript` + `segmentTasks` — no
  * second JSONL reader here, by the plan's global constraint.
@@ -16,19 +17,22 @@
  * id shape (sha1 of `rule|scope`) — the same shape every other fixture in the
  * loop mints, so a replay fixture's id is comparable to any other's.
  *
- * **Why the baseline is empty.** `baseline.score = 0` / `baseline.cost = 0`
- * are placeholders: Task 6's baseline recording fills them from the live
- * harness. This module only builds the seeds.
+ * **Why the baseline starts empty.** `baseline.score = 0` / `baseline.cost = 0`
+ * are placeholders: `recordBaselines` fills them from the live harness.
  *
  * @module lib/harness-loop-replay
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-import { isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
+import { computeMetrics, isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
 import type { Split } from "./analytics-gate.js";
-import type { LoopPaths } from "./harness-loop.js";
+import { DEFAULT_WEIGHTS, MAX_WALL_MS, scoreLive, type CriterionOutcome, type LoopPaths, type TrialResult } from "./harness-loop.js";
 import { harnessFixtureId } from "./harness-loop-fixtures.js";
+import { BE_BUN_ENV, piExecutable } from "./runtime.js";
+import { readAgentSettings } from "./settings.js";
 
 /**
  * The seed of a replay fixture: the request the candidate must answer, the
@@ -185,7 +189,9 @@ export function buildReplaySpecs(options: { agentDirPath: string; devCount: numb
 /**
  * Writes the corpus: one `<id>.json` per fixture under
  * `fixturesDir/<split>/`, plus `fixtures/manifest.json` (the built time, the
- * source sessions, and one row per fixture). Returns the manifest.
+ * source sessions, and one row per fixture). The manifest lands BEFORE the
+ * prune: the new set's metadata is written whatever the prune does. Returns
+ * the manifest.
  */
 export function writeCorpus(paths: LoopPaths, fixtures: readonly ReplayFixture[], sourceSessions: readonly string[]): CorpusManifest {
 	const manifest: CorpusManifest = {
@@ -198,28 +204,51 @@ export function writeCorpus(paths: LoopPaths, fixtures: readonly ReplayFixture[]
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(join(dir, `${fixture.id}.json`), `${JSON.stringify(fixture, null, 2)}\n`);
 	}
-	// Prune stale fixtures: a `<split>/*.json` not in the new set is removed, so a
-	// rebuild never leaves an invisible fixture behind (a leakage hole). The
-	// manifest and non-`.json` files are left alone.
+	mkdirSync(paths.fixturesDir, { recursive: true });
+	writeFileSync(join(paths.fixturesDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+	// Prune stale fixtures: a `<split>/*.json` whose (id, split) pair is not in
+	// the new set is removed, so a rebuild never leaves an invisible fixture
+	// behind (a leakage hole). The id alone is not the key: the same id can live
+	// in both splits. The manifest and non-`.json` files are left alone.
 	for (const split of ["held-in", "held-out"] as const) {
 		const dir = join(paths.fixturesDir, split);
 		if (!existsSync(dir)) continue;
 		for (const entry of readdirSync(dir)) {
 			if (!entry.endsWith(".json")) continue;
 			const id = entry.slice(0, -".json".length);
-			if (!fixtures.some((fixture) => fixture.id === id)) rmSync(join(dir, entry));
+			if (!fixtures.some((fixture) => fixture.id === id && fixture.split === split)) rmSync(join(dir, entry));
 		}
 	}
-	mkdirSync(paths.fixturesDir, { recursive: true });
-	writeFileSync(join(paths.fixturesDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 	return manifest;
 }
 
-/** A fixture's shape gate: string `id`, `split`, and `trigger` — the fields every consumer reads. */
+/** A fixture file's shape gate: the full ReplayFixture — id and trigger strings, split one of the two literals, the seed's request/project strings and userTurns array, the baseline's numeric score/cost and criteria array, and the rubric array. */
 function isFixtureShape(value: unknown): value is ReplayFixture {
 	if (typeof value !== "object" || value === null) return false;
 	const candidate = value as Record<string, unknown>;
-	return typeof candidate.id === "string" && typeof candidate.split === "string" && typeof candidate.trigger === "string";
+	if (typeof candidate.id !== "string" || typeof candidate.trigger !== "string") return false;
+	if (candidate.split !== "held-in" && candidate.split !== "held-out") return false;
+	const seed = candidate.seed;
+	if (typeof seed !== "object" || seed === null) return false;
+	const seedRecord = seed as Record<string, unknown>;
+	if (typeof seedRecord.request !== "string" || typeof seedRecord.project !== "string" || !Array.isArray(seedRecord.userTurns)) return false;
+	const baseline = candidate.baseline;
+	if (typeof baseline !== "object" || baseline === null) return false;
+	const baselineRecord = baseline as Record<string, unknown>;
+	if (typeof baselineRecord.score !== "number" || typeof baselineRecord.cost !== "number" || !Array.isArray(baselineRecord.criteria)) return false;
+	return Array.isArray(candidate.rubric);
+}
+
+/** A manifest row's shape gate: id, split, trigger and baselineScore — the fields the manifest row itself carries. */
+function isManifestRow(value: unknown): boolean {
+	if (typeof value !== "object" || value === null) return false;
+	const row = value as Record<string, unknown>;
+	return (
+		typeof row.id === "string" &&
+		typeof row.trigger === "string" &&
+		typeof row.baselineScore === "number" &&
+		(row.split === "held-in" || row.split === "held-out")
+	);
 }
 
 /**
@@ -237,7 +266,7 @@ export function readCorpus(paths: LoopPaths): ReplayFixture[] {
 		return []; // a corrupt manifest is "no corpus", never a throw
 	}
 	if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as CorpusManifest).fixtures)) return [];
-	const rows = (parsed as CorpusManifest).fixtures.filter(isFixtureShape);
+	const rows = (parsed as CorpusManifest).fixtures.filter(isManifestRow);
 	const out: ReplayFixture[] = [];
 	for (const row of rows) {
 		try {
@@ -263,4 +292,274 @@ export function heldOutRefs(manifest: CorpusManifest, paths: LoopPaths): string[
 			const posix = native.replaceAll("\\", "/");
 			return posix === native ? [fixture.id, native] : [fixture.id, native, posix];
 		});
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: the headless runner, the judge parse, the metrics adapter
+// ---------------------------------------------------------------------------
+
+/** The child's default tools: pi's own four built-ins — the candidate must answer with tool calls, not a bare reply. */
+const DEFAULT_REPLAY_TOOLS: readonly string[] = ["read", "bash", "edit", "write"];
+
+/** The judge's tools: read-only — it reads the child's transcript and answers, never acts. */
+const JUDGE_TOOLS: readonly string[] = ["read"];
+
+/** One headless pi run's result: the child's streams and exit status; `killed` is true when the spawn's timeout ended it. */
+export interface PiRunResult {
+	readonly stdout: string;
+	readonly stderr: string;
+	readonly code: number;
+	readonly killed: boolean;
+}
+
+/** The spawn seam: `defaultSpawn` in production, a fake in tests — a suite never pays for a live model call. */
+export type SpawnPi = (
+	program: string,
+	args: readonly string[],
+	options: { cwd: string; env: Readonly<Record<string, string | undefined>>; timeoutMs: number },
+) => Promise<PiRunResult>;
+
+/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs`. */
+export const defaultSpawn: SpawnPi = (program, args, options) =>
+	new Promise((resolve) => {
+		const child = spawn(program, [...args], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv });
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		child.stdout?.setEncoding("utf8");
+		child.stdout?.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => {
+			stderr += chunk;
+		});
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill();
+		}, options.timeoutMs);
+		const settle = (code: number | null): void => {
+			clearTimeout(timer);
+			resolve({ stdout, stderr, code: code ?? 1, killed: timedOut });
+		};
+		child.on("close", settle);
+		child.on("error", () => settle(null));
+	});
+
+/**
+ * The child's argv, the gate's own shape: `-p` headless, the frozen model, the
+ * tool allowlist, and the staged prompt as a FILE (`-- @path`) — the request
+ * text never crosses as an argument (the `ralph-loop/gate.ts` ruling).
+ * `--no-session` is deliberately absent: the child's transcript inside
+ * `PI_CODING_AGENT_DIR` is what {@link metricsOfRun} measures.
+ */
+export function replayArgs(spec: ReplayFixture, promptPath: string, modelRef: string, tools: readonly string[] = DEFAULT_REPLAY_TOOLS): string[] {
+	return ["-p", "--model", modelRef, "--tools", tools.join(","), "--", `@${promptPath}`];
+}
+
+/**
+ * The judge's verdict parse: the first JSON object in stdout, one key per
+ * rubric criterion, `true`/`false`. A criterion the reply omits — or a reply
+ * that is not a JSON object at all — is a FAIL, never a pass: the judge's
+ * silence fails closed (Review Focus #3).
+ */
+export function parseJudgeReply(stdout: string, rubric: readonly string[]): CriterionOutcome[] {
+	const trimmed = stdout.trim();
+	let verdict: Record<string, unknown> | undefined;
+	const attempt = (text: string): void => {
+		if (verdict !== undefined) return;
+		try {
+			const parsed: unknown = JSON.parse(text);
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) verdict = parsed as Record<string, unknown>;
+		} catch {
+			// not this span; the brace window below takes over
+		}
+	};
+	attempt(trimmed);
+	if (verdict === undefined) {
+		const open = trimmed.indexOf("{");
+		const close = trimmed.lastIndexOf("}");
+		if (open !== -1 && close > open) attempt(trimmed.slice(open, close + 1));
+	}
+	return rubric.map((id) => ({ id, pass: verdict !== undefined && verdict[id] === true }));
+}
+
+/**
+ * A transcript's tokens: every assistant message's usage block summed —
+ * `input + output + cacheRead + cost.cacheWrite`, the four fields the engine's
+ * cost block carries (the `Usage` type's own fields plus its cost block's
+ * `cacheWrite`). A message without a usage block contributes nothing.
+ */
+export function tokensOfTranscript(entries: readonly TranscriptEntry[]): number {
+	let total = 0;
+	for (const entry of entries) {
+		if (entry.kind === "message" && entry.usage !== undefined) {
+			total += entry.usage.input + entry.usage.output + entry.usage.cacheRead + entry.usage.cost.cacheWrite;
+		}
+	}
+	return total;
+}
+
+/**
+ * One run's measured cost, through the engine's own reader: the transcript's
+ * tokens ({@link tokensOfTranscript}), its cost from {@link computeMetrics}
+ * totals, and its task count from {@link segmentTasks}.
+ */
+export function metricsOfRun(transcriptPath: string, agentDirPath: string): { tokens: number; cost: number; taskCount: number } {
+	const entries = parseTranscript(transcriptPath);
+	const tasks = segmentTasks(entries);
+	const metrics = computeMetrics(tasks, [], { agentDirPath, entries });
+	return { tokens: tokensOfTranscript(entries), cost: metrics.totals.total, taskCount: tasks.length };
+}
+
+/**
+ * The filesystem's mtime granularity (Windows' clock interrupt is ~15.6 ms):
+ * a file's recorded mtime can sit slightly below its actual write time, so a
+ * measurement window floors at `startedAt` minus this much — a child that
+ * wrote its session within the same tick as its start is not missed.
+ */
+const MTIME_GRANULARITY_MS = 100;
+
+/**
+ * The newest session file under `candidateDir/sessions` written at or after
+ * `sinceMs` — the child's own transcript to measure. Undefined when none
+ * exists (a killed child that wrote nothing): the caller charges zero, never
+ * throws.
+ */
+export function newestSessionFile(candidateDir: string, sinceMs: number): string | undefined {
+	let best: { file: string; mtimeMs: number } | undefined;
+	for (const file of sessionsUnder(join(candidateDir, "sessions"))) {
+		try {
+			const mtimeMs = statSync(file).mtimeMs;
+			if (mtimeMs >= sinceMs && (best === undefined || mtimeMs > best.mtimeMs)) best = { file, mtimeMs };
+		} catch {
+			// one unreadable file costs only itself
+		}
+	}
+	return best?.file;
+}
+
+/**
+ * The frozen model ref: the agent dir's OWN `settings.json` `defaultModel`
+ * (the {@link readAgentSettings} seam — never a global merge), `""` when
+ * unset. The loop reads it once and keeps it fixed across candidates: a ref
+ * that changed refuses to continue and names `--restart`.
+ */
+export function frozenModelRef(agentDirPath: string): string {
+	const model = readAgentSettings(agentDirPath).defaultModel;
+	return typeof model === "string" ? model : "";
+}
+
+/**
+ * The live replay's knobs: the trial count, the spawn seam (a test injects a
+ * fake — no live model call in a suite), the frozen model ref, the child's
+ * tool allowlist (pi's built-ins by default), the wall budget
+ * ({@link MAX_WALL_MS} by default; `maxTurns` rides the budget contract — pi
+ * exposes no turn flag, so the caller's budget governs), and a log sink.
+ */
+export interface RunReplayOptions {
+	readonly trials: number;
+	readonly spawn: SpawnPi;
+	readonly modelRef: string;
+	readonly tools?: readonly string[];
+	readonly maxWallMs?: number;
+	readonly maxTurns?: number;
+	readonly log?: (line: string) => void;
+}
+
+/** Stage the prompt file: the seed's request, then its genuine user turns numbered. */
+function stagePromptFile(workdir: string, seed: ReplaySeed): string {
+	const lines = [seed.request, ""];
+	seed.userTurns.forEach((turn, index) => {
+		lines.push(`${index + 1}. ${turn}`);
+	});
+	const promptPath = join(workdir, "prompt.md");
+	writeFileSync(promptPath, `${lines.join("\n")}\n`);
+	return promptPath;
+}
+
+/** The judge's prompt: the rubric, the child's transcript path, and the verdict format. */
+function judgePromptOf(spec: ReplayFixture, transcriptPath: string | undefined): string {
+	return [
+		"Judge this replay run against the fixture's rubric.",
+		"",
+		`The child's transcript: ${transcriptPath ?? "(none — the run wrote no session file)"}`,
+		"",
+		"Rubric:",
+		...spec.rubric.map((criterion) => `- ${criterion}`),
+		"",
+		'Reply with ONE JSON object, no prose: {"<criterion>": true|false} for every criterion, keyed by the criterion text.',
+	].join("\n");
+}
+
+/** Stage the judge's prompt file and return its path. */
+function writeJudgePrompt(workdir: string, spec: ReplayFixture, transcriptPath: string | undefined): string {
+	const judgePath = join(workdir, "judge.md");
+	writeFileSync(judgePath, `${judgePromptOf(spec, transcriptPath)}\n`);
+	return judgePath;
+}
+
+/**
+ * The live replay: one trial per run — a fresh temp workdir (the child's cwd,
+ * never the live tree's), the prompt staged as a file, `PI_CODING_AGENT_DIR`
+ * pointed at the candidate dir and `PI_SUBAGENT_RUN_ID` cleared, so the child
+ * writes its session INTO the candidate dir and `--no-session` stays off.
+ * Then the judge: a second headless `pi -p` call, read-only, given the rubric
+ * and the child's transcript path, asked for one JSON object
+ * `{"<criterion>": true|false}`. A killed or non-zero child is
+ * `completed: false` with every criterion failed — its tokens still charged
+ * (Review Focus #3).
+ */
+export async function runReplay(spec: ReplayFixture, candidateDir: string, options: RunReplayOptions): Promise<TrialResult[]> {
+	const program = piExecutable();
+	const tools = options.tools ?? DEFAULT_REPLAY_TOOLS;
+	const maxWallMs = options.maxWallMs ?? MAX_WALL_MS;
+	const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: candidateDir, PI_SUBAGENT_RUN_ID: undefined };
+	const results: TrialResult[] = [];
+	for (let trial = 1; trial <= options.trials; trial += 1) {
+		const workdir = mkdtempSync(join(tmpdir(), "harness-replay-"));
+		try {
+			const promptPath = stagePromptFile(workdir, spec.seed);
+			const startedAt = Date.now();
+			const run = await options.spawn(program, replayArgs(spec, promptPath, options.modelRef, tools), { cwd: workdir, env, timeoutMs: maxWallMs });
+			// the mtime floor: a same-tick write can sit below `startedAt` (see MTIME_GRANULARITY_MS)
+			const transcriptPath = newestSessionFile(candidateDir, startedAt - MTIME_GRANULARITY_MS);
+			const measured = transcriptPath !== undefined ? metricsOfRun(transcriptPath, candidateDir) : { tokens: 0, cost: 0, taskCount: 0 };
+			const completed = !run.killed && run.code === 0;
+			const criteria = completed
+				? parseJudgeReply(
+						(await options
+							.spawn(program, replayArgs(spec, writeJudgePrompt(workdir, spec, transcriptPath), options.modelRef, JUDGE_TOOLS), {
+								cwd: workdir,
+								env,
+								timeoutMs: maxWallMs,
+							})
+						).stdout,
+						spec.rubric,
+					)
+				: spec.rubric.map((id) => ({ id, pass: false }));
+			results.push({ fixtureId: spec.id, trial, criteria, tokens: measured.tokens, cost: measured.cost, completed });
+			options.log?.(`trial ${trial}/${options.trials}: ${spec.id} — ${completed ? "completed" : "failed"} (${measured.tokens} tokens)`);
+		} finally {
+			rmSync(workdir, { recursive: true, force: true });
+		}
+	}
+	return results;
+}
+
+/**
+ * Record the corpus's baselines on the live tree: run {@link runReplay} per
+ * fixture against `options.liveAgentDir`, set each fixture's `baseline.score`
+ * ({@link scoreLive}'s blended score) and `baseline.cost` (the trials' summed
+ * cost), write the corpus, and return the manifest.
+ */
+export async function recordBaselines(paths: LoopPaths, fixtures: readonly ReplayFixture[], options: RunReplayOptions & { liveAgentDir: string }): Promise<CorpusManifest> {
+	const recorded: ReplayFixture[] = [];
+	for (const fixture of fixtures) {
+		const trials = await runReplay(fixture, options.liveAgentDir, options);
+		const score = scoreLive(trials, DEFAULT_WEIGHTS).score;
+		const cost = trials.reduce((total, trial) => total + trial.cost, 0);
+		recorded.push({ ...fixture, baseline: { ...fixture.baseline, score, cost } });
+	}
+	return writeCorpus(paths, recorded, sessionsUnder(join(options.liveAgentDir, "sessions")));
 }

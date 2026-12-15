@@ -3,12 +3,16 @@
  * transcripts in, replay fixtures and the corpus files + manifest the loop
  * replays out — selection, the seed's shape (wakes dropped), the corpus
  * round-trip, the held-out refs the leakage audit reads, and the no-throw
- * empty corpus.
+ * empty corpus. Plus Task 6's runner surface: `replayArgs`' argv shape, the
+ * judge parse (omitted = fail, unparseable = all fail), the metrics adapter
+ * (tokens/cost/taskCount), `newestSessionFile`, `frozenModelRef`,
+ * `defaultSpawn`, `runReplay` (isolation, killed/non-zero fail-closed) and
+ * `recordBaselines` — all against a fake `SpawnPi`, never a live model call.
  *
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-replay.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,13 +22,24 @@ import { harnessFixtureId } from "./harness-loop-fixtures.js";
 import {
 	baselineCriteria,
 	buildReplaySpecs,
+	defaultSpawn,
+	frozenModelRef,
 	heldOutRefs,
+	metricsOfRun,
+	newestSessionFile,
+	parseJudgeReply,
 	readCorpus,
+	recordBaselines,
+	replayArgs,
 	replaySpecFromTask,
+	runReplay,
 	selectTasks,
 	sessionsUnder,
+	tokensOfTranscript,
 	writeCorpus,
+	type ReplayFixture,
 	type ReplaySeed,
+	type SpawnPi,
 } from "./harness-loop-replay.js";
 
 // --- JSONL record builders: the shapes `parseTranscript` accepts (the
@@ -300,6 +315,34 @@ describe("writeCorpus / readCorpus", () => {
 		expect(readCorpus(paths)).toEqual([fixtureB]);
 	});
 
+	test("writeCorpus prunes by id AND split: a same-id file in the other split is pruned too", () => {
+		const dir = mkdtempSync(join(tmpdir(), "corpus-prune-split-"));
+		const paths = loopPaths(dir);
+		const heldIn: ReplayFixture = { ...RP_FIXTURE, split: "held-in" };
+		const heldOut: ReplayFixture = { ...RP_FIXTURE, split: "held-out" };
+
+		writeCorpus(paths, [heldIn, heldOut], []);
+		writeCorpus(paths, [heldIn], []);
+
+		expect(existsSync(join(paths.fixturesDir, "held-out", `${heldOut.id}.json`))).toBe(false);
+		expect(readCorpus(paths)).toEqual([heldIn]);
+	});
+
+	test("readCorpus skips a fixture file that fails the full shape gate", () => {
+		const dir = mkdtempSync(join(tmpdir(), "corpus-shape-"));
+		const paths = loopPaths(dir);
+		const file = writeSession(join(dir, "sessions"), "p", "s1.jsonl", oneTaskLines("/p"));
+		const fixture = replaySpecFromTask(tasksOf(file)[0]!, "held-in", "t1");
+		writeCorpus(paths, [fixture], [file]);
+
+		const path = join(paths.fixturesDir, "held-in", `${fixture.id}.json`);
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as { seed: { userTurns: unknown } };
+		parsed.seed.userTurns = "not an array";
+		writeFileSync(path, JSON.stringify(parsed));
+
+		expect(readCorpus(paths)).toEqual([]);
+	});
+
 });
 
 describe("heldOutRefs", () => {
@@ -320,5 +363,201 @@ describe("heldOutRefs", () => {
 		const native = join(paths.fixturesDir, "held-out", `${heldOut[0]!.id}.json`);
 		const posix = native.replaceAll("\\", "/");
 		expect(refs).toEqual(posix === native ? [heldOut[0]!.id, native] : [heldOut[0]!.id, native, posix]);
+	});
+});
+
+// --- Task 6: the headless runner, judge scoring, the metrics adapter, and the
+// baseline recording. A test never pays for a live model call: `SpawnPi` is
+// injected, and `stageTranscript` stands in for the child's own session file.
+
+/** The Task-6 fixture: a replay spec with a real request, and the judge verdict that passes it. */
+const RP_SEED: ReplaySeed = { request: "build the parser properly", project: "/p", userTurns: ["build the parser properly"] };
+const RP_FIXTURE: ReplayFixture = {
+	id: harnessFixtureId("replay", "rp-1"),
+	split: "held-in",
+	trigger: "replayed from s1",
+	seed: RP_SEED,
+	baseline: { score: 0, criteria: baselineCriteria(RP_SEED), cost: 0 },
+	rubric: baselineCriteria(RP_SEED),
+};
+/** The judge's passing verdict: one `true` per rubric criterion. */
+const JUDGE_OK = JSON.stringify(Object.fromEntries(RP_FIXTURE.rubric.map((criterion) => [criterion, true])));
+
+/** An assistant message with a full usage block: the transcript's token source. */
+const usageMsg = (ts: string, input: number, output: number, cacheRead: number): string =>
+	JSON.stringify({
+		type: "message",
+		id: `a-${ts}`,
+		parentId: "s1",
+		timestamp: ts,
+		message: {
+			role: "assistant",
+			content: [],
+			provider: "p1",
+			model: "m1",
+			usage: { input, output, cacheRead, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false } },
+		},
+	});
+
+/** Stage the child's transcript: one session under `<agentDir>/sessions/proj/`, 150 tokens in its usage. */
+const stageTranscript = (agentDir: string): void => {
+	writeSession(join(agentDir, "sessions"), "proj", "child.jsonl", [
+		sessionRecord("2026-12-01T00:00:00.000Z", "/p"),
+		userMsg("2026-12-01T00:00:01.000Z", "build the parser properly"),
+		usageMsg("2026-12-01T00:00:02.000Z", 50, 40, 60),
+	]);
+};
+
+describe("replayArgs", () => {
+	test("-p, the frozen model, the staged prompt file, never the prompt text on argv", () => {
+		const args = replayArgs(RP_FIXTURE, "/tmp/p/prompt.md", "m1", ["read", "bash"]);
+
+		expect(args[0]).toBe("-p");
+		expect(args).toEqual(expect.arrayContaining(["--model", "m1", "--tools", "read,bash"]));
+		expect(args.at(-1)).toBe("@/tmp/p/prompt.md");
+		expect(args.join(" ")).not.toContain("build the parser"); // the request crossed as a file
+	});
+});
+
+describe("parseJudgeReply", () => {
+	test("a criterion the reply omits is a fail", () => {
+		expect(parseJudgeReply('{"c1":true}', ["c1", "c2"])).toEqual([{ id: "c1", pass: true }, { id: "c2", pass: false }]);
+	});
+
+	test("an unparseable reply fails every criterion", () => {
+		expect(parseJudgeReply("the model rambled, no verdict json", ["c1", "c2"]).every((c) => !c.pass)).toBe(true);
+	});
+
+	test("a verdict inside a fenced block is found", () => {
+		expect(parseJudgeReply('Verdict:\n```json\n{"c1": true, "c2": false}\n```', ["c1", "c2"])).toEqual([
+			{ id: "c1", pass: true },
+			{ id: "c2", pass: false },
+		]);
+	});
+});
+
+describe("tokensOfTranscript / metricsOfRun", () => {
+	test("tokens sum every usage field the engine reads: input + output + cacheRead + cost.cacheWrite", () => {
+		const file = writeSession(mkdtempSync(join(tmpdir(), "tokens-")), "p", "s1.jsonl", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/p"),
+			usageMsg("2026-12-01T00:00:01.000Z", 50, 40, 60),
+		]);
+
+		expect(tokensOfTranscript(parseTranscript(file))).toBe(150);
+	});
+
+	test("metricsOfRun: tokens from usage, cost from computeMetrics totals, taskCount from segmentTasks", () => {
+		const dir = mkdtempSync(join(tmpdir(), "metrics-"));
+		const file = writeSession(dir, "p", "s1.jsonl", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/p"),
+			userMsg("2026-12-01T00:00:01.000Z", "build the parser properly"),
+			usageMsg("2026-12-01T00:00:02.000Z", 50, 40, 60),
+		]);
+
+		const metrics = metricsOfRun(file, dir);
+
+		expect(metrics.tokens).toBe(150);
+		expect(metrics.cost).toBe(0);
+		expect(metrics.taskCount).toBe(1);
+	});
+});
+
+describe("newestSessionFile", () => {
+	test("the newest session file at or after sinceMs; undefined when none is", () => {
+		const dir = mkdtempSync(join(tmpdir(), "newest-"));
+		const sessionsDir = join(dir, "sessions");
+		const older = writeSession(sessionsDir, "p", "old.jsonl", oneTaskLines("/p", "s1"));
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30); // the mtimes must differ
+		const newer = writeSession(sessionsDir, "q", "new.jsonl", oneTaskLines("/q", "s2"));
+
+		expect(newestSessionFile(dir, 0)).toBe(newer);
+		expect(newestSessionFile(dir, statSync(older).mtimeMs + 1)).toBe(newer);
+		expect(newestSessionFile(dir, statSync(newer).mtimeMs + 1)).toBeUndefined();
+	});
+});
+
+describe("frozenModelRef", () => {
+	test("the dir's OWN settings.json defaultModel; \"\" when unset", () => {
+		const dir = mkdtempSync(join(tmpdir(), "frozen-"));
+
+		expect(frozenModelRef(dir)).toBe("");
+		writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultModel: "anthropic/claude-x" }));
+		expect(frozenModelRef(dir)).toBe("anthropic/claude-x");
+	});
+});
+
+describe("defaultSpawn", () => {
+	test("spawns an argv array, collects stdout, kills at timeoutMs", async () => {
+		const ok = await defaultSpawn(process.execPath, ["-e", "console.log('hi')"], { cwd: tmpdir(), env: process.env, timeoutMs: 10_000 });
+		expect(ok.killed).toBe(false);
+		expect(ok.code).toBe(0);
+		expect(ok.stdout.trim()).toBe("hi");
+
+		const slow = await defaultSpawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { cwd: tmpdir(), env: process.env, timeoutMs: 50 });
+		expect(slow.killed).toBe(true);
+	}, 30_000);
+});
+
+describe("runReplay", () => {
+	test("trials runs, each isolated, scored into TrialResult", async () => {
+		const spawns: { env: Record<string, string | undefined>; cwd: string }[] = [];
+		const logLines: string[] = [];
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			spawns.push({ env: o.env as Record<string, string | undefined>, cwd: o.cwd });
+			stageTranscript(o.env.PI_CODING_AGENT_DIR!);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 3, spawn, modelRef: "m1", log: (line) => logLines.push(line) });
+
+		expect(trials).toHaveLength(3);
+		expect(new Set(spawns.map((s) => s.cwd)).size).toBe(3); // a fresh temp workdir per trial
+		expect(spawns[0]!.env.PI_CODING_AGENT_DIR).toBe(candidateDir); // the candidate harness, not the live tree
+		expect(spawns[0]!.env.PI_SUBAGENT_RUN_ID).toBeUndefined();
+		expect(trials[0]!.criteria.every((c) => c.pass)).toBe(true);
+		expect(trials[0]!.completed).toBe(true);
+		expect(trials[0]!.tokens).toBe(150);
+		expect(trials[0]!.fixtureId).toBe(RP_FIXTURE.id);
+		expect(trials[0]!.trial).toBe(1);
+		expect(logLines).toHaveLength(3);
+	});
+
+	test("a killed trial is completed:false with every criterion failed and its tokens charged (Review Focus #3)", async () => {
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), {
+			trials: 1,
+			spawn: async () => ({ stdout: "", stderr: "", code: -1, killed: true }),
+			modelRef: "m1",
+		});
+
+		expect(trials[0]).toMatchObject({ completed: false, tokens: 0, criteria: RP_FIXTURE.rubric.map((id) => ({ id, pass: false })) });
+	});
+
+	test("a non-zero exit and an unparseable judge reply fail closed, never a pass", async () => {
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), {
+			trials: 1,
+			spawn: async () => ({ stdout: "the model rambled, no verdict json", stderr: "", code: 0, killed: false }),
+			modelRef: "m1",
+		});
+
+		expect(trials[0]!.completed).toBe(true);
+		expect(trials[0]!.criteria.every((c) => !c.pass)).toBe(true);
+	});
+});
+
+describe("recordBaselines", () => {
+	test("writes the manifest with each fixture's baseline score and cost", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "baselines-"));
+		const paths = loopPaths(dir);
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			stageTranscript(o.env.PI_CODING_AGENT_DIR!);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+
+		const manifest = await recordBaselines(paths, [RP_FIXTURE], { trials: 1, spawn, modelRef: "m1", liveAgentDir: dir });
+
+		expect(manifest.fixtures[0]!.baselineScore).toBeGreaterThan(0);
+		const [onDisk] = readCorpus(paths);
+		expect(onDisk!.baseline.score).toBeGreaterThan(0);
 	});
 });
