@@ -27,7 +27,7 @@
  */
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 import { KILL_GRACE_MS } from "../on-halt.js";
@@ -53,7 +53,7 @@ import {
 	type TrialResult,
 } from "./harness-loop.js";
 import { harnessFixtureId } from "./harness-loop-fixtures.js";
-import { agentsDir } from "./layout.js";
+import { agentDir, agentsDir } from "./layout.js";
 import { BE_BUN_ENV, piExecutable } from "./runtime.js";
 import { readAgentSettings } from "./settings.js";
 
@@ -654,8 +654,12 @@ export const REPLAY_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "b
  * backslashes included — then backslashes and a leading `./` normalize,
  * quotes/backticks/brackets and trailing punctuation strip, and a bare
  * relative path is prefixed `agent/` only when its last segment carries an
- * extension (ends with `\.[A-Za-z0-9]+`): URL (`://`) tokens, bare words, absolute
- * paths, `@file`, and `~` tokens are not repo paths. Deduped and sorted.
+ * extension (ends with `\.[A-Za-z0-9]+`). ABSOLUTE forms survive: an MSYS
+ * `/c/...` token becomes `c:/...`, a `~/...` token expands through the home
+ * dir, a drive-lettered `C:/...` token stays absolute — the leakage audit
+ * matches them by id and basename, so an absolute path to a held-out fixture
+ * is caught. URL (`://`) and `@file` tokens are not paths. Deduped and
+ * sorted.
  */
 export function pathsTouchedInLog(logText: string): string[] {
 	const texts: string[] = [];
@@ -678,13 +682,24 @@ export function pathsTouchedInLog(logText: string): string[] {
 	const found = new Set<string>();
 	for (const text of texts) {
 		for (const token of text.split(/\s+/)) {
-			const path = token
+			const tokenPath = token
 				.replace(/\\/g, "/")
 				.replace(/^\.\//, "")
 				.replace(/^["'`(\[]+/, "")
 				.replace(/[.,;)\]}'"`]+$/, "");
-			if (path === "" || path.includes("://") || path.startsWith("/") || path.startsWith("@") || path.startsWith("~") || /^[A-Za-z]:/.test(path)) continue;
+			if (tokenPath === "" || tokenPath.includes("://") || tokenPath.startsWith("@")) continue;
+			// MSYS `/c/...` → `c:/...`; `~/...` expands through the home dir.
+			const msys = /^\/([A-Za-z])\//.exec(tokenPath);
+			const path = msys !== null ? `${msys[1]!.toLowerCase()}:/${tokenPath.slice(3)}` : tokenPath.startsWith("~/") ? join(homedir(), tokenPath.slice(2)).replaceAll("\\", "/") : tokenPath;
+			const parts = path.split("/");
+			// An absolute child path: the candidate tree sits under <agent>/analytics/meta-harness/iterations/<iter-slug> — the repo-relative path starts after the iteration slug.
+			const iterIdx = parts.indexOf("iterations");
+			if (iterIdx !== -1 && iterIdx + 2 < parts.length) {
+				found.add(`agent/${parts.slice(iterIdx + 2).join("/")}`);
+				continue;
+			}
 			if (path.startsWith("agent/")) found.add(path);
+			else if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) found.add(path);
 			else if (path.includes("/") && /\.[A-Za-z0-9]+$/.test(path)) found.add(`agent/${path}`);
 		}
 	}
@@ -693,8 +708,10 @@ export function pathsTouchedInLog(logText: string): string[] {
 
 /**
  * The loop's pi subagent: the proposer, headless. `PI_CODING_AGENT_DIR` is
- * left at the live tree — the child edits the candidate copy on disk (the
- * prompt names its path), and its own session belongs to the live tree. The
+ * the live tree — the env's own value, else `agentDir()` — never the candidate:
+ * the child edits the candidate copy on disk (the prompt names its path), and
+ * its own session belongs to the live tree.
+ * The
  * run's record lands in `<sessionLogDir>/proposer.jsonl` (the prompt, the
  * child's events, its reply) and `touched` is read from the log's event and
  * stderr records — never from the prompt record, which echoes the frozen list
@@ -706,12 +723,15 @@ export function pathsTouchedInLog(logText: string): string[] {
  * ({@link diffTrees}) under the driver's change-set rule ({@link
  * isChangeSetPath}): the snapshot surface only — the staged prompt and the
  * session log are not edits. A killed child resolves with `mechanism: ""` and
- * one violation-shaped touched entry naming the kill; it never throws.
+ * one violation-shaped touched entry naming the kill; it never throws. `cost`
+ * is the child's own spend: the newest live-tree session file the run wrote,
+ * measured through {@link metricsOfRun} — 0 when the child wrote none.
  */
-export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[] } = {}): Proposer {
+export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[]; liveAgentDir?: string } = {}): Proposer {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
 	const agent = options.agent ?? "worker";
 	const tools = options.tools ?? REPLAY_TOOLS;
+	const liveDir = options.liveAgentDir ?? agentDir();
 	return async (req: ProposerRequest): Promise<ProposerResult> => {
 		const harnessDir = join(req.candidateDir, ".harness");
 		mkdirSync(harnessDir, { recursive: true });
@@ -730,7 +750,9 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 			// a missing definition costs the flag, never the run
 		}
 		args.push("--", `@${promptPath}`);
-		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_RUN_ID: undefined };
+		const sinceMs = Date.now();
+		const preSessions = new Set(sessionsUnder(join(liveDir, "sessions")));
+		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR ?? liveDir, PI_SUBAGENT_RUN_ID: undefined };
 		const res = await run(piExecutable(), args, { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
 		const lines = [JSON.stringify({ type: "prompt", text: prompt })];
 		const output: string[] = [];
@@ -765,7 +787,11 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 			.map((path) => path.slice("agent/".length))
 			.filter(isChangeSetPath)
 			.map((path) => `agent/${path}`);
-		return { mechanism, changed, touched };
+		// The child's own spend: the newest live-tree session file it wrote
+		// since the spawn, minus the pre-spawn snapshot — 0 when it wrote none.
+		const childSession = newestSessionFile(liveDir, sinceMs, preSessions);
+		const cost = childSession === undefined ? 0 : metricsOfRun(childSession, liveDir).cost;
+		return { mechanism, changed, touched, cost };
 	};
 }
 

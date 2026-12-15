@@ -261,6 +261,11 @@ describe("baselineCriteria", () => {
 		expect(lines.length).toBeLessThanOrEqual(5);
 		expect(lines.some((line) => line.includes("implement the widget properly"))).toBe(true);
 	});
+
+	test("a multi-line or self-referential request still yields the four fixed lines", () => {
+		expect(baselineCriteria({ request: "do A\nthen B", project: "/p", userTurns: [] })).toHaveLength(4);
+		expect(baselineCriteria({ request: "x", project: "/p", userTurns: [] })).toHaveLength(4);
+	});
 });
 
 describe("writeCorpus / readCorpus", () => {
@@ -767,9 +772,34 @@ describe("piProposer", () => {
 		// The tools allowlist, and the live-tree ruling: PI_CODING_AGENT_DIR is
 		// never pointed at the candidate — the child edits it, not lives in it.
 		expect(captured[0]!.args).toEqual(expect.arrayContaining(["--tools", REPLAY_TOOLS.join(",")]));
-		expect(captured[0]!.env.PI_CODING_AGENT_DIR).not.toBe(req.candidateDir);
+	expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(agentDir()); // the live tree, never the candidate
 		expect(captured[0]!.env.PI_SUBAGENT_RUN_ID).toBeUndefined();
 	});
+
+	test("T8: the child lives in the live tree and edits the candidate in place; its session's cost is the run's cost", async () => {
+		const captured: { env: Record<string, string | undefined>; cwd: string }[] = [];
+		const liveDir = mkdtempSync(join(tmpdir(), "t8-live-"));
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			captured.push({ env: o.env as never, cwd: o.cwd! });
+			writeFileSync(join(o.cwd, "extensions", "lib", "live-edit.ts"), "live edit\n");
+			writeSession(join(liveDir, "sessions"), "proj", "child.jsonl", [
+				sessionRecord("2026-12-01T00:00:00.000Z", "/p"),
+				userMsg("2026-12-01T00:00:00.500Z", "edit the live tree"),
+				usageMsg("2026-12-01T00:00:01.000Z", 50, 40, 60),
+				costedUsageMsg("2026-12-01T00:00:02.000Z", 0.02),
+			]);
+			return { stdout: "MECHANISM: m\n", stderr: "", code: 0, killed: false };
+		};
+		const req = PROPOSER_REQ();
+		const res = await piProposer({ spawn, liveAgentDir: liveDir })(req);
+		expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(liveDir);
+		expect(captured[0]!.cwd).toBe(req.candidateDir);
+		expect(existsSync(join(req.candidateDir, "extensions", "lib", "live-edit.ts"))).toBe(true);
+		expect(existsSync(join(liveDir, "extensions", "lib", "live-edit.ts"))).toBe(false);
+		expect(res.cost).toBe(0.02);
+	});
+
+
 
 	test("piProposer: changed = diffTrees(frontier, candidate); a proposer that changed nothing reports []", async () => {
 		const spawn: SpawnPi = async () => ({ stdout: "MECHANISM: wake guard\n", stderr: "", code: 0, killed: false });
@@ -839,6 +869,11 @@ describe("pathsTouchedInLog", () => {
 		const log = "read https://example.com/docs.md\n`agent/extensions/lib/agent.ts`, extensions/lib/beta.ts. (extensions/lib/gamma.ts)";
 		expect(pathsTouchedInLog(log)).toEqual(["agent/extensions/lib/agent.ts", "agent/extensions/lib/beta.ts", "agent/extensions/lib/gamma.ts"]);
 	});
+
+	test("pathsTouchedInLog maps an absolute path back into repo space", () => {
+		expect(pathsTouchedInLog('edit C:\\ws\\pi\\agent\\analytics\\meta-harness\\iterations\\iter01-x\\skills\\x\\SKILL.md')).toEqual(["agent/skills/x/SKILL.md"]);
+	});
+
 
 });
 
