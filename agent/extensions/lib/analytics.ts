@@ -22,10 +22,15 @@
  * corpus entries do); the message-level `durationMs` is kept on the `message`
  * entry instead, as the union's own `durationMs?` field.
  *
- * NOTE: `segmentTasks` (below) reads two fields beyond the plan's union:
- * the `session` entry's `cwd` (the project id) and a user message's text
- * (the wake grammar). Both are kept when present, as optional fields on
- * their variants.
+ * NOTE: `usageOf` drops a usage block whose cost block is incomplete — 117
+ * corpus messages carry one, and their cost and tokens are undercounted in the
+ * metrics. The ruling: accept the undercount; the Usage type is not
+ * restructured to make the cost block optional.
+ *
+ * NOTE: `segmentTasks` (below) reads three fields beyond the plan's union:
+ * the `session` entry's `cwd` (the project id) and `id` (the session key,
+ * scoped into `Task.id`), and a user message's text (the wake grammar). All
+ * three are kept when present, as optional fields on their variants.
  *
  * NOTE: `segmentTime` (below) reads three fields beyond the plan's union: a
  * message's `toolCalls` (the toolCall refs — `{id, name}` — that link a
@@ -36,6 +41,7 @@
  *
  * @module lib/analytics
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readExitSidecarAt, runDir } from "../subagent-herdr/rundir.js";
 import { agentDir } from "./layout.js";
@@ -66,7 +72,7 @@ export interface ToolCallRef {
 
 /** One parsed line of a session transcript. */
 export type TranscriptEntry =
-	| { kind: "session"; ts: string; cwd?: string }
+	| { kind: "session"; ts: string; id?: string; cwd?: string }
 	| { kind: "model_change"; ts: string; provider: string; modelId: string }
 	| {
 			kind: "message";
@@ -117,7 +123,8 @@ function mapEntry(record: unknown, line: string): TranscriptEntry {
 	switch (rec["type"]) {
 		case "session": {
 			const cwd = str(rec["cwd"]);
-			return { kind: "session", ts, ...(cwd !== undefined ? { cwd } : {}) };
+			const id = str(rec["id"]);
+			return { kind: "session", ts, ...(id !== undefined ? { id } : {}), ...(cwd !== undefined ? { cwd } : {}) };
 		}
 		case "model_change": {
 			const provider = str(rec["provider"]);
@@ -288,8 +295,10 @@ const KANBAN_WAKE_TYPE = "kanban-reminder";
  * the next genuine request or session end.
  */
 export interface Task {
-	/** The ISO ts of the task's first entry — stable across runs while the
-	 * transcript prefix is unchanged. */
+	/** The task's scoped key — the sidecar's row key: `${sessionId}/${startTs}`
+	 * when the session header carries an id (unique across sessions), the first
+	 * entry's ISO ts otherwise. Stable across runs while the transcript prefix
+	 * is unchanged. */
 	id: string;
 	/** The session's `cwd`: the project directory. `""` when the transcript
 	 * carries no session header with `cwd`. */
@@ -317,30 +326,35 @@ export function segmentTasks(entries: TranscriptEntry[]): Task[] {
 	const tasks: Task[] = [];
 	let current: TranscriptEntry[] = [];
 	let projectId = "";
+	let sessionId: string | undefined;
 	let sessionSeen = false;
 	for (const entry of entries) {
 		if (entry.kind === "session" && !sessionSeen) {
 			sessionSeen = true;
 			projectId = entry.cwd ?? "";
+			sessionId = entry.id;
 		}
 		if (entry.kind === "message" && entry.role === "user" && !isWake(entry)) {
-			if (current.length > 0) tasks.push(makeTask(current, projectId));
+			if (current.length > 0) tasks.push(makeTask(current, projectId, sessionId));
 			current = [entry];
 		} else if (current.length > 0) {
 			current.push(entry);
 		}
 	}
-	if (current.length > 0) tasks.push(makeTask(current, projectId));
+	if (current.length > 0) tasks.push(makeTask(current, projectId, sessionId));
 	for (let i = 0; i + 1 < tasks.length; i++) {
-		tasks[i]!.thinkTimeMs = tasks[i + 1]!.startTs - tasks[i]!.endTs;
+		const gap = tasks[i + 1]!.startTs - tasks[i]!.endTs;
+		tasks[i]!.thinkTimeMs = Number.isFinite(gap) ? Math.max(0, gap) : 0;
 	}
 	return tasks;
 }
 
 /** True when the entry is an injected wake, not a genuine user request: a
  * user message whose text starts with a `WAKE_PREFIXES` entry, or a
- * kanban-reminder `custom` entry. */
-function isWake(entry: TranscriptEntry): boolean {
+ * kanban-reminder `custom` entry. Exported because the metrics count a task's
+ * wake entries through it — the whole grammar, prefixes AND kinds, not the
+ * prefix array alone. */
+export function isWake(entry: TranscriptEntry): boolean {
 	if (entry.kind === "custom") return entry.customType === KANBAN_WAKE_TYPE;
 	if (entry.kind === "message" && entry.role === "user") {
 		const text = entry.text ?? "";
@@ -351,11 +365,11 @@ function isWake(entry: TranscriptEntry): boolean {
 
 /** The task for one slice of entries: the first entry is the request; the
  * task ends at its last timestamped entry (a crash-tail `unknown` has no ts). */
-function makeTask(slice: TranscriptEntry[], projectId: string): Task {
+function makeTask(slice: TranscriptEntry[], projectId: string, sessionId: string | undefined): Task {
 	const first = slice[0]!;
 	const firstTs = first.kind === "unknown" ? "" : first.ts;
 	return {
-		id: firstTs,
+		id: sessionId !== undefined ? `${sessionId}/${Date.parse(firstTs)}` : firstTs,
 		projectId,
 		startTs: Date.parse(firstTs),
 		endTs: Date.parse(lastTsOf(slice)),
@@ -427,7 +441,6 @@ export function segmentTime(task: Task, agentDirPath: string = agentDir()): Segm
 	const hi = task.endTs;
 	const wallMs = Number.isFinite(lo) && Number.isFinite(hi) ? Math.max(0, hi - lo) : 0;
 	const intervals: Interval[] = [];
-	const callTsOf = new Map<string, number>();
 	const push = (start: number, end: number, rank: number): void => {
 		const clippedStart = Math.max(start, lo);
 		const clippedEnd = Math.min(end, hi);
@@ -441,20 +454,14 @@ export function segmentTime(task: Task, agentDirPath: string = agentDir()): Segm
 			if (entry.role === "assistant" && typeof entry.durationMs === "number") {
 				push(ts - entry.durationMs, ts, RANK.model);
 			}
-			for (const call of entry.toolCalls ?? []) {
-				if (call.name === "subagent") callTsOf.set(call.id, ts);
-			}
 		} else if (entry.kind === "tool_result") {
 			if (typeof entry.durationMs === "number") push(ts - entry.durationMs, ts, RANK.tool);
-			if (entry.runId !== undefined && entry.toolCallId !== undefined) {
-				const start = callTsOf.get(entry.toolCallId);
-				if (start !== undefined) push(start, readExitSidecarAt(runDir(agentDirPath, entry.runId), entry.runId) ?? hi, RANK.subagent);
-			}
 		} else if (entry.kind === "compaction") {
 			if (lastTs !== undefined && ts > lastTs) push(lastTs, ts, RANK.compaction);
 		}
 		lastTs = ts;
 	}
+	for (const { start, end } of subagentSpansOf(task, agentDirPath)) push(start, end, RANK.subagent);
 	const { byRank, total } = unionByRank(intervals);
 	return {
 		modelMs: byRank[RANK.model]!,
@@ -463,6 +470,41 @@ export function segmentTime(task: Task, agentDirPath: string = agentDir()): Segm
 		compactionMs: byRank[RANK.compaction]!,
 		gapMs: Math.max(0, wallMs - total),
 	};
+}
+
+/** One subagent span: the child's run id and the wall span its call→`.exit` covers, unclipped and unranked. */
+interface SubagentSpan {
+	runId: string;
+	start: number;
+	end: number;
+}
+
+/**
+ * The task's subagent spans, unclipped and in entry order: each `subagent`
+ * tool call's message ts to its child's `.exit` (the task end when the
+ * sidecar is missing or the child outlives the task). The one rule that
+ * associates a call to its child — a toolResult's `runId` + `toolCallId`
+ * against the message that issued it, exact, not order-based. {@link
+ * segmentTime} clips and ranks them; `computeMetrics` gives them to the
+ * child's model.
+ */
+function subagentSpansOf(task: Task, agentDirPath: string): SubagentSpan[] {
+	const callTsOf = new Map<string, number>();
+	const spans: SubagentSpan[] = [];
+	for (const entry of task.entries) {
+		if (entry.kind === "message") {
+			if (entry.role === "assistant") {
+				const ts = Date.parse(entry.ts);
+				for (const call of entry.toolCalls ?? []) {
+					if (call.name === "subagent") callTsOf.set(call.id, ts);
+				}
+			}
+		} else if (entry.kind === "tool_result" && entry.runId !== undefined && entry.toolCallId !== undefined) {
+			const start = callTsOf.get(entry.toolCallId);
+			if (start !== undefined) spans.push({ runId: entry.runId, start, end: readExitSidecarAt(runDir(agentDirPath, entry.runId), entry.runId) ?? task.endTs });
+		}
+	}
+	return spans;
 }
 
 /**
@@ -491,4 +533,316 @@ function unionByRank(intervals: readonly Interval[]): { byRank: number[]; total:
 		total += hi - lo;
 	}
 	return { byRank, total };
+}
+
+// ---------------------------------------------------------------------------
+// computeMetrics
+// ---------------------------------------------------------------------------
+
+/**
+ * One delegated child run, as the metrics consume it: the identity and model
+ * `subagent-herdr/rundir.ts`'s record carries, plus the cost the driver summed
+ * from the child's own transcript (the same parser reads it — one reader of
+ * the format). The driver projects a `RunRecord` through this shape; the
+ * metrics never see the record itself.
+ */
+export interface SubagentRun {
+	runId: string;
+	/** The child's model — the key the model-attribution rows give its spans to. Absent → the `unknown` row. */
+	model?: string;
+	/** The child's cost totals, rolled into the parent task that dispatched it. */
+	cost?: UsageCost;
+}
+
+/** A cost block's numeric fields, summed: the rollup shape — `totalFromProvider` is a per-message flag, and a sum of flags is not a flag. */
+export interface CostTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	total: number;
+}
+
+/** One task's metrics: its wall-time segments, the children it dispatched, and the cost on both sides of the delegation. */
+export interface TaskMetrics {
+	taskId: string;
+	projectId: string;
+	startTs: number;
+	endTs: number;
+	/** `endTs − startTs`, clamped: 0 when either end is unparseable, never negative. */
+	durationMs: number;
+	thinkTimeMs: number;
+	segments: Segments;
+	/** The subagent run ids this task's entries dispatched, in entry order, deduped. */
+	childRunIds: string[];
+	/** The task's wake entries ({@link isWake}) — wake pressure: a task swallowed by injections. */
+	wakeEntries: number;
+	/** The task's compaction entries. */
+	compactions: number;
+	/** The task's own usage totals: its assistant messages' `usage` blocks, summed. */
+	cost: CostTotals;
+	/** The dispatched children's cost, rolled into the parent. */
+	childCost: CostTotals;
+}
+
+/** A model-comparison row: the wall ms attributed to a model and the cost it spent, in the tasks it answered in. */
+export interface ModelRow {
+	model: string;
+	/** The model's assistant-generation spans (its messages' `durationMs`) plus the child spans of runs it ran, each clipped to its task's window. An overlap between a parent and a child span double-counts within a row: the union's precedence is the task-segment view, not this one. */
+	ms: number;
+	cost: CostTotals;
+	/** The tasks the model answered in (its messages, or a child it ran), in task order. */
+	taskIds: string[];
+}
+
+/** A project's row: the tasks, time and cost its projects carry, children included. */
+export interface ProjectRow {
+	projectId: string;
+	tasks: number;
+	durationMs: number;
+	cost: CostTotals;
+}
+
+/** The sample: per-task totals, the comparison rows, and the aggregates the opportunities read. */
+export interface Metrics {
+	samples: { tasks: number; runs: number };
+	/** The sample's window: the earliest task start to the latest task end; `{0, 0}` with no tasks. The opportunity ids hash it, so the window is part of the stable-id contract. */
+	window: { startTs: number; endTs: number };
+	perTask: TaskMetrics[];
+	modelRows: ModelRow[];
+	projectRows: ProjectRow[];
+	totals: CostTotals;
+	/** `cacheRead / (cacheRead + input)` over the totals — the cache-hit signal; 0 with nothing to measure. */
+	cacheReadShare: number;
+	/** The transcript's entries in no task (the session header, wakes before the first request) — surfaced, not dropped, when the caller passes `entries`. */
+	residualEntries: TranscriptEntry[];
+}
+
+/** `computeMetrics`'s optional inputs. */
+export interface MetricsOptions {
+	/** The agent dir whose `subagent-runs/<runId>` hold the children's `.exit` sidecars — the same rule `segmentTime` follows. Defaults to this process's own. */
+	agentDirPath?: string;
+	/** The full parsed transcript, when the caller holds it: the entries in no task are surfaced as `residualEntries` instead of being dropped. */
+	entries?: readonly TranscriptEntry[];
+}
+
+/**
+ * The per-task totals and the comparison rows: every task's wall-time segments
+ * (through {@link segmentTime}), the children it dispatched (its entries'
+ * `runId`s, matched into `runs`), the cost on both sides of each delegation
+ * (the task's own usage blocks + the children's), the model-attribution rows,
+ * the per-project rows, and the sample sizes. The residual entries (in no
+ * task) are surfaced when `options.entries` is given, dropped otherwise — the
+ * segmenter's output alone cannot see them.
+ */
+export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: MetricsOptions = {}): Metrics {
+	const agentDirPath = options.agentDirPath ?? agentDir();
+	const runBy = new Map<string, SubagentRun>();
+	for (const run of runs) runBy.set(run.runId, run);
+
+	const perTask: TaskMetrics[] = tasks.map((task) => taskMetricsOf(task, runBy, agentDirPath));
+
+	// Model attribution: a parent's span to its message's model (provider as the
+	// fallback key), a child's span to the run's model — the child's segments
+	// belong to the child's model, not the parent's.
+	const models = new Map<string, { ms: number; cost: CostTotals; taskIds: string[] }>();
+	const rowOf = (model: string, taskId: string): { ms: number; cost: CostTotals; taskIds: string[] } => {
+		let row = models.get(model);
+		if (row === undefined) {
+			row = { ms: 0, cost: emptyCost(), taskIds: [] };
+			models.set(model, row);
+		}
+		if (!row.taskIds.includes(taskId)) row.taskIds.push(taskId);
+		return row;
+	};
+	for (const task of tasks) {
+		for (const entry of task.entries) {
+			if (entry.kind !== "message" || entry.role !== "assistant") continue;
+			const model = entry.model ?? entry.provider;
+			if (model !== undefined) {
+				const row = rowOf(model, task.id);
+				if (typeof entry.durationMs === "number") row.ms += entry.durationMs;
+				if (entry.usage !== undefined) row.cost = addCost(row.cost, costTotalsOf(entry.usage.cost));
+			}
+		}
+		const lo = task.startTs;
+		const hi = task.endTs;
+		for (const { runId, start, end } of subagentSpansOf(task, agentDirPath)) {
+			const run = runBy.get(runId);
+			const row = rowOf(run?.model ?? "unknown", task.id);
+			const clippedStart = Math.max(start, lo);
+			const clippedEnd = Math.min(end, hi);
+			if (clippedEnd > clippedStart) row.ms += clippedEnd - clippedStart;
+			if (run?.cost !== undefined) row.cost = addCost(row.cost, costTotalsOf(run.cost));
+		}
+	}
+	const modelRows: ModelRow[] = [...models.entries()]
+		.map(([model, row]) => ({ model, ...row }))
+		.sort((a, b) => b.ms - a.ms || a.model.localeCompare(b.model));
+
+	const projects = new Map<string, ProjectRow>();
+	for (const tm of perTask) {
+		let row = projects.get(tm.projectId);
+		if (row === undefined) {
+			row = { projectId: tm.projectId, tasks: 0, durationMs: 0, cost: emptyCost() };
+			projects.set(tm.projectId, row);
+		}
+		row.tasks++;
+		row.durationMs += tm.durationMs;
+		row.cost = addCost(addCost(row.cost, tm.cost), tm.childCost);
+	}
+	const projectRows: ProjectRow[] = [...projects.values()].sort(
+		(a, b) => b.cost.total - a.cost.total || a.projectId.localeCompare(b.projectId),
+	);
+
+	let totals = emptyCost();
+	for (const tm of perTask) totals = addCost(addCost(totals, tm.cost), tm.childCost);
+
+	const window = { startTs: 0, endTs: 0 };
+	const starts = tasks.map((task) => task.startTs).filter(Number.isFinite);
+	const ends = tasks.map((task) => task.endTs).filter(Number.isFinite);
+	if (starts.length > 0 && ends.length > 0) {
+		window.startTs = Math.min(...starts);
+		window.endTs = Math.max(...ends);
+	}
+
+	const inTask = new Set<TranscriptEntry>();
+	for (const task of tasks) {
+		for (const entry of task.entries) inTask.add(entry);
+	}
+
+	return {
+		samples: { tasks: tasks.length, runs: runs.length },
+		window,
+		perTask,
+		modelRows,
+		projectRows,
+		totals,
+		cacheReadShare: totals.cacheRead + totals.input > 0 ? totals.cacheRead / (totals.cacheRead + totals.input) : 0,
+		residualEntries: options.entries !== undefined ? options.entries.filter((entry) => !inTask.has(entry)) : [],
+	};
+}
+
+/** One task's metrics row: the segments, the children it dispatched, the wake/compaction counts, the cost on both sides. */
+function taskMetricsOf(task: Task, runBy: Map<string, SubagentRun>, agentDirPath: string): TaskMetrics {
+	const childRunIds: string[] = [];
+	const seen = new Set<string>();
+	let wakeEntries = 0;
+	let compactions = 0;
+	let cost = emptyCost();
+	for (const entry of task.entries) {
+		if (isWake(entry)) wakeEntries++;
+		if (entry.kind === "tool_result" && entry.runId !== undefined && !seen.has(entry.runId)) {
+			seen.add(entry.runId);
+			childRunIds.push(entry.runId);
+		}
+		if (entry.kind === "compaction") compactions++;
+		if (entry.kind === "message" && entry.role === "assistant" && entry.usage !== undefined) cost = addCost(cost, costTotalsOf(entry.usage.cost));
+	}
+	const childCost = childRunIds.reduce((acc, id) => {
+		const run = runBy.get(id);
+		return run?.cost !== undefined ? addCost(acc, costTotalsOf(run.cost)) : acc;
+	}, emptyCost());
+	const duration = task.endTs - task.startTs;
+	return {
+		taskId: task.id,
+		projectId: task.projectId,
+		startTs: task.startTs,
+		endTs: task.endTs,
+		durationMs: Number.isFinite(duration) ? Math.max(0, duration) : 0,
+		thinkTimeMs: task.thinkTimeMs,
+		segments: segmentTime(task, agentDirPath),
+		childRunIds,
+		wakeEntries,
+		compactions,
+		cost,
+		childCost,
+	};
+}
+
+const emptyCost = (): CostTotals => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
+
+/** A cost block minus its flag: the rollup shape. */
+const costTotalsOf = (cost: UsageCost): CostTotals => ({
+	input: cost.input,
+	output: cost.output,
+	cacheRead: cost.cacheRead,
+	cacheWrite: cost.cacheWrite,
+	total: cost.total,
+});
+
+const addCost = (a: CostTotals, b: CostTotals): CostTotals => ({
+	input: a.input + b.input,
+	output: a.output + b.output,
+	cacheRead: a.cacheRead + b.cacheRead,
+	cacheWrite: a.cacheWrite + b.cacheWrite,
+	total: a.total + b.total,
+});
+
+// ---------------------------------------------------------------------------
+// opportunities
+// ---------------------------------------------------------------------------
+
+/** The rules' edges, named and in the open: change one, and the sidecar's diff and the gate see it. */
+export const GAP_SHARE_MAX = 0.25;
+export const TOOL_SHARE_MAX = 0.4;
+export const CACHE_READ_MIN = 0.05;
+export const COMPACTION_COUNT_MAX = 5;
+export const MODEL_TIME_DELTA_MAX = 0.25;
+
+/**
+ * One finding: a rule that fired, on what scope, with the measured value
+ * against the threshold. The id is the sha1 of `rule|scope|window` — stable
+ * across runs while the rule, its scope and the sample window are unchanged,
+ * which is what the sidecar's diff keys on.
+ */
+export interface Opportunity {
+	id: string;
+	rule: string;
+	/** What the finding is about: `"global"`, a model id, or a project id. */
+	scope: string;
+	detail: string;
+	value: number;
+	threshold: number;
+}
+
+/**
+ * The named-threshold rules over the metrics: high gap share (idle/waiting),
+ * high tool share (tool latency or retries), low cache-read share
+ * (prompt-cache config), high compaction count (context pressure), and
+ * per-model task-time deltas (model choice). A rule fires on the sample, not
+ * on a trend: the two-runs-before-deltas-mean-anything caveat is the report's,
+ * not the rule's.
+ */
+export function opportunities(metrics: Metrics): Opportunity[] {
+	const out: Opportunity[] = [];
+	const window = `${metrics.window.startTs}..${metrics.window.endTs}`;
+	const push = (rule: string, scope: string, detail: string, value: number, threshold: number): void => {
+		out.push({ id: createHash("sha1").update(`${rule}|${scope}|${window}`).digest("hex"), rule, scope, detail, value, threshold });
+	};
+	const sum = (pick: (tm: TaskMetrics) => number): number => metrics.perTask.reduce((acc, tm) => acc + pick(tm), 0);
+	const wall = sum((tm) => tm.segments.modelMs + tm.segments.toolMs + tm.segments.subagentMs + tm.segments.compactionMs + tm.segments.gapMs);
+	if (wall > 0) {
+		const gap = sum((tm) => tm.segments.gapMs);
+		if (gap / wall > GAP_SHARE_MAX) push("high-gap-share", "global", `idle/waiting: ${(100 * gap / wall).toFixed(0)}% of the wall time is unattributed`, gap / wall, GAP_SHARE_MAX);
+		const tool = sum((tm) => tm.segments.toolMs);
+		if (tool / wall > TOOL_SHARE_MAX) push("high-tool-share", "global", `tool latency or retries: ${(100 * tool / wall).toFixed(0)}% of the wall time is tools`, tool / wall, TOOL_SHARE_MAX);
+	}
+	if (metrics.totals.input + metrics.totals.cacheRead > 0 && metrics.cacheReadShare < CACHE_READ_MIN) {
+		push("low-cache-read-share", "global", `prompt-cache config: ${(100 * metrics.cacheReadShare).toFixed(0)}% of the input tokens are cache reads`, metrics.cacheReadShare, CACHE_READ_MIN);
+	}
+	const compactions = sum((tm) => tm.compactions);
+	if (compactions > COMPACTION_COUNT_MAX) push("high-compaction-count", "global", `context pressure: ${compactions} compactions in the sample`, compactions, COMPACTION_COUNT_MAX);
+	const durations = metrics.perTask.map((tm) => tm.durationMs);
+	const overall = durations.length > 0 ? durations.reduce((a, b) => a + b, 0) / durations.length : 0;
+	if (overall > 0) {
+		for (const row of metrics.modelRows) {
+			const its = metrics.perTask.filter((tm) => row.taskIds.includes(tm.taskId));
+			if (its.length === 0) continue;
+			const mean = its.reduce((acc, tm) => acc + tm.durationMs, 0) / its.length;
+			const delta = Math.abs(mean - overall) / overall;
+			if (delta > MODEL_TIME_DELTA_MAX) push("model-time-delta", row.model, `${row.model}: mean task time ${(mean / 1000).toFixed(1)} s vs the sample's ${(overall / 1000).toFixed(1)} s`, delta, MODEL_TIME_DELTA_MAX);
+		}
+	}
+	return out;
 }

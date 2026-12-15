@@ -1,16 +1,33 @@
 /**
- * Tests for the transcript parser, the task segmenter, and the interval-union
- * time segmenter (lib/analytics.ts) — the analytics engine's single reader of
- * session JSONL, its task splitter, and its wall-time segmenter.
+ * Tests for the transcript parser, the task segmenter, the interval-union time
+ * segmenter, and the metrics/opportunities layer (lib/analytics.ts) — the
+ * analytics engine's single reader of session JSONL, its task splitter, its
+ * wall-time segmenter, and the per-task totals + named-threshold findings that
+ * build on them.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseTranscript, segmentTasks, segmentTime, type Task, WAKE_PREFIXES } from "./analytics.js";
+import {
+	computeMetrics,
+	GAP_SHARE_MAX,
+	isWake,
+	opportunities,
+	parseTranscript,
+	segmentTasks,
+	segmentTime,
+	type Metrics,
+	type SubagentRun,
+	type Task,
+	type TranscriptEntry,
+	type Usage,
+	WAKE_PREFIXES,
+} from "./analytics.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
@@ -105,6 +122,7 @@ describe("parseTranscript", () => {
 	expect(entries[0]).toEqual({
 		kind: "session",
 		ts: "2026-11-30T03:17:15.010Z",
+		id: "01a22a74",
 		cwd: "/home/joseph/market",
 	});
 		expect(entries[1]).toEqual({
@@ -358,14 +376,14 @@ describe("segmentTasks", () => {
 		const tasks = segmentTasks(parseTranscript(path));
 
 		expect(tasks).toHaveLength(2);
-		expect(tasks[0]!.id).toBe("2026-12-01T00:00:01.000Z");
+		expect(tasks[0]!.id).toBe(`s1/${Date.parse("2026-12-01T00:00:01.000Z")}`);
 		expect(tasks[0]!.projectId).toBe("/home/joseph/market");
 		expect(tasks[0]!.startTs).toBe(Date.parse("2026-12-01T00:00:01.000Z"));
 		expect(tasks[0]!.endTs).toBe(Date.parse("2026-12-01T00:00:04.000Z"));
 		expect(tasks[0]!.thinkTimeMs).toBe(Date.parse("2026-12-01T00:10:00.000Z") - Date.parse("2026-12-01T00:00:04.000Z"));
 		expect(tasks[0]!.entries).toHaveLength(4);
 		expect(tasks[0]!.entries[3]!.kind).toBe("custom");
-		expect(tasks[1]!.id).toBe("2026-12-01T00:10:00.000Z");
+		expect(tasks[1]!.id).toBe(`s1/${Date.parse("2026-12-01T00:10:00.000Z")}`);
 		expect(tasks[1]!.startTs).toBe(Date.parse("2026-12-01T00:10:00.000Z"));
 		expect(tasks[1]!.endTs).toBe(Date.parse("2026-12-01T00:10:02.000Z"));
 		expect(tasks[1]!.thinkTimeMs).toBe(0);
@@ -416,8 +434,43 @@ describe("segmentTasks", () => {
 
 		expect(tasks).toHaveLength(1);
 		expect(tasks[0]!.projectId).toBe("");
+		// No session header → no session id: the id falls back to the first entry's ts.
 		expect(tasks[0]!.id).toBe("2026-12-01T00:00:01.000Z");
 	});
+
+	test("overlapping tasks clamp thinkTimeMs to zero, not negative", () => {
+		const path = fixture("clamp-negative", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg(T(0), "do X"),
+			assistantMsg(T(10)),
+			userMsg(T(5), "do Y"),
+		]);
+
+		const tasks = segmentTasks(parseTranscript(path));
+
+		expect(tasks).toHaveLength(2);
+		// The hazard itself: the second task starts before the first ends.
+		expect(tasks[1]!.startTs).toBeLessThan(tasks[0]!.endTs);
+		expect(tasks[0]!.thinkTimeMs).toBe(0);
+		expect(tasks[1]!.thinkTimeMs).toBe(0);
+	});
+
+	test("an unparseable ts clamps thinkTimeMs — no NaN in the aggregate", () => {
+		const path = fixture("clamp-nan", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg("not-a-ts", "do X"),
+			'{"type":"message","id":"trunc",',
+			userMsg(T(2), "do Y"),
+		]);
+
+		const tasks = segmentTasks(parseTranscript(path));
+
+		expect(tasks).toHaveLength(2);
+		expect(Number.isNaN(tasks[0]!.startTs)).toBe(true);
+		expect(tasks[0]!.thinkTimeMs).toBe(0);
+		expect(tasks[1]!.thinkTimeMs).toBe(0);
+	});
+
 });
 
 // ---------------------------------------------------------------------------
@@ -542,4 +595,152 @@ describe("segmentTime", () => {
 		}
 	});
 
+});
+
+// ---------------------------------------------------------------------------
+// isWake
+// ---------------------------------------------------------------------------
+
+describe("isWake", () => {
+	test("the injected-message grammar: wakes by prefix AND by kind, not by prefix alone", () => {
+		expect(isWake({ kind: "message", ts: "", role: "user", text: "[subagent update — delivered automatically, not typed by the user]" })).toBe(true);
+		expect(isWake({ kind: "custom", ts: "", customType: "kanban-reminder" })).toBe(true);
+		expect(isWake({ kind: "message", ts: "", role: "user", text: "do X" })).toBe(false);
+		expect(isWake({ kind: "message", ts: "", role: "assistant" })).toBe(false);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// computeMetrics
+// ---------------------------------------------------------------------------
+
+/** An assistant message with a usage block and a generation window — the metrics' cost and model-attribution input. */
+const asstUsageMsg = (ts: string, model: string, durationMs: number, usage: Usage): string =>
+	JSON.stringify({ type: "message", id: `a-${ts}`, parentId: "s1", timestamp: ts, message: { role: "assistant", content: [], provider: "p1", model, usage, durationMs } });
+
+/**
+ * The metrics fixture: two tasks in one session (`s1`, `/home/joseph/market`);
+ * the first delegates one child (`sub-aa11`, model `m2`, `.exit` at T(6)) and
+ * swallows one kanban wake, the second answers directly on `m1`.
+ */
+const metricsFixture = (): { tasks: Task[]; runs: SubagentRun[]; entries: TranscriptEntry[]; agentDir: string } => {
+	const entries = parseTranscript(fixture("metrics", [
+		sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+		userMsg(T(1), "do X"),
+		asstUsageMsg(T(2), "m1", 1000, { input: 100, output: 50, cacheRead: 0, cost: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, totalFromProvider: false } }),
+		subagentCallMsg(T(3), "c1"),
+		toolResultMsg(T(4), { toolCallId: "c1", runId: "sub-aa11", durationMs: 500 }),
+		kanbanReminder(T(4.5)),
+		asstUsageMsg(T(8), "m1", 500, { input: 10, output: 5, cacheRead: 0, cost: { input: 1, output: 0.5, cacheRead: 0, cacheWrite: 0, total: 1.5, totalFromProvider: false } }),
+		userMsg(T(12), "do Y"),
+		asstUsageMsg(T(13), "m1", 1000, { input: 20, output: 10, cacheRead: 0, cost: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3, totalFromProvider: false } }),
+	]));
+	return {
+		tasks: segmentTasks(entries),
+		runs: [{ runId: "sub-aa11", model: "m2", cost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6, totalFromProvider: false } }],
+		entries,
+		agentDir: agentDirFixture("sub-aa11", Date.parse(T(6))),
+	};
+};
+
+/** The fixture's metrics: its tasks and runs through `computeMetrics`, with the agent dir and the full transcript. */
+const metricsOf = (fx: ReturnType<typeof metricsFixture>): Metrics =>
+	computeMetrics(fx.tasks, fx.runs, { agentDirPath: fx.agentDir, entries: fx.entries });
+
+describe("computeMetrics", () => {
+	test("rolls the child's time and cost into the parent and attributes the child's spans to the child's model", () => {
+		const metrics = metricsOf(metricsFixture());
+
+		expect(metrics.samples).toEqual({ tasks: 2, runs: 1 });
+		expect(metrics.window).toEqual({ startTs: Date.parse(T(1)), endTs: Date.parse(T(13)) });
+
+		const task0Id = `s1/${Date.parse(T(1))}`;
+		const task1Id = `s1/${Date.parse(T(12))}`;
+		expect(metrics.perTask[0]).toStrictEqual({
+			taskId: task0Id,
+			projectId: "/home/joseph/market",
+			startTs: Date.parse(T(1)),
+			endTs: Date.parse(T(8)),
+			durationMs: 7000,
+			thinkTimeMs: 4000,
+			segments: { modelMs: 1500, toolMs: 0, subagentMs: 3000, compactionMs: 0, gapMs: 2500 },
+			childRunIds: ["sub-aa11"],
+			wakeEntries: 1,
+			compactions: 0,
+			cost: { input: 11, output: 5.5, cacheRead: 0, cacheWrite: 0, total: 16.5 },
+			childCost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 },
+		});
+		const task1 = metrics.perTask[1]!;
+		expect(task1.taskId).toBe(task1Id);
+		expect(task1.cost).toEqual({ input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3 });
+		expect(task1.childCost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
+		expect(task1.segments).toEqual({ modelMs: 1000, toolMs: 0, subagentMs: 0, compactionMs: 0, gapMs: 0 });
+
+		// The child's span belongs to the child's model (m2), the parent's to its
+		// own (m1); the rows sort by attributed ms, descending.
+		expect(metrics.modelRows).toStrictEqual([
+			{ model: "m2", ms: 3000, cost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 }, taskIds: [task0Id] },
+			{ model: "m1", ms: 2500, cost: { input: 13, output: 6.5, cacheRead: 0, cacheWrite: 0, total: 19.5 }, taskIds: [task0Id, task1Id] },
+		]);
+		expect(metrics.projectRows).toStrictEqual([
+			{ projectId: "/home/joseph/market", tasks: 2, durationMs: 8000, cost: { input: 17, output: 8.5, cacheRead: 0, cacheWrite: 0, total: 25.5 } },
+		]);
+		expect(metrics.totals).toEqual({ input: 17, output: 8.5, cacheRead: 0, cacheWrite: 0, total: 25.5 });
+		expect(metrics.cacheReadShare).toBe(0);
+
+		// The session header is in no task: surfaced, not dropped.
+		expect(metrics.residualEntries).toHaveLength(1);
+		expect(metrics.residualEntries[0]!.kind).toBe("session");
+	});
+
+	test("no tasks: empty metrics, no NaN, no opportunities", () => {
+		const metrics = computeMetrics([], []);
+		expect(metrics).toStrictEqual({
+			samples: { tasks: 0, runs: 0 },
+			window: { startTs: 0, endTs: 0 },
+			perTask: [],
+			modelRows: [],
+			projectRows: [],
+			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			cacheReadShare: 0,
+			residualEntries: [],
+		});
+		expect(opportunities(metrics)).toEqual([]);
+		// With the transcript given, every entry is residual when nothing is in a task.
+		const fx = metricsFixture();
+		expect(computeMetrics([], [], { entries: fx.entries }).residualEntries).toHaveLength(fx.entries.length);
+	});
+});
+
+describe("opportunities", () => {
+	test("fires the named-threshold rules with stable ids, stable across identical input", () => {
+		const opps = opportunities(metricsOf(metricsFixture()));
+		const window = `${Date.parse(T(1))}..${Date.parse(T(13))}`;
+		// The fixture fires three: the gap share (2500/8000 > GAP_SHARE_MAX), the
+		// zero cache-read share (< CACHE_READ_MIN), and m2's task-time delta
+		// (7 s against the sample's 4 s mean > MODEL_TIME_DELTA_MAX).
+		expect(opps.map((o) => [o.rule, o.scope])).toEqual([
+			["high-gap-share", "global"],
+			["low-cache-read-share", "global"],
+			["model-time-delta", "m2"],
+		]);
+		// The id is the sha1 of rule + scope + window: pinned by literal, and
+		// stable — a fresh parse of the same fixture yields the same ids.
+		const sha1 = (s: string): string => createHash("sha1").update(s).digest("hex");
+		expect(opps.map((o) => o.id)).toEqual([
+			sha1(`high-gap-share|global|${window}`),
+			sha1(`low-cache-read-share|global|${window}`),
+			sha1(`model-time-delta|m2|${window}`),
+		]);
+		expect(opps[0]).toStrictEqual({
+			id: "b495a5f054e1cd9cfec80494a56c16c70a4c0f65",
+			rule: "high-gap-share",
+			scope: "global",
+			detail: "idle/waiting: 31% of the wall time is unattributed",
+			value: 0.3125,
+			threshold: GAP_SHARE_MAX,
+		});
+		const fx2 = metricsFixture();
+		expect(opportunities(metricsOf(fx2)).map((o) => o.id)).toEqual(opps.map((o) => o.id));
+	});
 });
