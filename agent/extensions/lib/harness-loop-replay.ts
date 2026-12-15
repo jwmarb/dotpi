@@ -5,10 +5,13 @@
  * recording that measure a candidate against them.
  *
  * **What this owns:** the transcript → replay-spec path (the corpus builder),
+ * **What this owns:** the transcript → replay-spec path (the corpus builder),
  * the corpus read/write + manifest under `loopPaths().fixturesDir`, the
- * held-out refs the leakage audit's `heldOutRefs` input reads, and Task 6's
+ * held-out refs the leakage audit's `heldOutRefs` input reads, Task 6's
  * runner: the headless `pi -p` child, the judge parse, the metrics adapter,
- * and the baseline recording.
+ * and the baseline recording — and Task 8's drivers over it: the pi subagent
+ * proposer ({@link piProposer}) and the replay evaluator ({@link piEvaluator}),
+ * the deterministic gate first and the live split only when the gate is green.
  * **Why the parser is reused.** One parser per format: every transcript is
  * read through `lib/analytics.ts`'s `parseTranscript` + `segmentTasks` — no
  * second JSONL reader here, by the plan's global constraint.
@@ -28,10 +31,29 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 import { KILL_GRACE_MS } from "../on-halt.js";
+import { parseAgentFile } from "./agents.js";
 import { computeMetrics, isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
-import type { Split } from "./analytics-gate.js";
-import { DEFAULT_WEIGHTS, MAX_WALL_MS, scoreLive, type CriterionOutcome, type LoopPaths, type TrialResult } from "./harness-loop.js";
+import { gate, type Split } from "./analytics-gate.js";
+import {
+	DEFAULT_WEIGHTS,
+	MAX_WALL_MS,
+	TRIALS,
+	diffTrees,
+	isChangeSetPath,
+	renderProposerPrompt,
+	scoreLive,
+	type CriterionOutcome,
+	type Evaluator,
+	type EvaluatorRequest,
+	type EvaluatorResult,
+	type LoopPaths,
+	type Proposer,
+	type ProposerRequest,
+	type ProposerResult,
+	type TrialResult,
+} from "./harness-loop.js";
 import { harnessFixtureId } from "./harness-loop-fixtures.js";
+import { agentsDir } from "./layout.js";
 import { BE_BUN_ENV, piExecutable } from "./runtime.js";
 import { readAgentSettings } from "./settings.js";
 
@@ -616,4 +638,145 @@ export async function recordBaselines(paths: LoopPaths, fixtures: readonly Repla
 		recorded.push({ ...fixture, baseline: { ...fixture.baseline, score, cost } });
 	}
 	return writeCorpus(paths, recorded, sessionsUnder(join(options.liveAgentDir, "sessions")));
+}
+
+// ---------------------------------------------------------------------------
+// Task 8: the pi subagent proposer and the replay evaluator
+// ---------------------------------------------------------------------------
+
+/** The proposer child's tool allowlist: the search and edit tools the candidate tree needs — the child acts on disk, it does not merely read. */
+export const REPLAY_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+
+/**
+ * The repo-relative `agent/`-prefixed paths a session log names: every
+ * path-shaped token in the log's text. JSONL entries are parsed first — a
+ * record's string values are the text the child actually saw, escaped
+ * backslashes included — then backslashes and a leading `./` normalize, and a
+ * bare relative path that carries a separator is prefixed `agent/`. Absolute,
+ * `@file`, and `~` tokens are not repo paths. Deduped and sorted.
+ */
+export function pathsTouchedInLog(logText: string): string[] {
+	const texts: string[] = [];
+	for (const line of logText.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed === "") continue;
+		let parsed: string[] | null = null;
+		try {
+			const entry: unknown = JSON.parse(trimmed);
+			if (typeof entry === "string") parsed = [entry];
+			else if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+				parsed = Object.values(entry as Record<string, unknown>).filter((value): value is string => typeof value === "string");
+			}
+		} catch {
+			// not JSON: the raw line is the text
+		}
+		if (parsed !== null) texts.push(...parsed);
+		else texts.push(trimmed);
+	}
+	const found = new Set<string>();
+	for (const text of texts) {
+		for (const token of text.split(/\s+/)) {
+			const path = token.replace(/\\/g, "/").replace(/^\.\//, "");
+			if (path === "" || path.startsWith("/") || path.startsWith("@") || path.startsWith("~") || /^[A-Za-z]:/.test(path)) continue;
+			if (path.startsWith("agent/")) found.add(path);
+			else if (path.includes("/")) found.add(`agent/${path}`);
+		}
+	}
+	return [...found].sort();
+}
+
+/**
+ * The loop's pi subagent: the proposer, headless. `PI_CODING_AGENT_DIR` is
+ * left at the live tree — the child edits the candidate copy on disk (the
+ * prompt names its path), and its own session belongs to the live tree. The
+ * run's record lands in `<sessionLogDir>/proposer.jsonl` (the prompt, the
+ * child's events, its reply) and `touched` is read from that log. The prompt
+ * crosses as a staged file (`-- @path`), never argv text; the agent
+ * definition's prompt body (default `worker`, resolved through `parseAgentFile`
+ * — one parser per format) crosses the same way when its file parses. A
+ * missing or unparsable definition costs the flag, never the run. `changed` is the real diff
+ * ({@link diffTrees}) under the driver's change-set rule ({@link
+ * isChangeSetPath}): the snapshot surface only — the staged prompt and the
+ * session log are not edits. A killed child resolves with `mechanism: ""` and
+ * one violation-shaped touched entry naming the kill; it never throws.
+ */
+export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[] } = {}): Proposer {
+	const run: SpawnPi = options.spawn ?? defaultSpawn;
+	const agent = options.agent ?? "worker";
+	const tools = options.tools ?? REPLAY_TOOLS;
+	return async (req: ProposerRequest): Promise<ProposerResult> => {
+		const harnessDir = join(req.candidateDir, ".harness");
+		mkdirSync(harnessDir, { recursive: true });
+		const promptPath = join(harnessDir, "proposer_prompt.md");
+		const prompt = renderProposerPrompt(req, { devDir: req.devFixturesDir });
+		writeFileSync(promptPath, `${prompt}\n`);
+		const args = ["-p", "--model", frozenModelRef(req.candidateDir), "--tools", tools.join(",")];
+		try {
+			const info = parseAgentFile(readFileSync(join(agentsDir(), `${agent}.md`), "utf8"), `${agent}.md`);
+			if (info !== null && info.promptBody !== "") {
+				const systemPath = join(harnessDir, "proposer_system.md");
+				writeFileSync(systemPath, `${info.promptBody}\n`);
+				args.push("--append-system-prompt", systemPath);
+			}
+		} catch {
+			// a missing definition costs the flag, never the run
+		}
+		args.push("--", `@${promptPath}`);
+		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_RUN_ID: undefined };
+		const res = await run(piExecutable(), args, { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
+		const lines = [JSON.stringify({ type: "prompt", text: prompt })];
+		for (const line of res.stdout.split("\n")) if (line !== "") lines.push(JSON.stringify({ type: "event", text: line }));
+		if (res.stderr !== "") lines.push(JSON.stringify({ type: "stderr", text: res.stderr }));
+		lines.push(JSON.stringify({ type: "reply", text: res.stdout }));
+		if (res.killed) lines.push(JSON.stringify({ type: "killed", text: "killed: true" }));
+		mkdirSync(req.sessionLogDir, { recursive: true });
+		const logPath = join(req.sessionLogDir, "proposer.jsonl");
+		writeFileSync(logPath, lines.map((line) => `${line}\n`).join(""));
+		const mechanism =
+			res.stdout
+				.split("\n")
+				.map((line) => line.trim())
+				.find((line) => line.startsWith("MECHANISM:"))
+				?.slice("MECHANISM:".length)
+				.trim() ?? "";
+		const touched = res.killed ? ["killed: true"] : pathsTouchedInLog(readFileSync(logPath, "utf8"));
+		// The driver's own change-set rule: the snapshot surface only — the
+		// staged prompt and the session log are not snapshot paths, and the
+		// real diff must not read them as edits.
+		const changed = diffTrees(req.frontierDir, req.candidateDir)
+			.map((path) => path.slice("agent/".length))
+			.filter(isChangeSetPath)
+			.map((path) => `agent/${path}`);
+		return { mechanism, changed, touched };
+	};
+}
+
+/**
+ * The evaluator: the deterministic gate first (free), the live replay split
+ * only when the gate is green. A red gate returns `{ gate, live: null,
+ * trials: [], cost: 0 }` with no spawn at all; a green gate runs
+ * {@link runReplay} per fixture for `trials` runs, aggregates the trials,
+ * scores them ({@link scoreLive} over the whole set, the spec's weights), and
+ * sums the cost. The frozen model ref — the candidate tree's own settings
+ * `defaultModel`, the live tree's by construction — rides every spawn.
+ */
+export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string } = {}): Evaluator {
+	const run: SpawnPi = options.spawn ?? defaultSpawn;
+	return async (req: EvaluatorRequest): Promise<EvaluatorResult> => {
+		const gateResult = gate(req.deterministic, { candidateDir: req.candidateDir });
+		if (!gateResult.accepted) return { gate: gateResult, live: null, trials: [], cost: 0 };
+		const modelRef = options.modelRef ?? frozenModelRef(req.candidateDir);
+		const trials = req.trials || options.trials || TRIALS;
+		const all: TrialResult[] = [];
+		let cost = 0;
+		for (const fixture of req.fixtures) {
+			// CorpusFixture is the structural view of ReplayFixture (the lib
+			// cycle rule): the driver injects the real fixtures, the cast
+			// unwraps them for the runner.
+			const results = await runReplay(fixture as ReplayFixture, req.candidateDir, { trials, spawn: run, modelRef });
+			all.push(...results);
+			cost += results.reduce((total, trial) => total + trial.cost, 0);
+		}
+		return { gate: gateResult, live: scoreLive(all, DEFAULT_WEIGHTS), trials: all, cost };
+	};
 }

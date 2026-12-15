@@ -15,13 +15,14 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-replay.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { parseTranscript, segmentTasks, type Task } from "./analytics.js";
-import { loopPaths } from "./harness-loop.js";
-import { harnessFixtureId } from "./harness-loop-fixtures.js";
+import { loopPaths, type EvaluatorRequest, type ProposerRequest } from "./harness-loop.js";
+import { HARNESS_FIXTURES, harnessFixtureId } from "./harness-loop-fixtures.js";
+import { agentDir } from "./layout.js";
 import {
 	baselineCriteria,
 	buildReplaySpecs,
@@ -31,8 +32,12 @@ import {
 	metricsOfRun,
 	newestSessionFile,
 	parseJudgeReply,
+	pathsTouchedInLog,
+	piEvaluator,
+	piProposer,
 	readCorpus,
 	recordBaselines,
+	REPLAY_TOOLS,
 	replayArgs,
 	replaySpecFromTask,
 	runReplay,
@@ -683,5 +688,155 @@ describe("recordBaselines", () => {
 		expect(manifest.fixtures[0]!.baselineScore).toBeGreaterThan(0);
 		const [onDisk] = readCorpus(paths);
 		expect(onDisk!.baseline.score).toBeGreaterThan(0);
+	});
+});
+
+// --- Task 8: the pi subagent proposer and the replay evaluator. Every
+// assertion runs against a fake SpawnPi — no live model call in this suite.
+
+/** A fresh proposer request over a tmp tree: an empty frontier and candidate, dirs ready. */
+const PROPOSER_REQ = (): ProposerRequest => {
+	const root = mkdtempSync(join(tmpdir(), "proposer-"));
+	const frontierDir = join(root, "frontier");
+	const candidateDir = join(root, "candidate");
+	mkdirSync(join(frontierDir, "extensions", "lib"), { recursive: true });
+	mkdirSync(join(candidateDir, "extensions", "lib"), { recursive: true });
+	return {
+		iteration: 1,
+		slug: "iter01-probe",
+		frontierDir,
+		candidateDir,
+		devFixturesDir: join(root, "fixtures", "dev"),
+		sessionLogDir: join(candidateDir, "proposer_sessions"),
+		history: [],
+		findings: [],
+	};
+};
+
+/** A green deterministic-gate candidate: the live tree's whole `extensions/` tree — the fixtures load the candidate's own modules, and `analytics.ts` imports beyond the four guard files. */
+const GREEN_CANDIDATE = (): string => {
+	const dir = mkdtempSync(join(tmpdir(), "green-cand-"));
+	cpSync(join(agentDir(), "extensions", "lib"), join(dir, "extensions", "lib"), { recursive: true });
+	cpSync(join(agentDir(), "extensions", "subagent-herdr"), join(dir, "extensions", "subagent-herdr"), { recursive: true });
+	return dir;
+};
+
+describe("piProposer", () => {
+	test("piProposer: the prompt crosses as a file, the session log lands in the iteration dir", async () => {
+		const captured: { args: readonly string[]; env: Record<string, string | undefined> }[] = [];
+		const spawn: SpawnPi = async (_p, args, o) => {
+			captured.push({ args, env: o.env as never });
+			return { stdout: "MECHANISM: added a wake guard\n", stderr: "", code: 0, killed: false };
+		};
+		const req = PROPOSER_REQ();
+
+		const res = await piProposer({ spawn })(req);
+
+		expect(captured[0]!.args[0]).toBe("-p");
+		expect(captured[0]!.args.at(-1)).toMatch(/proposer_prompt\.md$/);
+		expect(existsSync(join(req.candidateDir, ".harness", "proposer_prompt.md"))).toBe(true);
+		expect(readFileSync(join(req.candidateDir, ".harness", "proposer_prompt.md"), "utf8")).toContain("Iteration 1");
+		expect(existsSync(join(req.sessionLogDir, "proposer.jsonl"))).toBe(true);
+		expect(readFileSync(join(req.sessionLogDir, "proposer.jsonl"), "utf8")).toContain("MECHANISM: added a wake guard");
+		expect(res.mechanism).toBe("added a wake guard");
+		// The tools allowlist, and the live-tree ruling: PI_CODING_AGENT_DIR is
+		// never pointed at the candidate — the child edits it, not lives in it.
+		expect(captured[0]!.args).toEqual(expect.arrayContaining(["--tools", REPLAY_TOOLS.join(",")]));
+		expect(captured[0]!.env.PI_CODING_AGENT_DIR).not.toBe(req.candidateDir);
+		expect(captured[0]!.env.PI_SUBAGENT_RUN_ID).toBeUndefined();
+	});
+
+	test("piProposer: changed = diffTrees(frontier, candidate); a proposer that changed nothing reports []", async () => {
+		const spawn: SpawnPi = async () => ({ stdout: "MECHANISM: wake guard\n", stderr: "", code: 0, killed: false });
+		const req = PROPOSER_REQ();
+		writeFileSync(join(req.frontierDir, "extensions", "lib", "analytics.ts"), "baseline\n");
+		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "baseline\n");
+
+		const untouched = await piProposer({ spawn })(req);
+		expect(untouched.changed).toEqual([]); // the staged prompt file is not a snapshot path
+
+		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
+		const edited = await piProposer({ spawn })(req);
+		expect(edited.changed).toEqual(["agent/extensions/lib/analytics.ts"]);
+	});
+
+	test("piProposer: a killed child reports mechanism '' and one violation-shaped touched entry, not a throw", async () => {
+		const spawn: SpawnPi = async () => ({ stdout: "", stderr: "", code: -1, killed: true });
+		const req = PROPOSER_REQ();
+
+		const res = await piProposer({ spawn })(req);
+
+		expect(res.mechanism).toBe("");
+		expect(res.touched).toHaveLength(1);
+		expect(existsSync(join(req.sessionLogDir, "proposer.jsonl"))).toBe(true);
+	});
+});
+
+describe("pathsTouchedInLog", () => {
+	test("pathsTouchedInLog prefixes agent/ and dedupes", () => {
+		expect(pathsTouchedInLog("read agent/extensions/lib/analytics.ts\nedit extensions/lib/analytics.ts")).toEqual(["agent/extensions/lib/analytics.ts"]);
+	});
+
+	test("pathsTouchedInLog parses JSONL entries: the escaped paths inside a log record are paths too", () => {
+		const log = `${JSON.stringify({ type: "prompt", text: "read agent\\extensions\\lib\\analytics.ts" })}\n`;
+		expect(pathsTouchedInLog(log)).toEqual(["agent/extensions/lib/analytics.ts"]);
+	});
+});
+
+describe("REPLAY_TOOLS", () => {
+	test("the child's tool allowlist is the brief's seven", () => {
+		expect(REPLAY_TOOLS).toEqual(["read", "grep", "find", "ls", "bash", "edit", "write"]);
+	});
+});
+
+describe("piEvaluator", () => {
+	test("piEvaluator: a red deterministic gate skips the live split and spends no tokens", async () => {
+		const calls: string[] = [];
+		const killSpawn: SpawnPi = async (_p, args) => {
+			calls.push(args.join(" "));
+			return { stdout: "", stderr: "", code: 0, killed: false };
+		};
+		const req: EvaluatorRequest = { candidateDir: mkdtempSync(join(tmpdir(), "red-cand-")), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES };
+
+		const result = await piEvaluator({ spawn: killSpawn })(req);
+
+		expect(result.gate.accepted).toBe(false);
+		expect(result.live).toBeNull();
+		expect(result.trials).toEqual([]);
+		expect(result.cost).toBe(0);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("piEvaluator: a green gate runs trials runs per fixture and scores them", async () => {
+		const spawn: SpawnPi = async (_p, _a, o) => {
+			stageTranscript(o.env.PI_CODING_AGENT_DIR!);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+
+		const result = await piEvaluator({ spawn, trials: 3 })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES });
+
+		expect(result.gate.accepted).toBe(true);
+		expect(result.trials).toHaveLength(3);
+		expect(result.live!.score).toBeGreaterThan(0);
+		expect(result.cost).toBe(0);
+	});
+
+	test("piEvaluator: the frozen model ref is the live settings' model, for every spawn", async () => {
+		const captured: readonly string[][] = [];
+		const spawn: SpawnPi = async (_p, args) => {
+			captured.push([...args]);
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const candidateDir = mkdtempSync(join(tmpdir(), "frozen-eval-"));
+		writeFileSync(join(candidateDir, "settings.json"), JSON.stringify({ defaultModel: "m1" }));
+
+		const result = await piEvaluator({ spawn })({ candidateDir, fixtures: [RP_FIXTURE], trials: 1, deterministic: [] });
+
+		expect(result.gate.accepted).toBe(true); // vacuous: no fixtures
+		expect(captured).toHaveLength(2); // the child and its judge
+		for (const args of captured) {
+			expect(args).toContain("--model");
+			expect(args[args.indexOf("--model") + 1]).toBe("m1");
+		}
 	});
 });
