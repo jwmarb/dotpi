@@ -262,9 +262,11 @@ describe("baselineCriteria", () => {
 		expect(lines.some((line) => line.includes("implement the widget properly"))).toBe(true);
 	});
 
-	test("a multi-line or self-referential request still yields the four fixed lines", () => {
-		expect(baselineCriteria({ request: "do A\nthen B", project: "/p", userTurns: [] })).toHaveLength(4);
-		expect(baselineCriteria({ request: "x", project: "/p", userTurns: [] })).toHaveLength(4);
+	test("a multi-line request's subject has its newlines collapsed; the fixed lines are three", () => {
+		const lines = baselineCriteria({ request: "do A\nthen B", project: "/p", userTurns: [] });
+		expect(lines).toHaveLength(3);
+		expect(lines[0]).toBe("replays the recorded request: do A then B");
+		expect(lines.every((line) => !line.includes("rubric"))).toBe(true);
 	});
 });
 
@@ -772,7 +774,7 @@ describe("piProposer", () => {
 		// The tools allowlist, and the live-tree ruling: PI_CODING_AGENT_DIR is
 		// never pointed at the candidate — the child edits it, not lives in it.
 		expect(captured[0]!.args).toEqual(expect.arrayContaining(["--tools", REPLAY_TOOLS.join(",")]));
-	expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(agentDir()); // the live tree, never the candidate
+	expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(process.env.PI_CODING_AGENT_DIR ?? agentDir()); // the live tree, never the candidate — the env's own value first
 		expect(captured[0]!.env.PI_SUBAGENT_RUN_ID).toBeUndefined();
 	});
 
@@ -791,12 +793,24 @@ describe("piProposer", () => {
 			return { stdout: "MECHANISM: m\n", stderr: "", code: 0, killed: false };
 		};
 		const req = PROPOSER_REQ();
-		const res = await piProposer({ spawn, liveAgentDir: liveDir })(req);
-		expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(liveDir);
-		expect(captured[0]!.cwd).toBe(req.candidateDir);
-		expect(existsSync(join(req.candidateDir, "extensions", "lib", "live-edit.ts"))).toBe(true);
-		expect(existsSync(join(liveDir, "extensions", "lib", "live-edit.ts"))).toBe(false);
-		expect(res.cost).toBe(0.02);
+		// The env's own value wins over the live dir: assert the live-tree
+		// semantics with PI_CODING_AGENT_DIR unset, then with it set.
+		const saved = process.env.PI_CODING_AGENT_DIR;
+		try {
+			delete process.env.PI_CODING_AGENT_DIR;
+			const res = await piProposer({ spawn, liveAgentDir: liveDir })(req);
+			expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(liveDir);
+			expect(captured[0]!.cwd).toBe(req.candidateDir);
+			expect(existsSync(join(req.candidateDir, "extensions", "lib", "live-edit.ts"))).toBe(true);
+			expect(existsSync(join(liveDir, "extensions", "lib", "live-edit.ts"))).toBe(false);
+			expect(res.cost).toBe(0.02);
+			process.env.PI_CODING_AGENT_DIR = "another-tree";
+			await piProposer({ spawn, liveAgentDir: liveDir })(req);
+			expect(captured[1]!.env.PI_CODING_AGENT_DIR).toBe("another-tree");
+		} finally {
+			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = saved;
+		}
 	});
 
 

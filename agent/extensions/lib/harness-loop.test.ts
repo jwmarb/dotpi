@@ -912,7 +912,13 @@ describe("runLoop over the injectable seams", () => {
 
   test("the incumbent is rescored under the current weights: a weight change cannot promote a worse harness", async () => {
     const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
-    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8, { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 }), weights: { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 } });
+    // A byte-identical rewrite is a no-change rejection — the second run must
+    // really edit for the rescore path to run.
+    const rebased: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched-2\n");
+      return { mechanism: MECHANISM, changed: [EDITED], touched: [], cost: 0 };
+    };
+    const second = await harnessWith(first.agentDir, { proposer: rebased, evaluator: (live) => evaluatorAt(live, 0.8, { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 }), weights: { allpassWeight: 0.5, costLambda: 0.5, minDelta: 0.01 } });
     expect(second.summary.iterations[0]!.verdict).toBe("rejected");
     expect(second.summary.iterations[0]!.reasons.join("|")).toContain("min_delta");
   });
@@ -941,7 +947,13 @@ describe("runLoop over the injectable seams", () => {
   });
 
   test("budget exhaustion stops the loop after the iteration that passes it", async () => {
-    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8, DEFAULT_WEIGHTS, 8), iterations: 2, maxBudgetUsd: 10 });
+    // A byte-identical rewrite is a no-change rejection (no evaluator cost) —
+    // the second iteration must really edit for the budget to trip.
+    const rewriter: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), `patched-${req.iteration}\n`);
+      return { mechanism: MECHANISM, changed: [EDITED], touched: [], cost: 0 };
+    };
+    const r = await harness({ proposer: rewriter, evaluator: (live) => evaluatorAt(live, 0.8, DEFAULT_WEIGHTS, 8), iterations: 2, maxBudgetUsd: 10 });
     expect(r.summary.stoppedBy).toBe("budget");
     expect(r.summary.iterations).toHaveLength(2);
     expect(r.summary.iterations[1]!.iteration).toBe(2);
@@ -1029,15 +1041,14 @@ describe("runLoop over the injectable seams", () => {
   });
 
 
-  test("a self-reported phantom deletion of a surface path in neither frontier nor candidate is clean, and the evaluator still runs", async () => {
+  test("a self-reported phantom deletion of a surface path in neither frontier nor candidate is a no-change rejection — audit clean, no evaluator run", async () => {
     const ghostDeleter: Proposer = async () => ({ mechanism: "drop the ghost", changed: ["agent/agents/ghost.md"], touched: [], cost: 0 });
     const r = await harness({ proposer: ghostDeleter, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(r.summary.iterations[0]!.audit.clean).toBe(true);
-    expect(r.summary.iterations[0]!.reasons).toEqual([]);
-    expect(r.summary.iterations[0]!.verdict).toBe("promoted");
-    expect(r.calls).toHaveLength(2);
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons).toEqual(["no-change"]);
+    expect(r.calls).toHaveLength(1); // the seed baseline only — a phantom self-report spends no evaluator tokens
   });
-
   test("a frontier surface file that exists but cannot be read is a recorded violation, not a silent skip", async () => {
     const dir = freshLoopDir();
     // Seed the frontier only, then turn the snapshot's surface file into a
@@ -1060,6 +1071,9 @@ describe("runLoop over the injectable seams", () => {
     const seen: ProposerRequest[] = [];
     const capturing: Proposer = async (req) => {
       seen.push(req);
+      // A byte-identical rewrite is a no-change rejection — the capturing
+      // proposer must really edit for the run to promote.
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
       return { mechanism: MECHANISM, changed: [EDITED], touched: [], cost: 0 };
     };
     const finding: Opportunity = { id: "fnd1", rule: "wake-boundary", scope: "global", detail: "a wake miscounted", value: 1, threshold: 2 };
@@ -1229,6 +1243,52 @@ describe("the fix wave: seed guard, no-change, budget, redaction, and the frozen
     expect(r2.summary.stoppedBy).toBe("error");
   });
 
+
+  test("an unmeasured seed leaves no state: the next run also stops unmeasured, never promoting against incumbent 0", async () => {
+    const red: Evaluator = () => ({ gate: { accepted: false, heldInResolved: false, heldOutRegressed: false, provenance: [] }, live: null, trials: [], cost: 0 });
+    const dir = freshLoopDir();
+    const first = await harnessWith(dir, { proposer: acceptedProposer, evaluator: () => red });
+    expect(first.summary.stoppedBy).toBe("error");
+    expect(first.state).toBeNull(); // no usable state written
+    const second = await harnessWith(dir, { proposer: acceptedProposer, evaluator: () => red });
+    expect(second.summary.stoppedBy).toBe("error");
+    expect(second.summary.iterations).toHaveLength(0);
+  });
+
+  test("a resume on empty or all-incomplete frontier evidence stops with a named error, no iterations", async () => {
+    const dir = freshLoopDir();
+    const paths = loopPaths(dir);
+    const base = { iteration: 0, frontierId: "base", modelRefHash: modelRefHash(dir), weights: DEFAULT_WEIGHTS, startedAt: "2026-12-14T00:00:00.000Z", frontierScore: 0 };
+    writeState(paths, { ...base, frontierEvidence: [] });
+    const empty = await harnessWith(dir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(empty.summary.stoppedBy).toBe("error");
+    expect(empty.summary.iterations).toHaveLength(0);
+    expect(empty.log.join("\n")).toContain("unmeasured");
+    writeState(paths, { ...base, frontierEvidence: [{ fixtureId: "x", trial: 1, criteria: [], tokens: 0, cost: 0, completed: false }] });
+    const incomplete = await harnessWith(dir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(incomplete.summary.stoppedBy).toBe("error");
+    expect(incomplete.summary.iterations).toHaveLength(0);
+  });
+
+  test("a leakage rejection's persisted reasons are redacted: the next prompt never re-echoes the held-out refs", async () => {
+    const refs = heldOutRefs(heldOutManifest, loopPaths(tmpDir()));
+    const corpus = { readCorpus: () => [heldOutFixture], heldOutRefs: () => refs };
+    const r = await harness({ proposer: touchedProposer(refs), evaluator: (live) => evaluatorAt(live, 0.8), corpus });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("leakage");
+    const persisted = readHistory(r.paths)[0]!;
+    expect(persisted.reasons.join("|")).toContain("leakage");
+    for (const ref of refs) expect(persisted.reasons.join(" ")).not.toContain(ref);
+    const seen: ProposerRequest[] = [];
+    const capturing: Proposer = async (req) => {
+      seen.push(req);
+      return { mechanism: "second probe", changed: [], touched: [], cost: 0 };
+    };
+    await harnessWith(r.agentDir, { proposer: capturing, evaluator: (live) => evaluatorAt(live, 0.8), corpus });
+    expect(seen).toHaveLength(1);
+    const prompt = renderProposerPrompt(seen[0]!, { devDir: tmpDir() });
+    for (const ref of refs) expect(prompt).not.toContain(ref);
+  });
   test("an empty frozen model ref fails fast at the seed, naming defaultModel", async () => {
     const dir = mkdtempSync(join(tmpdir(), "harness-loop-nomodel-"));
     made.push(dir);

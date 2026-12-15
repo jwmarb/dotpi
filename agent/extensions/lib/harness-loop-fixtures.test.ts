@@ -24,9 +24,11 @@ import { BASELINE_CONFIG, HARNESS_FIXTURES, decisionDistance, harnessFixtureId, 
 
 /**
  * A candidate tree in a temp dir: the live `lib/` + `subagent-herdr/` copied
- * in, then patched. The fixture's `evaluate` is synchronous, so the candidate
- * is loaded with `createRequire`, never `import()` — and a candidate's own
- * `analytics.ts` resolves `../subagent-herdr/rundir.js` through its own tree.
+ * in, then patched. The fixture's `evaluate` is an out-of-process shim
+ * (`harness-loop-fixture-shim.ts`): the child loads the candidate with
+ * `createRequire` in its own process, never `import()` here — and a
+ * candidate's own `analytics.ts` resolves `../subagent-herdr/rundir.js`
+ * through its own tree.
  */
 const stubCandidate = (patch: (libDir: string) => void): string => {
 	const dir = mkdtempSync(join(tmpdir(), "harness-stub-"));

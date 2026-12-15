@@ -147,14 +147,13 @@ export function selectTasks(
 	return { dev, heldOut };
 }
 
-/** The per-fixture rubric: 3–5 judge lines derived from the seed's request — one reads the request, one names the project, the rest are the replay's own rules. */
+/** The per-fixture rubric: 3 judge lines derived from the seed's request — one reads the request (newlines collapsed), one names the project, one is the replay's own rule. */
 export function baselineCriteria(seed: ReplaySeed): string[] {
-	const subject = seed.request.length > 0 ? seed.request.slice(0, 80) : "(no request text)";
+	const subject = seed.request.length > 0 ? seed.request.slice(0, 80).replace(/\s+/g, " ") : "(no request text)";
 	return [
 		`replays the recorded request: ${subject}`,
 		`works in the recorded project: ${seed.project}`,
 		`answers with tool calls, not a bare reply`,
-		`is judged against this fixture's rubric`,
 	];
 }
 

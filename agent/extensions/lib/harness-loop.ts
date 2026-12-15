@@ -1255,7 +1255,7 @@ function writeFrontierRecord(paths: LoopPaths, record: FrontierRecord): void {
  * iteration, so an interrupted loop resumes; any throw inside an iteration
  * becomes a rejection record and stops the loop (stoppedBy "error", state
  * resumable). Stops on the iteration cap, the budget (checked BEFORE the
- * next iteration starts), a no-change proposal, an unmeasured seed baseline,
+ * next iteration starts), a no-change proposal, an unmeasured seed or resumed frontier,
  * a missing frontier snapshot, or a model ref that changed (each names
  * `--restart` where it applies).
  *
@@ -1296,13 +1296,13 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
     const evidence = baseline.trials;
     // The seed baseline must be MEASURED: a red gate, an empty corpus, or an
     // all-incomplete trial set leaves the incumbent unmeasured — score 0 would
-    // misarm the promotion bar. Stop, named, with no iteration.
+    // misarm the promotion bar. Stop, named, with no iteration AND no state:
     if (!baseline.gate.accepted || evidence.length === 0 || evidence.every((t) => !t.completed)) {
-      log(`the seed baseline is unmeasured (${baseline.gate.accepted ? "no completed trial" : "red gate"}) — stopped, no iteration runs`);
+      log(`the seed baseline is unmeasured (${baseline.gate.accepted ? "no completed trial" : "red gate"}) — stopped, no iteration runs, no state written`);
       const seedScore = scoreLive(evidence, weights).score;
-      state = { iteration: 0, frontierId: "base", modelRefHash: modelRefHash(agentDirPath), weights, startedAt, frontierScore: seedScore, frontierEvidence: evidence };
-      writeState(paths, state);
-      writeFrontierRecord(paths, { id: "base", iteration: 0, candidateDir: frontierDir, score: seedScore, createdAt: startedAt });
+      // No usable state on the unmeasured path: a written score-0 state would
+      // let the next run resume and promote against an incumbent it never
+      // measured. The frontier record stays unwritten too — nothing to record.
       return { startedAt, stoppedBy: "error", frontierId: "base", frontierScore: seedScore, iterations: records, promoted };
     }
     const score = scoreLive(evidence, weights).score;
@@ -1310,6 +1310,11 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
     writeState(paths, state);
     writeFrontierRecord(paths, { id: "base", iteration: 0, candidateDir: frontierDir, score, createdAt: startedAt });
     log(`seeded the frontier at base (score ${score})`);
+  } else if (state.frontierEvidence.length === 0 || state.frontierEvidence.every((t) => !t.completed)) {
+    // The same unmeasured rule on resume: a resumed run must never promote
+    // against an incumbent it never measured.
+    log(`the frontier is unmeasured (${state.frontierEvidence.length === 0 ? "no evidence" : "no completed trial"}) — stopped, no iteration runs`);
+    return { startedAt, stoppedBy: "error", frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
   } else if (modelRefHash(agentDirPath) !== state.modelRefHash) {
     log("the model ref changed since the last run — the frozen model moved; re-run with --restart");
     return { startedAt, stoppedBy: "model-ref-changed", frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
@@ -1360,9 +1365,11 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
         .map((path) => path.slice("agent/".length))
         .filter(isChangeSetPath)
         .map((path) => `agent/${path}`);
-      // A no-op proposal (killed or idle proposer): nothing changed, the
-      // evaluator never runs — a rejection costs the proposer alone.
-      const noChange = changedReal.length === 0 && proposal.changed.length === 0;
+      // A no-op proposal (killed or idle proposer, or a phantom self-report):
+      // the REAL diff is empty, so the evaluator never runs — a rejection
+      // costs the proposer alone, and a lying self-report cannot promote a
+      // byte-identical candidate.
+      const noChange = changedReal.length === 0;
       // The audit sees the union of the real diff and the self-report: an
       // over-declared path is audited too.
       const changedAudit = Array.from(new Set([...proposal.changed, ...changedReal])).sort();
@@ -1408,13 +1415,16 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
         }
         surfaces.push({ path, before, after });
       }
-      const audit = auditCandidate({ changed: changedAudit, touched: proposal.touched, heldOutRefs: corpus.heldOutRefs(paths), modelRefSurfaces: surfaces, modelRefUnreadable: unreadable });
+      const heldOut = corpus.heldOutRefs(paths);
+      const audit = auditCandidate({ changed: changedAudit, touched: proposal.touched, heldOutRefs: heldOut, modelRefSurfaces: surfaces, modelRefUnreadable: unreadable });
       // The evaluator runs only on a clean audit AND a real change: a rule
       // violation or a no-op costs no tokens.
       const evaluation = audit.clean && !noChange ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
       if (evaluation !== null) spent += evaluation.cost;
       if (!audit.clean) {
-        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: proposal.cost ?? 0, at };
+        // The persisted reasons cross into the next prompt's history: redact
+        // the held-out refs out before they persist.
+        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations.map((v) => redactHeldOutRefs(v, heldOut)), cost: proposal.cost ?? 0, at };
       } else if (noChange || evaluation === null) {
         // A no-op proposal (killed or idle proposer): the evaluator never ran — a rejection costs the proposer alone.
         record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["no-change"], cost: proposal.cost ?? 0, at };
