@@ -320,7 +320,15 @@ export type SpawnPi = (
 	options: { cwd: string; env: Readonly<Record<string, string | undefined>>; timeoutMs: number },
 ) => Promise<PiRunResult>;
 
-/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. */
+/** Resolves when a pipe's readable side ends — immediately when there is no pipe. */
+function streamEnded(stream: NodeJS.ReadableStream | null): Promise<void> {
+	return new Promise((res) => {
+		if (stream === null) res();
+		else stream.on("end", res);
+	});
+}
+
+/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. Settlement follows on-halt's drain-grace ruling: `close` normally, but on `exit` a bounded grace also settles — a process OUTSIDE the killed group can hold the write end of stdout open past the child's exit, and `close` would never arrive. */
 export const defaultSpawn: SpawnPi = (program, args, options) =>
 	new Promise((resolve) => {
 		const detached = process.platform !== "win32";
@@ -355,17 +363,31 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 			}
 		};
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let drainTimer: ReturnType<typeof setTimeout> | undefined;
 		const timer = setTimeout(() => {
 			timedOut = true;
 			killGroup("SIGTERM");
 			killTimer = setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS);
 		}, options.timeoutMs);
+		let settled = false;
 		const settle = (code: number | null): void => {
+			if (settled) return;
+			settled = true;
 			clearTimeout(timer);
 			clearTimeout(killTimer);
+			clearTimeout(drainTimer);
 			resolve({ stdout, stderr, code: code ?? 1, killed: timedOut });
 		};
-		child.on("close", settle);
+		// on-halt's drain grace: settle on whichever wins — the pipes draining or
+		// the grace expiring. A writer outside the killed group (setsid,
+		// double-fork daemon) holds stdout's write end open past the child's
+		// exit; `close` never arrives, so the grace guarantees the settle with
+		// whatever output was retained. `close` and `error` settle immediately.
+		child.on("exit", (code) => {
+			drainTimer = setTimeout(() => settle(code), KILL_GRACE_MS);
+			void Promise.all([streamEnded(child.stdout), streamEnded(child.stderr)]).then(() => settle(code));
+		});
+		child.on("close", (code) => settle(code));
 		child.on("error", () => settle(null));
 	});
 
@@ -436,7 +458,6 @@ export function metricsOfRun(transcriptPath: string, agentDirPath: string): { to
 	const metrics = computeMetrics(tasks, [], { agentDirPath, entries });
 	return { tokens: tokensOfTranscript(entries), cost: metrics.totals.total, taskCount: tasks.length };
 }
-
 
 /**
  * The newest session file under `candidateDir/sessions` written at or after

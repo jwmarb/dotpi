@@ -346,7 +346,7 @@ describe("writeCorpus / readCorpus", () => {
 		expect(readCorpus(paths)).toEqual([]);
 	});
 
-	test("readCorpus skips a manifest row that fails the row gate", () => {
+	test("readCorpus skips a manifest row that fails the row gate even though its fixture file exists", () => {
 		const dir = mkdtempSync(join(tmpdir(), "corpus-row-"));
 		const paths = loopPaths(dir);
 		const file = writeSession(join(dir, "sessions"), "p", "s1.jsonl", oneTaskLines("/p"));
@@ -354,7 +354,10 @@ describe("writeCorpus / readCorpus", () => {
 		writeCorpus(paths, [fixture], [file]);
 		const manifestPath = join(paths.fixturesDir, "manifest.json");
 		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { fixtures: Record<string, unknown>[] };
-		manifest.fixtures.push({ id: "ghost", split: "held-in", trigger: "no baselineScore" }); // fails isManifestRow
+		// The row's fixture file EXISTS and passes the fixture gate — only the
+		// row's own baselineScore is missing. Without the row gate the fixture
+		// would load twice, so exactly [fixture] proves isManifestRow ran.
+		manifest.fixtures.push({ id: fixture.id, split: fixture.split, trigger: "row without baselineScore" });
 		writeFileSync(manifestPath, JSON.stringify(manifest));
 
 		expect(readCorpus(paths)).toEqual([fixture]);
@@ -522,6 +525,21 @@ describe("defaultSpawn", () => {
 
 		const slow = await defaultSpawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { cwd: tmpdir(), env: process.env, timeoutMs: 50 });
 		expect(slow.killed).toBe(true);
+	}, 30_000);
+
+	test("settles via the drain grace when a grandchild outside the killed group holds stdout past exit", async () => {
+		// The child prints, then spawns a grandchild that inherits stdout and
+		// outlives the child; `process.exit(0)` keeps the child's own exit from
+		// waiting on the stdio flush, so `exit` arrives while `close` still
+		// waits on the grandchild — the drain grace (KILL_GRACE_MS = 5 s) must
+		// settle it with the child's output.
+		const script = `require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "inherit" }); console.log("hi"); process.exit(0);`;
+		const started = Date.now();
+		const res = await defaultSpawn(process.execPath, ["-e", script], { cwd: tmpdir(), env: process.env, timeoutMs: 10_000 });
+		expect(res.stdout.trim()).toBe("hi");
+		expect(res.code).toBe(0);
+		expect(res.killed).toBe(false);
+		expect(Date.now() - started).toBeLessThan(7_000); // the 8 s holder would hold `close` past the grace
 	}, 30_000);
 });
 
