@@ -7,7 +7,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop.test.ts`
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -33,23 +33,36 @@ afterEach(() => {
 });
 
 /**
-/**
- * A scratch agent dir whose OWN `settings.json` carries a `model` key (and
- * optionally `modelFallback`), plus optionally one `agents/alpha.md` whose
- * frontmatter carries a `model:` value — the production shape
- * `modelRefHash` reads: the dir's own settings file, never a global merge.
+ * A scratch agent dir whose OWN `settings.json` carries the real model keys
+ * (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`,
+ * `modelFallback`) — only the keys given are written — plus optionally one
+ * `agents/alpha.md` whose frontmatter carries `model:` and
+ * `fallback_models:`, the production shape `modelRefHash` reads: the dir's
+ * own settings file, never a global merge.
  */
-function agentDirWith(model: string, agentModel?: string, fallbackModel?: string): string {
+function agentDirWith(settings: {
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultThinkingLevel?: string;
+  modelFallback?: string;
+  agentModel?: string;
+  agentFallbacks?: readonly string[];
+} = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "harness-loop-test-"));
   made.push(dir);
-  const settings: Record<string, string> = { model };
-  if (fallbackModel !== undefined) settings.modelFallback = fallbackModel;
-  writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
+  const own: Record<string, string> = {};
+  if (settings.defaultProvider !== undefined) own.defaultProvider = settings.defaultProvider;
+  if (settings.defaultModel !== undefined) own.defaultModel = settings.defaultModel;
+  if (settings.defaultThinkingLevel !== undefined) own.defaultThinkingLevel = settings.defaultThinkingLevel;
+  if (settings.modelFallback !== undefined) own.modelFallback = settings.modelFallback;
+  writeFileSync(join(dir, "settings.json"), JSON.stringify(own));
   mkdirSync(join(dir, "agents"), { recursive: true });
-  if (agentModel !== undefined) {
+  if (settings.agentModel !== undefined) {
+    const fallbacks = settings.agentFallbacks ?? [];
+    const fallbackLine = fallbacks.length > 0 ? `fallback_models: ${fallbacks.join(", ")}\n` : "";
     writeFileSync(
       join(dir, "agents", "alpha.md"),
-      `---\nname: alpha\ndescription: a scratch agent\nmodel: ${agentModel}\n---\nbody\n`,
+      `---\nname: alpha\ndescription: a scratch agent\nmodel: ${settings.agentModel}\n${fallbackLine}---\nbody\n`,
     );
   }
   return dir;
@@ -122,28 +135,56 @@ describe("loopPaths", () => {
 
 describe("modelRefHash", () => {
   test("a 64-hex digest, stable for identical content", () => {
-    const a = agentDirWith("m1", "m1");
-    const b = agentDirWith("m1", "m1");
+    const a = agentDirWith({ defaultModel: "m1", agentModel: "m1" });
+    const b = agentDirWith({ defaultModel: "m1", agentModel: "m1" });
     expect(modelRefHash(a)).toMatch(/^[0-9a-f]{64}$/);
     expect(modelRefHash(a)).toBe(modelRefHash(b));
   });
 
-  test("changes when the settings model key changes", () => {
-    const a = agentDirWith("m1");
-    const b = agentDirWith("m2");
+  test("changes when the settings defaultModel key changes", () => {
+    const a = agentDirWith({ defaultModel: "m1" });
+    const b = agentDirWith({ defaultModel: "m2" });
     expect(modelRefHash(a)).not.toBe(modelRefHash(b));
   });
 
-  test("changes when an agent's frontmatter model changes", () => {
-    const a = agentDirWith("m1", "m1");
-    const b = agentDirWith("m1", "m2");
+  test("changes when the settings defaultProvider key changes", () => {
+    const a = agentDirWith({ defaultProvider: "p1" });
+    const b = agentDirWith({ defaultProvider: "p2" });
+    expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("changes when the settings defaultThinkingLevel key changes", () => {
+    const a = agentDirWith({ defaultThinkingLevel: "high" });
+    const b = agentDirWith({ defaultThinkingLevel: "low" });
     expect(modelRefHash(a)).not.toBe(modelRefHash(b));
   });
 
   test("changes when the settings modelFallback key changes", () => {
-    const a = agentDirWith("m1", undefined, "fb1");
-    const b = agentDirWith("m1", undefined, "fb2");
+    const a = agentDirWith({ modelFallback: "fb1" });
+    const b = agentDirWith({ modelFallback: "fb2" });
     expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("changes when an agent's frontmatter model changes", () => {
+    const a = agentDirWith({ defaultModel: "m1", agentModel: "m1" });
+    const b = agentDirWith({ defaultModel: "m1", agentModel: "m2" });
+    expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("changes when an agent's fallback_models list changes", () => {
+    const a = agentDirWith({ defaultModel: "m1", agentModel: "m1", agentFallbacks: ["fb1"] });
+    const b = agentDirWith({ defaultModel: "m1", agentModel: "m1", agentFallbacks: ["fb2"] });
+    expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("a BOM'd settings.json is read like any other", () => {
+    const plain = agentDirWith({ defaultModel: "m1" });
+    const bommed = agentDirWith({ defaultModel: "m1" });
+    const other = agentDirWith({ defaultModel: "m2" });
+    const file = join(bommed, "settings.json");
+    writeFileSync(file, "\uFEFF" + readFileSync(file, "utf-8"));
+    expect(modelRefHash(bommed)).toBe(modelRefHash(plain));
+    expect(modelRefHash(bommed)).not.toBe(modelRefHash(other));
   });
 
   test("a missing or malformed settings.json contributes empty values, never throws", () => {
@@ -157,8 +198,8 @@ describe("modelRefHash", () => {
   });
 
   test("a stray non-agent file in agents/ (no frontmatter name) contributes nothing", () => {
-    const a = agentDirWith("m1");
-    const b = agentDirWith("m1");
+    const a = agentDirWith({ defaultModel: "m1" });
+    const b = agentDirWith({ defaultModel: "m1" });
     writeFileSync(join(b, "agents", "README.md"), "---\nmodel: zzz\n---\nbody\n");
     expect(modelRefHash(a)).toBe(modelRefHash(b));
   });

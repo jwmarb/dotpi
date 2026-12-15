@@ -161,6 +161,21 @@ export function readSettingsKey(key: string, cwd: string = process.cwd()): unkno
 	return readSettings(cwd)[key];
 }
 
+
+/**
+ * One directory's OWN `settings.json`, with no project overlay.
+ *
+ * Same tolerance as {@link readSettings} — BOM, missing, malformed, and
+ * non-object all read as `{}` — but no `<cwd>/.pi/settings.json` merge:
+ * callers that fingerprint a directory's own configuration need ITS file,
+ * not the effective view of some other working directory.
+ *
+ * @param agentDirPath - the directory whose `settings.json` to read.
+ */
+export function readAgentSettings(agentDirPath: string): Record<string, unknown> {
+	return readOne(path.join(agentDirPath, "settings.json"));
+}
+
 /**
  * Shallow-merge `patch` into the object at one top-level key of the GLOBAL file.
  *
