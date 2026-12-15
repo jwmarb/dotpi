@@ -601,6 +601,8 @@ export interface TaskMetrics {
 /** A model-comparison row: the wall ms attributed to a model and the cost it spent, in the tasks it answered in. */
 export interface ModelRow {
 	model: string;
+	/** The serving host (`model_info.served_by`) when the caller's `modelHosts` names the model; `undefined` when the map does not name it, or is absent. */
+	host?: string;
 	/** The model's assistant-generation spans (its messages' `durationMs`) plus the child spans of runs it ran, each clipped to its task's window. An overlap between a parent and a child span double-counts within a row: the union's precedence is the task-segment view, not this one. */
 	ms: number;
 	cost: CostTotals;
@@ -639,6 +641,8 @@ export interface MetricsOptions {
 	agentDirPath?: string;
 	/** The full parsed transcript, when the caller holds it: the entries in no task are surfaced as `residualEntries` instead of being dropped. */
 	entries?: readonly TranscriptEntry[];
+	/** The serving host per model (model id → the skill-written `model_info.served_by`): the comparison rows carry `host` for the models the map names. Absent → no row carries one. */
+	modelHosts?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -692,7 +696,10 @@ export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: Metr
 		}
 	}
 	const modelRows: ModelRow[] = [...models.entries()]
-		.map(([model, row]) => ({ model, ...row }))
+		.map(([model, row]) => {
+			const host = options.modelHosts?.get(model);
+			return { model, ...(host !== undefined ? { host } : {}), ...row };
+		})
 		.sort((a, b) => b.ms - a.ms || a.model.localeCompare(b.model));
 
 	const projects = new Map<string, ProjectRow>();

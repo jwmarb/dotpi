@@ -50,7 +50,7 @@ import { agentDir } from "../agent/extensions/lib/layout.js";
 import { LOCAL_ENV } from "../agent/extensions/lib/remote-env.js";
 import { envOfSessionFile, readSessionEnvIndex, recoverTagFromSessionFile, type SessionEnvIndex } from "../agent/extensions/lib/session-env.js";
 import { isSessionFileFor, listRunCandidates, runDir, runsDir } from "../agent/extensions/subagent-herdr/rundir.js";
-
+import { buildModels, fetchProxyResponses } from "../agent/extensions/litellm.js";
 /** The driver's options: what to read, what to write, what to exclude, where the notes go. */
 export interface DriverOptions {
 	/** The corpus: an agent dir — `<corpus>/sessions/`, `<corpus>/subagent-runs/`, `<corpus>/crashes.json`. */
@@ -63,6 +63,8 @@ export interface DriverOptions {
 	log?: (line: string) => void;
 	/** Whether the driver writes its artifacts — the report HTML and the sidecar; true by default. False is a read-only lookup (the `/analytics` summary): the sidecar is the improvement loop's baseline, and a summary lookup must not rewrite it. */
 	writeArtifacts?: boolean;
+	/** The serving-host map passed to the engine (model → `model_info.served_by`): the report splits local from remote by it. Absent → no row carries a host. */
+	modelHosts?: ReadonlyMap<string, string>;
 }
 
 /** The driver's result: the two artifact paths, the run's metrics, and the sidecar diff (the `/analytics` summary's input). */
@@ -140,7 +142,7 @@ export function generateReport(options: DriverOptions): DriverResult {
 	}
 
 	const runs = runsOf(corpusDir, log);
-	const metrics = computeMetrics(tasks, runs, { agentDirPath: corpusDir, entries });
+	const metrics = computeMetrics(tasks, runs, { agentDirPath: corpusDir, entries, modelHosts: options.modelHosts });
 	const opps = opportunities(metrics);
 
 	const reportPath = join(outDir, `report-${new Date().toISOString().slice(0, 10)}.html`);
@@ -166,6 +168,26 @@ export function generateReport(options: DriverOptions): DriverResult {
 	if (crashes > 0) log(`note: ${crashes} crash record(s) on disk.`);
 
 	return { reportPath, sidecarPath, metrics, diff };
+}
+
+/**
+ * The serving-host map: model group → `model_info.served_by`, from the proxy's
+ * two responses through litellm.ts's exported fetch and parse. Best-effort by
+ * design — a missing credential, an unreachable proxy, or a failed fetch all
+ * read as an empty map: the host axis must not take the report down.
+ */
+export async function buildModelHosts(): Promise<Map<string, string>> {
+	try {
+		const [groupInfo, modelInfo] = await fetchProxyResponses();
+		if (groupInfo === null) return new Map();
+		const hosts = new Map<string, string>();
+		for (const model of buildModels(groupInfo, modelInfo)) {
+			if (model.servedBy !== undefined) hosts.set(model.id, model.servedBy);
+		}
+		return hosts;
+	} catch {
+		return new Map();
+	}
 }
 
 const defaultLog = (line: string): void => {
@@ -315,6 +337,9 @@ if (import.meta.main) {
 	// `PI_SESSION_FILE` when set. An explicit option would win where one
 	// exists — `parseDriverArgs` has no such flag today.
 	parsed.excludeSessionFile = process.env.PI_SESSION_FILE ?? parsed.excludeSessionFile;
+	// The serving-host map is best-effort: an unreachable proxy or a missing
+	// credential reads as an empty map — the host axis never takes the run down.
+	parsed.modelHosts = await buildModelHosts();
 	const result = generateReport(parsed);
 	process.stdout.write(`${result.reportPath}\n${result.sidecarPath}\n`);
 }

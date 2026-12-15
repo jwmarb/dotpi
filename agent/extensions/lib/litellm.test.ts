@@ -212,4 +212,21 @@ describe("buildModels", () => {
     const models = buildModels(groups(group({ model_group: "m/1", supports_vision: true })), null);
     expect(models[0]!.input).toEqual(["text", "image"]);
   });
+  test("carries the serving host onto the record, first deployment wins", () => {
+    const models = buildModels(
+      groups(group({ model_group: "m/1" })),
+      deployments(
+        deploy("m/1", {}, { served_by: "first-host" }),
+        deploy("m/1", {}, { served_by: "second-host" }),
+      ),
+      null,
+    );
+    expect(models[0]!.servedBy).toBe("first-host");
+  });
+
+  test("a deployment without served_by leaves the record without one", () => {
+    const models = buildModels(groups(group({ model_group: "m/1" })), deployments(deploy("m/1")), null);
+    expect(models[0]!.servedBy).toBeUndefined();
+  });
+
 });

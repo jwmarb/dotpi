@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
+import { buildModelHosts, generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
 import { exitPath, formatExitSidecar } from "../agent/extensions/subagent-herdr/rundir.js";
 
 /** The ISO ts `sec` seconds after the fixture epoch the corpus fixtures use. */
@@ -254,8 +254,54 @@ describe("generateReport", () => {
 
 		expect(readFileSync(first.sidecarPath, "utf8")).toBe(before);
 	});
+
+	test("the model-host map reaches the report: the Host column when hosts exist", () => {
+		const { root } = corpusFixture();
+		const modelHosts = new Map([["claude-physical", "litellm.lan"]]);
+
+		const result = generateReport({ corpusDir: root, outDir: join(root, "out"), modelHosts });
+		expect(result.metrics.modelRows.find((row) => row.model === "claude-physical")?.host).toBe("litellm.lan");
+		const html = readFileSync(result.reportPath, "utf8");
+		expect(html).toContain("<th>Host</th>");
+		expect(html).toContain("litellm.lan");
+
+		// The host-less default: no Host column.
+		const plain = generateReport({ corpusDir: root, outDir: join(root, "out-plain") });
+		expect(readFileSync(plain.reportPath, "utf8")).not.toContain("<th>Host</th>");
+	});
+
 });
 
+describe("buildModelHosts", () => {
+	/** The two proxy responses for the stubbed fetch: m/1 carries a serving host, m/2 does not. */
+	const proxyBody = (url: string): unknown =>
+		url.includes("/model_group/info")
+			? { data: [{ model_group: "m/1", mode: "chat" }, { model_group: "m/2", mode: "chat" }] }
+			: { data: [{ model_name: "m/1", litellm_params: {}, model_info: { served_by: "litellm.lan" } }, { model_name: "m/2", litellm_params: {}, model_info: {} }] };
+
+	test("maps the serving host from the proxy responses; a deployment without one stays out", async () => {
+		const saved = globalThis.fetch;
+		globalThis.fetch = async (input: string | URL | Request): Promise<Response> =>
+			({ ok: true, json: async () => proxyBody(String(input)) }) as Response;
+		try {
+			expect([...(await buildModelHosts()).entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
+		} finally {
+			globalThis.fetch = saved;
+		}
+	});
+
+	test("an unreachable proxy reads as an empty map, not a crash", async () => {
+		const saved = globalThis.fetch;
+		globalThis.fetch = async (): Promise<Response> => {
+			throw new Error("ECONNREFUSED");
+		};
+		try {
+			expect(await buildModelHosts()).toStrictEqual(new Map());
+		} finally {
+			globalThis.fetch = saved;
+		}
+	});
+});
 describe("the CLI", () => {
 	test("prints both artifact paths and exits 0", () => {
 		const { root } = corpusFixture();

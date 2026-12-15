@@ -152,4 +152,19 @@ describe("renderReport", () => {
 		// The full set stays visible in the Opportunities section.
 		expect(html).toContain("rule-7");
 	});
+	test("the Host column appears when rows carry hosts, and the prose reads the split", () => {
+		const { metrics, opportunities, diff } = fixture();
+		metrics.modelRows = metrics.modelRows.map((row) => ({ ...row, host: row.model === "m2" ? "litellm.lan" : undefined }));
+		const html = renderReport(metrics, opportunities, diff);
+
+		expect(html).toContain("<th>Host</th>");
+		expect(html).toContain("litellm.lan ×1");
+		// A row without a host renders a dash in the column.
+		expect(html).toContain("<td>—</td>");
+
+		// The host-less fixture keeps the column off.
+		const plain = fixture();
+		expect(renderReport(plain.metrics, plain.opportunities, plain.diff)).not.toContain("<th>Host</th>");
+	});
+
 });

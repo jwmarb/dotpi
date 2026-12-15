@@ -721,6 +721,21 @@ describe("computeMetrics", () => {
 		expect(metrics.residualEntries[0]!.kind).toBe("session");
 	});
 
+	test("modelHosts sets the row's host; a model the map does not name stays host-less", () => {
+		const fx = metricsFixture();
+		const metrics = computeMetrics(fx.tasks, fx.runs, {
+			agentDirPath: fx.agentDir,
+			entries: fx.entries,
+			modelHosts: new Map([["m1", "hornet.lan"]]),
+		});
+		const rows = new Map(metrics.modelRows.map((row) => [row.model, row]));
+		expect(rows.get("m1")!.host).toBe("hornet.lan");
+		expect(rows.get("m2")!.host).toBeUndefined();
+		// No map: no row carries a host — the suite's other tests pin the shape.
+		const plain = computeMetrics(fx.tasks, fx.runs, { agentDirPath: fx.agentDir, entries: fx.entries });
+		for (const row of plain.modelRows) expect(row.host).toBeUndefined();
+	});
+
 	test("no tasks: empty metrics, no NaN, no opportunities", () => {
 		const metrics = computeMetrics([], []);
 		expect(metrics).toStrictEqual({

@@ -1,5 +1,5 @@
 import type { ThinkingLevelMap } from '@earendil-works/pi-ai';
-import type { ExtensionAPI, ProviderConfig } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from '@earendil-works/pi-coding-agent';
 import { requireEnv } from './lib/dotenv.js';
 
 /**
@@ -78,6 +78,8 @@ export interface LiteLLMModelInfoEntry {
     supports_reasoning: boolean | null;
     supports_prompt_caching: boolean | null;
     supported_openai_params: string[];
+    /** The serving host — the self-hosted `api_base` host or the external provider anchor — the updating-gen-config skill writes; the analytics rows split local from remote by it. Absent when the deployment carries none. */
+    served_by?: string;
   };
 }
 
@@ -118,6 +120,22 @@ async function fetchJson<T>(url: string): Promise<T | null> {
 }
 
 /**
+ * The two proxy responses the extension registers from — `/model_group/info`
+ * and `/model/info`, fetched in parallel. The default export is one caller;
+ * the analytics driver reuses it for the serving-host map (scripts/
+ * analytics-report.ts), where a missing credential or an unreachable proxy is
+ * caught and read as an empty map. A `null` in either position is that
+ * fetch's failed (`!ok`) outcome — the callers guard.
+ */
+export async function fetchProxyResponses(): Promise<[LiteLLMModelGroupInfoResponse | null, LiteLLMModelInfoResponse | null]> {
+  const baseOrigin = baseUrl().replace(/\/v1$/, '');
+  return Promise.all([
+    fetchJson<LiteLLMModelGroupInfoResponse>(`${baseOrigin}/model_group/info`),
+    fetchJson<LiteLLMModelInfoResponse>(`${baseOrigin}/model/info`),
+  ]);
+}
+
+/**
  * pi thinking levels mapped to the effort values the qwen model groups accept
  * upstream, verified 2026-09-18 against the live proxy.
  *
@@ -149,6 +167,9 @@ const QWEN_THINKING_LEVEL_MAP = {
  * 4.6. Verified 2026-10-12.
  */
 const CLAUDE_THINKING_LEVEL_MAP = { off: 'none', xhigh: 'xhigh' } as const;
+/** A registered model record: pi's provider-model config plus the serving host — `model_info.served_by` when the deployment carries one, absent otherwise. The analytics driver splits local from remote by it. */
+export type LiteLLMModelRecord = ProviderModelConfig & { servedBy?: string };
+
 /**
  * The thinking-level map a model group accepts, chosen by its prefix. Pure
  * extraction of the registration map's nested ternary, so the choice is
@@ -174,7 +195,7 @@ export function thinkingLevelMapFor(modelGroup: string): ThinkingLevelMap {
 export function buildModels(
   groupInfo: LiteLLMModelGroupInfoResponse,
   modelInfo: LiteLLMModelInfoResponse | null,
-): NonNullable<ProviderConfig['models']> {
+): LiteLLMModelRecord[] {
   // Build a lookup of cache costs from /model/info keyed by model_name.
   // A model_name can appear multiple times (multiple deployments); take the
   // first entry that has cache costs defined.
@@ -202,6 +223,16 @@ export function buildModels(
     }
   }
 
+  // The serving host per model group: the first deployment carrying
+  // `model_info.served_by` wins — the same first-wins rule as the cache
+  // costs. A deployment without one leaves the record without one.
+  const servedByBy = new Map<string, string>();
+  for (const entry of modelInfo?.data ?? []) {
+    if (servedByBy.has(entry.model_name)) continue;
+    const host = entry.model_info.served_by;
+    if (host !== undefined) servedByBy.set(entry.model_name, host);
+  }
+
   // The same unchecked cast on the primary response: an absent `data` is a
   // misconfigured proxy, not an empty gateway, so name the endpoint instead of
   // registering zero models in silence.
@@ -211,6 +242,7 @@ export function buildModels(
 
   return chatModels.map((m) => {
     const cache = cacheCosts.get(m.model_group);
+    const host = servedByBy.get(m.model_group);
     return {
       id: m.model_group,
       name: m.model_group,
@@ -240,6 +272,7 @@ export function buildModels(
       // A bounded default keeps max_tokens well clear of the window while
       // staying larger than any reply we actually want.
       maxTokens: m.max_output_tokens ?? 32_768,
+      ...(host !== undefined ? { servedBy: host } : {}),
     };
   });
 }
@@ -256,11 +289,7 @@ export function buildModels(
  * @param pi - The Pi extension API handle.
  */
 export default async function (pi: ExtensionAPI) {
-  const baseOrigin = baseUrl().replace(/\/v1$/, '');
-  const [groupInfo, modelInfo] = await Promise.all([
-    fetchJson<LiteLLMModelGroupInfoResponse>(`${baseOrigin}/model_group/info`),
-    fetchJson<LiteLLMModelInfoResponse>(`${baseOrigin}/model/info`),
-  ]);
+  const [groupInfo, modelInfo] = await fetchProxyResponses();
 
   if (!groupInfo) return;
 

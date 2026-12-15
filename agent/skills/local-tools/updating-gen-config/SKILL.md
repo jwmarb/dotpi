@@ -21,7 +21,7 @@ librarian task per model — never improvised inline.
 
 1. Find the bare entries; classify each as self-hosted or external by where it is served.
 2. One librarian per model, all in one turn — every value traces to a report.
-3. Write: costs in `litellm_params`, limits + flags in `model_info`, dated provenance comment per entry.
+3. Write: costs in `litellm_params`, limits + flags in `model_info`, `model_info.served_by` (the serving host — the `api_base` host self-hosted, the provider anchor external), dated provenance comment per entry.
 4. Verify: generate in a temp dir; the snippet must pass on the entries you touched.
 5. Report values + sources, plus the user-decisions list.
 
@@ -107,6 +107,11 @@ Conventions (the file's own section headers are the authority — read them firs
 - **Placement**: cost fields live under `litellm_params`; token limits and
   `supports_*` flags under `model_info`. The litellm map keeps costs at the
   top level — do not mirror that layout into `model_info`.
+- **Serving host**: every touched entry carries `model_info.served_by` — the
+  `api_base` host for self-hosted entries, the provider anchor name for
+  external ones. Dated like every other written value; pi reads it — the
+  analytics rows split local from remote by it.
+
 - **Self-hosted**: no cost fields you add; omit `max_output_tokens` when the
   server does not enforce a cap (llama.cpp without `--n-predict`, SGLang) — and
   when its launch flags are unknown, omit it and note "server cap unknown" in
@@ -157,6 +162,8 @@ for m in d['model_list']:
     matched += 1
     lp = m.get('litellm_params', {})
     mi = m.get('model_info', {})
+    sb = mi.get('served_by')
+    assert isinstance(sb, str) and sb, f'{m["model_name"]}: model_info.served_by missing — write the serving host'
     for k in ('input_cost_per_token','output_cost_per_token',
               'cache_creation_input_token_cost','cache_read_input_token_cost'):
         v = lp.get(k)

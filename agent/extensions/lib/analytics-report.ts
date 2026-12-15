@@ -19,7 +19,7 @@
  *
  * @module lib/analytics-report
  */
-import type { Metrics, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
+import type { Metrics, ModelRow, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
 
 /** The chart colour — the template's primary bar fill; the neutrals (#1a1a1a text, #666 notes, #f4f4f4 fills) are the rest of the palette. */
 const BAR = "#4472b8";
@@ -158,7 +158,7 @@ ${rows}
 ${chart}${table}${residual}`;
 }
 
-/** The model axis: the wall-time chart and the cost table — ms and cost side by side. */
+/** The model axis: the wall-time chart and the cost table — ms and cost side by side, the serving host where one is known. */
 function modelSection(metrics: Metrics, sources: Map<string, string[]>): string {
 	if (metrics.modelRows.length === 0) return `<h2>Model comparison</h2>\n<p>No model rows: the sample carries no attributed model spans.</p>`;
 	const chart = barChart(
@@ -167,14 +167,26 @@ function modelSection(metrics: Metrics, sources: Map<string, string[]>): string 
 		`Source: model-attribution rows — lib/analytics.ts computeMetrics`,
 		sources,
 	);
+	// The Host column shows only when a row carries one: a host-less sample
+	// would render a column of dashes, which reads as a broken column.
+	const hasHosts = metrics.modelRows.some((row) => row.host !== undefined);
+	const hostCell = (row: ModelRow): string => (row.host === undefined ? "—" : escapeHtml(row.host));
 	const rows = metrics.modelRows
-		.map((row) => `  <tr><td>${escapeHtml(row.model)}</td><td>${formatMs(row.ms)}</td><td>$${row.cost.total.toFixed(2)}</td></tr>`)
+		.map((row) => `  <tr><td>${escapeHtml(row.model)}</td>${hasHosts ? `<td>${hostCell(row)}</td>` : ""}<td>${formatMs(row.ms)}</td><td>$${row.cost.total.toFixed(2)}</td></tr>`)
 		.join("\n");
+	const hostCounts = new Map<string, number>();
+	for (const row of metrics.modelRows) {
+		if (row.host === undefined) continue;
+		hostCounts.set(row.host, (hostCounts.get(row.host) ?? 0) + 1);
+	}
+	const split = hasHosts
+		? ` The Host column is each model's serving host — the sample splits ${[...hostCounts.entries()].map(([host, n]) => `${escapeHtml(host)} ×${n}`).join(", ")}: same-host models co-reside with the agent and queue with it, self-hosted models think slow, the rest queue behind their gateway.`
+		: "";
 	return `<h2>Model comparison</h2>
-<p>Wall time attributed to each model — a child's spans belong to the child's model — and the cost it spent, side by side.</p>
+<p>Wall time attributed to each model — a child's spans belong to the child's model — and the cost it spent, side by side.${split}</p>
 ${chart}
 <table>
-  <tr><th>Model</th><th>Wall time</th><th>Cost</th></tr>
+  <tr><th>Model</th>${hasHosts ? "<th>Host</th>" : ""}<th>Wall time</th><th>Cost</th></tr>
 ${rows}
 </table>`;
 }
