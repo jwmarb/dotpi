@@ -1,0 +1,282 @@
+/**
+ * analytics-report — the pure HTML renderer: metrics + opportunities + diff
+ * → one self-contained offline HTML file.
+ *
+ * Lives in `lib/` because it imports only types from `analytics.ts` (house
+ * rule: lib is import-only) — a string in, a string out, no session, no I/O:
+ * the renderer shapes the engine's output, never a second reader of the
+ * format. The template is the repo's research-report house style (REPORT.md
+ * in `agent/skills/research/research-a-topic`, as realised in
+ * `~/reports/self-improving-harnesses.html`): header with the sample sizes,
+ * key findings, one section per axis, inline SVG bar charts with a visible
+ * source note each, the opportunities section showing open/closed/fresh, and
+ * a merged source list.
+ *
+ * Palette: one chart colour (`BAR`, the template's primary) plus the
+ * template's neutrals — two-to-three colours per the constraint. Chart
+ * geometry is the template's: 600×220, baseline y=180, the max value maps to
+ * height 160, value labels above the bars, the source note at y=215.
+ *
+ * @module lib/analytics-report
+ */
+import type { Metrics, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
+
+/** The chart colour — the template's primary bar fill; the neutrals (#1a1a1a text, #666 notes, #f4f4f4 fills) are the rest of the palette. */
+const BAR = "#4472b8";
+
+/**
+ * Renders the report: header with the sample sizes, key findings, one section
+ * per axis (the headline time, the model comparison, projects, cost), inline
+ * SVG bar charts with a visible source note each, the opportunities section
+ * (open/closed/fresh — the diff's three lists), and the merged source list.
+ *
+ * Pure: a string in, a string out. The source notes register themselves in
+ * `sources` as the charts are built, so the Sources section is their merge —
+ * one entry per distinct note, the charts it supports after "supports:".
+ *
+ * @param metrics — the engine's metrics: the sample, its per-task rows, the
+ *   comparison rows, the totals.
+ * @param opportunities — this run's findings: the key findings' bullets.
+ * @param diff — the diff against the prior sidecar: `open` fired in both runs
+ *   (the current row), `closed` fired in the prior run and is gone (the
+ *   prior row), `fresh` is new.
+ */
+export function renderReport(metrics: Metrics, opportunities: readonly Opportunity[], diff: OpportunityDiff): string {
+	const sources = new Map<string, string[]>();
+	const body = [
+		headerSection(metrics),
+		keyFindingsSection(opportunities),
+		headlineSection(metrics, sources),
+		modelSection(metrics, sources),
+		projectSection(metrics),
+		costSection(metrics),
+		opportunitiesSection(diff),
+		sourcesSection(sources),
+	].join("\n");
+	return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pi Analytics — Usage Report</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto;
+         padding: 0 1rem; line-height: 1.6; color: #1a1a1a; }
+  h1 { border-bottom: 2px solid #1a1a1a; padding-bottom: .5rem; }
+  .meta { color: #666; font-size: .9rem; }
+  .finding { background: #f4f4f4; border-left: 4px solid #444; padding: .75rem 1rem;
+             margin: .75rem 0; }
+  .sources li { margin: .25rem 0; }
+  svg text { font-family: system-ui, sans-serif; }
+  table { border-collapse: collapse; margin: .75rem 0; }
+  th, td { border: 1px solid #ccc; padding: .35rem .6rem; text-align: left; }
+  th { background: #f4f4f4; }
+</style>
+</head>
+<body>
+${body}
+</body>
+</html>
+`;
+}
+
+/** The header: the h1, the meta line with the sample sizes and the window, and the one-line summary. */
+function headerSection(metrics: Metrics): string {
+	const date = new Date().toISOString().slice(0, 10);
+	const window = metrics.window.endTs > 0 ? ` · window ${formatTs(metrics.window.startTs)} → ${formatTs(metrics.window.endTs)}` : "";
+	return `<h1>Pi Analytics</h1>
+<p class="meta">Report date ${date} · ${metrics.samples.tasks} tasks · ${metrics.samples.runs} subagent runs${window}</p>
+<p><strong>Summary:</strong> ${summary(metrics)}</p>`;
+}
+
+/** The summary line: the segment split of the sample's wall time, then the cost — time and cost side by side, no RHAE. */
+function summary(metrics: Metrics): string {
+	const seg = segmentTotals(metrics);
+	const wall = seg.modelMs + seg.toolMs + seg.subagentMs + seg.compactionMs + seg.gapMs;
+	if (wall === 0) return "no tasks in the sample — nothing to report.";
+	const pct = (value: number): string => `${((100 * value) / wall).toFixed(0)}%`;
+	return `${formatMs(wall)} of wall time across ${metrics.perTask.length} tasks: model ${pct(seg.modelMs)}, tool ${pct(seg.toolMs)}, subagent ${pct(seg.subagentMs)}, compaction ${pct(seg.compactionMs)}, gap ${pct(seg.gapMs)}; cost $${metrics.totals.total.toFixed(2)}.`;
+}
+
+/** The sum of every task's segments — the sample-level segment view the headline chart draws. */
+function segmentTotals(metrics: Metrics): Segments {
+	const sum: Segments = { modelMs: 0, toolMs: 0, subagentMs: 0, compactionMs: 0, gapMs: 0 };
+	for (const tm of metrics.perTask) {
+		sum.modelMs += tm.segments.modelMs;
+		sum.toolMs += tm.segments.toolMs;
+		sum.subagentMs += tm.segments.subagentMs;
+		sum.compactionMs += tm.segments.compactionMs;
+		sum.gapMs += tm.segments.gapMs;
+	}
+	return sum;
+}
+
+/** The key findings: one bullet per current opportunity; the empty sample says so. */
+function keyFindingsSection(opportunities: readonly Opportunity[]): string {
+	const items =
+		opportunities.length === 0
+			? `  <li class="finding">No rule fired on this sample.</li>`
+			: opportunities.map((o) => `  <li class="finding"><strong>${escapeHtml(o.rule)}</strong> on ${escapeHtml(o.scope)}: ${escapeHtml(o.detail)}</li>`).join("\n");
+	return `<h2>Key findings</h2>
+<ul>
+${items}
+</ul>`;
+}
+
+/** The headline axis: the per-task table and the segment-breakdown chart. */
+function headlineSection(metrics: Metrics, sources: Map<string, string[]>): string {
+	const seg = segmentTotals(metrics);
+	const chart = barChart(
+		"Wall-time segments",
+		[
+			{ label: "model", value: seg.modelMs },
+			{ label: "tool", value: seg.toolMs },
+			{ label: "subagent", value: seg.subagentMs },
+			{ label: "compaction", value: seg.compactionMs },
+			{ label: "gap", value: seg.gapMs },
+		],
+		`Source: the segment union over ${metrics.perTask.length} tasks — lib/analytics.ts segmentTime`,
+		sources,
+	);
+	const rows = metrics.perTask
+		.map((tm) => `  <tr><td>${escapeHtml(tm.taskId)}</td><td>${formatMs(tm.durationMs)}</td><td>${formatMs(tm.thinkTimeMs)}</td><td>${tm.childRunIds.length}</td><td>${tm.wakeEntries}</td></tr>`)
+		.join("\n");
+	const table =
+		metrics.perTask.length === 0
+			? ""
+			: `
+<table>
+  <tr><th>Task</th><th>Duration</th><th>Think time</th><th>Children</th><th>Wake entries</th></tr>
+${rows}
+</table>`;
+	const residual =
+		metrics.residualEntries.length > 0
+			? `\n<p>${metrics.residualEntries.length} transcript entries sit in no task (session headers, wakes before the first request) — surfaced, not dropped.</p>`
+			: "";
+	return `<h2>Headline — time to complete a task</h2>
+<p>Each task's wall time and the segment union it splits into; the gap is the wall time the union does not cover.</p>
+${chart}${table}${residual}`;
+}
+
+/** The model axis: the wall-time chart and the cost table — ms and cost side by side. */
+function modelSection(metrics: Metrics, sources: Map<string, string[]>): string {
+	if (metrics.modelRows.length === 0) return `<h2>Model comparison</h2>\n<p>No model rows: the sample carries no attributed model spans.</p>`;
+	const chart = barChart(
+		"Wall time by model",
+		metrics.modelRows.map((row) => ({ label: row.model, value: row.ms })),
+		`Source: model-attribution rows — lib/analytics.ts computeMetrics`,
+		sources,
+	);
+	const rows = metrics.modelRows
+		.map((row) => `  <tr><td>${escapeHtml(row.model)}</td><td>${formatMs(row.ms)}</td><td>$${row.cost.total.toFixed(2)}</td></tr>`)
+		.join("\n");
+	return `<h2>Model comparison</h2>
+<p>Wall time attributed to each model — a child's spans belong to the child's model — and the cost it spent, side by side.</p>
+${chart}
+<table>
+  <tr><th>Model</th><th>Wall time</th><th>Cost</th></tr>
+${rows}
+</table>`;
+}
+
+/** The projects axis: one row per project. */
+function projectSection(metrics: Metrics): string {
+	if (metrics.projectRows.length === 0) return `<h2>Projects</h2>\n<p>No project rows.</p>`;
+	const rows = metrics.projectRows
+		.map((row) => `  <tr><td>${escapeHtml(row.projectId)}</td><td>${row.tasks}</td><td>${formatMs(row.durationMs)}</td><td>$${row.cost.total.toFixed(2)}</td></tr>`)
+		.join("\n");
+	return `<h2>Projects</h2>
+<table>
+  <tr><th>Project</th><th>Tasks</th><th>Wall time</th><th>Cost</th></tr>
+${rows}
+</table>`;
+}
+
+/** The cost axis: the totals and the cache-hit signal. */
+function costSection(metrics: Metrics): string {
+	const t = metrics.totals;
+	return `<h2>Cost</h2>
+<p>Total $${t.total.toFixed(2)} · cache-read share ${(100 * metrics.cacheReadShare).toFixed(0)}% (cacheRead / (cacheRead + input)).</p>
+<table>
+  <tr><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Total</th></tr>
+  <tr><td>$${t.input.toFixed(2)}</td><td>$${t.output.toFixed(2)}</td><td>$${t.cacheRead.toFixed(2)}</td><td>$${t.cacheWrite.toFixed(2)}</td><td>$${t.total.toFixed(2)}</td></tr>
+</table>`;
+}
+
+/** The opportunities section: the diff's three lists, each under its heading, the two-run caveat stated. */
+function opportunitiesSection(diff: OpportunityDiff): string {
+	return `<h2>Opportunities</h2>
+<p>Findings that suggest action, diffed against the prior run's sidecar: <strong>open</strong> fired in both runs (the current measurement), <strong>closed</strong> fired before and is gone, <strong>fresh</strong> is new. Two-run caveat: gaps within run-to-run variance need repeats before deltas mean anything.</p>
+<h3>Open</h3>
+${opportunityList(diff.open)}
+<h3>Closed</h3>
+${opportunityList(diff.closed)}
+<h3>Fresh</h3>
+${opportunityList(diff.fresh)}`;
+}
+
+/** One list's rows: a `<ul>` when non-empty, "None." when empty — text does not sit bare in a `<ul>`. */
+function opportunityList(items: readonly Opportunity[]): string {
+	if (items.length === 0) return `<p>None.</p>`;
+	return `<ul>
+${items.map((o) => `  <li><strong>${escapeHtml(o.rule)}</strong> on ${escapeHtml(o.scope)}: ${escapeHtml(o.detail)} — measured ${formatNumber(o.value)}, threshold ${formatNumber(o.threshold)}</li>`).join("\n")}
+</ul>`;
+}
+
+/** The merged source list: one entry per distinct chart source note, the charts it supports after "supports:". */
+function sourcesSection(sources: Map<string, string[]>): string {
+	const items = [...sources.entries()]
+		.map(([note, titles]) => `  <li>${escapeHtml(note)} — supports: ${titles.map(escapeHtml).join(", ")}</li>`)
+		.join("\n");
+	return `<h2>Sources</h2>
+<ol class="sources">
+${items}
+</ol>`;
+}
+
+/**
+ * One inline SVG bar chart — the template's geometry: 600×220, baseline
+ * y=180, the max value maps to height 160, value labels above the bars, the
+ * source note at y=215 — and records the chart's title under its source note
+ * in `sources`, so the Sources section merges the notes as they land.
+ */
+function barChart(title: string, bars: readonly { label: string; value: number }[], sourceNote: string, sources: Map<string, string[]>): string {
+	const max = bars.reduce((m, bar) => Math.max(m, bar.value), 0);
+	const slot = bars.length > 0 ? 520 / bars.length : 0;
+	const width = Math.min(90, Math.max(0, Math.floor(slot) - 16));
+	const body = bars
+		.map((bar, i) => {
+			const height = max > 0 ? Math.round((160 * bar.value) / max) : 0;
+			const top = 180 - height;
+			const x = 40 + Math.round(i * slot + (slot - width) / 2);
+			return [
+				`  <rect x="${x}" y="${top}" width="${width}" height="${height}" fill="${BAR}"/>`,
+				`  <text x="${x + width / 2}" y="200" text-anchor="middle" font-size="12">${escapeHtml(fitLabel(bar.label, slot))}</text>`,
+				`  <text x="${x + width / 2}" y="${Math.max(12, top - 6)}" text-anchor="middle" font-size="12">${formatMs(bar.value)}</text>`,
+			].join("\n");
+		})
+		.join("\n");
+	sources.set(sourceNote, [...(sources.get(sourceNote) ?? []), title]);
+	return `<svg width="600" height="220" viewBox="0 0 600 220" role="img" aria-label="${escapeHtml(title)}">
+${body}
+  <text x="0" y="215" font-size="11" fill="#666">${escapeHtml(sourceNote)}</text>
+</svg>`;
+}
+
+/** A bar label truncated to what its slot fits (~7 px per character at font-size 12), ellipsis-marked. */
+const fitLabel = (label: string, slotPx: number): string => {
+	const chars = Math.max(8, Math.floor(slotPx / 7));
+	return label.length > chars ? `${label.slice(0, chars - 1)}…` : label;
+};
+
+const escapeHtml = (text: string): string =>
+	text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+
+/** A millisecond span, humanized: ms under a second, then seconds, then minutes. */
+const formatMs = (ms: number): string =>
+	ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${(ms / 60_000).toFixed(1)} min`;
+
+/** A measured/threshold number: integers bare, the rest to three decimals. */
+const formatNumber = (value: number): string => (Number.isInteger(value) ? String(value) : value.toFixed(3));
+
+/** An ISO date (YYYY-MM-DD) — the window's edges and the report date. */
+const formatTs = (ts: number): string => new Date(ts).toISOString().slice(0, 10);

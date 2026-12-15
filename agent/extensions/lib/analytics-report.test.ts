@@ -1,0 +1,135 @@
+/**
+ * Tests for the HTML renderer (lib/analytics-report.ts): the pure
+ * metrics + opportunities + diff → self-contained offline HTML report — the
+ * research-report template realised as code: header with the sample sizes,
+ * key findings, one section per axis, inline SVG bar charts with a visible
+ * source note each, the opportunities section showing open/closed/fresh, and
+ * a merged source list.
+ *
+ * The fixture is hand-built data, not a parsed transcript: the renderer is a
+ * pure function of its inputs, so the engine's own suite covers the inputs
+ * and this one covers only the rendering.
+ *
+ * Run from the repo root: `bun test agent/extensions/lib/analytics-report.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+
+import type { Metrics, Opportunity, OpportunityDiff } from "./analytics.js";
+import { renderReport } from "./analytics-report.js";
+
+/** The renderer's fixture: the engine's 2-task, 1-child sample, hand-built. */
+const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: OpportunityDiff } => {
+	const open: Opportunity = { id: "open-1", rule: "high-gap-share", scope: "global", detail: "idle/waiting: 31% of the wall time is unattributed", value: 0.3125, threshold: 0.25 };
+	const fresh: Opportunity = { id: "fresh-1", rule: "low-cache-read-share", scope: "global", detail: "prompt-cache config: 0% of the input tokens are cache reads", value: 0, threshold: 0.05 };
+	const closed: Opportunity = { id: "closed-1", rule: "high-tool-share", scope: "global", detail: "tool latency or retries: 40% of the wall time is tools", value: 0.4, threshold: 0.4 };
+	const total = { input: 17, output: 8.5, cacheRead: 0, cacheWrite: 0, total: 25.5 };
+	const metrics: Metrics = {
+		samples: { tasks: 2, runs: 1 },
+		window: { startTs: Date.parse("2026-12-01T00:00:01.000Z"), endTs: Date.parse("2026-12-01T00:10:00.000Z") },
+		perTask: [
+			{
+				taskId: "s1/1764554401000",
+				projectId: "/home/joseph/market",
+				startTs: 1764554401000,
+				endTs: 1764554408000,
+				durationMs: 7000,
+				thinkTimeMs: 4000,
+				segments: { modelMs: 1500, toolMs: 0, subagentMs: 3000, compactionMs: 0, gapMs: 2500 },
+				childRunIds: ["sub-aa11"],
+				wakeEntries: 1,
+				compactions: 0,
+				cost: { input: 11, output: 5.5, cacheRead: 0, cacheWrite: 0, total: 16.5 },
+				childCost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 },
+			},
+			{
+				taskId: "s1/1764554412000",
+				projectId: "/home/joseph/market",
+				startTs: 1764554412000,
+				endTs: 1764554413000,
+				durationMs: 1000,
+				thinkTimeMs: 0,
+				segments: { modelMs: 1000, toolMs: 0, subagentMs: 0, compactionMs: 0, gapMs: 0 },
+				childRunIds: [],
+				wakeEntries: 0,
+				compactions: 0,
+				cost: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3 },
+				childCost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		],
+		modelRows: [
+			{ model: "m2", ms: 3000, cost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 }, taskIds: ["s1/1764554401000"] },
+			{ model: "m1", ms: 2500, cost: { input: 13, output: 6.5, cacheRead: 0, cacheWrite: 0, total: 19.5 }, taskIds: ["s1/1764554401000", "s1/1764554412000"] },
+		],
+		projectRows: [{ projectId: "/home/joseph/market", tasks: 2, durationMs: 8000, cost: total }],
+		totals: total,
+		cacheReadShare: 0,
+		residualEntries: [],
+	};
+	return { metrics, opportunities: [open, fresh], diff: { open: [open], closed: [closed], fresh: [fresh] } };
+};
+
+describe("renderReport", () => {
+	test("renders the template: h1, meta with the sample sizes, a source note per chart, open/closed/fresh", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const html = renderReport(metrics, opportunities, diff);
+
+		expect(html).toContain("<h1>Pi Analytics</h1>");
+		expect(html).toContain("2 tasks");
+		expect(html).toContain("1 subagent runs");
+
+		// Key findings carry the current findings.
+		expect(html).toContain("high-gap-share");
+		expect(html).toContain("low-cache-read-share");
+
+		// Charts: at least one rect per chart, and a visible source note in every chart.
+		const charts = (html.match(/<svg\b/g) ?? []).length;
+		expect(charts).toBeGreaterThanOrEqual(2);
+		expect((html.match(/<rect\b/g) ?? []).length).toBeGreaterThanOrEqual(charts);
+		for (const chart of html.split("<svg").slice(1)) {
+			expect(chart).toContain("Source:");
+		}
+
+		// Self-contained offline HTML: no script, nothing fetched at load.
+		expect(html).not.toContain("<script");
+
+		// The opportunities section: each list's rows under its own heading.
+		expect(html).toContain("<h3>Open</h3>");
+		expect(html).toContain("<h3>Closed</h3>");
+		expect(html).toContain("<h3>Fresh</h3>");
+		const section = html.slice(html.indexOf("<h3>Open</h3>"));
+		expect(section.indexOf(diff.open[0]!.detail)).toBeLessThan(section.indexOf("<h3>Closed</h3>"));
+		expect(section.indexOf(diff.closed[0]!.detail)).toBeLessThan(section.indexOf("<h3>Fresh</h3>"));
+		expect(section.indexOf(diff.fresh[0]!.detail)).toBeGreaterThan(section.indexOf("<h3>Fresh</h3>"));
+	});
+
+	test("an empty sample renders without NaN and says so", () => {
+		const empty: Metrics = {
+			samples: { tasks: 0, runs: 0 },
+			window: { startTs: 0, endTs: 0 },
+			perTask: [],
+			modelRows: [],
+			projectRows: [],
+			totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			cacheReadShare: 0,
+			residualEntries: [],
+		};
+		const html = renderReport(empty, [], { open: [], closed: [], fresh: [] });
+
+		expect(html).not.toContain("NaN");
+		expect(html).not.toContain("Infinity");
+		expect(html).toContain("<h1>Pi Analytics</h1>");
+		expect(html).toContain("0 tasks");
+		expect(html).toContain("No rule fired");
+		expect(html).toContain("None.");
+	});
+
+	test("escapes the text it interpolates", () => {
+		const { metrics } = fixture();
+		const hostile: Opportunity = { id: "e1", rule: "r<1", scope: "s&<g>", detail: "d<b>&amp;</b>", value: 1, threshold: 2 };
+		const html = renderReport(metrics, [hostile], { open: [hostile], closed: [], fresh: [] });
+
+		expect(html).toContain("r&lt;1");
+		expect(html).toContain("s&amp;&lt;g&gt;");
+		expect(html).toContain("d&lt;b&gt;&amp;amp;&lt;/b&gt;");
+	});
+});
