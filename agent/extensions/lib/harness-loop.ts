@@ -25,12 +25,13 @@
  * ## The model-ref hash
  *
  * The loop is frozen in the model; a model ref that changed mid-run refuses
- * to continue. The hash is the fingerprint of the frozen ref: the settings
- * `model` and `modelFallback` keys plus every `agents/*.md` file's frontmatter
- * `model:` line, keyed by the file's basename. Anything that edits the ref
- * changes the hash; the comparison is the hash, not a reread of two files.
- * One parser per format: the settings read is `readSettingsKey`, the agent
- * frontmatter read is `frontmatterOf`.
+ * to continue. The hash is the fingerprint of the frozen ref: the
+ * directory's OWN `settings.json` `model` and `modelFallback` keys plus every
+ * `agents/*.md` file's `parseAgentFile` model, keyed by the file's basename.
+ * Anything that edits the ref changes the hash; the comparison is the hash,
+ * not a reread of two files. One parser per format: the agent frontmatter
+ * read is `parseAgentFile` (pi's own grammar), the settings read is the
+ * directory's own file — never a global merge.
  *
  * @module lib/harness-loop
  */
@@ -39,8 +40,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-import { frontmatterOf } from "./agents.js";
-import { readSettingsKey } from "./settings.js";
+import { parseAgentFile } from "./agents.js";
 
 // ---------------------------------------------------------------------------
 // Scoring constants — the spec's, verbatim
@@ -179,21 +179,39 @@ export function loopPaths(agentDirPath: string): LoopPaths {
 // ---------------------------------------------------------------------------
 
 /**
- * The fingerprint of the frozen model ref: the settings `model` and
- * `modelFallback` keys, plus every `agents/*.md` file's frontmatter `model:`
- * line, keyed by the file's basename, all hashed together.
+ * The fingerprint of the frozen model ref: the directory's own `settings.json`
+ * `model` and `modelFallback` keys, plus every `agents/*.md` file's model,
+ * keyed by the file's basename, all hashed together.
  *
- * The inputs are read, never written, and one parser per format: the settings
- * read is `readSettingsKey`, the frontmatter read is `frontmatterOf`. A
- * missing agents directory, an unreadable file, or a file without a `model:`
- * line contributes nothing — the hash is of what is there. The algorithm is
- * sha256: the test asserts a 64-hex digest (a sha1 would be 40).
+ * Reads ONLY `<agentDirPath>/settings.json` (keys `model` and
+ * `modelFallback`) and `<agentDirPath>/agents/*.md` — the argument's own
+ * files, no global/project merge: a candidate snapshot dir is fingerprinted
+ * by ITS files, never the live global model. Missing or malformed
+ * settings.json contributes empty values; an unreadable file or a file
+ * without a `model:` line contributes nothing — never a throw. One parser
+ * per format: `parseAgentFile` (pi's own grammar; `null` for a non-agent
+ * file, so a stray README.md stops contributing). The algorithm is sha256:
+ * the test asserts a 64-hex digest (a sha1 would be 40).
  *
- * @param agentDirPath - the agent directory to fingerprint.
+ * @param agentDirPath - the agent directory to fingerprint; read for its
+ *   OWN `settings.json` (`model`, `modelFallback`) and `agents/*.md`
+ *   (`parseAgentFile` model).
  * @returns the hex digest, 64 characters.
  */
 export function modelRefHash(agentDirPath: string): string {
-  const settings = JSON.stringify([readSettingsKey("model", agentDirPath), readSettingsKey("modelFallback", agentDirPath)]);
+  let model: unknown;
+  let modelFallback: unknown;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(agentDirPath, "settings.json"), "utf-8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const own = parsed as Record<string, unknown>;
+      model = own.model;
+      modelFallback = own.modelFallback;
+    }
+  } catch {
+    // a missing or malformed settings.json contributes empty values
+  }
+  const settings = JSON.stringify([model, modelFallback]);
   const agentsDir = join(agentDirPath, "agents");
   let files: string[];
   try {
@@ -203,14 +221,19 @@ export function modelRefHash(agentDirPath: string): string {
   } catch {
     files = [];
   }
-  const agentParts = files.map((f) => {
+  const agentParts = files.flatMap((f) => {
     let model = "";
+    let isAgent = false;
     try {
-      model = frontmatterOf(readFileSync(join(agentsDir, f), "utf-8"))?.match(/^\s*model\s*:\s*(.*)$/m)?.[1]?.trim() ?? "";
+      const parsed = parseAgentFile(readFileSync(join(agentsDir, f), "utf-8"), f);
+      if (parsed) {
+        isAgent = true;
+        model = parsed.model ?? "";
+      }
     } catch {
-      model = ""; // one unreadable file costs only itself
+      // one unreadable file costs only itself
     }
-    return `${basename(f)}\0${model}`;
+    return isAgent ? [`${basename(f)}\0${model}`] : [];
   });
   return createHash("sha256").update(settings + agentParts.join("")).digest("hex");
 }

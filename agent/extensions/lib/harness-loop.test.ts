@@ -33,17 +33,18 @@ afterEach(() => {
 });
 
 /**
- * A scratch agent dir with a settings `model` key, plus optionally one
- * `agents/alpha.md` whose frontmatter carries a `model:` value. The settings
- * key is written under `.pi/` because `readSettingsKey(key, dir)` reads the
- * merged view — global `<agentDir>/settings.json` overlaid by the project
- * `<dir>/.pi/settings.json` — and the scratch dir must be the one that wins.
+/**
+ * A scratch agent dir whose OWN `settings.json` carries a `model` key (and
+ * optionally `modelFallback`), plus optionally one `agents/alpha.md` whose
+ * frontmatter carries a `model:` value — the production shape
+ * `modelRefHash` reads: the dir's own settings file, never a global merge.
  */
-function agentDirWith(model: string, agentModel?: string): string {
+function agentDirWith(model: string, agentModel?: string, fallbackModel?: string): string {
   const dir = mkdtempSync(join(tmpdir(), "harness-loop-test-"));
   made.push(dir);
-  mkdirSync(join(dir, ".pi"), { recursive: true });
-  writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify({ model }));
+  const settings: Record<string, string> = { model };
+  if (fallbackModel !== undefined) settings.modelFallback = fallbackModel;
+  writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
   mkdirSync(join(dir, "agents"), { recursive: true });
   if (agentModel !== undefined) {
     writeFileSync(
@@ -91,6 +92,18 @@ describe("scoreLive", () => {
     expect(s.allPassRate).toBe(0);
     expect(s.score).toBeCloseTo(-0.005 * 0.2, 10);
   });
+
+  test("a completed trial with no criteria counts in no rate — not even the all-pass denominator", () => {
+    const s = scoreLive(
+      [
+        { fixtureId: "f", trial: 1, criteria: [{ id: "c1", pass: true }], tokens: 100_000, cost: 0, completed: true },
+        { fixtureId: "f", trial: 2, criteria: [], tokens: 100_000, cost: 0, completed: true },
+      ],
+      DEFAULT_WEIGHTS,
+    );
+    expect(s.pooledCriterionRate).toBe(1);
+    expect(s.allPassRate).toBe(1);
+  });
 });
 
 describe("loopPaths", () => {
@@ -125,5 +138,28 @@ describe("modelRefHash", () => {
     const a = agentDirWith("m1", "m1");
     const b = agentDirWith("m1", "m2");
     expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("changes when the settings modelFallback key changes", () => {
+    const a = agentDirWith("m1", undefined, "fb1");
+    const b = agentDirWith("m1", undefined, "fb2");
+    expect(modelRefHash(a)).not.toBe(modelRefHash(b));
+  });
+
+  test("a missing or malformed settings.json contributes empty values, never throws", () => {
+    const missing = mkdtempSync(join(tmpdir(), "harness-loop-test-"));
+    made.push(missing);
+    const malformed = mkdtempSync(join(tmpdir(), "harness-loop-test-"));
+    made.push(malformed);
+    writeFileSync(join(malformed, "settings.json"), "{not json");
+    expect(modelRefHash(missing)).toMatch(/^[0-9a-f]{64}$/);
+    expect(modelRefHash(missing)).toBe(modelRefHash(malformed));
+  });
+
+  test("a stray non-agent file in agents/ (no frontmatter name) contributes nothing", () => {
+    const a = agentDirWith("m1");
+    const b = agentDirWith("m1");
+    writeFileSync(join(b, "agents", "README.md"), "---\nmodel: zzz\n---\nbody\n");
+    expect(modelRefHash(a)).toBe(modelRefHash(b));
   });
 });
