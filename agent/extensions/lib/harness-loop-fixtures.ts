@@ -169,6 +169,18 @@ const WAKE_FIXTURE_DEFS: readonly { readonly split: Split; readonly scope: strin
 	{ split: "held-out", scope: "wakes-only-session", trigger: "a session with only injected messages is zero tasks" },
 ];
 
+/**
+ * The `WAKE_FIXTURE_DEFS` scopes {@link FIXTURE_SPECS} has no spec for: the
+ * flatMap in {@link HARNESS_FIXTURES} drops them silently (it returns `[]`),
+ * so this is the non-throwing probe — a renamed scope shows up here instead
+ * of at import time.
+ */
+export function missingWakeFixtureScopes(): string[] {
+	return WAKE_FIXTURE_DEFS.filter((def) => !FIXTURE_SPECS.some((spec) => spec.scope === def.scope)).map(
+		(def) => def.scope,
+	);
+}
+
 /** The code-path fixtures: the guard corpora over the candidate's own decision functions, the recorded decisions as the reference. */
 const guardFixture = (split: Split, rule: string, scope: string, trigger: string, corpus: readonly string[], baseline: readonly boolean[], decisions: (mod: unknown) => readonly boolean[]): Fixture => ({
 	split,

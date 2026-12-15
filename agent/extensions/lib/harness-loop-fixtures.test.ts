@@ -20,7 +20,7 @@ import { describe, expect, test } from "bun:test";
 import type { Config } from "./analytics-gate.js";
 import { gate } from "./analytics-gate.js";
 import { agentDir } from "./layout.js";
-import { BASELINE_CONFIG, HARNESS_FIXTURES, decisionDistance, harnessFixtureId, loadCandidateModule } from "./harness-loop-fixtures.js";
+import { BASELINE_CONFIG, HARNESS_FIXTURES, decisionDistance, harnessFixtureId, loadCandidateModule, missingWakeFixtureScopes } from "./harness-loop-fixtures.js";
 
 /**
  * A candidate tree in a temp dir: the live `lib/` + `subagent-herdr/` copied
@@ -45,6 +45,22 @@ describe("the deterministic fixture suite", () => {
 		expect(new Set(HARNESS_FIXTURES.map((f) => f.id)).size).toBe(HARNESS_FIXTURES.length);
 		expect(HARNESS_FIXTURES[0]!.id).toMatch(/^[0-9a-f]{40}$/);
 	});
+
+test("the suite pins the exact fixture set — 8 fixtures, every rule|scope accounted for", () => {
+	const expected: readonly (readonly [string, string])[] = [
+		["wake-grammar", "injected-wake-boundary"],
+		["wake-grammar", "mid-delegation-request"],
+		["wake-grammar", "pre-first-request-wakes"],
+		["wake-grammar", "capped-child-interval"],
+		["wake-grammar", "wakes-only-session"],
+		["shell-guard-decision", "firecrawl-search-keyless"],
+		["shell-sleep-guard-decision", "sleep-in-shell"],
+		["run-id-grammar", "run-id-acceptance"],
+	];
+	expect(HARNESS_FIXTURES.length).toBe(8);
+	expect(HARNESS_FIXTURES.map((f) => f.id).sort()).toEqual(expected.map(([rule, scope]) => harnessFixtureId(rule, scope)).sort());
+	expect(missingWakeFixtureScopes()).toEqual([]);
+});
 
 	test("gate(HARNESS_FIXTURES, BASELINE_CONFIG) accepts — the live tree reproduces every recorded baseline", () => {
 		const result = gate(HARNESS_FIXTURES, BASELINE_CONFIG);
