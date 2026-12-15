@@ -17,6 +17,7 @@ import {
   COST_LAMBDA,
   decidePromotion,
   DEFAULT_WEIGHTS,
+  FROZEN_PATTERNS,
   isFrozenPath,
   LiveScore,
   loopPaths,
@@ -25,6 +26,7 @@ import {
   MAX_WALL_MS,
   MIN_DELTA,
   modelRefHash,
+  modelRefChanged,
   scoreLive,
   TRIALS,
 } from "./harness-loop.js";
@@ -247,5 +249,97 @@ describe("frozen-path audit and promotion decision", () => {
     expect(tied.reasons.join("|")).toContain("min_delta");
     expect(decidePromotion({ gate: { ...gate, accepted: false }, audit: clean, candidate: ok(0.9), incumbent: ok(0), weights: DEFAULT_WEIGHTS }).reasons.join("|")).toContain("gate");
     expect(decidePromotion({ gate, audit: { clean: false, violations: ["frozen"] }, candidate: ok(0.9), incumbent: ok(0), weights: DEFAULT_WEIGHTS }).promote).toBe(false);
+  });
+
+  test("FROZEN_PATTERNS is the spec's list verbatim", () => {
+    expect(FROZEN_PATTERNS).toStrictEqual([
+      "agent/extensions/lib/harness-loop.ts",
+      "agent/extensions/lib/harness-loop-fixtures.ts",
+      "agent/extensions/lib/harness-loop-replay.ts",
+      "agent/extensions/lib/harness-loop*.ts",
+      "agent/extensions/harness-loop.ts",
+      "agent/extensions/lib/analytics-gate.ts",
+      "agent/extensions/lib/analytics-fixtures.ts",
+      "scripts/harness-loop*",
+      "agent/analytics/meta-harness/**",
+    ]);
+  });
+
+  test("auditCandidate: a real frontmatter model change on agent/agents/worker.md is rejected", () => {
+    const before = "---\nname: worker\nmodel: m1\nfallback_models: a, b\n---\nbody";
+    const after = "---\nname: worker\nmodel: m2\nfallback_models: a, b\n---\nbody";
+    const a = auditCandidate({ changed: ["agent/agents/worker.md"], touched: [], heldOutRefs: [], modelRefBefore: before, modelRefAfter: after });
+    expect(a.clean).toBe(false);
+    expect(a.violations.join("|")).toContain("model-ref: agent/agents/worker.md");
+  });
+
+  test("auditCandidate: underscore and uppercase agent filenames are model-ref surface", () => {
+    const before = "---\nname: probe\nmodel: m1\n---\nbody";
+    const after = "---\nname: probe\nmodel: m2\n---\nbody";
+    for (const p of ["agent/agents/probe_v2.md", "agent/agents/ProbeX.md"]) {
+      const a = auditCandidate({ changed: [p], touched: [], heldOutRefs: [], modelRefBefore: before, modelRefAfter: after });
+      expect(a.clean).toBe(false);
+      expect(a.violations.join("|")).toContain(`model-ref: ${p}`);
+    }
+  });
+
+  test("auditCandidate: absolute, drive-lettered, and outside-harness changed paths are rejected", () => {
+    const abs = auditCandidate({ changed: ["/agent/agents/worker.md"], touched: [], heldOutRefs: [] });
+    expect(abs.clean).toBe(false);
+    expect(abs.violations.join("|")).toContain("path-unrecognized");
+    const win = auditCandidate({ changed: ["C:\\agent\\agents\\worker.md"], touched: [], heldOutRefs: [] });
+    expect(win.clean).toBe(false);
+    expect(win.violations.join("|")).toContain("path-unrecognized");
+    const outside = auditCandidate({ changed: ["skills/x.md"], touched: [], heldOutRefs: [] });
+    expect(outside.clean).toBe(false);
+    expect(outside.violations.join("|")).toContain("outside-harness");
+  });
+
+  test("isFrozenPath and auditCandidate: leading ./ and backslashes normalize before matching", () => {
+    expect(isFrozenPath("./agent/extensions/lib/analytics-gate.ts")).toBe(true);
+    expect(isFrozenPath("agent\\extensions\\lib\\analytics-gate.ts")).toBe(true);
+    const a = auditCandidate({ changed: ["./agent/extensions/lib/analytics-gate.ts"], touched: [], heldOutRefs: [] });
+    expect(a.clean).toBe(false);
+    expect(a.violations.join("|")).toContain("frozen: agent/extensions/lib/analytics-gate.ts");
+  });
+});
+
+describe("modelRefChanged: real settings keys and frontmatter", () => {
+  const mdBefore = "---\nname: worker\nmodel: m1\nfallback_models: a, b\n---\nbody";
+  const mdFallbackAfter = "---\nname: worker\nmodel: m1\nfallback_models: c, d\n---\nbody";
+
+  test("a real multi-line frontmatter model change is seen", () => {
+    expect(modelRefChanged("---\nname: worker\nmodel: m1\nfallback_models: a, b\n---\nbody", "---\nname: worker\nmodel: m2\nfallback_models: a, b\n---\nbody")).toBe(true);
+  });
+
+  test("a fallback_models-only change is seen", () => {
+    expect(modelRefChanged(mdBefore, mdFallbackAfter)).toBe(true);
+  });
+
+  test("unchanged frontmatter text is not a change", () => {
+    expect(modelRefChanged(mdBefore, mdBefore)).toBe(false);
+  });
+
+  test("the brief's synthetic settings case still works", () => {
+    expect(modelRefChanged('{"model":"m1"}', '{"model":"m2"}')).toBe(true);
+    expect(modelRefChanged('{"model":"m1"}', '{"model":"m1"}')).toBe(false);
+  });
+
+  test("real settings keys: defaultModel, defaultThinkingLevel, and a modelFallback object chain", () => {
+    expect(modelRefChanged('{"defaultModel":"auto"}', '{"defaultModel":"cheap/model"}')).toBe(true);
+    expect(modelRefChanged('{"defaultThinkingLevel":"high"}', '{"defaultThinkingLevel":"low"}')).toBe(true);
+    expect(modelRefChanged('{"modelFallback":{"chain":["a","b"]}}', '{"modelFallback":{"chain":["b","a"]}}')).toBe(true);
+    const same = '{"defaultModel":"auto","defaultThinkingLevel":"high","modelFallback":{"chain":["a"]}}';
+    expect(modelRefChanged(same, same)).toBe(false);
+  });
+
+  test("block-list fallback_models and unparseable frontmatter read line-wise", () => {
+    expect(modelRefChanged("---\nname: w\nmodel: m1\nfallback_models:\n  - a\n  - b\n---\nbody", "---\nname: w\nmodel: m1\nfallback_models:\n  - c\n---\nbody")).toBe(true);
+    expect(modelRefChanged("model: m1\nbody", "model: m2\nbody")).toBe(true);
+  });
+
+  test("unrecognizable texts fail closed: any raw difference is a change", () => {
+    expect(modelRefChanged("random", "other")).toBe(true);
+    expect(modelRefChanged("random", "random")).toBe(false);
   });
 });

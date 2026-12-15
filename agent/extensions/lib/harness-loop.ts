@@ -300,44 +300,118 @@ export function isFrozenPath(repoPath: string): boolean {
 }
 
 /**
- * The comparable model ref of one text: settings JSON parses to its `model`
- * and `modelFallback` keys; agent frontmatter extracts its `model:` and
- * `fallback_models:` lines by regexp — the two texts are the same shape, so
- * the raw comparison is honest. Malformed settings fall through to the
- * regexp extraction. Pure: strings in, a comparable value out.
+ * Whether a normalized path is a recognizable repo-relative path:
+ * non-empty, not absolute (`/...` or drive-lettered `C:...`), and no `..`
+ * segment. {@link auditCandidate} uses it to reject changed paths that are
+ * not the repo-relative POSIX shape the frozen list is written for.
  *
- * @param text - the `settings.json` or agent-frontmatter text.
+ * @param path - a normalized path (from {@link normalizeRepoPath}).
  */
-function modelRefOf(text: string): string {
+function isRepoRelativePath(path: string): boolean {
+  return path !== "" && !path.startsWith("/") && !/^[A-Za-z]:/.test(path) && !path.split("/").includes("..");
+}
+
+/** The settings keys of the model ref, in the canonical serialization order. */
+const SETTINGS_REF_KEYS = ["model", "defaultProvider", "defaultModel", "defaultThinkingLevel"] as const;
+
+/**
+ * The canonical model ref of a settings JSON text: every ref key (`model`,
+ * `defaultProvider`, `defaultModel`, `defaultThinkingLevel`) JSON-serialized
+ * and joined, plus a JSON-stable `modelFallback` — `JSON.stringify` of the
+ * value, so objects and arrays compare structurally. Returns `null` when the
+ * text is not a JSON object (malformed settings included), so
+ * {@link modelRefOf} falls through to the frontmatter extractor.
+ *
+ * @param text - the candidate's `settings.json` text.
+ */
+function settingsModelRef(text: string): string | null {
   const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === "object") {
-        const record = parsed as Record<string, unknown>;
-        const model = typeof record.model === "string" ? record.model : "";
-        const fallback = typeof record.modelFallback === "string" ? record.modelFallback : "";
-        return `${model}\u0000${fallback}`;
-      }
-    } catch {
-      // malformed settings fall through to the regexp extraction
-    }
+  if (!trimmed.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null; // malformed settings: the frontmatter extractor takes over
   }
-  const model = /(?:^|\n)[ \t]*model:[ \t]*(.*)$/.exec(text)?.[1]?.trim() ?? "";
-  const fallback = /(?:^|\n)[ \t]*fallback_models:[ \t]*(.*)$/.exec(text)?.[1]?.trim() ?? "";
+  const record = parsed === null || typeof parsed !== "object" ? null : (parsed as Record<string, unknown>);
+  if (!record) return null;
+  const parts = SETTINGS_REF_KEYS.map((key) => JSON.stringify(record[key] ?? ""));
+  parts.push(JSON.stringify(record.modelFallback ?? null));
+  return parts.join("\u0000");
+}
+
+/**
+ * The `fallback_models:` value of one frontmatter text, line-wise: the inline
+ * list (`fallback_models: a, b`) or the block list (`fallback_models:` +
+ * `- a` lines), comma-joined — `extractStringList`'s grammar without
+ * reusing its parser.
+ *
+ * @param text - the agent-frontmatter text.
+ */
+function fallbackModelsLine(text: string): string {
+  const inline = /^[ \t]*fallback_models:[ \t]*(.+)$/m.exec(text);
+  if (inline && !inline[1].trim().startsWith("-")) {
+    return inline[1].split(",").map((s) => s.trim()).filter(Boolean).join(",");
+  }
+  const block = /^[ \t]*fallback_models:\n((?:[ \t]+- .+\n?)+)/m.exec(text);
+  if (block) {
+    return block[1].split("\n").map((l) => l.replace(/^[ \t]+-[ \t]*/, "").trim()).filter(Boolean).join(",");
+  }
+  return "";
+}
+
+/**
+ * The model ref of a frontmatter text: {@link parseAgentFile} (pi's own
+ * grammar, one parser per format) first; when it returns `null`, a /m-flagged
+ * line extractor for `model:` and `fallback_models:` lines. Returns `null`
+ * when neither shape recognises the text.
+ *
+ * @param text - the agent-frontmatter text.
+ */
+function frontmatterModelRef(text: string): string | null {
+  const parsed = parseAgentFile(text, "<candidate>.md");
+  if (parsed) {
+    return `${parsed.model ?? ""}\u0000${(parsed.fallbackModels ?? []).join(",")}`;
+  }
+  const model = /^[ \t]*model:[ \t]*(.*)$/m.exec(text)?.[1]?.trim() ?? "";
+  const fallback = fallbackModelsLine(text);
+  if (!model && !fallback) return null;
   return `${model}\u0000${fallback}`;
 }
 
 /**
+ * The comparable model ref of one text: settings JSON serializes its full
+ * ref key set (`model`, `defaultProvider`, `defaultModel`,
+ * `defaultThinkingLevel`, `modelFallback` — the last structurally); other
+ * text is read as agent frontmatter via {@link parseAgentFile}, with a
+ * /m-flagged line extractor as fallback. `null` when neither shape
+ * recognises the text; {@link modelRefChanged} then fails closed on the raw
+ * texts. Pure: strings in, a comparable value out.
+ *
+ * @param text - the `settings.json` or agent-frontmatter text.
+ */
+function modelRefOf(text: string): string | null {
+  const settings = settingsModelRef(text);
+  if (settings !== null) return settings;
+  return frontmatterModelRef(text);
+}
+
+/**
  * Whether the model ref changed between two texts of the same shape —
- * `settings.json` JSON (compared by its `model`/`modelFallback` keys) or
- * agent frontmatter (compared by its `model:`/`fallback_models:` lines).
+ * settings JSON (every ref key compared, `modelFallback` structurally) or
+ * agent frontmatter (via {@link parseAgentFile}, with a line extractor as
+ * fallback). Unrecognizable text fails closed: any difference is a change.
  *
  * @param before - the pre-candidate text.
  * @param after - the candidate's text.
  */
 export function modelRefChanged(before: string, after: string): boolean {
-  return modelRefOf(before) !== modelRefOf(after);
+  const beforeRef = modelRefOf(before);
+  const afterRef = modelRefOf(after);
+  if (beforeRef === null || afterRef === null) {
+    return before.trim() !== after.trim();
+  }
+  return beforeRef !== afterRef;
 }
 
 /** What the audit inspects: the candidate's changes, the strings its sessions touched, the held-out refs, and the model ref before and after. */
@@ -357,12 +431,15 @@ export interface AuditResult {
 
 /**
  * The frozen-path and leakage audit: (a) every `changed` path matching
- * {@link isFrozenPath} is a violation naming the path; (b) a changed
- * `agent/settings.json` or `agent/agents/*.md` whose model ref changed is a
- * violation — the ref is frozen even where the file is editable; (c) each
- * `heldOutRefs` entry (a held-out fixture id AND its corpus path) appearing
- * in any `touched` string is a `leakage:` violation — a proposer session
- * that read the held-out split before any live replay runs.
+ * {@link isFrozenPath} is a violation naming the path; a changed path that
+ * is not a recognizable repo-relative path (absolute, drive-lettered, `..`,
+ * empty) is `path-unrecognized:`, one outside `agent/` is `outside-harness:`;
+ * (b) a changed `agent/settings.json` or `agent/agents/*.md` whose model ref
+ * changed is a violation — the ref is frozen even where the file is
+ * editable; (c) each `heldOutRefs` entry (a held-out fixture id AND its
+ * corpus path) appearing in any `touched` string is a `leakage:` violation —
+ * a proposer session that read the held-out split before any live replay
+ * runs.
  *
  * @param input - the candidate's changes, touched strings, held-out refs, and model ref.
  */
@@ -374,7 +451,15 @@ export function auditCandidate(input: AuditInput): AuditResult {
       violations.push(`frozen: ${path}`);
       continue;
     }
-    const modelRefSurface = path === "agent/settings.json" || /^agent\/agents\/[a-z0-9-]+\.md$/.test(path);
+    if (!isRepoRelativePath(path)) {
+      violations.push(`path-unrecognized: ${path}`);
+      continue;
+    }
+    if (!path.startsWith("agent/")) {
+      violations.push(`outside-harness: ${path}`);
+      continue;
+    }
+    const modelRefSurface = path === "agent/settings.json" || /^agent\/agents\/[^/]+\.md$/.test(path);
     if (modelRefSurface && input.modelRefBefore !== undefined && input.modelRefAfter !== undefined && modelRefChanged(input.modelRefBefore, input.modelRefAfter)) {
       violations.push(`model-ref: ${path}`);
     }
