@@ -10,8 +10,9 @@
  * model call nor a spawn. `status` prints the loop state, the frontier
  * score, and the last verdicts; `rollback <id>` restores the frontier
  * snapshot the provenance names (with `--apply`, into the live tree) and
- * re-points the state and `frontier.json` with the re-measured evidence (a
- * red re-measurement leaves the pointer); `audit` prints the frozen list,
+ * re-points the state and `frontier.json` with the re-measured evidence — a
+ * live cost per rollback: the deterministic gate plus live replays over the
+ * corpus; a red gate or empty evidence leaves the pointer); `audit` prints the frozen list,
  * the state layout, the current frontier's deterministic-gate verdict, and
  * the per-iteration leakage verdicts; `fixtures` lists the corpus manifest.
  *
@@ -305,6 +306,7 @@ export function auditText(paths: LoopPaths): string {
 			`  - frontier ${state.frontierId}: ${verdict.accepted ? "accepted" : "rejected"} (held-in ${verdict.heldInResolved ? "resolved" : "unresolved"}${verdict.heldOutRegressed ? ", held-out regressed" : ""})`,
 		);
 	}
+	lines.push("note: rollback re-measures the frontier — the deterministic gate plus live replays over the corpus — refusing on a red gate or empty evidence");
 	lines.push("", "leakage verdicts:");
 	if (history.length === 0) lines.push("  - none — no iterations yet");
 	for (const record of history) {
@@ -333,7 +335,7 @@ function readManifest(paths: LoopPaths): CorpusManifest | null {
  * with the injected or real seams; `rollback` restores the frontier snapshot
  * the provenance names (with `--apply`, into the live tree), re-points the
  * state and `frontier.json` with the re-measured evidence (a red
- * re-measurement leaves the pointer), and an unknown id or a missing snapshot
+ * re-measurement or empty evidence leaves the pointer), and an unknown id or a missing snapshot
  * reads as an error line, never a throw.
  *
  * The only writes land under `<agentDir>/analytics/meta-harness/`.
@@ -366,14 +368,16 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 			// placeholder scores 0 and would promote any candidate.
 			const evaluator = deps.evaluator ?? piEvaluator();
 			const ev = await evaluator({ candidateDir: join(paths.frontierDir, id), fixtures: CORPUS_SEAM.readCorpus(paths), trials: options.trials, deterministic: HARNESS_FIXTURES });
-			if (ev.live === null) {
-				// Fail closed: a red gate (no live score) leaves the pointer where
-				// it was — the next run keeps the previous frontier's evidence
-				// rather than comparing against an unmeasured one.
+			if (ev.live === null || ev.trials.length === 0) {
+				// Fail closed: a red gate (no live score) or an empty corpus (no
+				// evidence to re-measure) leaves the pointer where it was — the
+				// next run keeps the previous frontier's evidence rather than
+				// comparing against an unmeasured one.
 				const prior = readState(paths);
 				const stays = prior === null ? "(unset)" : prior.frontierId;
-				log(`rollback ${id}: the re-measurement came back red (no live score) — the frontier pointer stays ${stays}`);
-				return `rollback ${id}: the re-measurement came back red (no live score) — the frontier pointer stays ${stays}`;
+				const line = `rollback ${id}: cannot re-measure the frontier (red gate or empty corpus) — the pointer stays ${stays}`;
+				log(line);
+				return line;
 			}
 			const result = rollbackProvenance(paths, id, options.apply ? options.agentDirPath : undefined);
 			const prior = readState(paths);

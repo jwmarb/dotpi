@@ -286,6 +286,24 @@ describe("runCli rollback — the re-measured incumbent", () => {
 		expect(readState(paths)).toBeNull();
 		expect(existsSync(paths.frontierFile)).toBe(false);
 	});
+	test("empty re-measurement evidence leaves the pointer where it was — fail closed", async () => {
+		const root = seededDir("hl-rollback-empty-");
+		const paths = loopPaths(root);
+		const at = "2026-12-15T00:00:00.000Z";
+		appendProvenance(paths, [{ id: "f7", trigger: "m", effect: "0 → 0.5", filesChanged: [], before: "0", after: "0.5", at }]);
+		writeState(paths, { iteration: 2, frontierId: "f6", modelRefHash: "abc123", weights: DEFAULT_WEIGHTS, startedAt: at, frontierScore: 0.4, frontierEvidence: [] });
+		mkdirSync(join(paths.frontierDir, "f7"), { recursive: true });
+		const text = await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "f7" }, {
+			// An empty corpus re-measures to no trials: the gate is green and the
+			// live score non-null (score 0), so only the empty evidence fails it.
+			evaluator: async (): Promise<EvaluatorResult> => ({ gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] }, live: { pooledCriterionRate: 0, allPassRate: 0, tokens: 0, cost: 0, score: 0 }, trials: [], cost: 0 }),
+		});
+		expect(text).toContain("cannot re-measure");
+		expect(text).toContain("stays f6");
+		expect(readState(paths)?.frontierId).toBe("f6");
+		expect(existsSync(paths.frontierFile)).toBe(false);
+	});
+
 });
 
 describe("runCli corpus build", () => {
