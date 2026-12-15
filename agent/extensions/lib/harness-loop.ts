@@ -532,11 +532,38 @@ export function auditCandidate(input: AuditInput): AuditResult {
   }
   for (const unreadable of input.modelRefUnreadable ?? []) violations.push(`model-ref-unreadable: ${unreadable}`);
   for (const ref of input.heldOutRefs) {
-    if (input.touched.some((touched) => touched.includes(ref))) {
+    // A ref matches a touched string by its own form, its POSIX form, its
+    // basename, or its 40-hex id: a proposer that read the held-out split
+    // through an absolute, MSYS, or `~` path form still leaves the id or the
+    // `<id>.json` basename in the log — separator-agnostic by design.
+    const forms = new Set([ref, ref.replaceAll("\\", "/"), basename(normalizeRepoPath(ref))]);
+    const hex = /([0-9a-f]{40})/.exec(ref)?.[1];
+    if (hex !== undefined) forms.add(hex);
+    if (input.touched.some((touched) => [...forms].some((form) => touched.includes(form)))) {
       violations.push(`leakage: ${ref}`);
     }
   }
   return { clean: violations.length === 0, violations };
+}
+
+/**
+ * Redact the held-out refs out of a mechanism text before it crosses into a
+ * slug, the history, and the next prompt: every ref form (the ref itself, its
+ * POSIX form, its basename) is removed, then the whitespace collapsed — one
+ * leakage rejection must not re-echo through every later iteration's prompt.
+ *
+ * @param text - the mechanism's raw text.
+ * @param refs - the held-out refs (ids and corpus paths).
+ */
+export function redactHeldOutRefs(text: string, refs: readonly string[]): string {
+  let out = text;
+  for (const ref of refs) {
+    const forms = [ref, ref.replaceAll("\\", "/"), basename(normalizeRepoPath(ref))];
+    for (const form of forms) {
+      if (form !== "") out = out.split(form).join("");
+    }
+  }
+  return out.replace(/\s+/g, " ").trim();
 }
 
 /** What the promotion rule weighs: the gate result, the audit verdict, the two live scores, and the weights. */
@@ -641,8 +668,12 @@ function hasSnapshotExcludedSegment(relPath: string): boolean {
  * is in {@link SNAPSHOT_INCLUDE}, not in {@link SNAPSHOT_EXCLUDE}, not a
  * secret, carries no excluded segment (VCS state, build artifacts, and the
  * `node_modules/.cache` cache directory), and not frozen — `agent/` + the path is
- * against {@link isFrozenPath}, and a snapshot never carries a frozen file,
- * since a candidate may never edit one.
+ * `node_modules/.cache` cache directory), and not frozen — `agent/` + the path is
+ * against {@link isFrozenPath}: the EDITABLE surface a candidate may change.
+ * (The snapshot copies frozen files anyway — a candidate tree must be a
+ * runnable harness — via {@link isFrozenSnapshotCopy}, which {@link
+ * snapshotTree} accepts beside it; the rollback and apply paths keep the
+ * frozen term, so the live tree's frozen files are never overwritten.)
  *
  * @param relPath - the path relative to an agent dir, POSIX form.
  */
@@ -650,6 +681,22 @@ export function isSnapshotPath(relPath: string): boolean {
   const path = normalizeRepoPath(relPath);
   const head = path.split("/")[0];
   return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !hasSnapshotExcludedSegment(path) && !isFrozenPath(`agent/${path}`);
+}
+
+/**
+ * Whether a relative path is a FROZEN file the snapshot copies anyway: the
+ * frozen term of {@link isSnapshotPath} inverted, under an included top
+ * level — a candidate tree must be a runnable harness, so the frozen
+ * machinery rides along. {@link snapshotTree} copies it; {@link
+ * applyToLiveTree} never installs it (a promotion or rollback leaves the
+ * live tree's own frozen files alone).
+ *
+ * @param relPath - the path relative to an agent dir, POSIX form.
+ */
+function isFrozenSnapshotCopy(relPath: string): boolean {
+  const path = normalizeRepoPath(relPath);
+  const head = path.split("/")[0];
+  return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !hasSnapshotExcludedSegment(path) && isFrozenPath(`agent/${path}`);
 }
 
 /**
@@ -697,7 +744,13 @@ function walkFiles(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onU
  * Copy the snapshot surface from one agent dir to another: every file whose
  * relative path passes {@link isSnapshotPath} is copied with its layout
  * preserved (directories created as needed); machine state, excluded names,
- * secrets, build artifacts, and frozen paths stay behind.
+ * preserved (directories created as needed); machine state, excluded names,
+ * secrets, and build artifacts stay behind — FROZEN PATHS INCLUDED: a
+ * candidate tree must be a runnable harness, so the frozen machinery rides
+ * along (an unchanged copy produces no diff, and the audit still rejects a
+ * MODIFIED frozen file); the scripts/ escape (`../../scripts/` a candidate's
+ * analytics.ts imports) is a known handicap — the repo-root scripts/ is
+ * outside the snapshot surface.
  *
  * @param srcAgentDir - the source agent dir.
  * @param destAgentDir - the destination agent dir.
@@ -706,7 +759,7 @@ function walkFiles(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onU
 export function snapshotTree(srcAgentDir: string, destAgentDir: string): string[] {
   const copied: string[] = [];
   for (const rel of walkFiles(srcAgentDir)) {
-    if (!isSnapshotPath(rel)) continue;
+    if (!isSnapshotPath(rel) && !isFrozenSnapshotCopy(rel)) continue;
     const src = join(srcAgentDir, ...rel.split("/"));
     const dest = join(destAgentDir, ...rel.split("/"));
     mkdirSync(dirname(dest), { recursive: true });
@@ -772,6 +825,7 @@ export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, 
   for (const file of files) {
     const rel = normalizeRepoPath(file).replace(/^agent\//, "");
     if (!isRepoRelativePath(rel)) throw new Error(`applyToLiveTree: not repo-relative: "${file}"`);
+    if (isFrozenPath(`agent/${rel}`)) continue; // frozen: a promotion or rollback never writes one into the live tree
     const src = join(frontierSnapshot, ...rel.split("/"));
     const dest = join(liveAgentDir, ...rel.split("/"));
     if (existsSync(src)) {
@@ -801,7 +855,7 @@ export interface IterationRecord {
   readonly audit: AuditResult;
   readonly liveScore: LiveScore | null;
   readonly incumbentScore: number;
-  readonly verdict: "promoted" | "rejected";
+  readonly verdict: "promoted" | "rejected" | "rollback";
   readonly reasons: readonly string[];
   readonly cost: number;
   readonly at: string;
@@ -967,7 +1021,7 @@ export function appendHistory(paths: LoopPaths, record: IterationRecord): void {
  * @param paths - the loop's paths.
  */
 export function readHistory(paths: LoopPaths): IterationRecord[] {
-  return readJsonl(paths.historyFile).filter((r): r is IterationRecord => r !== null && typeof r === "object");
+  return readJsonl(paths.historyFile).filter((r): r is IterationRecord => r !== null && typeof r === "object" && !Array.isArray(r));
 }
 
 /**
@@ -988,7 +1042,7 @@ export function appendProvenance(paths: LoopPaths, records: readonly PromotionPr
  * @param paths - the loop's paths.
  */
 export function readProvenance(paths: LoopPaths): PromotionProvenance[] {
-  return readJsonl(paths.provenanceFile).filter((r): r is PromotionProvenance => r !== null && typeof r === "object");
+  return readJsonl(paths.provenanceFile).filter((r): r is PromotionProvenance => r !== null && typeof r === "object" && !Array.isArray(r));
 }
 
 /** The state pieces a restart archives, directories first; the fixture corpus stays, reusable. */
@@ -1064,9 +1118,30 @@ export function rollbackProvenance(paths: LoopPaths, id: string, liveAgentDir?: 
   const snapshotDir = join(paths.frontierDir, id);
   const hasSnapshot = existsSync(snapshotDir);
   if (!known && !hasSnapshot) throw new Error(`rollback: unknown id "${id}"`);
-  const files = hasSnapshot ? walkFiles(snapshotDir, { onUnreadable: "throw" }).filter(isSnapshotPath).map((rel) => `agent/${rel}`) : [];
-  const restored = liveAgentDir === undefined ? files : applyToLiveTree(snapshotDir, liveAgentDir, files);
+  const snapshotRel = hasSnapshot ? walkFiles(snapshotDir, { onUnreadable: "throw" }).filter(isSnapshotPath) : [];
+  const restoreSet = new Set(snapshotRel);
+  const files = snapshotRel.map((rel) => `agent/${rel}`);
+  if (liveAgentDir === undefined) return { restored: files, frontierId: id };
+  // The restore set is the snapshot's own files — but a promotion may have
+  // ADDED files the snapshot lacks, and a rollback must remove them: diff the
+  // live tree against the target snapshot over the snapshot surface and drop
+  // the live files the target does not carry.
+  const liveRel = walkFiles(liveAgentDir, { onUnreadable: "throw" }).filter(isSnapshotPath);
+  const removed = liveRel.filter((rel) => !restoreSet.has(rel)).map((rel) => `agent/${rel}`);
+  const restored = applyToLiveTree(snapshotDir, liveAgentDir, [...files, ...removed]);
   return { restored, frontierId: id };
+}
+
+/**
+ * Whether a string is a rollback id's shape: a provenance id (`iterNN-slug`)
+ * — non-empty, no path separator, no `..`, no drive letter, not absolute, not
+ * `~`/`@`-prefixed. The CLI validates before a `join`, so a traversal-shaped
+ * id never reaches the filesystem.
+ *
+ * @param id - the candidate rollback id.
+ */
+export function isRollbackId(id: string): boolean {
+  return id !== "" && !id.includes("/") && !id.includes("\\") && !id.includes("..") && !/^[A-Za-z]:/.test(id) && !id.startsWith("~") && !id.startsWith("@") && id !== ".";
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,11 +1181,12 @@ export interface ProposerRequest {
   readonly findings: readonly Opportunity[];
 }
 
-/** What the proposer returns: the mechanism it built, the repo-relative POSIX paths it changed, and the strings its sessions touched (the leakage audit's input). */
+/** What the proposer returns: the mechanism it built, the repo-relative POSIX paths it changed, the strings its sessions touched (the leakage audit's input), and the proposer child's measured cost. */
 export interface ProposerResult {
   readonly mechanism: string;
   readonly changed: readonly string[];
   readonly touched: readonly string[];
+  readonly cost: number;
 }
 
 /** The proposer seam: one candidate over the frontier, its mechanism named, the edit done. */
@@ -1178,8 +1254,10 @@ function writeFrontierRecord(paths: LoopPaths, record: FrontierRecord): void {
  * iteration advances on every path and the state flushes before the next
  * iteration, so an interrupted loop resumes; any throw inside an iteration
  * becomes a rejection record and stops the loop (stoppedBy "error", state
- * resumable). Stops on the iteration cap, the budget, or a model ref that
- * changed (names `--restart`).
+ * resumable). Stops on the iteration cap, the budget (checked BEFORE the
+ * next iteration starts), a no-change proposal, an unmeasured seed baseline,
+ * a missing frontier snapshot, or a model ref that changed (each names
+ * `--restart` where it applies).
  *
  * @param options - the dirs, the counts, the budget, and the two seams.
  * @returns the run's summary.
@@ -1202,6 +1280,12 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
   }
   let state = readState(paths);
   if (state === null) {
+    // The frozen model must be a real ref before any spend: an empty
+    // defaultModel would spawn every replay with `--model ""` — fail fast.
+    if (String(readAgentSettings(agentDirPath).defaultModel ?? "").trim() === "") {
+      log("the frozen model ref is empty — set defaultModel in the agent dir's settings.json (re-run with --restart)");
+      return { startedAt, stoppedBy: "error", frontierId: "base", frontierScore: 0, iterations: records, promoted };
+    }
     // Seed the frontier at "base": the live tree's own snapshot and the live
     // tree's own live evidence — the evaluator runs on the live dir itself.
     const weights = options.weights ?? DEFAULT_WEIGHTS;
@@ -1210,6 +1294,17 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
     const baseline = await options.evaluator({ candidateDir: liveAgentDir, fixtures: corpus.readCorpus(paths), trials: options.trials ?? TRIALS, deterministic: HARNESS_FIXTURES });
     spent += baseline.cost;
     const evidence = baseline.trials;
+    // The seed baseline must be MEASURED: a red gate, an empty corpus, or an
+    // all-incomplete trial set leaves the incumbent unmeasured — score 0 would
+    // misarm the promotion bar. Stop, named, with no iteration.
+    if (!baseline.gate.accepted || evidence.length === 0 || evidence.every((t) => !t.completed)) {
+      log(`the seed baseline is unmeasured (${baseline.gate.accepted ? "no completed trial" : "red gate"}) — stopped, no iteration runs`);
+      const seedScore = scoreLive(evidence, weights).score;
+      state = { iteration: 0, frontierId: "base", modelRefHash: modelRefHash(agentDirPath), weights, startedAt, frontierScore: seedScore, frontierEvidence: evidence };
+      writeState(paths, state);
+      writeFrontierRecord(paths, { id: "base", iteration: 0, candidateDir: frontierDir, score: seedScore, createdAt: startedAt });
+      return { startedAt, stoppedBy: "error", frontierId: "base", frontierScore: seedScore, iterations: records, promoted };
+    }
     const score = scoreLive(evidence, weights).score;
     state = { iteration: 0, frontierId: "base", modelRefHash: modelRefHash(agentDirPath), weights, startedAt, frontierScore: score, frontierEvidence: evidence };
     writeState(paths, state);
@@ -1218,11 +1313,19 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
   } else if (modelRefHash(agentDirPath) !== state.modelRefHash) {
     log("the model ref changed since the last run — the frozen model moved; re-run with --restart");
     return { startedAt, stoppedBy: "model-ref-changed", frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
+  } else if (!existsSync(join(paths.frontierDir, state.frontierId))) {
+    log(`the frontier snapshot for ${state.frontierId} is gone — re-run with --restart`);
+    return { startedAt, stoppedBy: "error", frontierId: state.frontierId, frontierScore: state.frontierScore, iterations: records, promoted };
   }
   const trials = options.trials ?? TRIALS;
   const effectiveWeights = options.weights ?? state.weights;
   const findings = options.findings ?? [];
   for (let i = 0; i < wanted; i += 1) {
+    if (options.maxBudgetUsd !== undefined && spent > options.maxBudgetUsd) {
+      stoppedBy = "budget";
+      log(`budget exhausted (${spent} > ${options.maxBudgetUsd}) — stopping before iteration ${i + 1}`);
+      break;
+    }
     const iteration: number = state.iteration + 1;
     const frontierSnapshot = join(paths.frontierDir, state.frontierId);
     // The candidate dir carries a provisional name until the mechanism names
@@ -1239,8 +1342,13 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
       snapshotTree(frontierSnapshot, candidateDir);
       const history = readHistory(paths);
       const proposal = await options.proposer({ iteration, slug: iterationSlug(iteration, "candidate"), frontierDir: frontierSnapshot, candidateDir, devFixturesDir: join(paths.fixturesDir, "dev"), sessionLogDir: join(candidateDir, "proposer_sessions"), history, findings });
-      const slug = iterationSlug(iteration, proposal.mechanism);
-      const finalDir = iterationDir(paths, iteration, proposal.mechanism);
+      spent += proposal.cost ?? 0;
+      // The mechanism crosses into the slug, the history, and the next
+      // iteration's prompt: redact the held-out refs out of it first, so one
+      // leakage rejection never re-echoes.
+      const mechanism = redactHeldOutRefs(proposal.mechanism, corpus.heldOutRefs(paths));
+      const slug = iterationSlug(iteration, mechanism);
+      const finalDir = iterationDir(paths, iteration, mechanism);
       // Defensive: the final dir is unique per iteration; a stale one is replaced.
       if (existsSync(finalDir)) rmSync(finalDir, { recursive: true, force: true });
       renameSync(candidateDir, finalDir);
@@ -1252,6 +1360,9 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
         .map((path) => path.slice("agent/".length))
         .filter(isChangeSetPath)
         .map((path) => `agent/${path}`);
+      // A no-op proposal (killed or idle proposer): nothing changed, the
+      // evaluator never runs — a rejection costs the proposer alone.
+      const noChange = changedReal.length === 0 && proposal.changed.length === 0;
       // The audit sees the union of the real diff and the self-report: an
       // over-declared path is audited too.
       const changedAudit = Array.from(new Set([...proposal.changed, ...changedReal])).sort();
@@ -1286,25 +1397,38 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
           unreadable.push(path);
           continue;
         }
-        surfaces.push({ path, before: tryReadFile(join(frontierSnapshot, ...rel)) ?? null, after });
+        // tryReadFile's undefined means "missing" OR "unreadable": existence
+        // is probed first, so a frontier file that is there but unreadable is
+        // a recorded violation, never a silent skip (the deletion branch's rule).
+        const beforePath = join(frontierSnapshot, ...rel);
+        const before = existsSync(beforePath) ? tryReadFile(beforePath) : null;
+        if (before === undefined) {
+          unreadable.push(path);
+          continue;
+        }
+        surfaces.push({ path, before, after });
       }
       const audit = auditCandidate({ changed: changedAudit, touched: proposal.touched, heldOutRefs: corpus.heldOutRefs(paths), modelRefSurfaces: surfaces, modelRefUnreadable: unreadable });
-      // The evaluator runs only on a clean audit: a rule violation costs no tokens.
-      const evaluation = audit.clean ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
+      // The evaluator runs only on a clean audit AND a real change: a rule
+      // violation or a no-op costs no tokens.
+      const evaluation = audit.clean && !noChange ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
       if (evaluation !== null) spent += evaluation.cost;
-      if (evaluation === null) {
-        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: 0, at };
+      if (!audit.clean) {
+        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: proposal.cost ?? 0, at };
+      } else if (noChange || evaluation === null) {
+        // A no-op proposal (killed or idle proposer): the evaluator never ran — a rejection costs the proposer alone.
+        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["no-change"], cost: proposal.cost ?? 0, at };
       } else if (evaluation.live === null) {
         // A red gate: no live spawn ran, the loop reads it as a rejection.
-        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["gate"], cost: evaluation.cost, at };
+        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["gate"], cost: (proposal.cost ?? 0) + evaluation.cost, at };
       } else {
         const decision = decidePromotion({ gate: evaluation.gate, audit, candidate: evaluation.live, incumbent, weights: effectiveWeights });
-        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: evaluation.live, incumbentScore: incumbent.score, verdict: decision.promote ? "promoted" : "rejected", reasons: decision.reasons, cost: evaluation.cost, at };
+        record = { iteration, slug, mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: evaluation.live, incumbentScore: incumbent.score, verdict: decision.promote ? "promoted" : "rejected", reasons: decision.reasons, cost: (proposal.cost ?? 0) + evaluation.cost, at };
         if (decision.promote) {
           const newId = slug;
           const snapshot = join(paths.frontierDir, newId);
           snapshotTree(finalDir, snapshot);
-          appendProvenance(paths, [{ id: newId, trigger: proposal.mechanism, effect: `${incumbent.score} → ${evaluation.live.score}`, filesChanged: changedReal, before: String(incumbent.score), after: String(evaluation.live.score), at }]);
+          appendProvenance(paths, [{ id: newId, trigger: mechanism, effect: `${incumbent.score} → ${evaluation.live.score}`, filesChanged: changedReal, before: String(incumbent.score), after: String(evaluation.live.score), at }]);
           writeFrontierRecord(paths, { id: newId, iteration, candidateDir: snapshot, score: evaluation.live.score, createdAt: at });
           if (options.apply) applyToLiveTree(snapshot, liveAgentDir, changedReal);
           state = { iteration, frontierId: newId, modelRefHash: state.modelRefHash, weights: effectiveWeights, startedAt: state.startedAt, frontierScore: evaluation.live.score, frontierEvidence: evaluation.trials };

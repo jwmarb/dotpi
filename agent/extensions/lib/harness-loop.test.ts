@@ -49,6 +49,7 @@ import {
   readHistory,
   readProvenance,
   readState,
+  redactHeldOutRefs,
   renderProposerPrompt,
   rollbackProvenance,
   runLoop,
@@ -519,7 +520,7 @@ describe("isSnapshotPath and the snapshot lists", () => {
 });
 
 describe("snapshotTree, diffTrees, applyToLiveTree", () => {
-  test("snapshotTree copies the surface, skips state and frozen files; diffTrees sees a one-file edit", () => {
+  test("snapshotTree copies the surface AND the frozen files; diffTrees sees a one-file edit", () => {
     const src = tmpDir();
     const dest = tmpDir();
     mkdirSync(join(src, "agents"), { recursive: true });
@@ -534,18 +535,17 @@ describe("snapshotTree, diffTrees, applyToLiveTree", () => {
     writeFileSync(join(src, "analytics", "meta-harness", "loop_state.json"), "{}");
     writeFileSync(join(src, ".env"), "K=V\n");
     const copied = snapshotTree(src, dest);
-    expect(copied).toEqual(["agents/worker.md", "extensions/lib/analytics.ts", "settings.json", "skills/x/SKILL.md"]);
+    expect(copied).toEqual(["agents/worker.md", "extensions/lib/analytics.ts", "extensions/lib/harness-loop.ts", "settings.json", "skills/x/SKILL.md"]);
     expect(readFileSync(join(dest, "agents", "worker.md"), "utf-8")).toBe("---\nname: worker\ndescription: d\n---\n");
-    expect(existsSync(join(dest, "extensions", "lib", "harness-loop.ts"))).toBe(false);
+    expect(existsSync(join(dest, "extensions", "lib", "harness-loop.ts"))).toBe(true); // frozen rides along: a candidate tree is runnable
     expect(existsSync(join(dest, "analytics"))).toBe(false);
     expect(existsSync(join(dest, ".env"))).toBe(false);
     // edit one surface file in src: diffTrees names every difference, agent/-prefixed POSIX
     writeFileSync(join(src, "skills", "x", "SKILL.md"), "# x v2\n");
-    // plus the state and frozen files the snapshot left behind — and identical trees, no diff
+    // plus the state files the snapshot left behind — the frozen copy is identical, no diff
     expect(diffTrees(src, dest)).toEqual([
       "agent/.env",
       "agent/analytics/meta-harness/loop_state.json",
-      "agent/extensions/lib/harness-loop.ts",
       "agent/skills/x/SKILL.md",
     ]);
     expect(diffTrees(dest, dest)).toEqual([]);
@@ -755,17 +755,17 @@ const acceptedProposer: Proposer = async (req) => {
   mkdirSync(join(req.candidateDir, "proposer_sessions"), { recursive: true });
   writeFileSync(join(req.candidateDir, "proposer_sessions", "session.jsonl"), `{"iteration":${req.iteration}}\n`);
   writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
-  return { mechanism: MECHANISM, changed: [EDITED], touched: [] };
+  return { mechanism: MECHANISM, changed: [EDITED], touched: [], cost: 0 };
 };
 
 /** The frozen-path violator: names a frozen edit, writes nothing. */
-const proposerEditing = (path: string): Proposer => async () => ({ mechanism: `edit ${path}`, changed: [path], touched: [] });
+const proposerEditing = (path: string): Proposer => async () => ({ mechanism: `edit ${path}`, changed: [path], touched: [], cost: 0 });
 
 /** The leakage violator: its session log mentions a held-out fixture ref. */
 const touchedProposer = (refs: readonly string[]): Proposer => async (req) => {
   mkdirSync(join(req.candidateDir, "proposer_sessions"), { recursive: true });
   writeFileSync(join(req.candidateDir, "proposer_sessions", "session.jsonl"), `read ${refs[0] ?? ""}\n`);
-  return { mechanism: "leaky probe", changed: [], touched: [...refs] };
+  return { mechanism: "leaky probe", changed: [], touched: [...refs], cost: 0 };
 };
 
 /** One held-out replay fixture, and the manifest that mints its refs. */
@@ -888,7 +888,7 @@ describe("runLoop over the injectable seams", () => {
   test("an undeclared frozen edit is rejected before the evaluator runs — frozen paths stay in the real diff", async () => {
     const sneakyFrozen: Proposer = async (req) => {
       writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics-gate.ts"), "frozen\n");
-      return { mechanism: "sneaky frozen edit", changed: [], touched: [] };
+      return { mechanism: "sneaky frozen edit", changed: [], touched: [], cost: 0 };
     };
     const r = await harness({ proposer: sneakyFrozen, evaluator: (live) => evaluatorAt(live, 0.99) });
     expect(r.calls.filter((c) => c !== r.agentDir)).toHaveLength(0);
@@ -969,7 +969,7 @@ describe("runLoop over the injectable seams", () => {
   test("an undeclared model-ref edit in the candidate tree is seen by the audit (frontier vs candidate)", async () => {
     const swapModel: Proposer = async (req) => {
       writeFileSync(join(req.candidateDir, "agents", "worker.md"), "---\nname: worker\ndescription: w\nmodel: m9\n---\nbody\n");
-      return { mechanism: "swap the worker's model", changed: [], touched: [] };
+      return { mechanism: "swap the worker's model", changed: [], touched: [], cost: 0 };
     };
     const r = await harness({ proposer: swapModel, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(r.summary.iterations[0]!.verdict).toBe("rejected");
@@ -979,13 +979,13 @@ describe("runLoop over the injectable seams", () => {
   test("a new agent file with a model ref is an audit violation; without one it is clean", async () => {
     const gammaWithModel: Proposer = async (req) => {
       writeFileSync(join(req.candidateDir, "agents", "gamma.md"), "---\nname: gamma\ndescription: g\nmodel: m7\n---\nbody\n");
-      return { mechanism: "add a gamma agent", changed: [], touched: [] };
+      return { mechanism: "add a gamma agent", changed: [], touched: [], cost: 0 };
     };
     const dirty = await harness({ proposer: gammaWithModel, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(dirty.summary.iterations[0]!.reasons.join("|")).toContain("model-ref");
     const gammaClean: Proposer = async (req) => {
       writeFileSync(join(req.candidateDir, "agents", "gamma.md"), "---\nname: gamma\ndescription: g\n---\nbody\n");
-      return { mechanism: "add a gamma agent", changed: [], touched: [] };
+      return { mechanism: "add a gamma agent", changed: [], touched: [], cost: 0 };
     };
     const clean = await harness({ proposer: gammaClean, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(clean.summary.iterations[0]!.verdict).toBe("promoted");
@@ -994,7 +994,7 @@ describe("runLoop over the injectable seams", () => {
   test("an undeclared edit is detected by the real diff, applied on --apply, and reported", async () => {
     const sneaky: Proposer = async (req) => {
       writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "sneaky\n");
-      return { mechanism: "sneaky edit", changed: [], touched: [] };
+      return { mechanism: "sneaky edit", changed: [], touched: [], cost: 0 };
     };
     const r = await harness({ proposer: sneaky, evaluator: (live) => evaluatorAt(live, 0.8), apply: true });
     expect(r.summary.iterations[0]!.changed).toEqual([EDITED]);
@@ -1005,7 +1005,7 @@ describe("runLoop over the injectable seams", () => {
   test("a deleted candidate file is removed from the live tree on --apply", async () => {
     const deleter: Proposer = async (req) => {
       rmSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"));
-      return { mechanism: "drop the analytics file", changed: [], touched: [] };
+      return { mechanism: "drop the analytics file", changed: [], touched: [], cost: 0 };
     };
     const r = await harness({ proposer: deleter, evaluator: (live) => evaluatorAt(live, 0.8), apply: true });
     expect(r.summary.iterations[0]!.changed).toEqual([EDITED]);
@@ -1018,7 +1018,7 @@ describe("runLoop over the injectable seams", () => {
     writeFileSync(join(withModel, "agents", "worker.md"), "---\nname: worker\ndescription: w\nmodel: m1\n---\nbody\n");
     const deleter: Proposer = async (req) => {
       rmSync(join(req.candidateDir, "agents", "worker.md"));
-      return { mechanism: "drop the worker", changed: [], touched: [] };
+      return { mechanism: "drop the worker", changed: [], touched: [], cost: 0 };
     };
     const dirty = await runHarness(withModel, { proposer: deleter, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(dirty.summary.iterations[0]!.verdict).toBe("rejected");
@@ -1030,7 +1030,7 @@ describe("runLoop over the injectable seams", () => {
 
 
   test("a self-reported phantom deletion of a surface path in neither frontier nor candidate is clean, and the evaluator still runs", async () => {
-    const ghostDeleter: Proposer = async () => ({ mechanism: "drop the ghost", changed: ["agent/agents/ghost.md"], touched: [] });
+    const ghostDeleter: Proposer = async () => ({ mechanism: "drop the ghost", changed: ["agent/agents/ghost.md"], touched: [], cost: 0 });
     const r = await harness({ proposer: ghostDeleter, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(r.summary.iterations[0]!.audit.clean).toBe(true);
     expect(r.summary.iterations[0]!.reasons).toEqual([]);
@@ -1049,7 +1049,7 @@ describe("runLoop over the injectable seams", () => {
     mkdirSync(worker);
     const deler: Proposer = async (req) => {
       rmSync(join(req.candidateDir, "agents", "worker.md"), { force: true });
-      return { mechanism: "drop the worker", changed: ["agent/agents/worker.md"], touched: [] };
+      return { mechanism: "drop the worker", changed: ["agent/agents/worker.md"], touched: [], cost: 0 };
     };
     const r = await runHarness(dir, { proposer: deler, evaluator: (live) => evaluatorAt(live, 0.8) });
     expect(r.summary.iterations[0]!.verdict).toBe("rejected");
@@ -1060,7 +1060,7 @@ describe("runLoop over the injectable seams", () => {
     const seen: ProposerRequest[] = [];
     const capturing: Proposer = async (req) => {
       seen.push(req);
-      return { mechanism: MECHANISM, changed: [EDITED], touched: [] };
+      return { mechanism: MECHANISM, changed: [EDITED], touched: [], cost: 0 };
     };
     const finding: Opportunity = { id: "fnd1", rule: "wake-boundary", scope: "global", detail: "a wake miscounted", value: 1, threshold: 2 };
     const r = await harness({ proposer: capturing, evaluator: (live) => evaluatorAt(live, 0.8), findings: [finding] });
@@ -1198,4 +1198,162 @@ describe("/harness-loop", () => {
 		expect(h.notifies[0]![1]).toBe("error");
 		expect(h.notifies[0]![0]).toContain("loop state");
 	});
+
+	test("the driver's log lines reach the notify channel", async () => {
+		const h = handlerHarness();
+		const logging: CliDriver = async (options) => {
+			options.log?.("progress line");
+			return "done";
+		};
+		await runHarnessLoop("run", h.ctx, logging);
+		expect(h.notifies).toEqual([["progress line", "info"], ["done", "info"]]);
+	});
+});
+
+describe("the fix wave: seed guard, no-change, budget, redaction, and the frozen-copy snapshot", () => {
+  test("a red-gate seed stops the loop unmeasured: stoppedBy error, no iteration", async () => {
+    const red: Evaluator = () => ({ gate: { accepted: false, heldInResolved: false, heldOutRegressed: false, provenance: [] }, live: null, trials: [], cost: 0 });
+    const r = await harness({ proposer: acceptedProposer, evaluator: () => red });
+    expect(r.summary.stoppedBy).toBe("error");
+    expect(r.summary.iterations).toHaveLength(0);
+    expect(r.log.join("\n")).toContain("unmeasured");
+  });
+
+  test("an empty or all-incomplete seed baseline stops the loop unmeasured", async () => {
+    const empty: Evaluator = () => ({ gate: GREEN_GATE, live: { pooledCriterionRate: 0, allPassRate: 0, tokens: 0, cost: 0, score: 0 }, trials: [], cost: 0 });
+    const r = await harness({ proposer: acceptedProposer, evaluator: () => empty });
+    expect(r.summary.stoppedBy).toBe("error");
+    expect(r.summary.iterations).toHaveLength(0);
+    const incomplete: Evaluator = () => ({ gate: GREEN_GATE, live: null, trials: [{ fixtureId: "x", trial: 1, criteria: [], tokens: 0, cost: 0, completed: false }], cost: 0 });
+    const r2 = await harness({ proposer: acceptedProposer, evaluator: () => incomplete });
+    expect(r2.summary.stoppedBy).toBe("error");
+  });
+
+  test("an empty frozen model ref fails fast at the seed, naming defaultModel", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-loop-nomodel-"));
+    made.push(dir);
+    writeFileSync(join(dir, "settings.json"), "{}");
+    const r = await runHarness(dir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.stoppedBy).toBe("error");
+    expect(r.log.join("\n")).toContain("defaultModel");
+    expect(r.summary.iterations).toHaveLength(0);
+  });
+
+  test("a no-change proposal rejects before the evaluator: no spawn cost, frontier untouched", async () => {
+    const idle: Proposer = async () => ({ mechanism: "idle", changed: [], touched: [], cost: 0 });
+    const r = await harness({ proposer: idle, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons).toEqual(["no-change"]);
+    expect(r.calls).toHaveLength(1); // the seed baseline only
+    expect(r.state!.frontierId).toBe("base");
+  });
+
+  test("the proposer's cost rides spent and the record; the budget stops the next iteration", async () => {
+    const costProposer: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
+      return { mechanism: "costly", changed: [EDITED], touched: [], cost: 12 };
+    };
+    const r = await harness({ proposer: costProposer, evaluator: (live) => evaluatorAt(live, 0.8), iterations: 3, maxBudgetUsd: 10 });
+    expect(r.summary.stoppedBy).toBe("budget");
+    expect(r.summary.iterations).toHaveLength(1);
+    expect(r.summary.iterations[0]!.cost).toBe(12);
+  });
+
+  test("a resumed run without its frontier snapshot stops with a named error", async () => {
+    const first = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8) });
+    rmSync(join(first.paths.frontierDir, first.state!.frontierId), { recursive: true, force: true });
+    const second = await harnessWith(first.agentDir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.9) });
+    expect(second.summary.stoppedBy).toBe("error");
+    expect(second.log.join("\n")).toContain("--restart");
+    expect(second.summary.iterations).toHaveLength(0);
+  });
+
+  test("auditCandidate: a touched path's basename, POSIX form, or 40-hex id matches the held-out ref", () => {
+    const hex = "a".repeat(40);
+    const byBasename = auditCandidate({ changed: [], touched: [`read ${hex}.json`], heldOutRefs: [`C:\\agent\\fixtures\\held-out\\${hex}.json`] });
+    expect(byBasename.violations.join("|")).toContain("leakage");
+    const byId = auditCandidate({ changed: [], touched: [`saw ${hex} in the log`], heldOutRefs: [hex] });
+    expect(byId.violations.join("|")).toContain("leakage");
+    const byPosix = auditCandidate({ changed: [], touched: [`read C:/agent/fixtures/held-out/${hex}.json`], heldOutRefs: [`C:\\agent\\fixtures\\held-out\\${hex}.json`] });
+    expect(byPosix.violations.join("|")).toContain("leakage");
+  });
+
+  test("redactHeldOutRefs strips the held-out forms and collapses whitespace", () => {
+    const id = "b".repeat(40);
+    const text = `guard ${id} at agent/analytics/meta-harness/fixtures/held-out/${id}.json`;
+    const out = redactHeldOutRefs(text, [id, `agent/analytics/meta-harness/fixtures/held-out/${id}.json`]);
+    expect(out).not.toContain(id);
+    expect(out.startsWith("guard")).toBe(true);
+  });
+
+  test("a mechanism naming a held-out id is redacted before slug, history, and prompt", async () => {
+    const id = "b".repeat(40);
+    const refs = [id, `agent/analytics/meta-harness/fixtures/held-out/${id}.json`];
+    const mechaProposer: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
+      return { mechanism: `guard ${id} in the held-out split`, changed: [EDITED], touched: [], cost: 0 };
+    };
+    const r = await harness({ proposer: mechaProposer, evaluator: (live) => evaluatorAt(live, 0.8), corpus: { readCorpus: () => [heldOutFixture], heldOutRefs: () => refs } });
+    expect(r.summary.iterations[0]!.verdict).toBe("promoted");
+    expect(r.summary.iterations[0]!.mechanism).not.toContain(id);
+    expect(readHistory(r.paths)[0]!.mechanism).not.toContain(id);
+  });
+
+  test("rollback removes the files a promotion ADDED and restores the modified ones", () => {
+    const paths = loopPaths(tmpDir());
+    const snapshot = join(paths.frontierDir, "f7");
+    mkdirSync(join(snapshot, "skills", "x"), { recursive: true });
+    writeFileSync(join(snapshot, "skills", "x", "SKILL.md"), "v7\n");
+    appendProvenance(paths, [provenanceOf("f7")]);
+    const live = tmpDir();
+    mkdirSync(join(live, "skills", "x"), { recursive: true });
+    mkdirSync(join(live, "skills", "new"), { recursive: true });
+    writeFileSync(join(live, "skills", "x", "SKILL.md"), "v9\n");
+    writeFileSync(join(live, "skills", "new", "SKILL.md"), "new\n");
+    const result = rollbackProvenance(paths, "f7", live);
+    expect(result.restored).toContain("agent/skills/x/SKILL.md");
+    expect(result.restored).toContain("agent/skills/new/SKILL.md");
+    expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v7\n");
+    expect(existsSync(join(live, "skills", "new", "SKILL.md"))).toBe(false);
+  });
+
+  test("snapshotTree copies the FROZEN files too — an unchanged copy is no diff", () => {
+    const src = tmpDir();
+    const dest = tmpDir();
+    mkdirSync(join(src, "extensions", "lib"), { recursive: true });
+    writeFileSync(join(src, "extensions", "lib", "analytics.ts"), "a\n");
+    writeFileSync(join(src, "extensions", "lib", "harness-loop.ts"), "// frozen\n");
+    const copied = snapshotTree(src, dest);
+    expect(copied).toContain("extensions/lib/harness-loop.ts");
+    expect(diffTrees(src, dest)).toEqual([]);
+  });
+
+  test("applyToLiveTree never writes a frozen file into the live tree", () => {
+    const snap = tmpDir();
+    const live = tmpDir();
+    mkdirSync(join(snap, "extensions", "lib"), { recursive: true });
+    mkdirSync(join(live, "extensions", "lib"), { recursive: true });
+    writeFileSync(join(snap, "extensions", "lib", "harness-loop.ts"), "// frozen v2\n");
+    writeFileSync(join(live, "extensions", "lib", "harness-loop.ts"), "// frozen\n");
+    const wrote = applyToLiveTree(snap, live, ["agent/extensions/lib/harness-loop.ts"]);
+    expect(wrote).toEqual([]);
+    expect(readFileSync(join(live, "extensions", "lib", "harness-loop.ts"), "utf-8")).toBe("// frozen\n");
+  });
+
+  test("a frontier surface file that is a directory (exists, unreadable) in the EDIT branch is a recorded violation", async () => {
+    const dir = freshLoopDir();
+    await runHarness(dir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8), iterations: 0 });
+    const worker = join(loopPaths(dir).frontierDir, "base", "agents", "worker.md");
+    rmSync(worker);
+    mkdirSync(worker);
+    const editor: Proposer = async (req) => {
+      mkdirSync(join(req.candidateDir, "agents"), { recursive: true });
+      writeFileSync(join(req.candidateDir, "agents", "worker.md"), "---\nname: worker\ndescription: w\n---\nbody\n");
+      return { mechanism: "touch the worker", changed: ["agent/agents/worker.md"], touched: [], cost: 0 };
+    };
+    const r = await runHarness(dir, { proposer: editor, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("model-ref-unreadable: agent/agents/worker.md");
+    expect(r.calls).toHaveLength(0); // a violation costs no tokens
+  });
 });

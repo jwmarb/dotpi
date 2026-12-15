@@ -21,22 +21,26 @@ import { join, relative } from "node:path";
 import {
 	DEFAULT_WEIGHTS,
 	FROZEN_PATTERNS,
+	MAX_BUDGET_USD,
 	appendHistory,
 	appendProvenance,
 	type Evaluator,
 	type EvaluatorResult,
-	type GateResult,
 	type IterationRecord,
 	type LiveScore,
+	scoreLive,
 	loopPaths,
 	type LoopState,
 	type Proposer,
 	type ProposerResult,
 	type PromotionProvenance,
 	readState,
+	readHistory,
+	runLoop,
 	type TrialResult,
 	writeState,
 } from "../agent/extensions/lib/harness-loop.js";
+import type { GateResult } from "../agent/extensions/lib/analytics-gate.js";
 import { buildReplaySpecs, defaultSpawn, frozenModelRef, type ReplayFixture, recordBaselines, writeCorpus } from "../agent/extensions/lib/harness-loop-replay.js";
 import { type CliOptions, parseCliArgs, runCli, USAGE } from "./harness-loop.js";
 
@@ -44,7 +48,7 @@ import { type CliOptions, parseCliArgs, runCli, USAGE } from "./harness-loop.js"
 /** A scratch agent dir with an own `settings.json` — the snapshot surface's one file, so snapshotTree has something to copy (an empty dir leaves the frontier snapshot uncreated and the loop's rename ENOENTs). */
 const seededDir = (prefix: string): string => {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
-	writeFileSync(join(dir, "settings.json"), "{}");
+	writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultModel: "m1" })); // the frozen model ref: an empty one fails fast at the seed
 	return dir;
 };
 
@@ -56,21 +60,53 @@ const baseOptions = (agentDirPath: string): CliOptions => ({
 	weights: DEFAULT_WEIGHTS,
 	apply: false,
 	restart: false,
+	maxBudgetUsd: MAX_BUDGET_USD,
 	devCount: 3,
 	heldOutCount: 2,
 	agentDirPath,
 });
-/** The fake proposer: one named mechanism, no changed paths, no touched strings. */
-const fakeProposer = (mechanism: string): Proposer => async (): Promise<ProposerResult> => ({ mechanism, changed: [], touched: [] });
+/** The fake proposer: one named mechanism and one real surface write per iteration — a non-empty real diff; no touched strings. */
+const fakeProposer = (mechanism: string): Proposer => async (req): Promise<ProposerResult> => {
+	mkdirSync(join(req.candidateDir, "extensions", "lib"), { recursive: true });
+	writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), `patched ${req.iteration}\n`);
+	return { mechanism, changed: ["agent/extensions/lib/analytics.ts"], touched: [], cost: 0 };
+};
 
-/** The fake evaluator: an accepted gate, a fixed live score, no trials, no cost. */
-const fakeEvaluator = (score: number): Evaluator =>
-	async (): Promise<EvaluatorResult> => ({
-		gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
-		live: { pooledCriterionRate: 1, allPassRate: 1, tokens: 0, cost: 0, score } satisfies LiveScore,
-		trials: [],
-		cost: 0,
-	});
+/** The seed call's weak evidence: one failed criterion — the incumbent scores 0. */
+const weakEvidence: readonly TrialResult[] = [{ fixtureId: "a".repeat(40), trial: 1, criteria: [{ id: "first", pass: false }], tokens: 0, cost: 0, completed: true }];
+
+/** The candidate's evidence at `score`: one all-pass trial, tokens charged so scoreLive = score — a promotion must carry evidence rows. */
+const evidenceAt = (score: number): readonly TrialResult[] => [{ fixtureId: "b".repeat(40), trial: 1, criteria: [{ id: "first", pass: true }], tokens: (1.5 - score) * 2e8, cost: 0, completed: true }];
+
+/** The fake evaluator: the first (seed) call gets the weak evidence, every candidate call gets `score`'s — the seed guard rejects an unmeasured incumbent, and a promotion carries evidence rows. */
+const fakeEvaluator = (score: number): Evaluator => {
+	let seed = true;
+	return async (): Promise<EvaluatorResult> => {
+		const trials = seed ? weakEvidence : evidenceAt(score);
+		seed = false;
+		return {
+			gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
+			live: scoreLive(trials, DEFAULT_WEIGHTS),
+			trials,
+			cost: 0,
+		};
+	};
+};
+
+/** An evaluator over a score queue: each call consumes the next score (tokens charged so scoreLive = score), the last repeats. The driver's seed call consumes the first — shared across runCli calls so a resumed run measures its own iterations. */
+const queuedEvaluator = (scores: readonly number[]): Evaluator => {
+	let i = 0;
+	return async (): Promise<EvaluatorResult> => {
+		const score = scores[Math.min(i, scores.length - 1)]!;
+		i += 1;
+		return {
+			gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
+			live: scoreLive(evidenceAt(score), DEFAULT_WEIGHTS),
+			trials: evidenceAt(score),
+			cost: 0,
+		};
+	};
+};
 
 /** The fake evaluator with real evidence: one trial, 2 criteria, 1 pass → scoreLive 0.5. The rollback path re-measures the frontier with it — the next run's incumbent. */
 const halfPassEvaluator = (): Evaluator =>
@@ -149,8 +185,9 @@ describe("runCli run", () => {
 
 	test("resumes an existing run: the second run continues the iteration count", async () => {
 		const root = seededDir("hl-resume-");
-		await runCli({ ...baseOptions(root), command: "run" }, { proposer: fakeProposer("first"), evaluator: fakeEvaluator(0.5) });
-		const text = await runCli({ ...baseOptions(root), command: "run" }, { proposer: fakeProposer("second"), evaluator: fakeEvaluator(0.6) });
+		const ev = queuedEvaluator([0, 0.5, 0.6]);
+		await runCli({ ...baseOptions(root), command: "run" }, { proposer: fakeProposer("first"), evaluator: ev });
+		const text = await runCli({ ...baseOptions(root), command: "run" }, { proposer: fakeProposer("second"), evaluator: ev });
 		expect(text).toContain("iter02 second — promoted");
 		expect(readState(loopPaths(root))?.iteration).toBe(2);
 	});
@@ -352,6 +389,80 @@ describe("the CLI's write scope", () => {
 		expect(existsSync(join(root, "analytics", "meta-harness", "loop_state.json"))).toBe(true);
 	});
 });
+
+describe("the fix wave: budget flag, rollback record, traversal ids, and the pre-measure log", () => {
+	test("--max-budget-usd parses, defaults, and reaches runLoop", async () => {
+		expect(parseCliArgs(["run", "--max-budget-usd", "5"])).toMatchObject({ maxBudgetUsd: 5 });
+		expect(parseCliArgs([])).toMatchObject({ maxBudgetUsd: MAX_BUDGET_USD });
+		expect(typeof parseCliArgs(["run", "--max-budget-usd", "x"])).toBe("string");
+		const root = seededDir("hl-budget-flag-");
+		let seen: number | undefined;
+		await runCli({ ...baseOptions(root), command: "run", maxBudgetUsd: 5 }, {
+			proposer: fakeProposer("b"),
+			evaluator: fakeEvaluator(0.5),
+			runLoopImpl: (opts) => {
+				seen = opts.maxBudgetUsd;
+				return runLoop(opts);
+			},
+		});
+		expect(seen).toBe(5);
+	});
+
+	test("--trials 0 is a usage error", () => {
+		expect(typeof parseCliArgs(["run", "--trials", "0"])).toBe("string");
+	});
+
+	test("a traversal-shaped rollback id is an error line, not a crash", async () => {
+		const root = seededDir("hl-rollback-trav-");
+		for (const id of ["../x", "C:\\x", "/abs/x", "iter01-a/b"]) {
+			expect(await runCli({ ...baseOptions(root), command: "rollback", rollbackId: id })).toContain("bad id");
+		}
+	});
+
+	test("the rollback re-measurement is logged before it runs", async () => {
+		const root = seededDir("hl-rollback-pre-");
+		const paths = loopPaths(root);
+		appendProvenance(paths, [{ id: "f7", trigger: "m", effect: "0 → 0.5", filesChanged: [], before: "0", after: "0.5", at: "2026-12-15T00:00:00.000Z" }]);
+		mkdirSync(join(paths.frontierDir, "f7"), { recursive: true });
+		const logged: string[] = [];
+		await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "f7", log: (line) => logged.push(line) }, { evaluator: halfPassEvaluator() });
+		expect(logged.some((line) => line.includes("re-measuring"))).toBe(true);
+	});
+
+	test("a rollback appends a history record and status shows it", async () => {
+		const root = seededDir("hl-rollback-log-");
+		const paths = loopPaths(root);
+		appendProvenance(paths, [{ id: "f7", trigger: "m", effect: "0 → 0.5", filesChanged: [], before: "0", after: "0.5", at: "2026-12-15T00:00:00.000Z" }]);
+		mkdirSync(join(paths.frontierDir, "f7"), { recursive: true });
+		await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "f7" }, { evaluator: halfPassEvaluator() });
+		const history = readHistory(paths);
+		expect(history.at(-1)!.verdict).toBe("rollback");
+		expect(await runCli({ ...baseOptions(root), command: "status" })).toContain("rollback f7");
+	});
+
+	test("a promotion's ADDED file is removed by a rollback --apply to an older frontier; modified files restore", async () => {
+		const root = seededDir("hl-rollback-add-");
+		mkdirSync(join(root, "skills", "x"), { recursive: true });
+		writeFileSync(join(root, "skills", "x", "SKILL.md"), "v9\n");
+		const adder = (name: string, version: string): Proposer => async (req) => {
+			mkdirSync(join(req.candidateDir, "skills", "x"), { recursive: true });
+			writeFileSync(join(req.candidateDir, "skills", "x", "SKILL.md"), `${version}\n`);
+			mkdirSync(join(req.candidateDir, "skills", name), { recursive: true });
+			writeFileSync(join(req.candidateDir, "skills", name, "SKILL.md"), "new\n");
+			return { mechanism: `add ${name}`, changed: [], touched: [], cost: 0 };
+		};
+		const ev = queuedEvaluator([0, 0.5, 0.6]);
+		await runCli({ ...baseOptions(root), command: "run", apply: true }, { proposer: adder("new", "v7"), evaluator: ev });
+		await runCli({ ...baseOptions(root), command: "run", apply: true }, { proposer: adder("new2", "v8"), evaluator: ev });
+		expect(readFileSync(join(root, "skills", "x", "SKILL.md"), "utf-8")).toBe("v8\n");
+		const text = await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "iter01-add-new", apply: true }, { evaluator: halfPassEvaluator() });
+		expect(text).toContain("installed");
+		expect(existsSync(join(root, "skills", "new2", "SKILL.md"))).toBe(false);
+		expect(existsSync(join(root, "skills", "new", "SKILL.md"))).toBe(true);
+		expect(readFileSync(join(root, "skills", "x", "SKILL.md"), "utf-8")).toBe("v7\n");
+	});
+});
+
 
 describe("runCli status", () => {
 	test("prints the loop state, the frontier score, and the last verdicts", async () => {

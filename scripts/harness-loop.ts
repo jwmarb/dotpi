@@ -27,15 +27,18 @@ import { join } from "node:path";
 
 import { gate } from "../agent/extensions/lib/analytics-gate.js";
 import {
+	appendHistory,
 	DEFAULT_WEIGHTS,
 	type CorpusSeam,
 	type Evaluator,
 	type Proposer,
 	FROZEN_PATTERNS,
+	isRollbackId,
 	type LoopPaths,
 	loopPaths,
 	type LoopState,
 	modelRefHash,
+	MAX_BUDGET_USD,
 	readHistory,
 	readProvenance,
 	readState,
@@ -63,7 +66,7 @@ import { agentDir } from "../agent/extensions/lib/layout.js";
 
 /** The usage line the entry point writes on a bad invocation. */
 export const USAGE =
-	"usage: bun scripts/harness-loop.ts [run [--iterations N] [--trials 3] [--min-delta 0.01] [--apply] [--restart] [--dev N] [--held-out N] | status | rollback <id> | audit | fixtures]";
+	"usage: bun scripts/harness-loop.ts [run [--iterations N] [--trials 3] [--min-delta 0.01] [--max-budget-usd 20] [--apply] [--restart] [--dev N] [--held-out N] | status | rollback <id> | audit | fixtures]";
 
 /** The driver's options: the command, its knobs, the agent dir, and the log sink. */
 export interface CliOptions {
@@ -79,6 +82,8 @@ export interface CliOptions {
 	readonly apply: boolean;
 	/** `--restart`: archive the previous run and re-number from iteration 1. */
 	readonly restart: boolean;
+	/** `--max-budget-usd`: the loop's USD budget cap — {@link MAX_BUDGET_USD} by default. */
+	readonly maxBudgetUsd: number;
 	/** The dev-split size for the corpus build (`--dev`). */
 	readonly devCount: number;
 	/** The held-out-split size for the corpus build (`--held-out`). */
@@ -128,18 +133,19 @@ export const buildCorpusDefault: BuildCorpus = async (paths, knobs) => {
 /** The commands `parseCliArgs` accepts as the first argument. */
 const COMMANDS: readonly string[] = ["run", "status", "rollback", "audit", "fixtures"];
 
-/** The run flags and their defaults: `--iterations`, `--trials`, `--min-delta`, `--apply`, `--restart`, `--dev`, `--held-out`. */
+/** The run flags and their defaults: `--iterations`, `--trials`, `--min-delta`, `--max-budget-usd`, `--apply`, `--restart`, `--dev`, `--held-out`. */
 interface RunFlags {
 	readonly iterations: number;
 	readonly trials: number;
 	readonly minDelta: number;
 	readonly apply: boolean;
 	readonly restart: boolean;
+	readonly maxBudgetUsd: number;
 	readonly devCount: number;
 	readonly heldOutCount: number;
 }
 
-const DEFAULT_RUN_FLAGS: RunFlags = { iterations: 1, trials: TRIALS, minDelta: DEFAULT_WEIGHTS.minDelta, apply: false, restart: false, devCount: 3, heldOutCount: 2 };
+const DEFAULT_RUN_FLAGS: RunFlags = { iterations: 1, trials: TRIALS, minDelta: DEFAULT_WEIGHTS.minDelta, maxBudgetUsd: MAX_BUDGET_USD, apply: false, restart: false, devCount: 3, heldOutCount: 2 };
 
 /**
  * Parse the command line: the first argument is the command (the usage
@@ -170,6 +176,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions | string {
 	let restart = flags.restart;
 	let devCount = flags.devCount;
 	let heldOutCount = flags.heldOutCount;
+	let maxBudgetUsd = flags.maxBudgetUsd;
 	for (; i < argv.length; i++) {
 		const arg = argv[i];
 		if (command !== "run" && command !== "rollback") return `${USAGE}\nunknown argument: ${arg}`;
@@ -183,15 +190,19 @@ export function parseCliArgs(argv: readonly string[]): CliOptions | string {
 			restart = true;
 			continue;
 		}
-		if (arg === "--iterations" || arg === "--trials" || arg === "--dev" || arg === "--held-out" || arg === "--min-delta") {
+		if (arg === "--iterations" || arg === "--trials" || arg === "--dev" || arg === "--held-out" || arg === "--min-delta" || arg === "--max-budget-usd") {
 			const value = argv[i + 1];
 			if (value === undefined) return `${USAGE}\n${arg} needs a value`;
 			const num = Number(value);
 			if (arg === "--min-delta") {
 				if (!Number.isFinite(num) || num < 0) return `${USAGE}\nnot a number: ${arg} ${value}`;
 				minDelta = num;
+			} else if (arg === "--max-budget-usd") {
+				if (!Number.isFinite(num) || num < 0) return `${USAGE}\nnot a number: ${arg} ${value}`;
+				maxBudgetUsd = num;
 			} else {
 				if (!Number.isInteger(num) || num < 0) return `${USAGE}\nnot a count: ${arg} ${value}`;
+				if (arg === "--trials" && num === 0) return `${USAGE}\ntrials must be at least 1: ${arg} ${value}`;
 				if (arg === "--iterations") iterations = num;
 				else if (arg === "--trials") trials = num;
 				else if (arg === "--dev") devCount = num;
@@ -209,6 +220,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions | string {
 		weights: { ...DEFAULT_WEIGHTS, minDelta },
 		apply,
 		restart,
+		maxBudgetUsd,
 		devCount,
 		heldOutCount,
 		...(rollbackId === undefined ? {} : { rollbackId }),
@@ -241,7 +253,7 @@ export function statusText(paths: LoopPaths): string {
 	if (state === null) return "no loop state — start one: bun scripts/harness-loop.ts run";
 	const history = readHistory(paths);
 	const lines = [
-		`iteration ${state.iteration} — frontier ${state.frontierId} (score ${state.frontierScore})`,
+		`iteration ${state.iteration} — frontier ${state.frontierId} (score ${state.frontierScore.toFixed(3)})`,
 		`weights: allpassWeight ${state.weights.allpassWeight}, costLambda ${state.weights.costLambda}, minDelta ${state.weights.minDelta}`,
 		`model ref hash: ${state.modelRefHash}`,
 		`started: ${state.startedAt}`,
@@ -289,7 +301,7 @@ export function auditText(paths: LoopPaths): string {
 	const provenance = readProvenance(paths);
 	const lines = ["frozen paths (a candidate may never edit):", ...FROZEN_PATTERNS.map((pattern) => `- ${pattern}`), "", "state layout:", `- ${paths.root}`];
 	lines.push(`  - loop_state.json: ${existsSync(paths.stateFile) ? "present" : "missing"}`);
-	if (state !== null) lines.push(`    iteration ${state.iteration}, frontier ${state.frontierId} (score ${state.frontierScore})`);
+	if (state !== null) lines.push(`    iteration ${state.iteration}, frontier ${state.frontierId} (score ${state.frontierScore.toFixed(3)})`);
 	lines.push(`  - frontier.json: ${existsSync(paths.frontierFile) ? "present" : "missing"}`);
 	lines.push(`  - history.jsonl: ${history.length} record(s)`);
 	lines.push(`  - provenance.jsonl: ${provenance.length} record(s)`);
@@ -358,6 +370,10 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 		}
 		case "rollback": {
 			const id = options.rollbackId ?? "";
+			// The id is a provenance id, not a path: validate before any join —
+			// an absolute, `..`, drive-lettered, or separator-carrying id is a
+			// bad id, never a traversal into the frontier dir.
+			if (!isRollbackId(id)) return `rollback: bad id "${id}" — expected a provenance id (iterNN-slug), not a path`;
 			// The pointer move needs a snapshot to restore from: a provenance
 			// record alone is not restorable.
 			if (!existsSync(join(paths.frontierDir, id))) return `rollback: no frontier snapshot for "${id}" — nothing to restore`;
@@ -366,6 +382,8 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 			// write: the next run's incumbent is scoreLive(frontierEvidence), so
 			// the state must carry the frontier's own trials — an empty
 			// placeholder scores 0 and would promote any candidate.
+			log(`rollback ${id}: re-measuring the frontier before the pointer moves...`);
+
 			const evaluator = deps.evaluator ?? piEvaluator();
 			const ev = await evaluator({ candidateDir: join(paths.frontierDir, id), fixtures: CORPUS_SEAM.readCorpus(paths), trials: options.trials, deterministic: HARNESS_FIXTURES });
 			if (ev.live === null || ev.trials.length === 0) {
@@ -394,6 +412,25 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 			};
 			writeState(paths, state);
 			writeFileSync(paths.frontierFile, `${JSON.stringify({ id, iteration: state.iteration, candidateDir: join(paths.frontierDir, id), score: state.frontierScore, createdAt: record?.at ?? new Date().toISOString() }, null, 2)}\n`);
+			// The rollback itself is logged: a history record carrying the
+			// rollback's verdict, the restored files, and the re-measured score —
+			// status and the audit's leakage verdicts show it.
+			appendHistory(paths, {
+				iteration: state.iteration,
+				slug: id,
+				mechanism: `rollback ${id}`,
+				candidateDir: join(paths.frontierDir, id),
+				changed: result.restored,
+				gateAccepted: true,
+				audit: { clean: true, violations: [] },
+				liveScore: scoreLive(ev.trials, weights),
+				incumbentScore: prior?.frontierScore ?? 0,
+				verdict: "rollback",
+				reasons: [],
+				cost: ev.cost,
+				at: new Date().toISOString(),
+			});
+
 			if (options.apply) log(`rollback ${id}: installed ${result.restored.length} file(s) into the live tree`);
 			return options.apply
 				? `rollback ${id}: installed ${result.restored.length} file(s) into the live tree — frontier now ${id} (score ${state.frontierScore})`
@@ -414,6 +451,7 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 				weights: options.weights,
 				apply: options.apply,
 				restart: options.restart,
+				maxBudgetUsd: options.maxBudgetUsd,
 				corpus: CORPUS_SEAM,
 				proposer: deps.proposer ?? piProposer(),
 				evaluator: deps.evaluator ?? piEvaluator(),
