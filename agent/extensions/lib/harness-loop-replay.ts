@@ -22,7 +22,7 @@
  *
  * @module lib/harness-loop-replay
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
@@ -76,7 +76,7 @@ export function sessionsUnder(sessionsDir: string): string[] {
 		if (!entry.isDirectory()) continue;
 		const dir = join(sessionsDir, entry.name);
 		for (const file of readdirSync(dir, { withFileTypes: true })) {
-			if (file.isFile() && file.name.endsWith(".jsonl")) out.push(join(dir, file.name));
+			if (file.name.endsWith(".jsonl")) out.push(join(dir, file.name));
 		}
 	}
 	return out.sort();
@@ -99,9 +99,10 @@ function toolCallCountOf(task: Task): number {
 
 /**
  * The selection rule: order every task by `(sessionFile asc, startTs asc)`,
- * dev = the first `devCount` tasks with ≥1 tool call and a ≥20-char request,
- * held-out = the next `heldOutCount` tasks after the dev cut — disjoint by
- * construction, and a small corpus returns what exists (no padding).
+ * dev = the first `devCount` eligible tasks (≥1 tool call and a ≥20-char
+ * request); held-out = the next `heldOutCount` eligible tasks after the dev
+ * cut — an ineligible task lands in neither split, disjoint by construction,
+ * and a small corpus returns what exists (no padding).
  */
 export function selectTasks(
 	bySession: readonly { sessionFile: string; tasks: Task[] }[],
@@ -111,8 +112,11 @@ export function selectTasks(
 	const ordered = [...bySession]
 		.sort((a, b) => (a.sessionFile < b.sessionFile ? -1 : a.sessionFile > b.sessionFile ? 1 : 0))
 		.flatMap((session) => [...session.tasks].sort((a, b) => a.startTs - b.startTs));
-	const dev = ordered.filter((task) => toolCallCountOf(task) >= 1 && requestOf(task).length >= 20).slice(0, devCount);
-	const heldOut = ordered.filter((task) => !dev.includes(task)).slice(0, heldOutCount);
+	const eligible = (task: Task): boolean => toolCallCountOf(task) >= 1 && requestOf(task).length >= 20;
+	const dev = ordered.filter(eligible).slice(0, devCount);
+	const lastDev = dev[dev.length - 1];
+	const cut = lastDev !== undefined ? ordered.lastIndexOf(lastDev) + 1 : 0;
+	const heldOut = ordered.slice(cut).filter(eligible).slice(0, heldOutCount);
 	return { dev, heldOut };
 }
 
@@ -156,13 +160,18 @@ export function replaySpecFromTask(task: Task, split: Split, trigger: string): R
  * The corpus build: walk every session under the agent dir, segment each
  * transcript into tasks, apply the selection rule, and mint the replay
  * fixtures — dev tasks as held-in, held-out tasks as held-out. An empty or
- * missing sessions dir is `[]`, never a throw.
+ * missing sessions dir is `[]`, never a throw; one unreadable transcript is a
+ * note and a skip (it costs only itself).
  */
 export function buildReplaySpecs(options: { agentDirPath: string; devCount: number; heldOutCount: number; findings?: readonly Opportunity[] }): ReplayFixture[] {
-	const bySession = sessionsUnder(join(options.agentDirPath, "sessions")).map((sessionFile) => ({
-		sessionFile,
-		tasks: segmentTasks(parseTranscript(sessionFile)),
-	}));
+	const bySession: { sessionFile: string; tasks: Task[] }[] = [];
+	for (const sessionFile of sessionsUnder(join(options.agentDirPath, "sessions"))) {
+		try {
+			bySession.push({ sessionFile, tasks: segmentTasks(parseTranscript(sessionFile)) });
+		} catch {
+			continue; // one unreadable transcript is a note and a skip
+		}
+	}
 	const fileOfTask = new Map<Task, string>();
 	for (const session of bySession) for (const task of session.tasks) fileOfTask.set(task, session.sessionFile);
 	const { dev, heldOut } = selectTasks(bySession, options.devCount, options.heldOutCount);
@@ -189,9 +198,28 @@ export function writeCorpus(paths: LoopPaths, fixtures: readonly ReplayFixture[]
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(join(dir, `${fixture.id}.json`), `${JSON.stringify(fixture, null, 2)}\n`);
 	}
+	// Prune stale fixtures: a `<split>/*.json` not in the new set is removed, so a
+	// rebuild never leaves an invisible fixture behind (a leakage hole). The
+	// manifest and non-`.json` files are left alone.
+	for (const split of ["held-in", "held-out"] as const) {
+		const dir = join(paths.fixturesDir, split);
+		if (!existsSync(dir)) continue;
+		for (const entry of readdirSync(dir)) {
+			if (!entry.endsWith(".json")) continue;
+			const id = entry.slice(0, -".json".length);
+			if (!fixtures.some((fixture) => fixture.id === id)) rmSync(join(dir, entry));
+		}
+	}
 	mkdirSync(paths.fixturesDir, { recursive: true });
 	writeFileSync(join(paths.fixturesDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 	return manifest;
+}
+
+/** A fixture's shape gate: string `id`, `split`, and `trigger` — the fields every consumer reads. */
+function isFixtureShape(value: unknown): value is ReplayFixture {
+	if (typeof value !== "object" || value === null) return false;
+	const candidate = value as Record<string, unknown>;
+	return typeof candidate.id === "string" && typeof candidate.split === "string" && typeof candidate.trigger === "string";
 }
 
 /**
@@ -202,17 +230,37 @@ export function writeCorpus(paths: LoopPaths, fixtures: readonly ReplayFixture[]
 export function readCorpus(paths: LoopPaths): ReplayFixture[] {
 	const manifestPath = join(paths.fixturesDir, "manifest.json");
 	if (!existsSync(manifestPath)) return [];
-	const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as CorpusManifest;
-	return manifest.fixtures.map((row) => JSON.parse(readFileSync(join(paths.fixturesDir, row.split, `${row.id}.json`), "utf8")) as ReplayFixture);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+	} catch {
+		return []; // a corrupt manifest is "no corpus", never a throw
+	}
+	if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as CorpusManifest).fixtures)) return [];
+	const rows = (parsed as CorpusManifest).fixtures.filter(isFixtureShape);
+	const out: ReplayFixture[] = [];
+	for (const row of rows) {
+		try {
+			const fixture: unknown = JSON.parse(readFileSync(join(paths.fixturesDir, row.split, `${row.id}.json`), "utf8"));
+			if (isFixtureShape(fixture)) out.push(fixture);
+		} catch {
+			// a row whose fixture file is missing or unparsable is skipped
+		}
+	}
+	return out;
 }
 
 /**
- * The leakage audit's input: every held-out fixture's id AND its corpus path,
- * so a proposer session that touched either is caught before any live replay
- * runs (Review Focus #2).
+ * The leakage audit's input: every held-out fixture's id AND its corpus path —
+ * the native `join` path and a forward-slash-normalized one, so a proposer
+ * session that touched either (POSIX transcript text included) is caught.
  */
 export function heldOutRefs(manifest: CorpusManifest, paths: LoopPaths): string[] {
 	return manifest.fixtures
 		.filter((fixture) => fixture.split === "held-out")
-		.flatMap((fixture) => [fixture.id, join(paths.fixturesDir, "held-out", `${fixture.id}.json`)]);
+		.flatMap((fixture) => {
+			const native = join(paths.fixturesDir, "held-out", `${fixture.id}.json`);
+			const posix = native.replaceAll("\\", "/");
+			return posix === native ? [fixture.id, native] : [fixture.id, native, posix];
+		});
 }

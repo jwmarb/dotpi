@@ -8,7 +8,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-replay.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -114,8 +114,34 @@ describe("selectTasks", () => {
 		);
 
 		expect(dev).toHaveLength(0);
-		expect(heldOut).toHaveLength(2);
+		expect(heldOut).toHaveLength(0); // ineligible tasks land in neither split
 	});
+
+	test("an ineligible task before the dev cut appears in neither split", () => {
+		const dir = mkdtempSync(join(tmpdir(), "select-neither-"));
+		const bad = writeSession(dir, "a", "s1.jsonl", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/a", "s1"),
+			userMsg("2026-12-01T00:00:01.000Z", "do it"),
+			toolMsg("2026-12-01T00:00:02.000Z"),
+		]);
+		const good = writeSession(dir, "b", "s2.jsonl", oneTaskLines("/b", "s2"));
+		const badTask = tasksOf(bad)[0]!;
+		const goodTask = tasksOf(good)[0]!;
+
+		const { dev, heldOut } = selectTasks(
+			[
+				{ sessionFile: "s1.jsonl", tasks: [badTask] },
+				{ sessionFile: "s2.jsonl", tasks: [goodTask] },
+			],
+			1,
+			1,
+		);
+
+		expect(dev.map((t) => t.id)).toEqual([goodTask.id]);
+		expect(heldOut).toEqual([]);
+		expect([...dev, ...heldOut].map((t) => t.id)).not.toContain(badTask.id);
+	});
+
 });
 
 describe("buildReplaySpecs", () => {
@@ -142,14 +168,34 @@ describe("buildReplaySpecs", () => {
 		const agentDirPath = mkdtempSync(join(tmpdir(), "harness-split-"));
 		const sessionsDir = join(agentDirPath, "sessions");
 		for (const [i, project] of ["p1", "p2", "p3", "p4"].entries()) {
-			writeSession(sessionsDir, project, `s${i + 1}.jsonl`, oneTaskLines(`/${project}`));
+			writeSession(sessionsDir, project, `s${i + 1}.jsonl`, oneTaskLines(`/${project}`, `s${i + 1}`));
 		}
 
 		const fixtures = buildReplaySpecs({ agentDirPath, devCount: 2, heldOutCount: 2 });
 
 		expect(fixtures.filter((f) => f.split === "held-in")).toHaveLength(2);
 		expect(fixtures.filter((f) => f.split === "held-out")).toHaveLength(2);
+		expect(new Set(fixtures.map((f) => f.id)).size).toBe(4);
+		const devIds = new Set(fixtures.filter((f) => f.split === "held-in").map((f) => f.id));
+		for (const fixture of fixtures.filter((f) => f.split === "held-out")) {
+			expect(devIds.has(fixture.id)).toBe(false);
+		}
 	});
+
+	test("a directory named x.jsonl and a malformed file cost only themselves", () => {
+		const agentDirPath = mkdtempSync(join(tmpdir(), "harness-unreadable-"));
+		const sessionsDir = join(agentDirPath, "sessions");
+		writeSession(sessionsDir, "proj-a", "s1.jsonl", oneTaskLines("/proj-a", "s1"));
+		mkdirSync(join(sessionsDir, "proj-b", "x.jsonl"), { recursive: true }); // a directory: readFileSync throws EISDIR
+		writeSession(sessionsDir, "proj-c", "s2.jsonl", ["not json at all"]); // malformed content, no throw
+
+		const fixtures = buildReplaySpecs({ agentDirPath, devCount: 2, heldOutCount: 2 });
+
+		expect(fixtures).toHaveLength(1);
+		expect(fixtures[0]!.split).toBe("held-in");
+		expect(fixtures[0]!.seed.request).toBe("implement the widget properly");
+	});
+
 
 	test("on an empty sessions dir returns [] and does not throw", () => {
 		const agentDirPath = mkdtempSync(join(tmpdir(), "harness-replay-empty-"));
@@ -218,6 +264,42 @@ describe("writeCorpus / readCorpus", () => {
 	test("readCorpus on an unwritten corpus returns []", () => {
 		expect(readCorpus(loopPaths(mkdtempSync(join(tmpdir(), "corpus-empty-"))))).toEqual([]);
 	});
+
+	test("readCorpus on a corrupt manifest returns []", () => {
+		const paths = loopPaths(mkdtempSync(join(tmpdir(), "corpus-corrupt-")));
+		mkdirSync(paths.fixturesDir, { recursive: true });
+		writeFileSync(join(paths.fixturesDir, "manifest.json"), "{not json");
+		expect(readCorpus(paths)).toEqual([]);
+	});
+
+	test("readCorpus skips a manifest row whose fixture file is missing", () => {
+		const dir = mkdtempSync(join(tmpdir(), "corpus-missing-"));
+		const paths = loopPaths(dir);
+		const sessionsDir = join(dir, "sessions");
+		const file1 = writeSession(sessionsDir, "p1", "s1.jsonl", oneTaskLines("/p1", "s1"));
+		const file2 = writeSession(sessionsDir, "p2", "s2.jsonl", oneTaskLines("/p2", "s2"));
+		const f1 = replaySpecFromTask(tasksOf(file1)[0]!, "held-in", "t1");
+		const f2 = replaySpecFromTask(tasksOf(file2)[0]!, "held-out", "t2");
+		writeCorpus(paths, [f1, f2], [file1, file2]);
+		rmSync(join(paths.fixturesDir, "held-in", `${f1.id}.json`));
+		expect(readCorpus(paths)).toEqual([f2]);
+	});
+
+	test("writeCorpus prunes a stale fixture file not in the new set", () => {
+		const dir = mkdtempSync(join(tmpdir(), "corpus-prune-"));
+		const paths = loopPaths(dir);
+		const sessionsDir = join(dir, "sessions");
+		const fileA = writeSession(sessionsDir, "pa", "a.jsonl", oneTaskLines("/pa", "a"));
+		const fileB = writeSession(sessionsDir, "pb", "b.jsonl", oneTaskLines("/pb", "b"));
+		const fixtureA = replaySpecFromTask(tasksOf(fileA)[0]!, "held-in", "ta");
+		const fixtureB = replaySpecFromTask(tasksOf(fileB)[0]!, "held-out", "tb");
+		writeCorpus(paths, [fixtureA], [fileA]);
+		writeCorpus(paths, [fixtureB], [fileB]);
+		expect(existsSync(join(paths.fixturesDir, "held-in", `${fixtureA.id}.json`))).toBe(false);
+		expect(existsSync(join(paths.fixturesDir, "held-out", `${fixtureB.id}.json`))).toBe(true);
+		expect(readCorpus(paths)).toEqual([fixtureB]);
+	});
+
 });
 
 describe("heldOutRefs", () => {
@@ -235,6 +317,8 @@ describe("heldOutRefs", () => {
 		const manifest = writeCorpus(paths, fixtures, [file1, file2]);
 		const refs = heldOutRefs(manifest, paths);
 
-		expect(refs).toEqual([heldOut[0]!.id, join(paths.fixturesDir, "held-out", `${heldOut[0]!.id}.json`)]);
+		const native = join(paths.fixturesDir, "held-out", `${heldOut[0]!.id}.json`);
+		const posix = native.replaceAll("\\", "/");
+		expect(refs).toEqual(posix === native ? [heldOut[0]!.id, native] : [heldOut[0]!.id, native, posix]);
 	});
 });
