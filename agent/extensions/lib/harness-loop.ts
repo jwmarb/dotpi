@@ -547,11 +547,10 @@ export const SNAPSHOT_EXCLUDE: readonly string[] = ["sessions", "analytics", "su
 const SNAPSHOT_SECRET_BASENAMES = new Set(["auth.json", "models-store.json"]);
 
 /** Basename prefixes a snapshot never copies (the `mcp-auth*` secret files). */
-/** Basename prefixes a snapshot never copies (the `mcp-auth*` secret files). */
 const SNAPSHOT_SECRET_PREFIXES = ["mcp-auth"];
 
-/** Basenames a snapshot drops at every depth: build artifacts and VCS state. */
-const SNAPSHOT_EXCLUDED_BASENAMES = new Set(["node_modules", "target", ".git"]);
+/** Basenames a snapshot drops at every depth: VCS state and build artifacts. */
+const SNAPSHOT_EXCLUDED_BASENAMES = new Set([".git", "target"]);
 
 /** Whether a relative path names a secret file the copy must still drop. */
 function isSnapshotSecret(relPath: string): boolean {
@@ -559,15 +558,22 @@ function isSnapshotSecret(relPath: string): boolean {
   return SNAPSHOT_SECRET_BASENAMES.has(base) || SNAPSHOT_SECRET_PREFIXES.some((p) => base.startsWith(p));
 }
 
-/** Whether any segment of a relative path is a basename a snapshot never copies. */
+/**
+ * Whether a relative path is excluded from a snapshot: a `.git` or `target`
+ * segment at any depth, or the consecutive pair `node_modules` → `.cache`
+ * (the cache directory under a dependency dir). `node_modules` itself is
+ * kept: its packages are runtime dependencies the candidate tree loads.
+ */
 function hasSnapshotExcludedSegment(relPath: string): boolean {
-  return normalizeRepoPath(relPath).split("/").some((segment) => SNAPSHOT_EXCLUDED_BASENAMES.has(segment));
+  const segments = normalizeRepoPath(relPath).split("/");
+  return segments.some((segment, i) => SNAPSHOT_EXCLUDED_BASENAMES.has(segment) || (segment === ".cache" && segments[i - 1] === "node_modules"));
 }
+
 /**
  * Whether an agent-dir-relative path is snapshot surface: its top-level name
  * is in {@link SNAPSHOT_INCLUDE}, not in {@link SNAPSHOT_EXCLUDE}, not a
- * secret, carries no {@link SNAPSHOT_EXCLUDED_BASENAMES} segment (build
- * artifacts, VCS state), and not frozen — `agent/` + the path is checked
+ * secret, carries no excluded segment (VCS state, build artifacts, and the
+ * `node_modules/.cache` cache directory), and not frozen — `agent/` + the path is
  * against {@link isFrozenPath}, and a snapshot never carries a frozen file,
  * since a candidate may never edit one.
  *
@@ -597,7 +603,7 @@ function walkFiles(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onU
     for (const entry of entries) {
       const child = rel === "" ? entry.name : `${rel}/${entry.name}`;
       if (entry.isDirectory()) {
-        if (!SNAPSHOT_EXCLUDED_BASENAMES.has(entry.name)) walk(join(abs, entry.name), child);
+        if (!hasSnapshotExcludedSegment(child)) walk(join(abs, entry.name), child);
       } else if (entry.isFile()) out.push(child);
     }
   };
@@ -609,7 +615,6 @@ function walkFiles(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onU
 /**
  * Copy the snapshot surface from one agent dir to another: every file whose
  * relative path passes {@link isSnapshotPath} is copied with its layout
- * preserved (directories created as needed); machine state, excluded names,
  * preserved (directories created as needed); machine state, excluded names,
  * secrets, build artifacts, and frozen paths stay behind.
  *
@@ -636,6 +641,7 @@ function fileIndex(dir: string, opts: { onUnreadable: "throw" | "skip" } = { onU
   for (const rel of walkFiles(dir, opts)) index.set(rel, join(dir, ...rel.split("/")));
   return index;
 }
+
 /**
  * The repo-relative POSIX paths that differ between two agent dirs: added
  * (only in b), removed (only in a), and changed (in both, different bytes —
@@ -664,7 +670,6 @@ export function diffTrees(aDir: string, bDir: string): string[] {
   return changed;
 }
 
-/**
 /**
  * Install named files from a frontier snapshot into the live tree. A path
  * may carry the audit's `agent/`-prefixed shape (the {@link diffTrees}
@@ -938,6 +943,7 @@ export function archiveForRestart(paths: LoopPaths, at: Date): string {
   }
   return dest;
 }
+
 /**
  * Roll back to a provenance id: the files of `frontier/<id>/` (the
  * iteration's snapshot) are the restore set, filtered through

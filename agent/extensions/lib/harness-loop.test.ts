@@ -437,13 +437,14 @@ describe("isSnapshotPath and the snapshot lists", () => {
                      "extensions/lib/harness-loop.ts", "extensions/lib/analytics-gate.ts"]) expect(isSnapshotPath(p)).toBe(false);
   });
 
-
-  test("isSnapshotPath drops build artifacts at any depth — node_modules, target, .git", () => {
-    expect(isSnapshotPath("extensions/x/node_modules/pkg/index.js")).toBe(false);
+  test("isSnapshotPath keeps node_modules dependencies; drops .git, target, and node_modules/.cache", () => {
+    expect(isSnapshotPath("extensions/x/node_modules/pkg/index.js")).toBe(true);
     expect(isSnapshotPath("extensions/x/target/debug/x")).toBe(false);
     expect(isSnapshotPath("extensions/x/.git/HEAD")).toBe(false);
+    expect(isSnapshotPath("extensions/x/node_modules/.cache/junk")).toBe(false);
     expect(isSnapshotPath("extensions/lib/analytics.ts")).toBe(true);
   });
+
   test("isSnapshotPath drops secrets the include list never names", () => {
     expect(isSnapshotPath("mcp-auth.json")).toBe(false);
     expect(isSnapshotPath("agents/auth.json")).toBe(false);
@@ -508,19 +509,25 @@ describe("snapshotTree, diffTrees, applyToLiveTree", () => {
     expect(existsSync(join(live, "agents", "other.md"))).toBe(false);
   });
 
-  test("snapshotTree skips nested node_modules, target, and .git directories", () => {
+  test("snapshotTree copies nested node_modules packages, skips .git and target, and skips node_modules/.cache", () => {
     const src = tmpDir();
     const dest = tmpDir();
     mkdirSync(join(src, "extensions", "x", "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(src, "extensions", "x", "node_modules", ".cache"), { recursive: true });
     mkdirSync(join(src, "extensions", "x", "target", "debug"), { recursive: true });
     mkdirSync(join(src, "extensions", "x", ".git"), { recursive: true });
     mkdirSync(join(src, "skills", "x"), { recursive: true });
     writeFileSync(join(src, "extensions", "x", "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    writeFileSync(join(src, "extensions", "x", "node_modules", ".cache", "junk"), "junk\n");
     writeFileSync(join(src, "extensions", "x", "target", "debug", "x"), "bin\n");
     writeFileSync(join(src, "extensions", "x", ".git", "HEAD"), "ref: refs/heads/main\n");
     writeFileSync(join(src, "skills", "x", "SKILL.md"), "# x\n");
-    expect(snapshotTree(src, dest)).toEqual(["skills/x/SKILL.md"]);
-    expect(existsSync(join(dest, "extensions"))).toBe(false);
+    const copied = snapshotTree(src, dest);
+    expect(copied).toEqual(["extensions/x/node_modules/pkg/index.js", "skills/x/SKILL.md"]);
+    expect(readFileSync(join(dest, "extensions", "x", "node_modules", "pkg", "index.js"), "utf-8")).toBe("module.exports = 1;\n");
+    expect(existsSync(join(dest, "extensions", "x", "node_modules", ".cache"))).toBe(false);
+    expect(existsSync(join(dest, "extensions", "x", "target"))).toBe(false);
+    expect(existsSync(join(dest, "extensions", "x", ".git"))).toBe(false);
   });
 
   test("applyToLiveTree refuses a path that escapes the live dir", () => {
