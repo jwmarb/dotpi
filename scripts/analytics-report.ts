@@ -1,0 +1,277 @@
+#!/usr/bin/env bun
+/**
+ * analytics-report — the bun driver over the analytics engine: a corpus of
+ * transcripts in, a report and its sidecar out.
+ *
+ * `bun scripts/analytics-report.ts [--corpus DIR] [--out DIR]` reads the
+ * corpus's sessions (`<corpus>/sessions/<project>/*.jsonl`), run dirs
+ * (`<corpus>/subagent-runs/`) and crashes (`<corpus>/crashes.json`),
+ * excludes the run's own session (`PI_SESSION_FILE` when set), writes
+ * `<out>/report-<date>.html` + `<out>/analytics.json`, and prints both
+ * paths. Defaults: the corpus is this agent dir, the out dir
+ * `<corpus>/analytics` (gitignored).
+ *
+ * The child's physical model is derived from the child's own transcript
+ * through `parseTranscript` — the run record's `model` names the router the
+ * attempt ran on, not a physical model (the `SubagentRun.model` contract).
+ * The `.exit` lookups take the corpus as the agent dir: `segmentTime`'s
+ * default is *this process's* agent dir, which is wrong when the corpus is
+ * elsewhere (Task 3's limitation; passing `agentDirPath` is the driver's
+ * job).
+ *
+ * The sample is everything on disk, rolling: remote-tagged sessions are
+ * included and noted on stdout; the run's own session is excluded.
+ *
+ * @module scripts/analytics-report
+ */
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+import {
+	computeMetrics,
+	diffOpportunities,
+	opportunities,
+	parseTranscript,
+	readPriorSidecar,
+	segmentTasks,
+	writeSidecar,
+	type Metrics,
+	type SubagentRun,
+	type Task,
+	type TranscriptEntry,
+	type UsageCost,
+} from "../agent/extensions/lib/analytics.js";
+import { renderReport } from "../agent/extensions/lib/analytics-report.js";
+import { agentDir } from "../agent/extensions/lib/layout.js";
+import { LOCAL_ENV } from "../agent/extensions/lib/remote-env.js";
+import { recoverTagFromSessionFile } from "../agent/extensions/lib/session-env.js";
+import { isSessionFileFor, listRunCandidates, runDir, runsDir } from "../agent/extensions/subagent-herdr/rundir.js";
+
+/** The driver's options: what to read, what to write, what to exclude, where the notes go. */
+export interface DriverOptions {
+	/** The corpus: an agent dir — `<corpus>/sessions/`, `<corpus>/subagent-runs/`, `<corpus>/crashes.json`. */
+	corpusDir: string;
+	/** The artifact dir: `<out>/report-<date>.html` + `<out>/analytics.json`. Created when missing. */
+	outDir: string;
+	/** The run's own session file — excluded from the sample when set (pi's `PI_SESSION_FILE`). */
+	excludeSessionFile?: string;
+	/** Where the driver's notes go; stdout by default. The artifact paths are the entry point's to print. */
+	log?: (line: string) => void;
+}
+
+/** The driver's result: the two artifact paths and the run's metrics (the `/analytics` summary's input). */
+export interface DriverResult {
+	reportPath: string;
+	sidecarPath: string;
+	metrics: Metrics;
+}
+
+/** The usage line the entry point writes on a bad invocation. */
+const usage = "usage: bun scripts/analytics-report.ts [--corpus DIR] [--out DIR]";
+
+/** The sidecar's file name — the engine's {@link writeSidecar}'s documented home. */
+const SIDECAR_NAME = "analytics.json";
+
+/**
+ * Parse the driver's flags: `--corpus DIR` (the corpus to read; the agent
+ * dir by default) and `--out DIR` (where the artifacts go; `<corpus>/analytics`
+ * by default). A string — the usage error — on a flag without its value or an
+ * unrecognised argument.
+ */
+export function parseDriverArgs(argv: readonly string[]): DriverOptions | string {
+	let corpusDir: string | undefined;
+	let outDir: string | undefined;
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg !== "--corpus" && arg !== "--out") return `${usage}\nunknown argument: ${arg}`;
+		const value = argv[i + 1];
+		if (value === undefined) return usage;
+		if (arg === "--corpus") corpusDir = value;
+		else outDir = value;
+		i++;
+	}
+	const corpus = corpusDir ?? agentDir();
+	return { corpusDir: corpus, outDir: outDir ?? join(corpus, "analytics") };
+}
+
+/**
+ * The driver's whole job: read the corpus, compute, render, write.
+ *
+ * The sample is everything on disk, rolling: every session file under
+ * `<corpus>/sessions/` (sorted — the walk is deterministic), except the run's
+ * own when named; every run dir under `<corpus>/subagent-runs/`; and the
+ * corpus's crashes (read and counted — the engine has no crash input).
+ * `computeMetrics` takes the corpus as the agent dir, so the children's
+ * `.exit` lookups read the corpus's run dirs, not this process's.
+ *
+ * @param options — the corpus to read, the dir to write, the session to
+ *   exclude, and where the notes go (stdout by default).
+ * @returns the two artifact paths and the run's metrics.
+ */
+export function generateReport(options: DriverOptions): DriverResult {
+	const corpusDir = resolve(options.corpusDir);
+	const outDir = resolve(options.outDir);
+	const log = options.log ?? defaultLog;
+
+	const sessionFiles = sessionFilesOf(corpusDir, options.excludeSessionFile);
+	const entries: TranscriptEntry[] = [];
+	const tasks: Task[] = [];
+	for (const file of sessionFiles) {
+		const fileEntries = parseTranscript(file);
+		entries.push(...fileEntries);
+		tasks.push(...segmentTasks(fileEntries));
+	}
+
+	const runs = runsOf(corpusDir);
+	const metrics = computeMetrics(tasks, runs, { agentDirPath: corpusDir, entries });
+	const opps = opportunities(metrics);
+
+	const sidecarPath = join(outDir, SIDECAR_NAME);
+	const prior = readPriorSidecar(sidecarPath);
+	const html = renderReport(metrics, opps, diffOpportunities(prior, opps));
+
+	mkdirSync(outDir, { recursive: true });
+	const reportPath = join(outDir, `report-${new Date().toISOString().slice(0, 10)}.html`);
+	writeFileSync(reportPath, html);
+	writeSidecar(sidecarPath, metrics, opps);
+
+	const remote = remoteTagsOf(sessionFiles);
+	if (remote.length > 0) log(`note: ${remote.length} session(s) tagged remote (envs: ${remote.join(", ")}) — included.`);
+	const crashes = crashCount(corpusDir);
+	if (crashes > 0) log(`note: ${crashes} crash record(s) on disk.`);
+
+	return { reportPath, sidecarPath, metrics };
+}
+
+const defaultLog = (line: string): void => {
+	process.stdout.write(`${line}\n`);
+};
+
+/**
+ * Every session file under `<corpus>/sessions/<project>/*.jsonl`, sorted —
+ * the deterministic walk of the corpus; the run's own session excluded when
+ * named (resolved: both sides may be relative).
+ */
+function sessionFilesOf(corpusDir: string, excludeSessionFile: string | undefined): string[] {
+	const out: string[] = [];
+	const sessionsDir = join(corpusDir, "sessions");
+	for (const project of sortedEntries(sessionsDir)) {
+		for (const name of sortedEntries(join(sessionsDir, project))) {
+			if (!name.endsWith(".jsonl")) continue;
+			const file = join(sessionsDir, project, name);
+			if (excludeSessionFile !== undefined && resolve(file) === resolve(excludeSessionFile)) continue;
+			out.push(file);
+		}
+	}
+	return out;
+}
+
+/** A directory's entries, sorted; unreadable as empty — the walk never throws on a missing dir. */
+function sortedEntries(dir: string): string[] {
+	try {
+		return readdirSync(dir).sort();
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Every run on disk under the corpus's runs dir, sorted by run id, each with
+ * the child's physical model and cost from the child's own transcript: the
+ * {@link SubagentRun} contract. The record is read through
+ * {@link listRunCandidates} (the one reader of `meta.json`); the child's
+ * transcript through the engine's parser.
+ */
+function runsOf(corpusDir: string): SubagentRun[] {
+	const candidates = listRunCandidates([runsDir(corpusDir)]).sort((a, b) => a.rec.runId.localeCompare(b.rec.runId));
+	return candidates.map(({ rec, dir }) => {
+		const run: SubagentRun = { runId: rec.runId };
+		const sessionFile = sessionFileOfRun(dir, rec.runId);
+		if (sessionFile !== undefined) {
+			const childEntries = parseTranscript(sessionFile);
+			const model = childModelOf(childEntries);
+			if (model !== undefined) run.model = model;
+			const cost = childCostOf(childEntries);
+			if (cost !== undefined) run.cost = cost;
+		}
+		return run;
+	});
+}
+
+/** The child's session file in its run dir (`<timestamp>_<runId>.jsonl`), or undefined when the child never wrote one. */
+function sessionFileOfRun(dir: string, runId: string): string | undefined {
+	for (const name of sortedEntries(dir)) {
+		if (isSessionFileFor(name, runId)) return join(dir, name);
+	}
+	return undefined;
+}
+
+/**
+ * The child's physical model: the LAST assistant message's model (provider as
+ * the fallback key, mirroring the engine's parent attribution) — last-touch
+ * wins, the house rule for the environment axis too: the model that last
+ * answered owns the child's most recent span. Undefined when no assistant
+ * message carries one (the `unknown` row).
+ */
+function childModelOf(entries: readonly TranscriptEntry[]): string | undefined {
+	let model: string | undefined;
+	for (const entry of entries) {
+		if (entry.kind !== "message" || entry.role !== "assistant") continue;
+		const value = entry.model ?? entry.provider;
+		if (value !== undefined) model = value;
+	}
+	return model;
+}
+
+/**
+ * The child's cost: its assistant messages' usage blocks summed — the rollup
+ * shape. A sum of the per-message `totalFromProvider` flags is not a flag:
+ * the sum keeps the flag only when every block carried it.
+ */
+function childCostOf(entries: readonly TranscriptEntry[]): UsageCost | undefined {
+	const blocks = entries.flatMap((entry) =>
+		entry.kind === "message" && entry.role === "assistant" && entry.usage !== undefined ? [entry.usage.cost] : [],
+	);
+	if (blocks.length === 0) return undefined;
+	const sum = blocks.reduce((acc, block) => addCost(acc, block));
+	return { ...sum, totalFromProvider: blocks.every((block) => block.totalFromProvider) };
+}
+
+const addCost = (a: UsageCost, b: UsageCost): UsageCost => ({
+	input: a.input + b.input,
+	output: a.output + b.output,
+	cacheRead: a.cacheRead + b.cacheRead,
+	cacheWrite: a.cacheWrite + b.cacheWrite,
+	total: a.total + b.total,
+	totalFromProvider: a.totalFromProvider && b.totalFromProvider,
+});
+
+/** The distinct environment names the sample's sessions are tagged with that are not `local` — the remote axis, for the note. */
+function remoteTagsOf(files: readonly string[]): string[] {
+	const envs = new Set<string>();
+	for (const file of files) {
+		const env = recoverTagFromSessionFile(file)?.env ?? LOCAL_ENV;
+		if (env !== LOCAL_ENV) envs.add(env);
+	}
+	return [...envs].sort();
+}
+
+/** The corpus's crash records — read and counted; the engine has no crash input. Unreadable as zero. */
+function crashCount(corpusDir: string): number {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(join(corpusDir, "crashes.json"), "utf8"));
+		return Array.isArray(parsed) ? parsed.length : 0;
+	} catch {
+		return 0;
+	}
+}
+
+if (import.meta.main) {
+	const parsed = parseDriverArgs(process.argv.slice(2));
+	if (typeof parsed === "string") {
+		process.stderr.write(`${parsed}\n`);
+		process.exit(2);
+	}
+	const result = generateReport(parsed);
+	process.stdout.write(`${result.reportPath}\n${result.sidecarPath}\n`);
+}

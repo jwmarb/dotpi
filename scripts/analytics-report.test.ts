@@ -1,0 +1,226 @@
+/**
+ * Integration tests for the driver (scripts/analytics-report.ts): the CLI
+ * over a fixture corpus in a tmp dir — both artifacts exist, the report is
+ * HTML, the sidecar is the sidecar's shape; the run's own session excluded;
+ * the child's model derived from the child's transcript, not the run record;
+ * the remote-tagged note; the defaults and the usage error.
+ *
+ * Run from the repo root: `bun test scripts/analytics-report.test.ts` —
+ * scripts/ sits outside scripts/check.sh's walk (its discovery is
+ * agent/extensions only), so this suite runs here, not there.
+ */
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
+import { exitPath, formatExitSidecar } from "../agent/extensions/subagent-herdr/rundir.js";
+
+/** The ISO ts `sec` seconds after the fixture epoch the corpus fixtures use. */
+const T = (sec: number): string => new Date(Date.parse("2026-12-01T00:00:00.000Z") + sec * 1000).toISOString();
+
+/**
+ * A corpus in a fresh tmp dir: two sessions (the second tagged remote), one
+ * run dir with the child's transcript and its `.exit`, one crash record.
+ * Session A's task dispatches sub-0001; the child's transcript names the
+ * physical model the run record's `model` (the router label) does not.
+ */
+const corpusFixture = (): { root: string; sessionA: string } => {
+	const root = mkdtempSync(join(tmpdir(), "analytics-driver-"));
+	const projA = join(root, "sessions", "proj-a");
+	const projB = join(root, "sessions", "proj-b");
+	mkdirSync(projA, { recursive: true });
+	mkdirSync(projB, { recursive: true });
+	const sessionA = join(projA, "2026-12-01T00-00-00-000Z_sess-a.jsonl");
+	writeFileSync(
+		sessionA,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "sess-a", timestamp: T(0), cwd: "/tmp/proj-a" }),
+			JSON.stringify({ type: "message", timestamp: T(1), message: { role: "user", content: [{ type: "text", text: "do X" }] } }),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(2),
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-parent",
+					durationMs: 500,
+					stopReason: "toolUse",
+					usage: { input: 10, output: 20, cacheRead: 5, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0, total: 3.5, totalFromProvider: true } },
+					content: [{ type: "toolCall", id: "c1", name: "subagent" }],
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(3),
+				message: { role: "toolResult", toolCallId: "c1", toolName: "subagent", content: [], durationMs: 100, details: { ok: true, task: "sub-0001" } },
+			}),
+			// The wake that keeps the task open past the child's `.exit` — the
+			// child's span [T(2), T(10)] then sits inside the task, uncapped.
+			JSON.stringify({
+				type: "message",
+				timestamp: T(11),
+				message: { role: "user", content: [{ type: "text", text: "[subagent update — delivered automatically]\n\n=== sub-0001 (worker) — done ===" }] },
+			}),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(12),
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-parent",
+					durationMs: 100,
+					stopReason: "end_turn",
+					usage: { input: 10, output: 20, cacheRead: 5, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0, total: 3.5, totalFromProvider: true } },
+					content: [],
+				},
+			}),
+		].join("\n"),
+	);
+	const sessionB = join(projB, "2026-12-02T00-00-00-000Z_sess-b.jsonl");
+	writeFileSync(
+		sessionB,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "sess-b", timestamp: T(0), cwd: "/tmp/proj-b" }),
+			// The remote tag: last-touch wins, and this is the session's only one.
+			JSON.stringify({ type: "custom", customType: "pi-session-env", timestamp: T(0), data: { env: "hornet", at: T(0) } }),
+			JSON.stringify({ type: "message", timestamp: T(1), message: { role: "user", content: [{ type: "text", text: "do Y" }] } }),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(2),
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-b",
+					durationMs: 100,
+					stopReason: "end_turn",
+					usage: { input: 1, output: 1, cacheRead: 0, cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2, totalFromProvider: true } },
+					content: [],
+				},
+			}),
+		].join("\n"),
+	);
+	const dir = join(root, "subagent-runs", "sub-0001");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "meta.json"),
+		JSON.stringify({ runId: "sub-0001", agent: "worker", task: "do X", cwd: "/tmp/proj-a", model: "fallback/auto", startedAt: Date.parse(T(2)) }),
+	);
+	const childFile = join(dir, "2026-12-01T00-00-02-500Z_sub-0001.jsonl");
+	writeFileSync(
+		childFile,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "sub-0001", timestamp: T(2), cwd: "/tmp/proj-a" }),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(3),
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-physical",
+					durationMs: 100,
+					stopReason: "end_turn",
+					usage: { input: 5, output: 5, cacheRead: 1, cost: { input: 5, output: 5, cacheRead: 1, cacheWrite: 0, total: 11, totalFromProvider: true } },
+					content: [],
+				},
+			}),
+		].join("\n"),
+	);
+	writeFileSync(exitPath(childFile), formatExitSidecar(Date.parse(T(10))));
+	writeFileSync(join(root, "crashes.json"), JSON.stringify([{ timestamp: T(0), version: "1.9.0", kind: "terminal_lost", message: "EIO: i/o error" }]));
+	return { root, sessionA };
+};
+
+describe("generateReport", () => {
+	test("writes both artifacts: the report is HTML, the sidecar is the sidecar", () => {
+		const { root } = corpusFixture();
+		const out = join(root, "out");
+
+		const result = generateReport({ corpusDir: root, outDir: out });
+
+		expect(existsSync(result.reportPath)).toBe(true);
+		expect(existsSync(result.sidecarPath)).toBe(true);
+		expect(result.reportPath).toMatch(/report-\d{4}-\d{2}-\d{2}\.html$/);
+		expect(result.sidecarPath).toBe(join(out, "analytics.json"));
+		expect(readFileSync(result.reportPath, "utf8")).toContain("<h1>");
+		const sidecar = JSON.parse(readFileSync(result.sidecarPath, "utf8")) as { tasks: unknown[] };
+		expect(Array.isArray(sidecar.tasks)).toBe(true);
+		expect(sidecar.tasks).toHaveLength(2);
+	});
+
+	test("excludes the run's own session", () => {
+		const { root, sessionA } = corpusFixture();
+		const out = join(root, "out");
+
+		const result = generateReport({ corpusDir: root, outDir: out, excludeSessionFile: sessionA });
+
+		expect(result.metrics.samples.tasks).toBe(1);
+		const ids = result.metrics.perTask.map((row) => row.taskId);
+		expect(ids.some((id) => id.startsWith("sess-a/"))).toBe(false);
+		expect(ids.some((id) => id.startsWith("sess-b/"))).toBe(true);
+	});
+
+	test("derives the child's model from the child's transcript, not the run record", () => {
+		const { root } = corpusFixture();
+
+		const result = generateReport({ corpusDir: root, outDir: join(root, "out") });
+
+		// The run record says "fallback/auto" (the router the attempt ran on);
+		// the child's own transcript names its physical model.
+		const models = result.metrics.modelRows.map((row) => row.model);
+		expect(models).toContain("claude-physical");
+		expect(models).not.toContain("fallback/auto");
+		// The child's cost rolls into the parent task that dispatched it.
+		expect(result.metrics.perTask[0]!.childCost.total).toBe(11);
+	});
+
+	test("notes the remote-tagged sessions and the crashes", () => {
+		const { root } = corpusFixture();
+		const lines: string[] = [];
+
+		generateReport({ corpusDir: root, outDir: join(root, "out"), log: (line) => lines.push(line) });
+
+		expect(lines.some((line) => line.includes("remote") && line.includes("hornet"))).toBe(true);
+		expect(lines.some((line) => line.includes("crash"))).toBe(true);
+	});
+});
+
+describe("the CLI", () => {
+	test("prints both artifact paths and exits 0", () => {
+		const { root } = corpusFixture();
+		const out = join(root, "out");
+
+		const run = spawnSync("bun", [join(import.meta.dir, "analytics-report.ts"), "--corpus", root, "--out", out], { encoding: "utf8" });
+
+		expect(run.status).toBe(0);
+		expect(existsSync(join(out, "analytics.json"))).toBe(true);
+		const paths = (run.stdout ?? "").split("\n").filter((line) => line.endsWith(".html") || line.endsWith(".json"));
+		expect(paths).toHaveLength(2);
+		expect(paths[0]).toMatch(/report-\d{4}-\d{2}-\d{2}\.html$/);
+		expect(paths[1]).toBe(join(out, "analytics.json"));
+	});
+});
+
+describe("parseDriverArgs", () => {
+	test("defaults the corpus to the agent dir and the out dir inside it", () => {
+		const saved = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = "/tmp/fixture-agent-dir";
+		try {
+			const parsed = parseDriverArgs([]);
+			expect(typeof parsed).not.toBe("string");
+			const options = parsed as DriverOptions;
+			expect(options.corpusDir).toBe("/tmp/fixture-agent-dir");
+			expect(options.outDir).toBe(join("/tmp/fixture-agent-dir", "analytics"));
+		} finally {
+			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = saved;
+		}
+	});
+
+	test("an argument without its value, or an unknown one, is the usage error", () => {
+		expect(typeof parseDriverArgs(["--corpus"])).toBe("string");
+		expect(typeof parseDriverArgs(["--bogus"])).toBe("string");
+	});
+});

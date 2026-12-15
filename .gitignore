@@ -118,6 +118,10 @@ stage-tag.js
 */git/
 */cache/
 /*/cache/
+# The analytics driver's output dir: the report HTML + the sidecar. Machine
+# state at an agent dir root, anchored to one path component like the
+# plans/bin/cache/images rules below; deleting it costs nothing but a re-run.
+/*/analytics/
 # pi-remote: the built agent (rebuilt by the extension) and the cargo target dir.
 agent/extensions/pi-remote/bin/
 agent/extensions/pi-remote/rust/target/
@@ -145,7 +149,7 @@ agent/extensions/pi-remote/rust/target/
 /*/images/*
 !/*/images/README.md
 
-# The four rules above (plans, bin, cache, images) are machine state that lives at
+# The five rules above (plans, bin, cache, images, analytics) are machine state that lives at
 # an AGENT DIR ROOT, so they are anchored to one path component. Two top-level trees
 # in this repo are SOURCE, not agent-dir state, and must never be swallowed by them:
 # docs/ (notes, diagrams, adr) and scripts/ (a tool under scripts/bin/ is a
