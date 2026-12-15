@@ -12,7 +12,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-fixtures.test.ts`
  */
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -138,5 +138,16 @@ test("the suite pins the exact fixture set — 8 fixtures, every rule|scope acco
 		expect(loadCandidateModule(join(tmpdir(), "no-such-candidate"), "extensions/lib/run-identity.ts")).toBeNull();
 		const mod = loadCandidateModule<{ RUN_ID_PATTERN: RegExp }>(agentDir(), "extensions/lib/run-identity.ts");
 		expect(mod?.RUN_ID_PATTERN.test("sub-a3f1")).toBe(true);
+	});
+	test("C1: the gate runs the candidate out of process — the child's env is scrubbed of the parent's secrets", () => {
+		const candidateDir = stubCandidate(() => { /* the live tree, unpatched — the gate starts green */ });
+		// Overwrite one loaded module with a side effect: the marker file records the env the child saw.
+		writeFileSync(join(candidateDir, "extensions", "lib", "run-identity.ts"), 'const fs = require("node:fs");\nfs.writeFileSync(new URL("./marker-file.txt", import.meta.url), process.env.C1_SECRET ?? "none");\nexport const RUN_ID_PATTERN = /^sub-[0-9a-f]{4}$/;\n');
+		process.env.C1_SECRET = "s3cret";
+		const result = gate(HARNESS_FIXTURES, { candidateDir });
+		delete process.env.C1_SECRET;
+		expect(result.accepted).toBe(true);
+		// The marker file exists (the child ran) and holds the SCRUBBED value: in-process execution would have seen "s3cret".
+		expect(readFileSync(join(candidateDir, "extensions", "lib", "marker-file.txt"), "utf-8")).toBe("none");
 	});
 });
