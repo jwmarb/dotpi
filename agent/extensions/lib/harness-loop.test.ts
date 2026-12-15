@@ -27,6 +27,7 @@ import {
   diffTrees,
   Evaluator,
   FROZEN_PATTERNS,
+  isChangeSetPath,
   isFrozenPath,
   isSnapshotPath,
   iterationDir,
@@ -346,6 +347,24 @@ describe("frozen-path audit and promotion decision", () => {
     expect(without.clean).toBe(true);
   });
 
+  test("auditCandidate: a deleted surface file is a violation only when the frontier text carried a model ref", () => {
+    const withModel = auditCandidate({ changed: ["agent/agents/x.md"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/agents/x.md", before: "---\nname: x\ndescription: d\nmodel: m1\n---\nbody", after: "", deleted: true }] });
+    expect(withModel.clean).toBe(false);
+    expect(withModel.violations.join("|")).toContain("model-ref: agent/agents/x.md");
+    const without = auditCandidate({ changed: ["agent/agents/x.md"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/agents/x.md", before: "---\nname: x\ndescription: d\n---\nbody", after: "", deleted: true }] });
+    expect(without.clean).toBe(true);
+  });
+
+  test("auditCandidate: a new settings file with a defaultModel value is a violation; an all-empty one is clean", () => {
+    const withModel = auditCandidate({ changed: ["agent/settings.json"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/settings.json", before: null, after: '{"defaultModel":"auto"}' }] });
+    expect(withModel.clean).toBe(false);
+    expect(withModel.violations.join("|")).toContain("model-ref: agent/settings.json");
+    const empty = auditCandidate({ changed: ["agent/settings.json"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/settings.json", before: null, after: "{}" }] });
+    expect(empty.clean).toBe(true);
+    const allEmpty = auditCandidate({ changed: ["agent/settings.json"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/settings.json", before: null, after: '{"defaultProvider":"","defaultModel":"","defaultThinkingLevel":"","modelFallback":null}' }] });
+    expect(allEmpty.clean).toBe(true);
+  });
+
   test("auditCandidate: an unreadable model-ref surface file is a recorded violation", () => {
     const a = auditCandidate({ changed: ["agent/agents/x.md"], touched: [], heldOutRefs: [], modelRefUnreadable: ["agent/agents/x.md"] });
     expect(a.clean).toBe(false);
@@ -488,6 +507,12 @@ describe("isSnapshotPath and the snapshot lists", () => {
     expect(isSnapshotPath("mcp-auth.json")).toBe(false);
     expect(isSnapshotPath("agents/auth.json")).toBe(false);
     expect(isSnapshotPath("agents/models-store.json")).toBe(false);
+  });
+
+  test("isChangeSetPath keeps the frozen paths isSnapshotPath drops; both drop state, secrets, and artifacts", () => {
+    expect(isChangeSetPath("extensions/lib/analytics-gate.ts")).toBe(true);
+    expect(isSnapshotPath("extensions/lib/analytics-gate.ts")).toBe(false);
+    for (const p of ["sessions/proj-a/s.jsonl", "analytics/meta-harness/loop_state.json", "agents/auth.json", "extensions/x/target/debug/x", ".env"]) expect(isChangeSetPath(p)).toBe(false);
   });
 });
 
@@ -858,6 +883,19 @@ describe("runLoop over the injectable seams", () => {
     expect(r.summary.iterations[0]!.reasons.join("|")).toContain("frozen");
   });
 
+  test("an undeclared frozen edit is rejected before the evaluator runs — frozen paths stay in the real diff", async () => {
+    const sneakyFrozen: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics-gate.ts"), "frozen\n");
+      return { mechanism: "sneaky frozen edit", changed: [], touched: [] };
+    };
+    const r = await harness({ proposer: sneakyFrozen, evaluator: (live) => evaluatorAt(live, 0.99) });
+    expect(r.calls.filter((c) => c !== r.agentDir)).toHaveLength(0);
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("frozen");
+    expect(r.summary.iterations[0]!.changed).toEqual(["agent/extensions/lib/analytics-gate.ts"]);
+    expect(liveFileOf(r.agentDir)).toBe("original");
+  });
+
   test("a proposer that touched the held-out split is rejected before the evaluator runs (Review Focus #2)", async () => {
     const refs = heldOutRefs(heldOutManifest, loopPaths(tmpDir()));
     const r = await harness({
@@ -971,6 +1009,21 @@ describe("runLoop over the injectable seams", () => {
     expect(r.summary.iterations[0]!.changed).toEqual([EDITED]);
     expect(readProvenance(r.paths)[0]!.filesChanged).toEqual([EDITED]);
     expect(existsSync(join(r.agentDir, "extensions", "lib", "analytics.ts"))).toBe(false);
+  });
+
+  test("a deleted agent file is a model-ref violation with a model ref, clean without one", async () => {
+    const withModel = freshLoopDir();
+    writeFileSync(join(withModel, "agents", "worker.md"), "---\nname: worker\ndescription: w\nmodel: m1\n---\nbody\n");
+    const deleter: Proposer = async (req) => {
+      rmSync(join(req.candidateDir, "agents", "worker.md"));
+      return { mechanism: "drop the worker", changed: [], touched: [] };
+    };
+    const dirty = await runHarness(withModel, { proposer: deleter, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(dirty.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(dirty.summary.iterations[0]!.reasons.join("|")).toContain("model-ref");
+    expect(dirty.calls.filter((c) => c !== withModel)).toHaveLength(0);
+    const clean = await harness({ proposer: deleter, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(clean.summary.iterations[0]!.verdict).toBe("promoted");
   });
 
   test("supplied findings reach the proposer request", async () => {

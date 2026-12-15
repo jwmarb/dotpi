@@ -408,11 +408,14 @@ function modelRefOf(text: string): string | null {
 }
 
 /**
+/**
  * Whether a text carries a non-empty model ref: settings JSON beyond the
  * all-empty serialization, or agent frontmatter with a `model:` or
  * `fallback_models:` value. Used for a NEW surface file, whose absent
  * "before" has no comparable ref: a new file WITH a model ref changes the
- * frozen ref, one without it does not. Pure: strings in, a verdict out.
+ * frozen ref, one without it does not; and for a DELETED surface file, whose
+ * only comparable text is the frontier's: the deletion is a change only when
+ * that text carried a model ref. Pure: strings in, a verdict out.
  */
 function hasModelRef(text: string): boolean {
   const settings = settingsModelRef(text);
@@ -442,11 +445,12 @@ export function modelRefChanged(before: string, after: string): boolean {
   return beforeRef !== afterRef;
 }
 
-/** One model-ref surface file's before/after pair: `before` is `null` when the frontier carries no such file — the candidate created it. */
+/** One model-ref surface file's before/after pair: `before` is `null` when the frontier carries no such file — the candidate created it; `deleted` when the candidate deleted it, and only `before`'s model ref is read. */
 export interface ModelRefSurface {
   readonly path: string;
   readonly before: string | null;
   readonly after: string;
+  readonly deleted?: boolean;
 }
 
 /**
@@ -455,10 +459,12 @@ export interface ModelRefSurface {
  * changed model-ref surface file is checked against its OWN {@link
  * ModelRefSurface} pair (`modelRefSurfaces`) — a new surface file's `null`
  * before is read as {@link hasModelRef}(after): a new file WITH a model ref
- * changes the frozen ref, one without it does not. `modelRefBefore`/
- * `modelRefAfter` are the single-pair fallback for callers holding one
- * surface in hand; `modelRefUnreadable` names the surface files whose text
- * could not be read — a recorded violation, never a silent skip.
+ * changes the frozen ref, one without it does not; a deleted surface file
+ * (the `deleted` flag) is a change only when the frontier's text carried a
+ * model ref. `modelRefBefore`/`modelRefAfter` are the single-pair fallback
+ * for callers holding one surface in hand; `modelRefUnreadable` names the
+ * surface files whose text could not be read — a recorded violation, never a
+ * silent skip.
  */
 export interface AuditInput {
   readonly changed: readonly string[];
@@ -484,7 +490,8 @@ export interface AuditResult {
  * (b) a changed `agent/settings.json` or `agent/agents/*.md` whose model
  * ref changed is a violation — the ref is frozen even where the file is
  * editable; each surface file is read from its own before/after pair, a new
- * surface file counted by {@link hasModelRef}, an unreadable one named;
+ * surface file counted by {@link hasModelRef}(after), a deleted one by
+ * {@link hasModelRef}(before), an unreadable one named;
  * (c) each `heldOutRefs` entry (a held-out fixture id AND its
  * corpus path) appearing in any `touched` string is a `leakage:` violation —
  * a proposer session that read the held-out split before any live replay
@@ -513,7 +520,11 @@ export function auditCandidate(input: AuditInput): AuditResult {
       const surface = input.modelRefSurfaces?.find((s) => normalizeRepoPath(s.path) === path);
       let changedRef = false;
       if (surface !== undefined) {
-        changedRef = surface.before === null ? hasModelRef(surface.after) : modelRefChanged(surface.before, surface.after);
+        changedRef = surface.deleted
+          ? surface.before !== null && hasModelRef(surface.before)
+          : surface.before === null
+            ? hasModelRef(surface.after)
+            : modelRefChanged(surface.before, surface.after);
       } else if (input.modelRefBefore !== undefined && input.modelRefAfter !== undefined) {
         changedRef = modelRefChanged(input.modelRefBefore, input.modelRefAfter);
       }
@@ -640,6 +651,20 @@ export function isSnapshotPath(relPath: string): boolean {
   const path = normalizeRepoPath(relPath);
   const head = path.split("/")[0];
   return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !hasSnapshotExcludedSegment(path) && !isFrozenPath(`agent/${path}`);
+}
+
+/**
+ * Whether a relative path belongs in the audit's change set: the snapshot
+ * include/exclude rules — snapshot surface minus machine state, secrets, and
+ * build artifacts — WITHOUT the frozen term. A frozen file the proposer wrote
+ * must reach the audit, where {@link isFrozenPath} rejects it:
+ * {@link isSnapshotPath} drops it (the snapshot never carries one), so the
+ * real diff cannot.
+ */
+export function isChangeSetPath(relPath: string): boolean {
+  const path = normalizeRepoPath(relPath);
+  const head = path.split("/")[0];
+  return SNAPSHOT_INCLUDE.includes(head) && !SNAPSHOT_EXCLUDE.includes(head) && !isSnapshotSecret(path) && !hasSnapshotExcludedSegment(path);
 }
 /**
  * Every file under a directory as an agent-dir-relative POSIX path, sorted.
@@ -1221,11 +1246,13 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
       if (existsSync(finalDir)) rmSync(finalDir, { recursive: true, force: true });
       renameSync(candidateDir, finalDir);
       // The real change set: the frontier snapshot vs the candidate tree, the
-      // snapshot surface only — the self-report cannot hide an undeclared edit
-      // nor fake a phantom one.
+      // The real change set: the frontier snapshot vs the candidate tree, the
+      // snapshot surface (state, secrets, artifacts out) — frozen paths stay
+      // in, so the audit's isFrozenPath can see an undeclared frozen edit;
+      // the self-report cannot hide one nor fake a phantom one.
       const changedReal = diffTrees(frontierSnapshot, finalDir)
         .map((path) => path.slice("agent/".length))
-        .filter(isSnapshotPath)
+        .filter(isChangeSetPath)
         .map((path) => `agent/${path}`);
       // The audit sees the union of the real diff and the self-report: an
       // over-declared path is audited too.
@@ -1240,6 +1267,13 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
         const path = normalizeRepoPath(changed);
         if (path !== "agent/settings.json" && !/^agent\/agents\/[^/]+\.md$/.test(path)) continue;
         const rel = path.replace(/^agent\//, "").split("/");
+        if (!existsSync(join(finalDir, ...rel))) {
+          // A deletion: a model-ref change only when the frontier text carried
+          // a model ref; otherwise a legitimate deletion, no violation.
+          const before = tryReadFile(join(frontierSnapshot, ...rel));
+          if (before !== null) surfaces.push({ path, before, after: "", deleted: true });
+          continue;
+        }
         const after = tryReadFile(join(finalDir, ...rel));
         if (after === undefined) {
           unreadable.push(path);
