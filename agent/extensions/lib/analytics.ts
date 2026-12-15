@@ -42,7 +42,7 @@
  * @module lib/analytics
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { readExitSidecarAt, runDir } from "../subagent-herdr/rundir.js";
 import { agentDir } from "./layout.js";
 
@@ -864,4 +864,127 @@ export function opportunities(metrics: Metrics): Opportunity[] {
 		}
 	}
 	return out;
+}
+
+// ---------------------------------------------------------------------------
+// sidecar: read / write / diff
+// ---------------------------------------------------------------------------
+
+/**
+ * A prior run's sidecar — the provenance store and the diff's input: the
+ * sample window it measured, its per-task rows, and its opportunities. The
+ * diff keys on opportunity ids (the sha1 of rule|scope, window-free); the
+ * window rides on the row as data, never as a key.
+ */
+export interface PriorReport {
+	/** The prior run's sample window: provenance only — the diff does not key on it. */
+	window: { startTs: number; endTs: number };
+	/** The prior run's per-task rows: the sidecar's provenance table. Nothing in the diff reads them. */
+	tasks: TaskMetrics[];
+	/** The prior run's opportunities, keyed by their stable ids. */
+	opportunities: Opportunity[];
+}
+
+/**
+ * Two runs' opportunities, keyed by stable id: `open` fired in both (the
+ * current row — its measurement is the live one), `closed` fired in the prior
+ * run and is gone (the prior row — there is no newer one), `fresh` is new.
+ */
+export interface OpportunityDiff {
+	open: Opportunity[];
+	closed: Opportunity[];
+	fresh: Opportunity[];
+}
+
+/**
+ * Reads the prior sidecar, or `null` when there is none to read: a missing
+ * file, an unreadable one, an unparseable one all prove nothing — the same
+ * rule {@link readExitSidecarAt} applies to the `.exit` sidecar. The envelope
+ * and every opportunity row are validated field by field (the {@link costOf}
+ * pattern); a malformed opportunity row is dropped, its siblings survive. The
+ * `tasks` rows are provenance nothing reads field-by-field: they pass through
+ * as a cast, the `asRunRecord` rule.
+ *
+ * @param path — the sidecar file the previous run wrote ({@link writeSidecar}).
+ */
+export function readPriorSidecar(path: string): PriorReport | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return null;
+	}
+	return parsePriorReport(parsed);
+}
+
+/** Validates the parsed sidecar: the envelope's shape, then every opportunity row's fields. */
+function parsePriorReport(raw: unknown): PriorReport | null {
+	if (typeof raw !== "object" || raw === null) return null;
+	const rec = raw as Record<string, unknown>;
+	const window = rec["window"];
+	if (typeof window !== "object" || window === null) return null;
+	const w = window as Record<string, unknown>;
+	const startTs = num(w["startTs"]);
+	const endTs = num(w["endTs"]);
+	const rows = rec["tasks"];
+	const opps = rec["opportunities"];
+	if (startTs === undefined || endTs === undefined || !Array.isArray(rows) || !Array.isArray(opps)) return null;
+	return {
+		window: { startTs, endTs },
+		tasks: rows as TaskMetrics[],
+		opportunities: opps.flatMap((row) => {
+			const opp = parseOpportunity(row);
+			return opp === undefined ? [] : [opp];
+		}),
+	};
+}
+
+/** One opportunity row, kept only when every field the diff and the report read is present and of its declared type. */
+function parseOpportunity(raw: unknown): Opportunity | undefined {
+	if (typeof raw !== "object" || raw === null) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const id = str(rec["id"]);
+	const rule = str(rec["rule"]);
+	const scope = str(rec["scope"]);
+	const detail = str(rec["detail"]);
+	const value = num(rec["value"]);
+	const threshold = num(rec["threshold"]);
+	if (id === undefined || rule === undefined || scope === undefined || detail === undefined || value === undefined || threshold === undefined) return undefined;
+	return { id, rule, scope, detail, value, threshold };
+}
+
+/**
+ * Writes the sidecar: the window, the per-task rows, the opportunities. The
+ * next run reads it back ({@link readPriorSidecar}) and diffs its
+ * opportunities against its own ({@link diffOpportunities}); the ids the diff
+ * keys on hash rule|scope only, so the window rides on the row as data and an
+ * advancing rolling sample does not rotate it.
+ *
+ * @param path — where to write; the driver's `<out>/analytics.json`.
+ * @param metrics — the run's metrics: its window and per-task rows.
+ * @param opportunities — the run's findings, keyed by their stable ids.
+ */
+export function writeSidecar(path: string, metrics: Metrics, opportunities: Opportunity[]): void {
+	writeFileSync(path, JSON.stringify({ window: metrics.window, tasks: metrics.perTask, opportunities }));
+}
+
+/**
+ * Diffs a prior run's opportunities against the current run's, keyed by
+ * stable id: present in both → `open`, carrying the CURRENT row (its
+ * measurement is the live one); prior-only → `closed`, carrying the prior row
+ * (there is no newer one); current-only → `fresh`. A `null` prior — no
+ * sidecar yet, the first run — makes every current opportunity `fresh`: the
+ * review focus's no-crash case. Each list keeps its source list's order.
+ *
+ * @param prior — the previous run's sidecar, or `null` when there is none.
+ * @param current — this run's opportunities.
+ */
+export function diffOpportunities(prior: PriorReport | null, current: readonly Opportunity[]): OpportunityDiff {
+	const priorIds = new Set((prior?.opportunities ?? []).map((o) => o.id));
+	const currentIds = new Set(current.map((o) => o.id));
+	return {
+		open: current.filter((o) => priorIds.has(o.id)),
+		closed: (prior?.opportunities ?? []).filter((o) => !currentIds.has(o.id)),
+		fresh: current.filter((o) => !priorIds.has(o.id)),
+	};
 }

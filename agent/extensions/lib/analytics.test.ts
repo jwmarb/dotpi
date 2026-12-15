@@ -1,9 +1,10 @@
 /**
  * Tests for the transcript parser, the task segmenter, the interval-union time
- * segmenter, and the metrics/opportunities layer (lib/analytics.ts) — the
- * analytics engine's single reader of session JSONL, its task splitter, its
- * wall-time segmenter, and the per-task totals + named-threshold findings that
- * build on them.
+ * segmenter, the metrics/opportunities layer, and the sidecar read/write/diff
+ * (lib/analytics.ts) — the analytics engine's single reader of session JSONL,
+ * its task splitter, its wall-time segmenter, the per-task totals +
+ * named-threshold findings that build on them, and the provenance store the
+ * improvement loop diffs against.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
@@ -16,18 +17,23 @@ import { join } from "node:path";
 import {
 	COMPACTIONS_PER_TASK_MAX,
 	computeMetrics,
+	diffOpportunities,
 	GAP_SHARE_MAX,
 	isWake,
 	opportunities,
 	parseTranscript,
+	readPriorSidecar,
 	segmentTasks,
 	segmentTime,
 	type Metrics,
+	type Opportunity,
+	type PriorReport,
 	type SubagentRun,
 	type Task,
 	type TranscriptEntry,
 	type Usage,
 	WAKE_PREFIXES,
+	writeSidecar,
 } from "./analytics.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
 
@@ -761,5 +767,73 @@ describe("opportunities", () => {
 		expect(fired[0]!.value).toBe(1);
 		expect(fired[0]!.threshold).toBe(COMPACTIONS_PER_TASK_MAX);
 		expect(opportunities(mkMetrics(10, 1)).some((o) => o.rule === "high-compaction-rate")).toBe(false);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// sidecar read/write/diff
+// ---------------------------------------------------------------------------
+
+/** A unique tmp path for a sidecar file. */
+const sidecarPath = (name: string): string =>
+	join(tmpdir(), `analytics-sidecar-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+
+describe("sidecar", () => {
+	test("a missing sidecar reads as null, and the first run's diff is all-fresh", () => {
+		const missing = sidecarPath("missing");
+		expect(readPriorSidecar(missing)).toBeNull();
+		const opps = opportunities(metricsOf(metricsFixture()));
+		expect(diffOpportunities(readPriorSidecar(missing), opps)).toEqual({ open: [], closed: [], fresh: opps });
+	});
+
+	test("writeSidecar → readPriorSidecar round-trips; re-diffing the same run is all-open", () => {
+		const path = sidecarPath("round-trip");
+		const metrics = metricsOf(metricsFixture());
+		const opps = opportunities(metrics);
+		writeSidecar(path, metrics, opps);
+		const prior = readPriorSidecar(path);
+		expect(prior).not.toBeNull();
+		expect(prior!.window).toEqual(metrics.window);
+		expect(prior!.tasks).toEqual(metrics.perTask);
+		expect(prior!.opportunities).toEqual(opps);
+		expect(diffOpportunities(prior, opps)).toEqual({ open: opps, closed: [], fresh: [] });
+	});
+
+	test("the diff keys on the stable id: a vanished id closes, a new id is fresh, open carries the current row", () => {
+		const mkOpp = (id: string, rule: string, scope: string, value: number): Opportunity => ({
+			id,
+			rule,
+			scope,
+			detail: `${rule} on ${scope}`,
+			value,
+			threshold: 0.2,
+		});
+		const prior: PriorReport = {
+			window: { startTs: 0, endTs: 0 },
+			tasks: [],
+			opportunities: [mkOpp("a", "high-gap-share", "global", 0.3), mkOpp("b", "high-tool-share", "global", 0.5)],
+		};
+		const current = [mkOpp("a", "high-gap-share", "global", 0.4), mkOpp("c", "low-cache-read-share", "global", 0.01)];
+		const diff = diffOpportunities(prior, current);
+		expect(diff.open.map((o) => o.id)).toEqual(["a"]);
+		expect(diff.open[0]!.value).toBe(0.4);
+		expect(diff.closed.map((o) => o.id)).toEqual(["b"]);
+		expect(diff.closed[0]!.value).toBe(0.5);
+		expect(diff.fresh.map((o) => o.id)).toEqual(["c"]);
+	});
+
+	test("a corrupt sidecar proves nothing: null, and the diff falls to all-fresh", () => {
+		const path = sidecarPath("corrupt");
+		writeFileSync(path, "{not json");
+		expect(readPriorSidecar(path)).toBeNull();
+		const opps = opportunities(metricsOf(metricsFixture()));
+		expect(diffOpportunities(readPriorSidecar(path), opps).fresh).toEqual(opps);
+	});
+
+	test("a malformed opportunity row is dropped; its siblings survive", () => {
+		const path = sidecarPath("partial");
+		writeFileSync(path, JSON.stringify({ window: { startTs: 1, endTs: 2 }, tasks: [], opportunities: [{ id: "a", rule: "high-gap-share", scope: "global", detail: "d", value: 0.3, threshold: 0.25 }, { id: "b", rule: "high-tool-share" }] }));
+		const prior = readPriorSidecar(path);
+		expect(prior?.opportunities.map((o) => o.id)).toEqual(["a"]);
 	});
 });
