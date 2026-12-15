@@ -1021,16 +1021,16 @@ describe("/analytics", () => {
 		expect(commands.has("analytics")).toBe(true);
 	});
 
-	test("an unknown argument notifies the usage warning and never runs the driver", () => {
+	test("an unknown argument notifies the usage warning and never runs the driver", async () => {
 		const h = handlerHarness();
-		runAnalytics("--bogus", h.ctx, h.run);
+		await runAnalytics("--bogus", h.ctx, h.run);
 		expect(h.notifies).toEqual([["usage: /analytics [--report]", "warning"]]);
 		expect(h.runOptions).toHaveLength(0);
 	});
 
-	test("a plain run notifies the driver's notes before the summary, and asks for no artifacts", () => {
+	test("a plain run notifies the driver's notes before the summary, and asks for no artifacts", async () => {
 		const h = handlerHarness();
-		runAnalytics("", h.ctx, h.run);
+		await runAnalytics("", h.ctx, h.run);
 		expect(h.runOptions).toHaveLength(1);
 		expect(h.runOptions[0]!.writeArtifacts).toBe(false);
 		expect(h.notifies).toHaveLength(1);
@@ -1043,10 +1043,30 @@ describe("/analytics", () => {
 		expect(message).toContain("Opportunities (0: 0 open, 0 closed, 0 fresh)");
 	});
 
-	test("--report runs the driver with the artifacts on", () => {
+	test("--report runs the driver with the artifacts on", async () => {
 		const h = handlerHarness();
-		runAnalytics("--report", h.ctx, h.run);
+		await runAnalytics("--report", h.ctx, h.run);
 		expect(h.runOptions).toHaveLength(1);
 		expect(h.runOptions[0]!.writeArtifacts).toBe(true);
+	});
+
+	test("the handler fetches the host map and passes it through the driver's options", async () => {
+		const h = handlerHarness();
+		/** The two proxy responses for the stubbed fetch: m/1 carries a serving host, m/2 does not. */
+		const proxyBody = (url: string): unknown =>
+			url.includes("/model_group/info")
+				? { data: [{ model_group: "m/1", mode: "chat" }, { model_group: "m/2", mode: "chat" }] }
+				: { data: [{ model_name: "m/1", litellm_params: {}, model_info: { served_by: "litellm.lan" } }, { model_name: "m/2", litellm_params: {}, model_info: {} }] };
+		const saved = globalThis.fetch;
+		globalThis.fetch = async (input: string | URL | Request): Promise<Response> =>
+			({ ok: true, json: async () => proxyBody(String(input)) }) as Response;
+		try {
+			await runAnalytics("--report", h.ctx, h.run);
+		} finally {
+			globalThis.fetch = saved;
+		}
+		expect(h.runOptions).toHaveLength(1);
+		expect(h.runOptions[0]!.modelHosts).toBeInstanceOf(Map);
+		expect([...h.runOptions[0]!.modelHosts!.entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
 	});
 });

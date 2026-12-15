@@ -22,7 +22,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { generateReport, parseDriverArgs, type DriverOptions, type DriverResult } from "../../scripts/analytics-report.js";
+import { buildModelHostsBounded, generateReport, parseDriverArgs, type DriverOptions, type DriverResult } from "../../scripts/analytics-report.js";
 import { type Metrics, type OpportunityDiff, type Segments } from "./lib/analytics.js";
 
 /** The segment labels in the engine's segment order — the summary's top-segment ranking walks them. */
@@ -104,17 +104,20 @@ export interface AnalyticsContext {
 export type DriverRun = (options: DriverOptions) => DriverResult;
 
 /**
- * The handler's body, extracted for the test: validate the argument, run the
- * driver over the corpus — artifacts only when `--report` names it, so a plain
- * lookup leaves the improvement loop's sidecar baseline untouched — and notify
- * the driver's notes and the compact summary in one message. The ctx and the
- * run are the seams; everything else is the driver's defaults.
+/**
+ * The handler's body, extracted for the test: validate the argument, fetch the
+ * serving-host map (bounded — a blackholed proxy reads as the failure path),
+ * run the driver over the corpus with it — artifacts only when `--report`
+ * names it, so a plain lookup leaves the improvement loop's sidecar baseline
+ * untouched — and notify the driver's notes and the compact summary in one
+ * message. The ctx and the run are the seams; everything else is the driver's
+ * defaults.
  *
  * @param arg — the command's argument, trimmed: "" or "--report".
  * @param ctx — the notify channel and the session file.
  * @param run — the driver; {@link generateReport} by default.
  */
-export function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun = generateReport): void {
+export async function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun = generateReport): Promise<void> {
 	if (arg !== "" && arg !== "--report") {
 		ctx.ui.notify("usage: /analytics [--report]", "warning");
 		return;
@@ -128,9 +131,13 @@ export function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun 
 		return;
 	}
 	const notes: string[] = [];
+	// The host map, bounded like the CLI's: its failure note rides the driver's
+	// notes — the user sees why the Host column is missing, in order.
+	const modelHosts = await buildModelHostsBounded((line) => notes.push(line));
 	const result = run({
 		...parsed,
 		excludeSessionFile: ctx.sessionManager.getSessionFile(),
+		modelHosts,
 		log: (line) => notes.push(line),
 		writeArtifacts: arg === "--report",
 	});
@@ -145,7 +152,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("analytics", {
 		description: "Print the analytics summary: top segments, top opportunities, report path",
 		handler: async (args, ctx) => {
-			runAnalytics(args.trim(), ctx);
+			await runAnalytics(args.trim(), ctx);
 		},
 	});
 }

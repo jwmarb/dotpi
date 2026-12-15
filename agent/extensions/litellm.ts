@@ -226,11 +226,11 @@ export function buildModels(
   // The serving host per model group: the first deployment carrying
   // `model_info.served_by` wins — the same first-wins rule as the cache
   // costs. A deployment without one leaves the record without one.
-  const servedByBy = new Map<string, string>();
+  const servedBy = new Map<string, string>();
   for (const entry of modelInfo?.data ?? []) {
-    if (servedByBy.has(entry.model_name)) continue;
+    if (servedBy.has(entry.model_name)) continue;
     const host = entry.model_info.served_by;
-    if (host !== undefined) servedByBy.set(entry.model_name, host);
+    if (host !== undefined) servedBy.set(entry.model_name, host);
   }
 
   // The same unchecked cast on the primary response: an absent `data` is a
@@ -242,7 +242,7 @@ export function buildModels(
 
   return chatModels.map((m) => {
     const cache = cacheCosts.get(m.model_group);
-    const host = servedByBy.get(m.model_group);
+    const host = servedBy.get(m.model_group);
     return {
       id: m.model_group,
       name: m.model_group,

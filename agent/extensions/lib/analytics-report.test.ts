@@ -162,6 +162,11 @@ describe("renderReport", () => {
 		// A row without a host renders a dash in the column.
 		expect(html).toContain("<td>—</td>");
 
+		// The split counts every model row — the host-less one is appended — and
+		// the interpretation rides the host name, not a claim about the agent.
+		expect(html).toContain("the model rows split litellm.lan ×1 (self-hosted, co-resides with the agent); + 1 row carries no host.");
+		expect(html).not.toContain("same-host models co-reside");
+
 		// The host-less fixture keeps the column off.
 		const plain = fixture();
 		expect(renderReport(plain.metrics, plain.opportunities, plain.diff)).not.toContain("<th>Host</th>");

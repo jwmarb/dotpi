@@ -175,12 +175,24 @@ function modelSection(metrics: Metrics, sources: Map<string, string[]>): string 
 		.map((row) => `  <tr><td>${escapeHtml(row.model)}</td>${hasHosts ? `<td>${hostCell(row)}</td>` : ""}<td>${formatMs(row.ms)}</td><td>$${row.cost.total.toFixed(2)}</td></tr>`)
 		.join("\n");
 	const hostCounts = new Map<string, number>();
+	let hostless = 0;
 	for (const row of metrics.modelRows) {
-		if (row.host === undefined) continue;
+		if (row.host === undefined) {
+			hostless += 1;
+			continue;
+		}
 		hostCounts.set(row.host, (hostCounts.get(row.host) ?? 0) + 1);
 	}
+	// The split counts EVERY model row — the host-less ones are appended, not
+	// skipped — and its interpretation rides the host names actually present (a
+	// `.lan` host is self-hosted and co-resides with the agent; the rest queue
+	// behind their gateway), not a claim about the agent's own host, which the
+	// data does not carry.
+	const hostRole = (host: string): string =>
+		host.endsWith(".lan") ? "self-hosted, co-resides with the agent" : "external, queues behind its gateway";
+	const splitParts = [...hostCounts.entries()].map(([host, n]) => `${escapeHtml(host)} ×${n} (${hostRole(host)})`);
 	const split = hasHosts
-		? ` The Host column is each model's serving host — the sample splits ${[...hostCounts.entries()].map(([host, n]) => `${escapeHtml(host)} ×${n}`).join(", ")}: same-host models co-reside with the agent and queue with it, self-hosted models think slow, the rest queue behind their gateway.`
+		? ` The Host column is each model's serving host; the model rows split ${splitParts.join(", ")}${hostless > 0 ? `; + ${hostless} row${hostless === 1 ? "" : "s"} ${hostless === 1 ? "carries" : "carry"} no host` : ""}.`
 		: "";
 	return `<h2>Model comparison</h2>
 <p>Wall time attributed to each model — a child's spans belong to the child's model — and the cost it spent, side by side.${split}</p>

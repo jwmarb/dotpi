@@ -170,23 +170,61 @@ export function generateReport(options: DriverOptions): DriverResult {
 	return { reportPath, sidecarPath, metrics, diff };
 }
 
+/** The failure note both degraded paths of {@link buildModelHosts} log: the map is empty, the report carries no Host column — the silence is never silent. */
+const HOSTS_UNAVAILABLE_NOTE = "note: model hosts unavailable (proxy unreachable / LITELLM_* unset) — report shows no Host column";
+
 /**
  * The serving-host map: model group → `model_info.served_by`, from the proxy's
  * two responses through litellm.ts's exported fetch and parse. Best-effort by
  * design — a missing credential, an unreachable proxy, or a failed fetch all
- * read as an empty map: the host axis must not take the report down.
+ * read as an empty map: the host axis must not take the report down. Both
+ * failure paths log {@link HOSTS_UNAVAILABLE_NOTE}.
+ *
+ * @param log — where the failure note goes; stdout by default.
  */
-export async function buildModelHosts(): Promise<Map<string, string>> {
+export async function buildModelHosts(log: (line: string) => void = defaultLog): Promise<Map<string, string>> {
 	try {
 		const [groupInfo, modelInfo] = await fetchProxyResponses();
-		if (groupInfo === null) return new Map();
+		if (groupInfo === null) {
+			log(HOSTS_UNAVAILABLE_NOTE);
+			return new Map();
+		}
 		const hosts = new Map<string, string>();
 		for (const model of buildModels(groupInfo, modelInfo)) {
 			if (model.servedBy !== undefined) hosts.set(model.id, model.servedBy);
 		}
 		return hosts;
 	} catch {
+		log(HOSTS_UNAVAILABLE_NOTE);
 		return new Map();
+	}
+}
+
+/** The host-fetch bound: a blackholed LITELLM_BASE_URL must not stall the CLI past this. */
+const HOST_FETCH_TIMEOUT_MS = 3_000;
+
+/**
+ * {@link buildModelHosts} under the driver's bound: the fetch races a ~3 s
+ * timer, and a timeout reads as the failure path — {@link HOSTS_UNAVAILABLE_NOTE},
+ * the empty map. `fetchJson` carries no abort (extension load shares it), so
+ * the losing fetch is left to settle on its own.
+ *
+ * @param log — where the failure note goes; stdout by default.
+ */
+export async function buildModelHostsBounded(log: (line: string) => void = defaultLog): Promise<Map<string, string>> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), HOST_FETCH_TIMEOUT_MS);
+	});
+	try {
+		const outcome = await Promise.race([buildModelHosts(log), timeout]);
+		if (outcome === "timeout") {
+			log(HOSTS_UNAVAILABLE_NOTE);
+			return new Map();
+		}
+		return outcome;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 	}
 }
 
@@ -337,9 +375,10 @@ if (import.meta.main) {
 	// `PI_SESSION_FILE` when set. An explicit option would win where one
 	// exists — `parseDriverArgs` has no such flag today.
 	parsed.excludeSessionFile = process.env.PI_SESSION_FILE ?? parsed.excludeSessionFile;
-	// The serving-host map is best-effort: an unreachable proxy or a missing
-	// credential reads as an empty map — the host axis never takes the run down.
-	parsed.modelHosts = await buildModelHosts();
+	// The serving-host map is best-effort AND BOUNDED: an unreachable proxy or
+	// a missing credential reads as an empty map, and a blackholed LITELLM_BASE_URL
+	// times out the race — the host axis never takes the run down.
+	parsed.modelHosts = await buildModelHostsBounded();
 	const result = generateReport(parsed);
 	process.stdout.write(`${result.reportPath}\n${result.sidecarPath}\n`);
 }

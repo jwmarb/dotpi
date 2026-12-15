@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildModelHosts, generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
+import { buildModelHosts, buildModelHostsBounded, generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
 import { exitPath, formatExitSidecar } from "../agent/extensions/subagent-herdr/rundir.js";
 
 /** The ISO ts `sec` seconds after the fixture epoch the corpus fixtures use. */
@@ -284,7 +284,10 @@ describe("buildModelHosts", () => {
 		globalThis.fetch = async (input: string | URL | Request): Promise<Response> =>
 			({ ok: true, json: async () => proxyBody(String(input)) }) as Response;
 		try {
-			expect([...(await buildModelHosts()).entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
+			const lines: string[] = [];
+			expect([...(await buildModelHosts((line) => lines.push(line))).entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
+			// The success path is silent: the note exists for the failure paths.
+			expect(lines).toHaveLength(0);
 		} finally {
 			globalThis.fetch = saved;
 		}
@@ -296,7 +299,33 @@ describe("buildModelHosts", () => {
 			throw new Error("ECONNREFUSED");
 		};
 		try {
-			expect(await buildModelHosts()).toStrictEqual(new Map());
+			const lines: string[] = [];
+			expect(await buildModelHosts((line) => lines.push(line))).toStrictEqual(new Map());
+			expect(lines).toHaveLength(1);
+		} finally {
+			globalThis.fetch = saved;
+		}
+	});
+
+	test("a null group info reads as the same failure path", async () => {
+		const saved = globalThis.fetch;
+		const lines: string[] = [];
+		globalThis.fetch = (async (): Promise<Response> => ({ ok: false, status: 503, statusText: "Service Unavailable" }) as Response);
+		try {
+			expect(await buildModelHosts((line) => lines.push(line))).toStrictEqual(new Map());
+			expect(lines).toHaveLength(1);
+		} finally {
+			globalThis.fetch = saved;
+		}
+	});
+
+	test("the bounded fetch races the timer: a blackholed proxy reads as the failure path", async () => {
+		const saved = globalThis.fetch;
+		const lines: string[] = [];
+		globalThis.fetch = (): Promise<Response> => new Promise<Response>(() => {});
+		try {
+			expect(await buildModelHostsBounded((line) => lines.push(line))).toStrictEqual(new Map());
+			expect(lines).toHaveLength(1);
 		} finally {
 			globalThis.fetch = saved;
 		}
