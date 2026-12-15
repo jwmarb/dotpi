@@ -229,4 +229,14 @@ describe("buildModels", () => {
     expect(models[0]!.servedBy).toBeUndefined();
   });
 
+  test("a deployment without model_info reads as no host and no cost, not a crash", () => {
+    const models = buildModels(
+      groups(group({ model_group: "m/1" })),
+      deployments({ model_name: "m/1", litellm_params: {} } as unknown as LiteLLMModelInfoEntry),
+      null,
+    );
+    expect(models[0]!.servedBy).toBeUndefined();
+    expect(models[0]!.cost.cacheRead).toBe(0);
+  });
+
 });

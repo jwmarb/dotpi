@@ -60,7 +60,7 @@ export interface LiteLLMModelInfoEntry {
     merge_reasoning_content_in_choices?: boolean;
     model?: string;
   };
-  model_info: {
+  model_info?: {
     id: string;
     db_model: boolean;
     max_input_tokens: number | null;
@@ -133,6 +133,20 @@ export async function fetchProxyResponses(): Promise<[LiteLLMModelGroupInfoRespo
     fetchJson<LiteLLMModelGroupInfoResponse>(`${baseOrigin}/model_group/info`),
     fetchJson<LiteLLMModelInfoResponse>(`${baseOrigin}/model/info`),
   ]);
+}
+
+/**
+ * The proxy's origin hostname — the analytics renderer reads the proxy as the
+ * agent's own infrastructure whatever its name shape, so its host-role
+ * classification needs it. Undefined when LITELLM_BASE_URL is unset (the
+ * classification then falls to the host's shape alone).
+ */
+export function proxyOriginHost(): string | undefined {
+  try {
+    return new URL(baseUrl().replace(/\/v1$/, '')).hostname;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -211,9 +225,9 @@ export function buildModels(
     for (const entry of modelInfo.data ?? []) {
       if (cacheCosts.has(entry.model_name)) continue;
       const cacheWrite =
-        entry.litellm_params.cache_creation_input_token_cost ?? entry.model_info.cache_creation_input_token_cost;
+        entry.litellm_params.cache_creation_input_token_cost ?? entry.model_info?.cache_creation_input_token_cost;
       const cacheRead =
-        entry.litellm_params.cache_read_input_token_cost ?? entry.model_info.cache_read_input_token_cost;
+        entry.litellm_params.cache_read_input_token_cost ?? entry.model_info?.cache_read_input_token_cost;
       if (cacheWrite != null || cacheRead != null) {
         cacheCosts.set(entry.model_name, {
           cacheWrite: perMillionTokens(cacheWrite),
@@ -229,7 +243,7 @@ export function buildModels(
   const servedBy = new Map<string, string>();
   for (const entry of modelInfo?.data ?? []) {
     if (servedBy.has(entry.model_name)) continue;
-    const host = entry.model_info.served_by;
+    const host = entry.model_info?.served_by;
     if (host !== undefined) servedBy.set(entry.model_name, host);
   }
 

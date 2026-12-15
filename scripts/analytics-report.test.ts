@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildModelHosts, buildModelHostsBounded, generateReport, parseDriverArgs, type DriverOptions } from "./analytics-report.js";
+import { buildModelHosts, buildModelHostsBounded, generateReport, parseDriverArgs, resetHostMemo, type DriverOptions } from "./analytics-report.js";
 import { exitPath, formatExitSidecar } from "../agent/extensions/subagent-herdr/rundir.js";
 
 /** The ISO ts `sec` seconds after the fixture epoch the corpus fixtures use. */
@@ -331,12 +331,51 @@ describe("buildModelHosts", () => {
 		}
 	});
 });
+
+	test("the memo reuses one fetch within its window: the second call does not refetch", async () => {
+		let calls = 0;
+		const saved = globalThis.fetch;
+		globalThis.fetch = async (): Promise<Response> => {
+			calls += 1;
+			return { ok: true, json: async () => ({ data: [] }) } as Response;
+		};
+		try {
+			resetHostMemo();
+			await buildModelHostsBounded();
+			await buildModelHostsBounded();
+			// One round trip (the two endpoints) for the first call; the second
+			// reuses the memo — no fetch, no bound.
+			expect(calls).toBe(2);
+		} finally {
+			globalThis.fetch = saved;
+			resetHostMemo();
+		}
+	});
+
+	test("the timeout path notes once: a late failure after the bound does not re-note", async () => {
+		const saved = globalThis.fetch;
+		const lines: string[] = [];
+		globalThis.fetch = async (): Promise<Response> => {
+			// Past the bound: the timer wins the race, then the loser settles with
+			// the same failure — the note must fire once, not twice.
+			await new Promise((resolve) => setTimeout(resolve, 3100));
+			throw new Error("ECONNRESET");
+		};
+		try {
+			resetHostMemo();
+			expect(await buildModelHostsBounded((line) => lines.push(line))).toStrictEqual(new Map());
+			expect(lines).toHaveLength(1);
+		} finally {
+			globalThis.fetch = saved;
+			resetHostMemo();
+		}
+	});
 describe("the CLI", () => {
 	test("prints both artifact paths and exits 0", () => {
 		const { root } = corpusFixture();
 		const out = join(root, "out");
 
-		const run = spawnSync("bun", [join(import.meta.dir, "analytics-report.ts"), "--corpus", root, "--out", out], { encoding: "utf8" });
+		const run = spawnSync("bun", [join(import.meta.dir, "analytics-report.ts"), "--corpus", root, "--out", out, "--no-hosts"], { encoding: "utf8" });
 
 		expect(run.status).toBe(0);
 		expect(existsSync(join(out, "analytics.json"))).toBe(true);
@@ -349,7 +388,7 @@ describe("the CLI", () => {
 		const { root, sessionA } = corpusFixture();
 		const out = join(root, "out");
 
-		const run = spawnSync("bun", [join(import.meta.dir, "analytics-report.ts"), "--corpus", root, "--out", out], {
+		const run = spawnSync("bun", [join(import.meta.dir, "analytics-report.ts"), "--corpus", root, "--out", out, "--no-hosts"], {
 			encoding: "utf8",
 			env: { ...process.env, PI_SESSION_FILE: sessionA },
 		});
@@ -379,5 +418,10 @@ describe("parseDriverArgs", () => {
 	test("an argument without its value, or an unknown one, is the usage error", () => {
 		expect(typeof parseDriverArgs(["--corpus"])).toBe("string");
 		expect(typeof parseDriverArgs(["--bogus"])).toBe("string");
+	});
+
+	test("--no-hosts parses as a valueless flag: the parsed options carry it", () => {
+		const parsed = parseDriverArgs(["--no-hosts"]) as DriverOptions;
+		expect(parsed.noHosts).toBe(true);
 	});
 });

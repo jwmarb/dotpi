@@ -40,15 +40,16 @@ const BAR = "#4472b8";
  * @param diff — the diff against the prior sidecar: `open` fired in both runs
  *   (the current row), `closed` fired in the prior run and is gone (the
  *   prior row), `fresh` is new. The two derive from ONE array: `diff` is
+ * @param proxyHost — the proxy's origin hostname (the driver reads it from LITELLM_BASE_URL): a row whose host is the proxy reads self-hosted whatever its name shape. Undefined → the classification falls to the host's shape alone.
  *   `diffOpportunities(prior, opportunities)` over this same `opportunities`.
  */
-export function renderReport(metrics: Metrics, opportunities: readonly Opportunity[], diff: OpportunityDiff): string {
+export function renderReport(metrics: Metrics, opportunities: readonly Opportunity[], diff: OpportunityDiff, proxyHost?: string): string {
 	const sources = new Map<string, string[]>();
 	const body = [
 		headerSection(metrics),
 		keyFindingsSection(opportunities),
 		headlineSection(metrics, sources),
-		modelSection(metrics, sources),
+		modelSection(metrics, sources, proxyHost),
 		projectSection(metrics),
 		costSection(metrics),
 		opportunitiesSection(diff),
@@ -159,7 +160,7 @@ ${chart}${table}${residual}`;
 }
 
 /** The model axis: the wall-time chart and the cost table — ms and cost side by side, the serving host where one is known. */
-function modelSection(metrics: Metrics, sources: Map<string, string[]>): string {
+function modelSection(metrics: Metrics, sources: Map<string, string[]>, proxyHost: string | undefined): string {
 	if (metrics.modelRows.length === 0) return `<h2>Model comparison</h2>\n<p>No model rows: the sample carries no attributed model spans.</p>`;
 	const chart = barChart(
 		"Wall time by model",
@@ -184,12 +185,18 @@ function modelSection(metrics: Metrics, sources: Map<string, string[]>): string 
 		hostCounts.set(row.host, (hostCounts.get(row.host) ?? 0) + 1);
 	}
 	// The split counts EVERY model row — the host-less ones are appended, not
-	// skipped — and its interpretation rides the host names actually present (a
-	// `.lan` host is self-hosted and co-resides with the agent; the rest queue
-	// behind their gateway), not a claim about the agent's own host, which the
-	// data does not carry.
-	const hostRole = (host: string): string =>
-		host.endsWith(".lan") ? "self-hosted, co-resides with the agent" : "external, queues behind its gateway";
+	// skipped. The role rides the host's SHAPE, not its TLD: the agent's own
+	// infrastructure (the proxy's origin, a `.lan` name, a private IP) is
+	// self-hosted and co-resides; a bare hostname (no dot — a LAN gateway like
+	// `genai`) is the gateway arm, claiming no owner (the host string cannot
+	// tell a self-hosted gateway from an external one — both are bare); a
+	// dotted public name is external.
+	const hostRole = (host: string): string => {
+		const name = hostnameOf(host);
+		if (name === proxyHost || name.endsWith(".lan") || isPrivateAddress(name)) return "self-hosted, co-resides with the agent";
+		if (!name.includes(".")) return "queues behind its gateway";
+		return "external, queues behind its gateway";
+	};
 	const splitParts = [...hostCounts.entries()].map(([host, n]) => `${escapeHtml(host)} ×${n} (${hostRole(host)})`);
 	const split = hasHosts
 		? ` The Host column is each model's serving host; the model rows split ${splitParts.join(", ")}${hostless > 0 ? `; + ${hostless} row${hostless === 1 ? "" : "s"} ${hostless === 1 ? "carries" : "carry"} no host` : ""}.`
@@ -296,6 +303,15 @@ const fitLabel = (label: string, slotPx: number): string => {
 const escapeHtml = (text: string): string =>
 	text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
+
+/** The hostname of a served_by value: a bare host in practice — a URL or a `host:port` still yields its name. */
+const hostnameOf = (value: string): string => {
+	const first = value.split("/")[0] ?? value;
+	return first.split(":")[0] ?? first;
+};
+
+/** A private/loopback address: the agent's own network — 10/8, 192.168/16, 172.16/12, 127/8. */
+const isPrivateAddress = (name: string): boolean => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(name);
 /** A millisecond span, humanized: ms under a second, then seconds, then minutes. */
 const formatMs = (ms: number): string =>
 	ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${(ms / 60_000).toFixed(1)} min`;

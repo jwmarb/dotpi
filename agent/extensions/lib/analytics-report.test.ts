@@ -172,4 +172,42 @@ describe("renderReport", () => {
 		expect(renderReport(plain.metrics, plain.opportunities, plain.diff)).not.toContain("<th>Host</th>");
 	});
 
+	test("the split's role arms: a bare host reads as a gateway, a dotted public name as external", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
+		metrics.modelRows = [
+			{ model: "m1", ms: 100, cost, taskIds: [], host: "genai" },
+			{ model: "m2", ms: 100, cost, taskIds: [], host: "api.openai.com" },
+		];
+		const html = renderReport(metrics, opportunities, diff);
+		// The bare host is the agent's own gateway (genai) — neither self nor
+		// external claim the host string can carry; the dotted name is external.
+		expect(html).toContain("genai ×1 (queues behind its gateway)");
+		expect(html).toContain("api.openai.com ×1 (external, queues behind its gateway)");
+	});
+
+	test("the split appends the host-less rows, plural when more than one", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
+		metrics.modelRows = [
+			{ model: "m1", ms: 100, cost, taskIds: [], host: "litellm.lan" },
+			{ model: "m2", ms: 100, cost, taskIds: [], host: undefined },
+			{ model: "m3", ms: 100, cost, taskIds: [], host: undefined },
+		];
+		const html = renderReport(metrics, opportunities, diff);
+		expect(html).toContain("litellm.lan ×1 (self-hosted, co-resides with the agent); + 2 rows carry no host.");
+	});
+
+	test("an all-hosted split names no host-less clause", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
+		metrics.modelRows = [
+			{ model: "m1", ms: 100, cost, taskIds: [], host: "litellm.lan" },
+			{ model: "m2", ms: 100, cost, taskIds: [], host: "genai" },
+		];
+		const html = renderReport(metrics, opportunities, diff);
+		expect(html).toContain("litellm.lan ×1 (self-hosted, co-resides with the agent), genai ×1 (queues behind its gateway)");
+		expect(html).not.toContain("carry no host");
+	});
+
 });

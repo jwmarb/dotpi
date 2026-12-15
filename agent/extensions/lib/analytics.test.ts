@@ -42,7 +42,7 @@ import {
 import analyticsExtension, { analyticsSummary, runAnalytics, type AnalyticsContext } from "../analytics.js";
 import { FIXTURE_SPECS } from "./analytics-fixtures.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
-import type { DriverOptions, DriverResult } from "../../../scripts/analytics-report.js";
+import { resetHostMemo, type DriverOptions, type DriverResult } from "../../../scripts/analytics-report.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
 const fixture = (name: string, lines: string[]): string => {
@@ -956,7 +956,7 @@ describe("/analytics", () => {
 	};
 
 	/** The handler body's seams: the captured notifies and driver options, the fake ctx, and the fake run — the driver, not the corpus, is what the test reads. */
-	const handlerHarness = (): { notifies: Array<[string, string]>; runOptions: DriverOptions[]; ctx: AnalyticsContext; run: (options: DriverOptions) => DriverResult } => {
+	const handlerHarness = (): { notifies: Array<[string, string]>; runOptions: DriverOptions[]; ctx: AnalyticsContext; run: (options: DriverOptions) => DriverResult; restoreFetch: () => void } => {
 		const notifies: Array<[string, string]> = [];
 		const runOptions: DriverOptions[] = [];
 		const run = (options: DriverOptions): DriverResult => {
@@ -965,7 +965,12 @@ describe("/analytics", () => {
 			return { reportPath: "/tmp/analytics/report.html", sidecarPath: "/tmp/analytics/analytics.json", metrics: fakeSummaryMetrics, diff: { open: [], closed: [], fresh: [] } };
 		};
 		const ctx: AnalyticsContext = { ui: { notify: (message, type) => void notifies.push([message, type ?? "info"]) }, sessionManager: { getSessionFile: () => undefined } };
-		return { notifies, runOptions, ctx, run };
+		// The handler fetches the host map through the proxy; the stub keeps the
+		// suite off the real network — no 3 s bound, no pending socket, no
+		// LITELLM_BASE_URL. Each test restores via restoreFetch.
+		const savedFetch = globalThis.fetch;
+		globalThis.fetch = async (): Promise<Response> => ({ ok: true, json: async () => ({ data: [] }) }) as Response;
+		return { notifies, runOptions, ctx, run, restoreFetch: () => { globalThis.fetch = savedFetch; } };
 	};
 
 	test("the summary contains the top segment and the opportunity count", () => {
@@ -1023,35 +1028,49 @@ describe("/analytics", () => {
 
 	test("an unknown argument notifies the usage warning and never runs the driver", async () => {
 		const h = handlerHarness();
-		await runAnalytics("--bogus", h.ctx, h.run);
-		expect(h.notifies).toEqual([["usage: /analytics [--report]", "warning"]]);
-		expect(h.runOptions).toHaveLength(0);
+		try {
+			await runAnalytics("--bogus", h.ctx, h.run);
+			expect(h.notifies).toEqual([["usage: /analytics [--report]", "warning"]]);
+			expect(h.runOptions).toHaveLength(0);
+		} finally {
+			h.restoreFetch();
+		}
 	});
 
 	test("a plain run notifies the driver's notes before the summary, and asks for no artifacts", async () => {
 		const h = handlerHarness();
-		await runAnalytics("", h.ctx, h.run);
-		expect(h.runOptions).toHaveLength(1);
-		expect(h.runOptions[0]!.writeArtifacts).toBe(false);
-		expect(h.notifies).toHaveLength(1);
-		const [message, type] = h.notifies[0]!;
-		expect(type).toBe("info");
-		const noteIdx = message.indexOf("note: from the driver");
-		expect(noteIdx).toBeGreaterThanOrEqual(0);
-		expect(message.indexOf("Analytics —")).toBeGreaterThan(noteIdx);
-		expect(message).toContain("Report (run /analytics --report to write): /tmp/analytics/report.html");
-		expect(message).toContain("Opportunities (0: 0 open, 0 closed, 0 fresh)");
+		try {
+			await runAnalytics("", h.ctx, h.run);
+			expect(h.runOptions).toHaveLength(1);
+			expect(h.runOptions[0]!.writeArtifacts).toBe(false);
+			expect(h.notifies).toHaveLength(1);
+			const [message, type] = h.notifies[0]!;
+			expect(type).toBe("info");
+			const noteIdx = message.indexOf("note: from the driver");
+			expect(noteIdx).toBeGreaterThanOrEqual(0);
+			expect(message.indexOf("Analytics —")).toBeGreaterThan(noteIdx);
+			expect(message).toContain("Report (run /analytics --report to write): /tmp/analytics/report.html");
+			expect(message).toContain("Opportunities (0: 0 open, 0 closed, 0 fresh)");
+		} finally {
+			h.restoreFetch();
+		}
 	});
 
 	test("--report runs the driver with the artifacts on", async () => {
 		const h = handlerHarness();
-		await runAnalytics("--report", h.ctx, h.run);
-		expect(h.runOptions).toHaveLength(1);
-		expect(h.runOptions[0]!.writeArtifacts).toBe(true);
+		try {
+			await runAnalytics("--report", h.ctx, h.run);
+			expect(h.runOptions).toHaveLength(1);
+			expect(h.runOptions[0]!.writeArtifacts).toBe(true);
+		} finally {
+			h.restoreFetch();
+		}
 	});
-
 	test("the handler fetches the host map and passes it through the driver's options", async () => {
 		const h = handlerHarness();
+		// The memo (the driver's) may hold an earlier test's result — clear it so
+		// this stub's fetch runs.
+		resetHostMemo();
 		/** The two proxy responses for the stubbed fetch: m/1 carries a serving host, m/2 does not. */
 		const proxyBody = (url: string): unknown =>
 			url.includes("/model_group/info")
@@ -1062,11 +1081,12 @@ describe("/analytics", () => {
 			({ ok: true, json: async () => proxyBody(String(input)) }) as Response;
 		try {
 			await runAnalytics("--report", h.ctx, h.run);
+			expect(h.runOptions).toHaveLength(1);
+			expect(h.runOptions[0]!.modelHosts).toBeInstanceOf(Map);
+			expect([...h.runOptions[0]!.modelHosts!.entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
 		} finally {
 			globalThis.fetch = saved;
+			h.restoreFetch();
 		}
-		expect(h.runOptions).toHaveLength(1);
-		expect(h.runOptions[0]!.modelHosts).toBeInstanceOf(Map);
-		expect([...h.runOptions[0]!.modelHosts!.entries()]).toStrictEqual([["m/1", "litellm.lan"]]);
 	});
 });

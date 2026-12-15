@@ -2,8 +2,7 @@
 /**
  * analytics-report — the bun driver over the analytics engine: a corpus of
  * transcripts in, a report and its sidecar out.
- *
- * `bun scripts/analytics-report.ts [--corpus DIR] [--out DIR]` reads the
+ * `bun scripts/analytics-report.ts [--corpus DIR] [--out DIR] [--no-hosts]` reads the
  * corpus's sessions (`<corpus>/sessions/<project>/*.jsonl`), run dirs
  * (`<corpus>/subagent-runs/`) and crashes (`<corpus>/crashes.json`),
  * excludes the run's own session (`PI_SESSION_FILE` when set), writes
@@ -50,7 +49,7 @@ import { agentDir } from "../agent/extensions/lib/layout.js";
 import { LOCAL_ENV } from "../agent/extensions/lib/remote-env.js";
 import { envOfSessionFile, readSessionEnvIndex, recoverTagFromSessionFile, type SessionEnvIndex } from "../agent/extensions/lib/session-env.js";
 import { isSessionFileFor, listRunCandidates, runDir, runsDir } from "../agent/extensions/subagent-herdr/rundir.js";
-import { buildModels, fetchProxyResponses } from "../agent/extensions/litellm.js";
+import { buildModels, fetchProxyResponses, proxyOriginHost } from "../agent/extensions/litellm.js";
 /** The driver's options: what to read, what to write, what to exclude, where the notes go. */
 export interface DriverOptions {
 	/** The corpus: an agent dir — `<corpus>/sessions/`, `<corpus>/subagent-runs/`, `<corpus>/crashes.json`. */
@@ -65,6 +64,8 @@ export interface DriverOptions {
 	writeArtifacts?: boolean;
 	/** The serving-host map passed to the engine (model → `model_info.served_by`): the report splits local from remote by it. Absent → no row carries a host. */
 	modelHosts?: ReadonlyMap<string, string>;
+	/** Skip the serving-host fetch (`--no-hosts`): the map stays absent — the CLI's tests spawn it without the proxy, and no test pays the 3 s bound or leaves a pending socket. */
+	noHosts?: boolean;
 }
 
 /** The driver's result: the two artifact paths, the run's metrics, and the sidecar diff (the `/analytics` summary's input). */
@@ -77,7 +78,7 @@ export interface DriverResult {
 }
 
 /** The usage line the entry point writes on a bad invocation. */
-const usage = "usage: bun scripts/analytics-report.ts [--corpus DIR] [--out DIR]";
+const usage = "usage: bun scripts/analytics-report.ts [--corpus DIR] [--out DIR] [--no-hosts]";
 
 /** The sidecar's file name — the engine's {@link writeSidecar}'s documented home. */
 const SIDECAR_NAME = "analytics.json";
@@ -89,10 +90,15 @@ const SIDECAR_NAME = "analytics.json";
  * unrecognised argument.
  */
 export function parseDriverArgs(argv: readonly string[]): DriverOptions | string {
+	let noHosts = false;
 	let corpusDir: string | undefined;
 	let outDir: string | undefined;
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
+		if (arg === "--no-hosts") {
+			noHosts = true;
+			continue;
+		}
 		if (arg !== "--corpus" && arg !== "--out") return `${usage}\nunknown argument: ${arg}`;
 		const value = argv[i + 1];
 		if (value === undefined) return usage;
@@ -101,7 +107,7 @@ export function parseDriverArgs(argv: readonly string[]): DriverOptions | string
 		i++;
 	}
 	const corpus = corpusDir ?? agentDir();
-	return { corpusDir: corpus, outDir: outDir ?? join(corpus, "analytics") };
+	return { corpusDir: corpus, outDir: outDir ?? join(corpus, "analytics"), ...(noHosts ? { noHosts: true } : {}) };
 }
 
 /**
@@ -156,7 +162,7 @@ export function generateReport(options: DriverOptions): DriverResult {
 		// The artifact writes — skipped on a read-only lookup (the plain
 		// `/analytics`): the sidecar is the improvement loop's baseline, and a
 		// summary lookup must not rewrite it.
-		const html = renderReport(metrics, opps, diff);
+		const html = renderReport(metrics, opps, diff, proxyOriginHost());
 		mkdirSync(outDir, { recursive: true });
 		writeFileSync(reportPath, html);
 		writeSidecar(sidecarPath, metrics, opps);
@@ -204,22 +210,60 @@ export async function buildModelHosts(log: (line: string) => void = defaultLog):
 const HOST_FETCH_TIMEOUT_MS = 3_000;
 
 /**
- * {@link buildModelHosts} under the driver's bound: the fetch races a ~3 s
- * timer, and a timeout reads as the failure path — {@link HOSTS_UNAVAILABLE_NOTE},
- * the empty map. `fetchJson` carries no abort (extension load shares it), so
- * the losing fetch is left to settle on its own.
+ * The memo window: a short one — the host map changes only when the litellm
+ * config does, and a repeated /analytics must not pay the fetch (and, on the
+ * degraded path, the bound) twice inside a minute.
+ */
+const HOST_MEMO_TTL_MS = 60_000;
+
+/**
+ * The memo: the last bounded fetch's promise, published BEFORE it settles —
+ * concurrent callers share one fetch (the createUpdateStatusMemo property).
+ * The failure path (empty map + note) caches too: buildModelHosts never
+ * rejects, and a down proxy is a result worth reusing within the window.
+ */
+let hostMemo: { at: number; promise: Promise<Map<string, string>> } | undefined;
+
+/** Clears the memo — a caller whose stubbed fetch changed must not read a stale map. */
+export function resetHostMemo(): void {
+	hostMemo = undefined;
+}
+
+/**
+ * {@link buildModelHosts} under the driver's bound AND the memo: the fetch
+ * races a ~3 s timer (a timeout reads as the failure path — the note, the
+ * empty map), and a result within {@link HOST_MEMO_TTL_MS} is reused — the
+ * handler and the CLI share one fetch. The note fires ONCE per fetch: the
+ * latch survives the losing fetch's own failure path (it keeps running after
+ * the race is lost and would log the same note a second time — stdout is no
+ * longer just the artifact paths on a blackholed proxy).
  *
  * @param log — where the failure note goes; stdout by default.
  */
-export async function buildModelHostsBounded(log: (line: string) => void = defaultLog): Promise<Map<string, string>> {
+export function buildModelHostsBounded(log: (line: string) => void = defaultLog): Promise<Map<string, string>> {
+	const memo = hostMemo;
+	if (memo !== undefined && Date.now() - memo.at < HOST_MEMO_TTL_MS) return memo.promise;
+	const promise = raceHostFetch(log);
+	hostMemo = { at: Date.now(), promise };
+	return promise;
+}
+
+async function raceHostFetch(log: (line: string) => void): Promise<Map<string, string>> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let noted = false;
+	const note = (line: string): void => {
+		if (!noted) {
+			noted = true;
+			log(line);
+		}
+	};
 	const timeout = new Promise<"timeout">((resolve) => {
 		timer = setTimeout(() => resolve("timeout"), HOST_FETCH_TIMEOUT_MS);
 	});
 	try {
-		const outcome = await Promise.race([buildModelHosts(log), timeout]);
+		const outcome = await Promise.race([buildModelHosts(note), timeout]);
 		if (outcome === "timeout") {
-			log(HOSTS_UNAVAILABLE_NOTE);
+			note(HOSTS_UNAVAILABLE_NOTE);
 			return new Map();
 		}
 		return outcome;
@@ -377,8 +421,9 @@ if (import.meta.main) {
 	parsed.excludeSessionFile = process.env.PI_SESSION_FILE ?? parsed.excludeSessionFile;
 	// The serving-host map is best-effort AND BOUNDED: an unreachable proxy or
 	// a missing credential reads as an empty map, and a blackholed LITELLM_BASE_URL
-	// times out the race — the host axis never takes the run down.
-	parsed.modelHosts = await buildModelHostsBounded();
+	// times out the race — the host axis never takes the run down. `--no-hosts`
+	// skips the fetch (the CLI's tests spawn it without the proxy).
+	if (!parsed.noHosts) parsed.modelHosts = await buildModelHostsBounded();
 	const result = generateReport(parsed);
 	process.stdout.write(`${result.reportPath}\n${result.sidecarPath}\n`);
 }
