@@ -39,6 +39,7 @@ import {
 	segmentTasks,
 	writeSidecar,
 	type Metrics,
+	type OpportunityDiff,
 	type SubagentRun,
 	type Task,
 	type TranscriptEntry,
@@ -64,11 +65,13 @@ export interface DriverOptions {
 	writeArtifacts?: boolean;
 }
 
-/** The driver's result: the two artifact paths and the run's metrics (the `/analytics` summary's input). */
+/** The driver's result: the two artifact paths, the run's metrics, and the sidecar diff (the `/analytics` summary's input). */
 export interface DriverResult {
 	reportPath: string;
 	sidecarPath: string;
 	metrics: Metrics;
+	/** The diff against the last-written sidecar: the report renders it and the `/analytics` summary's opportunities section reads it. A read-only lookup reads the sidecar too — the write is what the baseline guards. */
+	diff: OpportunityDiff;
 }
 
 /** The usage line the entry point writes on a bad invocation. */
@@ -114,7 +117,7 @@ export function parseDriverArgs(argv: readonly string[]): DriverOptions | string
  * @param options — the corpus to read, the dir to write, the session to
  *   exclude, where the notes go (stdout by default), and whether to write the
  *   artifacts at all ({@link DriverOptions.writeArtifacts}, true by default).
- * @returns the two artifact paths and the run's metrics.
+ * @returns the two artifact paths, the run's metrics, and the sidecar diff.
  */
 export function generateReport(options: DriverOptions): DriverResult {
 	const corpusDir = resolve(options.corpusDir);
@@ -142,12 +145,16 @@ export function generateReport(options: DriverOptions): DriverResult {
 
 	const reportPath = join(outDir, `report-${new Date().toISOString().slice(0, 10)}.html`);
 	const sidecarPath = join(outDir, SIDECAR_NAME);
+	// The diff against the last-written sidecar: the report renders it and the
+	// `/analytics` summary's opportunities section reads it. A read-only lookup
+	// reads the sidecar too — the WRITE is what the baseline guards.
+	const prior = readPriorSidecar(sidecarPath);
+	const diff = diffOpportunities(prior, opps);
 	if (options.writeArtifacts !== false) {
 		// The artifact writes — skipped on a read-only lookup (the plain
 		// `/analytics`): the sidecar is the improvement loop's baseline, and a
 		// summary lookup must not rewrite it.
-		const prior = readPriorSidecar(sidecarPath);
-		const html = renderReport(metrics, opps, diffOpportunities(prior, opps));
+		const html = renderReport(metrics, opps, diff);
 		mkdirSync(outDir, { recursive: true });
 		writeFileSync(reportPath, html);
 		writeSidecar(sidecarPath, metrics, opps);
@@ -158,7 +165,7 @@ export function generateReport(options: DriverOptions): DriverResult {
 	const crashes = crashCount(corpusDir);
 	if (crashes > 0) log(`note: ${crashes} crash record(s) on disk.`);
 
-	return { reportPath, sidecarPath, metrics };
+	return { reportPath, sidecarPath, metrics, diff };
 }
 
 const defaultLog = (line: string): void => {

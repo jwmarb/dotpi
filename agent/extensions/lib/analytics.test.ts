@@ -874,7 +874,7 @@ describe("/analytics", () => {
 		const run = (options: DriverOptions): DriverResult => {
 			runOptions.push(options);
 			options.log?.("note: from the driver");
-			return { reportPath: "/tmp/analytics/report.html", sidecarPath: "/tmp/analytics/analytics.json", metrics: fakeSummaryMetrics };
+			return { reportPath: "/tmp/analytics/report.html", sidecarPath: "/tmp/analytics/analytics.json", metrics: fakeSummaryMetrics, diff: { open: [], closed: [], fresh: [] } };
 		};
 		const ctx: AnalyticsContext = { ui: { notify: (message, type) => void notifies.push([message, type ?? "info"]) }, sessionManager: { getSessionFile: () => undefined } };
 		return { notifies, runOptions, ctx, run };
@@ -882,12 +882,29 @@ describe("/analytics", () => {
 
 	test("the summary contains the top segment and the opportunity count", () => {
 		const metrics = metricsOf(metricsFixture());
-		const summary = analyticsSummary(metrics, opportunities(metrics), "/tmp/analytics/report.html");
+		const opps = opportunities(metrics);
+		const summary = analyticsSummary(metrics, { open: opps, closed: [], fresh: [] }, "/tmp/analytics/report.html");
 		// The fixture's top segment: the child's 3 s subagent span beats the
 		// parent's 2.5 s model time; the fixture fires three opportunities.
 		expect(summary).toContain("subagent");
-		expect(summary).toContain("Opportunities (3)");
+		expect(summary).toContain("Opportunities (3: 3 open, 0 closed, 0 fresh)");
 		expect(summary).toContain("/tmp/analytics/report.html");
+	});
+
+	test("the summary's opportunities section shows open/closed/fresh from the sidecar diff", () => {
+		const metrics = metricsOf(metricsFixture());
+		const open = { id: "o1", rule: "gap-share", scope: "global", detail: "open detail", value: 0.4, threshold: 0.25 };
+		const closed = { id: "o2", rule: "tool-share", scope: "global", detail: "closed detail", value: 0.5, threshold: 0.4 };
+		const fresh = { id: "o3", rule: "cache-read", scope: "global", detail: "fresh detail", value: 0.01, threshold: 0.05 };
+		const summary = analyticsSummary(metrics, { open: [open], closed: [closed], fresh: [fresh] }, "/tmp/analytics/report.html");
+		expect(summary).toContain("Opportunities (3: 1 open, 1 closed, 1 fresh)");
+		expect(summary).toContain("open detail");
+		expect(summary).toContain("fresh detail");
+		// The closed row is gone — the summary lists the live ones only.
+		expect(summary).not.toContain("closed detail");
+		const quiet = analyticsSummary(metrics, { open: [], closed: [closed], fresh: [] }, "/tmp/analytics/report.html");
+		expect(quiet).toContain("Opportunities (1: 0 open, 1 closed, 0 fresh)");
+		expect(quiet).toContain("1 closed since the prior run");
 	});
 
 	test("a child context (PI_SUBAGENT_RUN_ID) registers nothing", () => {
@@ -935,6 +952,7 @@ describe("/analytics", () => {
 		expect(noteIdx).toBeGreaterThanOrEqual(0);
 		expect(message.indexOf("Analytics —")).toBeGreaterThan(noteIdx);
 		expect(message).toContain("Report: /tmp/analytics/report.html");
+		expect(message).toContain("Opportunities (0: 0 open, 0 closed, 0 fresh)");
 	});
 
 	test("--report runs the driver with the artifacts on", () => {

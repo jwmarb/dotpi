@@ -7,8 +7,9 @@
  * logged, the baseline is never touched, and every resolution is a provenance
  * record (stable id, trigger, measured effect, rollback).
  *
- * The fixtures are inline (the shared suite lands in task 10): the gate is a
- * pure function of its inputs, so this suite covers only the verdict rule.
+ * The fixtures here are inline; the shared suite (`analytics-fixtures.ts`) is
+ * the improvement loop's acceptance input. The gate is a pure function of its
+ * inputs, so this suite covers only the verdict rule.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics-gate.test.ts`
  */

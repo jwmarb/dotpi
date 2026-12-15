@@ -12,8 +12,9 @@
  * `/analytics [--report]` runs the driver (`scripts/analytics-report.ts`'s
  * `generateReport`, with its own defaults: corpus = this agent dir, out =
  * `<corpus>/analytics`) and notifies the compact summary: the sample size and
- * cost, the top wall-time segments, the opportunities (the first
- * {@link SUMMARY_OPPORTUNITY_CAP}, the rest pointed at the report), and the
+ * cost, the top wall-time segments, the opportunities (open/closed/fresh from
+ * the sidecar diff — the first {@link SUMMARY_OPPORTUNITY_CAP} live findings
+ * listed, the rest pointed at the report), and the
  * report path. The driver writes its artifacts (report HTML + sidecar) only
  * when `--report` names it (`writeArtifacts: true`): a plain lookup leaves the
  * improvement loop's sidecar baseline untouched — the next report diffs
@@ -22,7 +23,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { generateReport, parseDriverArgs, type DriverOptions, type DriverResult } from "../../scripts/analytics-report.js";
-import { opportunities, type Metrics, type Opportunity, type Segments } from "./lib/analytics.js";
+import { type Metrics, type OpportunityDiff, type Segments } from "./lib/analytics.js";
 
 /** The segment labels in the engine's segment order — the summary's top-segment ranking walks them. */
 const SEGMENT_LABELS = ["model", "tool", "subagent", "compaction", "gap"] as const;
@@ -53,14 +54,15 @@ const segmentTotals = (metrics: Metrics): Segments => {
 /**
  * The compact in-session summary: the sample size and cost, the top
  * wall-time segments ({@link SUMMARY_SEGMENT_CAP}), the opportunities (the
- * first {@link SUMMARY_OPPORTUNITY_CAP}, the rest pointed at the report), and
+ * sidecar diff's open/closed/fresh — the first {@link SUMMARY_OPPORTUNITY_CAP}
+ * live findings listed, the rest pointed at the report), and
  * the report path. Pure: the strings the command notifies.
  *
  * @param metrics — the run's metrics: the sample, its totals.
- * @param opps — the run's opportunities: the findings' bullets and count.
+ * @param diff — the sidecar diff: the findings' open/closed/fresh lists.
  * @param reportPath — where the driver wrote the report.
  */
-export function analyticsSummary(metrics: Metrics, opps: readonly Opportunity[], reportPath: string): string {
+export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, reportPath: string): string {
 	const seg = segmentTotals(metrics);
 	const ranked = SEGMENT_LABELS
 		.map((label) => ({ label, ms: seg[`${label}Ms`] }))
@@ -73,17 +75,20 @@ export function analyticsSummary(metrics: Metrics, opps: readonly Opportunity[],
 					.slice(0, SUMMARY_SEGMENT_CAP)
 					.map((entry) => `${entry.label} ${formatDuration(entry.ms)}`)
 					.join(" · ");
+	const live = [...diff.open, ...diff.fresh];
 	const findings =
-		opps.length === 0
-			? "no rule fired on this sample"
+		live.length === 0
+			? diff.closed.length > 0
+				? `none open — ${diff.closed.length} closed since the prior run`
+				: "no rule fired on this sample"
 			: [
-					...opps.slice(0, SUMMARY_OPPORTUNITY_CAP).map((o) => `${o.rule} on ${o.scope}: ${o.detail}`),
-					...(opps.length > SUMMARY_OPPORTUNITY_CAP ? [`…and ${opps.length - SUMMARY_OPPORTUNITY_CAP} more — see the report`] : []),
+					...live.slice(0, SUMMARY_OPPORTUNITY_CAP).map((o) => `${o.rule} on ${o.scope}: ${o.detail}`),
+					...(live.length > SUMMARY_OPPORTUNITY_CAP ? [`…and ${live.length - SUMMARY_OPPORTUNITY_CAP} more — see the report`] : []),
 				].join("; ");
 	return [
 		`Analytics — ${metrics.samples.tasks} task(s), ${metrics.samples.runs} child run(s), cost $${metrics.totals.total.toFixed(2)}`,
 		`Top segments: ${segments}`,
-		`Opportunities (${opps.length}): ${findings}`,
+		`Opportunities (${diff.open.length + diff.closed.length + diff.fresh.length}: ${diff.open.length} open, ${diff.closed.length} closed, ${diff.fresh.length} fresh): ${findings}`,
 		`Report: ${reportPath}`,
 	].join("\n");
 }
@@ -128,8 +133,7 @@ export function runAnalytics(arg: string, ctx: AnalyticsContext, run: DriverRun 
 		log: (line) => notes.push(line),
 		writeArtifacts: arg === "--report",
 	});
-	const opps = opportunities(result.metrics);
-	ctx.ui.notify([...notes, analyticsSummary(result.metrics, opps, result.reportPath)].join("\n"), "info");
+	ctx.ui.notify([...notes, analyticsSummary(result.metrics, result.diff, result.reportPath)].join("\n"), "info");
 }
 
 export default function (pi: ExtensionAPI) {
