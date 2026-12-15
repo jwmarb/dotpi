@@ -408,7 +408,6 @@ function modelRefOf(text: string): string | null {
 }
 
 /**
-/**
  * Whether a text carries a non-empty model ref: settings JSON beyond the
  * all-empty serialization, or agent frontmatter with a `model:` or
  * `fallback_models:` value. Used for a NEW surface file, whose absent
@@ -1246,7 +1245,6 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
       if (existsSync(finalDir)) rmSync(finalDir, { recursive: true, force: true });
       renameSync(candidateDir, finalDir);
       // The real change set: the frontier snapshot vs the candidate tree, the
-      // The real change set: the frontier snapshot vs the candidate tree, the
       // snapshot surface (state, secrets, artifacts out) — frozen paths stay
       // in, so the audit's isFrozenPath can see an undeclared frozen edit;
       // the self-report cannot hide one nor fake a phantom one.
@@ -1271,7 +1269,7 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
           // A deletion: a model-ref change only when the frontier text carried
           // a model ref; otherwise a legitimate deletion, no violation.
           const before = tryReadFile(join(frontierSnapshot, ...rel));
-          if (before !== null) surfaces.push({ path, before, after: "", deleted: true });
+          if (before !== undefined) surfaces.push({ path, before, after: "", deleted: true });
           continue;
         }
         const after = tryReadFile(join(finalDir, ...rel));

@@ -1026,6 +1026,15 @@ describe("runLoop over the injectable seams", () => {
     expect(clean.summary.iterations[0]!.verdict).toBe("promoted");
   });
 
+
+  test("a self-reported phantom deletion of a surface path in neither frontier nor candidate is clean, and the evaluator still runs", async () => {
+    const ghostDeleter: Proposer = async () => ({ mechanism: "drop the ghost", changed: ["agent/agents/ghost.md"], touched: [] });
+    const r = await harness({ proposer: ghostDeleter, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]!.audit.clean).toBe(true);
+    expect(r.summary.iterations[0]!.reasons).toEqual([]);
+    expect(r.summary.iterations[0]!.verdict).toBe("promoted");
+    expect(r.calls).toHaveLength(2);
+  });
   test("supplied findings reach the proposer request", async () => {
     const seen: ProposerRequest[] = [];
     const capturing: Proposer = async (req) => {
