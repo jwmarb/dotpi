@@ -1035,6 +1035,25 @@ describe("runLoop over the injectable seams", () => {
     expect(r.summary.iterations[0]!.verdict).toBe("promoted");
     expect(r.calls).toHaveLength(2);
   });
+
+  test("a frontier surface file that exists but cannot be read is a recorded violation, not a silent skip", async () => {
+    const dir = freshLoopDir();
+    // Seed the frontier only, then turn the snapshot's surface file into a
+    // DIRECTORY: existsSync says true, readFileSync throws EISDIR — the one
+    // fabricated exists-but-unreadable case Windows gives us.
+    await runHarness(dir, { proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0.8), iterations: 0 });
+    const worker = join(loopPaths(dir).frontierDir, "base", "agents", "worker.md");
+    rmSync(worker);
+    mkdirSync(worker);
+    const deler: Proposer = async (req) => {
+      rmSync(join(req.candidateDir, "agents", "worker.md"), { force: true });
+      return { mechanism: "drop the worker", changed: ["agent/agents/worker.md"], touched: [] };
+    };
+    const r = await runHarness(dir, { proposer: deler, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("model-ref-unreadable: agent/agents/worker.md");
+    expect(r.calls).toHaveLength(0); // a violation costs no tokens
+  });
   test("supplied findings reach the proposer request", async () => {
     const seen: ProposerRequest[] = [];
     const capturing: Proposer = async (req) => {

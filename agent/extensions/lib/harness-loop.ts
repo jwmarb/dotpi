@@ -1266,10 +1266,19 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
         if (path !== "agent/settings.json" && !/^agent\/agents\/[^/]+\.md$/.test(path)) continue;
         const rel = path.replace(/^agent\//, "").split("/");
         if (!existsSync(join(finalDir, ...rel))) {
-          // A deletion: a model-ref change only when the frontier text carried
-          // a model ref; otherwise a legitimate deletion, no violation.
-          const before = tryReadFile(join(frontierSnapshot, ...rel));
-          if (before !== undefined) surfaces.push({ path, before, after: "", deleted: true });
+          // A deletion: the frontier's own text is the only evidence, and
+          // tryReadFile's undefined means "missing" OR "unreadable" — so
+          // existence is probed first. A path absent from the frontier is a
+          // phantom (skip); one present but unreadable is a recorded
+          // violation, never a silent skip.
+          const beforePath = join(frontierSnapshot, ...rel);
+          if (!existsSync(beforePath)) continue;
+          const before = tryReadFile(beforePath);
+          if (before === undefined) {
+            unreadable.push(path);
+            continue;
+          }
+          surfaces.push({ path, before, after: "", deleted: true });
           continue;
         }
         const after = tryReadFile(join(finalDir, ...rel));
