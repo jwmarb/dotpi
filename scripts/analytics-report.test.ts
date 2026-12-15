@@ -324,13 +324,37 @@ describe("buildModelHosts", () => {
 		const lines: string[] = [];
 		globalThis.fetch = (): Promise<Response> => new Promise<Response>(() => {});
 		try {
-			expect(await buildModelHostsBounded((line) => lines.push(line))).toStrictEqual(new Map());
+			resetHostMemo();
+			expect(await buildModelHostsBounded((line) => lines.push(line), 50)).toStrictEqual(new Map());
 			expect(lines).toHaveLength(1);
 		} finally {
 			globalThis.fetch = saved;
+			resetHostMemo();
 		}
 	});
-});
+
+	test("a failed entry is not memoised: a second call within the TTL re-fetches and re-notes", async () => {
+		const saved = globalThis.fetch;
+		const lines: string[] = [];
+		let calls = 0;
+		globalThis.fetch = async (): Promise<Response> => {
+			calls += 1;
+			throw new Error("ECONNREFUSED");
+		};
+		try {
+			resetHostMemo();
+			expect(await buildModelHostsBounded((line) => lines.push(line), 50)).toStrictEqual(new Map());
+			expect(await buildModelHostsBounded((line) => lines.push(line), 50)).toStrictEqual(new Map());
+			// Both calls fetched (two endpoints each) and both noted: a failed
+			// entry is not reused — the memo never hands every later caller the
+			// same failed check.
+			expect(calls).toBe(4);
+			expect(lines).toHaveLength(2);
+		} finally {
+			globalThis.fetch = saved;
+			resetHostMemo();
+		}
+	});
 
 	test("the memo reuses one fetch within its window: the second call does not refetch", async () => {
 		let calls = 0;
@@ -356,20 +380,25 @@ describe("buildModelHosts", () => {
 		const saved = globalThis.fetch;
 		const lines: string[] = [];
 		globalThis.fetch = async (): Promise<Response> => {
-			// Past the bound: the timer wins the race, then the loser settles with
-			// the same failure — the note must fire once, not twice.
-			await new Promise((resolve) => setTimeout(resolve, 3100));
+			// Past the 50 ms bound: the timer wins the race, then the loser
+			// settles with the same failure — the note must fire once, not twice.
+			await new Promise((resolve) => setTimeout(resolve, 100));
 			throw new Error("ECONNRESET");
 		};
 		try {
 			resetHostMemo();
-			expect(await buildModelHostsBounded((line) => lines.push(line))).toStrictEqual(new Map());
+			expect(await buildModelHostsBounded((line) => lines.push(line), 50)).toStrictEqual(new Map());
+			expect(lines).toHaveLength(1);
+			// The late failure lands after the race resolved: wait for it, then
+			// assert the latch held — one line, not two.
+			await new Promise((resolve) => setTimeout(resolve, 80));
 			expect(lines).toHaveLength(1);
 		} finally {
 			globalThis.fetch = saved;
 			resetHostMemo();
 		}
 	});
+});
 describe("the CLI", () => {
 	test("prints both artifact paths and exits 0", () => {
 		const { root } = corpusFixture();

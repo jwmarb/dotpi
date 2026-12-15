@@ -186,6 +186,20 @@ describe("renderReport", () => {
 		expect(html).toContain("api.openai.com ×1 (external, queues behind its gateway)");
 	});
 
+	test("a URL or host:port served_by still yields its name — the role arm reads the name", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
+		metrics.modelRows = [
+			{ model: "m1", ms: 100, cost, taskIds: [], host: "http://litellm.lan:4000" },
+			{ model: "m2", ms: 100, cost, taskIds: [], host: "genai.lan:4000" },
+		];
+		const html = renderReport(metrics, opportunities, diff);
+		// The URL parse yields the name (not "http"), the host:port the name too —
+		// both read self-hosted, not gateway.
+		expect(html).toContain("http://litellm.lan:4000 ×1 (self-hosted, co-resides with the agent)");
+		expect(html).toContain("genai.lan:4000 ×1 (self-hosted, co-resides with the agent)");
+	});
+
 	test("the split appends the host-less rows, plural when more than one", () => {
 		const { metrics, opportunities, diff } = fixture();
 		const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 };
@@ -207,7 +221,7 @@ describe("renderReport", () => {
 		];
 		const html = renderReport(metrics, opportunities, diff);
 		expect(html).toContain("litellm.lan ×1 (self-hosted, co-resides with the agent), genai ×1 (queues behind its gateway)");
-		expect(html).not.toContain("carry no host");
+		expect(html).not.toMatch(/no host/);
 	});
 
 });

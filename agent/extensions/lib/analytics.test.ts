@@ -1087,6 +1087,7 @@ describe("/analytics", () => {
 		} finally {
 			globalThis.fetch = saved;
 			h.restoreFetch();
+			resetHostMemo();
 		}
 	});
 });

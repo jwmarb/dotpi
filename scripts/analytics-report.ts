@@ -211,18 +211,28 @@ const HOST_FETCH_TIMEOUT_MS = 3_000;
 
 /**
  * The memo window: a short one — the host map changes only when the litellm
- * config does, and a repeated /analytics must not pay the fetch (and, on the
- * degraded path, the bound) twice inside a minute.
+ * config does, and a repeated /analytics must not pay the fetch twice inside
+ * a minute. A FAILED fetch is not cached: the next call re-fetches and the
+ * note re-fires.
  */
 const HOST_MEMO_TTL_MS = 60_000;
 
 /**
- * The memo: the last bounded fetch's promise, published BEFORE it settles —
- * concurrent callers share one fetch (the createUpdateStatusMemo property).
- * The failure path (empty map + note) caches too: buildModelHosts never
- * rejects, and a down proxy is a result worth reusing within the window.
+ * A memo entry: the bounded fetch's promise, published BEFORE it settles
+ * (concurrent callers share one in-flight fetch — the createUpdateStatusMemo
+ * property) and `failed` once it has settled DEGRADED (the note fired). A
+ * failed entry is not reused: a memo never hands every later caller the same
+ * failed check — the next call within the window re-fetches, and the note
+ * re-fires. An UNSETTLED entry (`failed === undefined`) IS shared: concurrent
+ * callers await one in-flight fetch.
  */
-let hostMemo: { at: number; promise: Promise<Map<string, string>> } | undefined;
+interface HostMemoEntry {
+	at: number;
+	promise: Promise<Map<string, string>>;
+	failed?: boolean;
+}
+
+let hostMemo: HostMemoEntry | undefined;
 
 /** Clears the memo — a caller whose stubbed fetch changed must not read a stale map. */
 export function resetHostMemo(): void {
@@ -231,24 +241,34 @@ export function resetHostMemo(): void {
 
 /**
  * {@link buildModelHosts} under the driver's bound AND the memo: the fetch
- * races a ~3 s timer (a timeout reads as the failure path — the note, the
- * empty map), and a result within {@link HOST_MEMO_TTL_MS} is reused — the
- * handler and the CLI share one fetch. The note fires ONCE per fetch: the
- * latch survives the losing fetch's own failure path (it keeps running after
- * the race is lost and would log the same note a second time — stdout is no
- * longer just the artifact paths on a blackholed proxy).
+ * races a `timeoutMs` timer (the driver's bound by default — a timeout reads
+ * as the failure path: the note, the empty map), and a SUCCESSFUL result
+ * within {@link HOST_MEMO_TTL_MS} is reused — the sharing is WITHIN ONE
+ * PROCESS: the handler and the CLI each memoise their own fetch. The note
+ * fires ONCE per fetch: the latch survives the losing fetch's own failure
+ * path (it keeps running after the race is lost and would log the same note a
+ * second time — stdout is no longer just the artifact paths on a blackholed
+ * proxy).
  *
  * @param log — where the failure note goes; stdout by default.
+ * @param timeoutMs — the race's bound in ms; the driver's bound by default
+ *   (tests inject a small one so the suite runs in ms).
  */
-export function buildModelHostsBounded(log: (line: string) => void = defaultLog): Promise<Map<string, string>> {
+export function buildModelHostsBounded(log: (line: string) => void = defaultLog, timeoutMs: number = HOST_FETCH_TIMEOUT_MS): Promise<Map<string, string>> {
 	const memo = hostMemo;
-	if (memo !== undefined && Date.now() - memo.at < HOST_MEMO_TTL_MS) return memo.promise;
-	const promise = raceHostFetch(log);
-	hostMemo = { at: Date.now(), promise };
-	return promise;
+	if (memo !== undefined && memo.failed !== true && Date.now() - memo.at < HOST_MEMO_TTL_MS) return memo.promise;
+	const entry: HostMemoEntry = {
+		at: Date.now(),
+		promise: raceHostFetch(log, timeoutMs).then(({ map, failed }) => {
+			entry.failed = failed;
+			return map;
+		}),
+	};
+	hostMemo = entry;
+	return entry.promise;
 }
 
-async function raceHostFetch(log: (line: string) => void): Promise<Map<string, string>> {
+async function raceHostFetch(log: (line: string) => void, timeoutMs: number): Promise<{ map: Map<string, string>; failed: boolean }> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let noted = false;
 	const note = (line: string): void => {
@@ -258,15 +278,15 @@ async function raceHostFetch(log: (line: string) => void): Promise<Map<string, s
 		}
 	};
 	const timeout = new Promise<"timeout">((resolve) => {
-		timer = setTimeout(() => resolve("timeout"), HOST_FETCH_TIMEOUT_MS);
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
 	});
 	try {
 		const outcome = await Promise.race([buildModelHosts(note), timeout]);
 		if (outcome === "timeout") {
 			note(HOSTS_UNAVAILABLE_NOTE);
-			return new Map();
+			return { map: new Map(), failed: true };
 		}
-		return outcome;
+		return { map: outcome, failed: noted };
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
 	}

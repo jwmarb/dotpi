@@ -40,8 +40,8 @@ const BAR = "#4472b8";
  * @param diff — the diff against the prior sidecar: `open` fired in both runs
  *   (the current row), `closed` fired in the prior run and is gone (the
  *   prior row), `fresh` is new. The two derive from ONE array: `diff` is
- * @param proxyHost — the proxy's origin hostname (the driver reads it from LITELLM_BASE_URL): a row whose host is the proxy reads self-hosted whatever its name shape. Undefined → the classification falls to the host's shape alone.
  *   `diffOpportunities(prior, opportunities)` over this same `opportunities`.
+ * @param proxyHost — the proxy's origin hostname (the driver reads it from LITELLM_BASE_URL): a row whose host is the proxy reads self-hosted whatever its name shape. Undefined → the classification falls to the host's shape alone.
  */
 export function renderReport(metrics: Metrics, opportunities: readonly Opportunity[], diff: OpportunityDiff, proxyHost?: string): string {
 	const sources = new Map<string, string[]>();
@@ -306,6 +306,11 @@ const escapeHtml = (text: string): string =>
 
 /** The hostname of a served_by value: a bare host in practice — a URL or a `host:port` still yields its name. */
 const hostnameOf = (value: string): string => {
+	// The URL parse reads a scheme-valued value (`http://litellm.lan:4000`) as
+	// its hostname; the split fallback covers the bare `host:port`, which the
+	// parser reads as scheme:opaque (empty hostname).
+	const name = new URL(value, "http://" + value).hostname;
+	if (name !== "") return name;
 	const first = value.split("/")[0] ?? value;
 	return first.split(":")[0] ?? first;
 };
