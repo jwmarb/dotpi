@@ -1,0 +1,240 @@
+/**
+ * The pure core of the meta-harness loop: the state/candidate types, the
+ * loop's paths, the blended live score, and the model-ref hash — the parts
+ * every other layer (the CLI driver, the `/harness-loop` command, the fixture
+ * suite) sits on. Pure: no pi import, no writes, no I/O beyond the reads the
+ * functions name, so it loads from any top level and is trivially testable
+ * against a scratch dir.
+ *
+ * ## What is scored, and why it blends
+ *
+ * A candidate is judged by the same quantity the two-split gate consumes:
+ * `score = pooledCriterionRate + allpass_weight * allPassRate − cost_lambda * tokens / 1_000_000`.
+ * The rates measure *capability* — the criterion pass rate pooled over the
+ * measurable trials, and the share of trials that passed everything — while
+ * the cost term charges every token of every trial, completed or not, so a
+ * candidate that wins by spending is charged for spending. The weights and
+ * limits are the spec's, verbatim: `allpass_weight = 0.5`, `cost_lambda =
+ * 0.005`, `min_delta = 0.01`, `trials = 3`.
+ *
+ * A trial with no criteria is unmeasurable: it contributes to no rate, and
+ * its tokens/cost still sum — an incomplete trial is charged, not ignored.
+ * Rates are 0 when nothing is measurable, never NaN: the promotion rule
+ * compares numbers, and a NaN would compare false everywhere.
+ *
+ * ## The model-ref hash
+ *
+ * The loop is frozen in the model; a model ref that changed mid-run refuses
+ * to continue. The hash is the fingerprint of the frozen ref: the settings
+ * `model` and `modelFallback` keys plus every `agents/*.md` file's frontmatter
+ * `model:` line, keyed by the file's basename. Anything that edits the ref
+ * changes the hash; the comparison is the hash, not a reread of two files.
+ * One parser per format: the settings read is `readSettingsKey`, the agent
+ * frontmatter read is `frontmatterOf`.
+ *
+ * @module lib/harness-loop
+ */
+
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+
+import { frontmatterOf } from "./agents.js";
+import { readSettingsKey } from "./settings.js";
+
+// ---------------------------------------------------------------------------
+// Scoring constants — the spec's, verbatim
+// ---------------------------------------------------------------------------
+
+/** `allpass_weight`: the weight of the all-pass share in the blended score. */
+export const ALLPASS_WEIGHT = 0.5;
+
+/** `cost_lambda`: the per-million-token cost charged to the blended score. */
+export const COST_LAMBDA = 0.005;
+
+/** `min_delta`: the margin a candidate must beat the rescored incumbent by. */
+export const MIN_DELTA = 0.01;
+
+/** `trials`: the live trials each candidate is scored over. */
+export const TRIALS = 3;
+
+/** The wall-clock budget of one live trial, in milliseconds. */
+export const MAX_WALL_MS = 600_000;
+
+/** The turn budget of one live trial. */
+export const MAX_TURNS = 30;
+
+/** The USD budget of one live trial. */
+export const MAX_BUDGET_USD = 20;
+
+/** The tunable half of the scoring constants, for state and for comparison. */
+export interface Weights {
+  readonly allpassWeight: number;
+  readonly costLambda: number;
+  readonly minDelta: number;
+}
+
+/** The spec's weights: {@link ALLPASS_WEIGHT}, {@link COST_LAMBDA}, {@link MIN_DELTA}. */
+export const DEFAULT_WEIGHTS: Weights = {
+  allpassWeight: ALLPASS_WEIGHT,
+  costLambda: COST_LAMBDA,
+  minDelta: MIN_DELTA,
+};
+
+// ---------------------------------------------------------------------------
+// Trial results
+// ---------------------------------------------------------------------------
+
+/** One rubric criterion of one trial's outcome. */
+export interface CriterionOutcome {
+  readonly id: string;
+  readonly pass: boolean;
+}
+
+/** One trial of one fixture: its criteria, its cost, and whether it ran to completion. */
+export interface TrialResult {
+  readonly fixtureId: string;
+  readonly trial: number;
+  readonly criteria: readonly CriterionOutcome[];
+  readonly tokens: number;
+  readonly cost: number;
+  readonly completed: boolean;
+}
+
+/** The blended score of a set of trials: the capability rates, the cost, and the sum. */
+export interface LiveScore {
+  readonly pooledCriterionRate: number;
+  readonly allPassRate: number;
+  readonly tokens: number;
+  readonly cost: number;
+  readonly score: number;
+}
+
+/**
+ * The blended live score: `pooledCriterionRate + allpassWeight *
+ * allPassRate − costLambda * tokens / 1_000_000`.
+ *
+ * The rates are computed over the completed trials that carry ≥1 criterion;
+ * a criterion-less trial contributes to no rate (it is unmeasurable) and its
+ * tokens/cost always sum (it is charged). Rates are 0 when nothing is
+ * measurable, so a score is always finite.
+ *
+ * @param trials - the trial results, completed or not.
+ * @param weights - the blended weights (the spec's by default).
+ */
+export function scoreLive(trials: readonly TrialResult[], weights: Weights): LiveScore {
+  const measurable = trials.filter((t) => t.completed && t.criteria.length > 0);
+  const criterionTotal = measurable.reduce((n, t) => n + t.criteria.length, 0);
+  const criterionPass = measurable.reduce((n, t) => n + t.criteria.filter((c) => c.pass).length, 0);
+  const allPass = measurable.filter((t) => t.criteria.every((c) => c.pass)).length;
+  const pooledCriterionRate = criterionTotal > 0 ? criterionPass / criterionTotal : 0;
+  const allPassRate = measurable.length > 0 ? allPass / measurable.length : 0;
+  const tokens = trials.reduce((n, t) => n + t.tokens, 0);
+  const cost = trials.reduce((n, t) => n + t.cost, 0);
+  const score = pooledCriterionRate + weights.allpassWeight * allPassRate - (weights.costLambda * tokens) / 1_000_000;
+  return { pooledCriterionRate, allPassRate, tokens, cost, score };
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/** The loop's state paths, all under `<agentDir>/analytics/meta-harness/`. */
+export interface LoopPaths {
+  readonly root: string;
+  readonly stateFile: string;
+  readonly frontierFile: string;
+  readonly historyFile: string;
+  readonly provenanceFile: string;
+  readonly iterationsDir: string;
+  readonly fixturesDir: string;
+  readonly frontierDir: string;
+}
+
+/**
+ * The loop's paths under the gitignored `analytics/meta-harness/` subtree.
+ *
+ * One owner for the layout: the state file, the frontier, the history, the
+ * provenance, and the per-iteration and fixture directories all resolve from
+ * here, so no caller ever writes `analytics/meta-harness` by hand.
+ *
+ * @param agentDirPath - the agent directory the loop lives under.
+ */
+export function loopPaths(agentDirPath: string): LoopPaths {
+  const root = join(agentDirPath, "analytics", "meta-harness");
+  return {
+    root,
+    stateFile: join(root, "loop_state.json"),
+    frontierFile: join(root, "frontier.json"),
+    historyFile: join(root, "history.jsonl"),
+    provenanceFile: join(root, "provenance.jsonl"),
+    iterationsDir: join(root, "iterations"),
+    fixturesDir: join(root, "fixtures"),
+    frontierDir: join(root, "frontier"),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The model-ref hash
+// ---------------------------------------------------------------------------
+
+/**
+ * The fingerprint of the frozen model ref: the settings `model` and
+ * `modelFallback` keys, plus every `agents/*.md` file's frontmatter `model:`
+ * line, keyed by the file's basename, all hashed together.
+ *
+ * The inputs are read, never written, and one parser per format: the settings
+ * read is `readSettingsKey`, the frontmatter read is `frontmatterOf`. A
+ * missing agents directory, an unreadable file, or a file without a `model:`
+ * line contributes nothing — the hash is of what is there. The algorithm is
+ * sha256: the test asserts a 64-hex digest (a sha1 would be 40).
+ *
+ * @param agentDirPath - the agent directory to fingerprint.
+ * @returns the hex digest, 64 characters.
+ */
+export function modelRefHash(agentDirPath: string): string {
+  const settings = JSON.stringify([readSettingsKey("model", agentDirPath), readSettingsKey("modelFallback", agentDirPath)]);
+  const agentsDir = join(agentDirPath, "agents");
+  let files: string[];
+  try {
+    files = readdirSync(agentsDir)
+      .filter((f) => f.endsWith(".md"))
+      .sort();
+  } catch {
+    files = [];
+  }
+  const agentParts = files.map((f) => {
+    let model = "";
+    try {
+      model = frontmatterOf(readFileSync(join(agentsDir, f), "utf-8"))?.match(/^\s*model\s*:\s*(.*)$/m)?.[1]?.trim() ?? "";
+    } catch {
+      model = ""; // one unreadable file costs only itself
+    }
+    return `${basename(f)}\0${model}`;
+  });
+  return createHash("sha256").update(settings + agentParts.join("")).digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Loop state and the frontier record — the types later tasks write
+// ---------------------------------------------------------------------------
+
+/** The loop's persistent state: where it is, what it is frozen at, and its own weights. */
+export interface LoopState {
+  readonly iteration: number;
+  readonly frontierId: string;
+  readonly modelRefHash: string;
+  readonly weights: Weights;
+  readonly startedAt: string;
+  readonly frontierScore: number;
+  readonly frontierEvidence: readonly TrialResult[];
+}
+
+/** One frontier entry: the candidate a promotion accepted, and its score. */
+export interface FrontierRecord {
+  readonly id: string;
+  readonly iteration: number;
+  readonly candidateDir: string;
+  readonly score: number;
+  readonly createdAt: string;
+}
