@@ -55,7 +55,9 @@ export async function runHarnessLoop(arg: string, ctx: HarnessLoopContext, run: 
 		return;
 	}
 	try {
-		ctx.ui.notify(await run(parsed));
+		// The driver's log lines are the run's progress: inside the session they
+		// belong on the notify channel, not on raw stdout.
+		ctx.ui.notify(await run({ ...parsed, log: (line) => ctx.ui.notify(line) }));
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		ctx.ui.notify(`harness-loop: ${message} — loop state: ${loopPaths(agentDir()).root}`, "error");
