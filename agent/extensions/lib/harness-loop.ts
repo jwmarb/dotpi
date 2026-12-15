@@ -408,6 +408,23 @@ function modelRefOf(text: string): string | null {
 }
 
 /**
+ * Whether a text carries a non-empty model ref: settings JSON beyond the
+ * all-empty serialization, or agent frontmatter with a `model:` or
+ * `fallback_models:` value. Used for a NEW surface file, whose absent
+ * "before" has no comparable ref: a new file WITH a model ref changes the
+ * frozen ref, one without it does not. Pure: strings in, a verdict out.
+ */
+function hasModelRef(text: string): boolean {
+  const settings = settingsModelRef(text);
+  if (settings !== null) {
+    const empty = [...SETTINGS_REF_KEYS.map(() => JSON.stringify("")), JSON.stringify(null)].join("\u0000");
+    return settings !== empty;
+  }
+  const ref = frontmatterModelRef(text);
+  return ref !== null && ref !== "\u0000";
+}
+
+/**
  * Whether the model ref changed between two texts of the same shape —
  * settings JSON (every ref key compared, `modelFallback` structurally) or
  * agent frontmatter (via {@link parseAgentFile}, with a line extractor as
@@ -425,13 +442,32 @@ export function modelRefChanged(before: string, after: string): boolean {
   return beforeRef !== afterRef;
 }
 
-/** What the audit inspects: the candidate's changes, the strings its sessions touched, the held-out refs, and the model ref before and after. */
+/** One model-ref surface file's before/after pair: `before` is `null` when the frontier carries no such file — the candidate created it. */
+export interface ModelRefSurface {
+  readonly path: string;
+  readonly before: string | null;
+  readonly after: string;
+}
+
+/**
+ * What the audit inspects: the candidate's changes, the strings its sessions
+ * touched, the held-out refs, and the model ref before and after. Each
+ * changed model-ref surface file is checked against its OWN {@link
+ * ModelRefSurface} pair (`modelRefSurfaces`) — a new surface file's `null`
+ * before is read as {@link hasModelRef}(after): a new file WITH a model ref
+ * changes the frozen ref, one without it does not. `modelRefBefore`/
+ * `modelRefAfter` are the single-pair fallback for callers holding one
+ * surface in hand; `modelRefUnreadable` names the surface files whose text
+ * could not be read — a recorded violation, never a silent skip.
+ */
 export interface AuditInput {
   readonly changed: readonly string[];
   readonly touched: readonly string[];
   readonly heldOutRefs: readonly string[];
   readonly modelRefBefore?: string;
   readonly modelRefAfter?: string;
+  readonly modelRefSurfaces?: readonly ModelRefSurface[];
+  readonly modelRefUnreadable?: readonly string[];
 }
 
 /** The audit's verdict: `clean` when there are no violations, every violation named. */
@@ -445,9 +481,11 @@ export interface AuditResult {
  * {@link isFrozenPath} is a violation naming the path; a changed path that
  * is not a recognizable repo-relative path (absolute, drive-lettered, `..`,
  * empty) is `path-unrecognized:`, one outside `agent/` is `outside-harness:`;
- * (b) a changed `agent/settings.json` or `agent/agents/*.md` whose model ref
- * changed is a violation — the ref is frozen even where the file is
- * editable; (c) each `heldOutRefs` entry (a held-out fixture id AND its
+ * (b) a changed `agent/settings.json` or `agent/agents/*.md` whose model
+ * ref changed is a violation — the ref is frozen even where the file is
+ * editable; each surface file is read from its own before/after pair, a new
+ * surface file counted by {@link hasModelRef}, an unreadable one named;
+ * (c) each `heldOutRefs` entry (a held-out fixture id AND its
  * corpus path) appearing in any `touched` string is a `leakage:` violation —
  * a proposer session that read the held-out split before any live replay
  * runs.
@@ -471,10 +509,18 @@ export function auditCandidate(input: AuditInput): AuditResult {
       continue;
     }
     const modelRefSurface = path === "agent/settings.json" || /^agent\/agents\/[^/]+\.md$/.test(path);
-    if (modelRefSurface && input.modelRefBefore !== undefined && input.modelRefAfter !== undefined && modelRefChanged(input.modelRefBefore, input.modelRefAfter)) {
-      violations.push(`model-ref: ${path}`);
+    if (modelRefSurface) {
+      const surface = input.modelRefSurfaces?.find((s) => normalizeRepoPath(s.path) === path);
+      let changedRef = false;
+      if (surface !== undefined) {
+        changedRef = surface.before === null ? hasModelRef(surface.after) : modelRefChanged(surface.before, surface.after);
+      } else if (input.modelRefBefore !== undefined && input.modelRefAfter !== undefined) {
+        changedRef = modelRefChanged(input.modelRefBefore, input.modelRefAfter);
+      }
+      if (changedRef) violations.push(`model-ref: ${path}`);
     }
   }
+  for (const unreadable of input.modelRefUnreadable ?? []) violations.push(`model-ref-unreadable: ${unreadable}`);
   for (const ref of input.heldOutRefs) {
     if (input.touched.some((touched) => touched.includes(ref))) {
       violations.push(`leakage: ${ref}`);
@@ -687,13 +733,15 @@ export function diffTrees(aDir: string, bDir: string): string[] {
  * output) or the snapshot's own agent-relative shape; a leading `agent/`
  * segment is stripped for resolution. A path that is not repo-relative —
  * empty, absolute, or carrying a `..` segment — throws rather than writing
- * outside the live dir. A file the snapshot lacks is skipped — a rollback
- * never invents a file.
+ * outside the live dir. A file the snapshot lacks is removed from the live
+ * tree when present — the proposer deleted it, so the live tree loses it too
+ * (a rollback's restore set never names a missing file, so a rollback never
+ * invents one); a file absent from both is a no-op.
  *
  * @param frontierSnapshot - the snapshot agent dir to copy from.
  * @param liveAgentDir - the live agent dir to install into.
  * @param files - the paths to install, either shape.
- * @returns the paths actually written, in the shapes given.
+ * @returns the paths actually written or removed, in the shapes given.
  */
 export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, files: readonly string[]): string[] {
   const written: string[] = [];
@@ -701,10 +749,15 @@ export function applyToLiveTree(frontierSnapshot: string, liveAgentDir: string, 
     const rel = normalizeRepoPath(file).replace(/^agent\//, "");
     if (!isRepoRelativePath(rel)) throw new Error(`applyToLiveTree: not repo-relative: "${file}"`);
     const src = join(frontierSnapshot, ...rel.split("/"));
-    if (!existsSync(src)) continue;
     const dest = join(liveAgentDir, ...rel.split("/"));
-    mkdirSync(dirname(dest), { recursive: true });
-    copyFileSync(src, dest);
+    if (existsSync(src)) {
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(src, dest);
+    } else if (existsSync(dest)) {
+      rmSync(dest, { force: true }); // the proposer deleted it: the live tree loses it too
+    } else {
+      continue;
+    }
     written.push(file);
   }
   return written;
@@ -857,6 +910,19 @@ function readJsonl(file: string): unknown[] {
     }
   }
   return out;
+}
+
+/**
+ * A file's text, or `undefined` when it cannot be read — the driver's
+ * model-ref audit uses this to tell "no file" from "unreadable": a missing
+ * before is a new file, an unreadable one is a recorded violation.
+ */
+function tryReadFile(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf-8");
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1056,6 +1122,7 @@ export interface RunLoopOptions {
   readonly restart?: boolean;
   readonly maxBudgetUsd?: number;
   readonly corpus?: CorpusSeam;
+  readonly findings?: readonly Opportunity[];
   readonly proposer: Proposer;
   readonly evaluator: Evaluator;
   readonly log?: (line: string) => void;
@@ -1079,12 +1146,16 @@ function writeFrontierRecord(paths: LoopPaths, record: FrontierRecord): void {
 
 /**
  * The loop driver: seed-or-resume the state, then per iteration — snapshot the
- * frontier into the candidate dir, run the proposer, audit, run the evaluator
- * (only on a clean audit: a rule violation costs no tokens), decide against
- * the RESCORED incumbent, promote (snapshot, provenance, apply when opted in)
- * or record, and flush the state before the next iteration so an interrupted
- * loop resumes. Stops on the iteration cap, the budget, a model ref that
- * changed (names `--restart`), or a thrown error (logged as a rejection).
+ * frontier into the candidate dir, run the proposer, audit the REAL diff
+ * (diffTrees ∪ the self-report) with every model-ref surface checked against
+ * its own frontier/candidate pair, run the evaluator (only on a clean audit:
+ * a rule violation costs no tokens), decide against the RESCORED incumbent,
+ * promote (snapshot, provenance, apply when opted in) or record. The
+ * iteration advances on every path and the state flushes before the next
+ * iteration, so an interrupted loop resumes; any throw inside an iteration
+ * becomes a rejection record and stops the loop (stoppedBy "error", state
+ * resumable). Stops on the iteration cap, the budget, or a model ref that
+ * changed (names `--restart`).
  *
  * @param options - the dirs, the counts, the budget, and the two seams.
  * @returns the run's summary.
@@ -1126,76 +1197,98 @@ export async function runLoop(options: RunLoopOptions): Promise<LoopSummary> {
   }
   const trials = options.trials ?? TRIALS;
   const effectiveWeights = options.weights ?? state.weights;
+  const findings = options.findings ?? [];
   for (let i = 0; i < wanted; i += 1) {
-    const iteration = state.iteration + 1;
+    const iteration: number = state.iteration + 1;
     const frontierSnapshot = join(paths.frontierDir, state.frontierId);
     // The candidate dir carries a provisional name until the mechanism names
     // its real one — the proposer needs a dir to edit before the mechanism exists.
     const candidateDir = join(paths.iterationsDir, iterationSlug(iteration, "candidate"));
-    snapshotTree(frontierSnapshot, candidateDir);
-    const history = readHistory(paths);
-    let proposal: ProposerResult;
+    const incumbent = scoreLive(state.frontierEvidence, effectiveWeights);
+    const at = new Date().toISOString();
+    let record: IterationRecord;
+    let threw = false;
     try {
-      proposal = await options.proposer({ iteration, slug: iterationSlug(iteration, "candidate"), frontierDir: frontierSnapshot, candidateDir, devFixturesDir: join(paths.fixturesDir, "dev"), sessionLogDir: join(candidateDir, "proposer_sessions"), history, findings: [] });
+      // Defensive: a stale provisional dir from an interrupted run is replaced,
+      // never merged into.
+      if (existsSync(candidateDir)) rmSync(candidateDir, { recursive: true, force: true });
+      snapshotTree(frontierSnapshot, candidateDir);
+      const history = readHistory(paths);
+      const proposal = await options.proposer({ iteration, slug: iterationSlug(iteration, "candidate"), frontierDir: frontierSnapshot, candidateDir, devFixturesDir: join(paths.fixturesDir, "dev"), sessionLogDir: join(candidateDir, "proposer_sessions"), history, findings });
+      const slug = iterationSlug(iteration, proposal.mechanism);
+      const finalDir = iterationDir(paths, iteration, proposal.mechanism);
+      // Defensive: the final dir is unique per iteration; a stale one is replaced.
+      if (existsSync(finalDir)) rmSync(finalDir, { recursive: true, force: true });
+      renameSync(candidateDir, finalDir);
+      // The real change set: the frontier snapshot vs the candidate tree, the
+      // snapshot surface only — the self-report cannot hide an undeclared edit
+      // nor fake a phantom one.
+      const changedReal = diffTrees(frontierSnapshot, finalDir)
+        .map((path) => path.slice("agent/".length))
+        .filter(isSnapshotPath)
+        .map((path) => `agent/${path}`);
+      // The audit sees the union of the real diff and the self-report: an
+      // over-declared path is audited too.
+      const changedAudit = Array.from(new Set([...proposal.changed, ...changedReal])).sort();
+      // Every changed model-ref surface is checked against its OWN before
+      // (the frontier) and after (the candidate) text; a new surface file's
+      // absent before is read as hasModelRef(after), and an unreadable
+      // surface file is a recorded violation, never a silent skip.
+      const surfaces: ModelRefSurface[] = [];
+      const unreadable: string[] = [];
+      for (const changed of changedAudit) {
+        const path = normalizeRepoPath(changed);
+        if (path !== "agent/settings.json" && !/^agent\/agents\/[^/]+\.md$/.test(path)) continue;
+        const rel = path.replace(/^agent\//, "").split("/");
+        const after = tryReadFile(join(finalDir, ...rel));
+        if (after === undefined) {
+          unreadable.push(path);
+          continue;
+        }
+        surfaces.push({ path, before: tryReadFile(join(frontierSnapshot, ...rel)) ?? null, after });
+      }
+      const audit = auditCandidate({ changed: changedAudit, touched: proposal.touched, heldOutRefs: corpus.heldOutRefs(paths), modelRefSurfaces: surfaces, modelRefUnreadable: unreadable });
+      // The evaluator runs only on a clean audit: a rule violation costs no tokens.
+      const evaluation = audit.clean ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
+      if (evaluation !== null) spent += evaluation.cost;
+      if (evaluation === null) {
+        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: 0, at };
+      } else if (evaluation.live === null) {
+        // A red gate: no live spawn ran, the loop reads it as a rejection.
+        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["gate"], cost: evaluation.cost, at };
+      } else {
+        const decision = decidePromotion({ gate: evaluation.gate, audit, candidate: evaluation.live, incumbent, weights: effectiveWeights });
+        record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: changedReal, gateAccepted: evaluation.gate.accepted, audit, liveScore: evaluation.live, incumbentScore: incumbent.score, verdict: decision.promote ? "promoted" : "rejected", reasons: decision.reasons, cost: evaluation.cost, at };
+        if (decision.promote) {
+          const newId = slug;
+          const snapshot = join(paths.frontierDir, newId);
+          snapshotTree(finalDir, snapshot);
+          appendProvenance(paths, [{ id: newId, trigger: proposal.mechanism, effect: `${incumbent.score} → ${evaluation.live.score}`, filesChanged: changedReal, before: String(incumbent.score), after: String(evaluation.live.score), at }]);
+          writeFrontierRecord(paths, { id: newId, iteration, candidateDir: snapshot, score: evaluation.live.score, createdAt: at });
+          if (options.apply) applyToLiveTree(snapshot, liveAgentDir, changedReal);
+          state = { iteration, frontierId: newId, modelRefHash: state.modelRefHash, weights: effectiveWeights, startedAt: state.startedAt, frontierScore: evaluation.live.score, frontierEvidence: evaluation.trials };
+          promoted.push(newId);
+          log(`promoted ${newId} (score ${evaluation.live.score})`);
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log(`iteration ${iteration} threw: ${message} — rejected`);
-      const record: IterationRecord = { iteration, slug: iterationSlug(iteration, "candidate"), mechanism: "", candidateDir, changed: [], gateAccepted: false, audit: { clean: true, violations: [] }, liveScore: null, incumbentScore: scoreLive(state.frontierEvidence, effectiveWeights).score, verdict: "rejected", reasons: [message], cost: 0, at: new Date().toISOString() };
-      appendHistory(paths, record);
-      writeState(paths, { ...state, iteration, weights: effectiveWeights });
-      records.push(record);
+      record = { iteration, slug: iterationSlug(iteration, "candidate"), mechanism: "", candidateDir, changed: [], gateAccepted: false, audit: { clean: true, violations: [] }, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: [message], cost: 0, at };
+      threw = true;
+    }
+    // The iteration advances on EVERY path — promotion, rejection, audit
+    // rejection, red gate, and throw alike: the flushed state is what the next
+    // iteration resumes from, and a repeated number would collide the
+    // provisional and final iteration dirs.
+    state = { ...state, iteration, weights: effectiveWeights };
+    appendHistory(paths, record);
+    writeState(paths, state);
+    records.push(record);
+    if (threw) {
       stoppedBy = "error";
       break;
     }
-    const slug = iterationSlug(iteration, proposal.mechanism);
-    const finalDir = iterationDir(paths, iteration, proposal.mechanism);
-    renameSync(candidateDir, finalDir);
-    // The model-ref surface of the changed paths, before and after, for the audit.
-    let modelRefBefore: string | undefined;
-    let modelRefAfter: string | undefined;
-    const refSurface = proposal.changed.find((p) => {
-      const n = normalizeRepoPath(p);
-      return n === "agent/settings.json" || /^agent\/agents\/[^/]+\.md$/.test(n);
-    });
-    if (refSurface !== undefined) {
-      const rel = normalizeRepoPath(refSurface).replace(/^agent\//, "");
-      try {
-        modelRefBefore = readFileSync(join(liveAgentDir, ...rel.split("/")), "utf-8");
-        modelRefAfter = readFileSync(join(finalDir, ...rel.split("/")), "utf-8");
-      } catch {
-        // one unreadable file costs the audit its model-ref check
-      }
-    }
-    const audit = auditCandidate({ changed: proposal.changed, touched: proposal.touched, heldOutRefs: corpus.heldOutRefs(paths), modelRefBefore, modelRefAfter });
-    const incumbent = scoreLive(state.frontierEvidence, effectiveWeights);
-    // The evaluator runs only on a clean audit: a rule violation costs no tokens.
-    const evaluation = audit.clean ? await options.evaluator({ candidateDir: finalDir, fixtures: corpus.readCorpus(paths), trials, deterministic: HARNESS_FIXTURES }) : null;
-    if (evaluation !== null) spent += evaluation.cost;
-    const at = new Date().toISOString();
-    let record: IterationRecord;
-    if (evaluation === null) {
-      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: false, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: audit.violations, cost: 0, at };
-    } else if (evaluation.live === null) {
-      // A red gate: no live spawn ran, the loop reads it as a rejection.
-      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: evaluation.gate.accepted, audit, liveScore: null, incumbentScore: incumbent.score, verdict: "rejected", reasons: ["gate"], cost: evaluation.cost, at };
-    } else {
-      const decision = decidePromotion({ gate: evaluation.gate, audit, candidate: evaluation.live, incumbent, weights: effectiveWeights });
-      record = { iteration, slug, mechanism: proposal.mechanism, candidateDir: finalDir, changed: proposal.changed, gateAccepted: evaluation.gate.accepted, audit, liveScore: evaluation.live, incumbentScore: incumbent.score, verdict: decision.promote ? "promoted" : "rejected", reasons: decision.reasons, cost: evaluation.cost, at };
-      if (decision.promote) {
-        const newId = slug;
-        const snapshot = join(paths.frontierDir, newId);
-        snapshotTree(finalDir, snapshot);
-        appendProvenance(paths, [{ id: newId, trigger: proposal.mechanism, effect: `${incumbent.score} → ${evaluation.live.score}`, filesChanged: proposal.changed, before: String(incumbent.score), after: String(evaluation.live.score), at }]);
-        writeFrontierRecord(paths, { id: newId, iteration, candidateDir: snapshot, score: evaluation.live.score, createdAt: at });
-        if (options.apply) applyToLiveTree(snapshot, liveAgentDir, proposal.changed);
-        state = { iteration, frontierId: newId, modelRefHash: state.modelRefHash, weights: effectiveWeights, startedAt: state.startedAt, frontierScore: evaluation.live.score, frontierEvidence: evaluation.trials };
-        promoted.push(newId);
-        log(`promoted ${newId} (score ${evaluation.live.score})`);
-      }
-    }
-    appendHistory(paths, record);
-    writeState(paths, { ...state, iteration, weights: effectiveWeights });
-    records.push(record);
     if (options.maxBudgetUsd !== undefined && spent > options.maxBudgetUsd) {
       stoppedBy = "budget";
       log(`budget exhausted (${spent} > ${options.maxBudgetUsd}) — stopping after iteration ${iteration}`);

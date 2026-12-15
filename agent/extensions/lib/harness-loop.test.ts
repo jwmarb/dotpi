@@ -327,6 +327,31 @@ describe("frozen-path audit and promotion decision", () => {
     expect(outside.violations.join("|")).toContain("outside-harness");
   });
 
+  test("auditCandidate: every changed model-ref surface is checked, not just the first", () => {
+    const surfaces = [
+      { path: "agent/agents/a.md", before: "---\nname: a\nmodel: m1\n---\nbody", after: "---\nname: a\nmodel: m2\n---\nbody" },
+      { path: "agent/agents/b.md", before: "---\nname: b\nmodel: m3\n---\nbody", after: "---\nname: b\nmodel: m4\n---\nbody" },
+    ];
+    const a = auditCandidate({ changed: ["agent/agents/a.md", "agent/agents/b.md"], touched: [], heldOutRefs: [], modelRefSurfaces: surfaces });
+    expect(a.clean).toBe(false);
+    expect(a.violations.join("|")).toContain("model-ref: agent/agents/a.md");
+    expect(a.violations.join("|")).toContain("model-ref: agent/agents/b.md");
+  });
+
+  test("auditCandidate: a new surface file with a model ref is a violation, without one it is clean", () => {
+    const withModel = auditCandidate({ changed: ["agent/agents/new.md"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/agents/new.md", before: null, after: "---\nname: new\ndescription: d\nmodel: m1\n---\nbody" }] });
+    expect(withModel.clean).toBe(false);
+    expect(withModel.violations.join("|")).toContain("model-ref: agent/agents/new.md");
+    const without = auditCandidate({ changed: ["agent/agents/new.md"], touched: [], heldOutRefs: [], modelRefSurfaces: [{ path: "agent/agents/new.md", before: null, after: "---\nname: new\ndescription: d\n---\nbody" }] });
+    expect(without.clean).toBe(true);
+  });
+
+  test("auditCandidate: an unreadable model-ref surface file is a recorded violation", () => {
+    const a = auditCandidate({ changed: ["agent/agents/x.md"], touched: [], heldOutRefs: [], modelRefUnreadable: ["agent/agents/x.md"] });
+    expect(a.clean).toBe(false);
+    expect(a.violations.join("|")).toContain("model-ref-unreadable: agent/agents/x.md");
+  });
+
   test("isFrozenPath and auditCandidate: leading ./ and backslashes normalize before matching", () => {
     expect(isFrozenPath("./agent/extensions/lib/analytics-gate.ts")).toBe(true);
     expect(isFrozenPath("agent\\extensions\\lib\\analytics-gate.ts")).toBe(true);
@@ -509,15 +534,16 @@ describe("snapshotTree, diffTrees, applyToLiveTree", () => {
     expect(diffTrees(a, b)).toEqual(["agent/gone.txt", "agent/keep.txt", "agent/new.txt"]);
   });
 
-  test("applyToLiveTree installs only the named files and skips what the snapshot lacks", () => {
+  test("applyToLiveTree installs the named files and removes from live what the snapshot lacks", () => {
     const snap = tmpDir();
     const live = tmpDir();
     mkdirSync(join(snap, "skills", "x"), { recursive: true });
     mkdirSync(join(live, "agents"), { recursive: true });
     writeFileSync(join(snap, "skills", "x", "SKILL.md"), "v2\n");
     writeFileSync(join(live, "agents", "worker.md"), "keep\n");
+    writeFileSync(join(live, "agents", "other.md"), "doomed\n");
     const wrote = applyToLiveTree(snap, live, ["agent/skills/x/SKILL.md", "agent/agents/other.md", "skills/x/SKILL.md"]);
-    expect(wrote).toEqual(["agent/skills/x/SKILL.md", "skills/x/SKILL.md"]);
+    expect(wrote).toEqual(["agent/skills/x/SKILL.md", "agent/agents/other.md", "skills/x/SKILL.md"]);
     expect(readFileSync(join(live, "skills", "x", "SKILL.md"), "utf-8")).toBe("v2\n");
     expect(readFileSync(join(live, "agents", "worker.md"), "utf-8")).toBe("keep\n");
     expect(existsSync(join(live, "agents", "other.md"))).toBe(false);
@@ -729,6 +755,8 @@ interface HarnessOpts {
   readonly maxBudgetUsd?: number;
   readonly weights?: Weights;
   readonly corpus?: CorpusSeam;
+
+  readonly findings?: readonly Opportunity[];
 }
 
 /** The harness's result: the summary, the paths, the log lines, every evaluator call's candidateDir, the final state. */
@@ -777,6 +805,8 @@ async function runHarness(dir: string, opts: HarnessOpts): Promise<HarnessResult
     maxBudgetUsd: opts.maxBudgetUsd,
     weights: opts.weights,
     corpus: opts.corpus,
+
+    findings: opts.findings,
   });
   return { summary, paths, agentDir: dir, log, calls, state: readState(paths) };
 }
@@ -886,6 +916,93 @@ describe("runLoop over the injectable seams", () => {
     expect(r.log.join("\n")).toContain("boom");
     expect(r.summary.iterations[0]!.verdict).toBe("rejected");
   });
+
+  test("two rejected iterations advance the counter: iterations [1, 2], no dir collision, loop completes", async () => {
+    const r = await harness({ proposer: acceptedProposer, evaluator: (live) => evaluatorAt(live, 0), iterations: 2 });
+    expect(r.summary.stoppedBy).toBe("iterations");
+    expect(r.summary.iterations.map((rec) => rec.iteration)).toEqual([1, 2]);
+    expect(readHistory(r.paths).map((rec) => rec.iteration)).toEqual([1, 2]);
+    expect(r.state!.iteration).toBe(2);
+    expect(liveFileOf(r.agentDir)).toBe("original");
+  });
+
+  test("an undeclared model-ref edit in the candidate tree is seen by the audit (frontier vs candidate)", async () => {
+    const swapModel: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "agents", "worker.md"), "---\nname: worker\ndescription: w\nmodel: m9\n---\nbody\n");
+      return { mechanism: "swap the worker's model", changed: [], touched: [] };
+    };
+    const r = await harness({ proposer: swapModel, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("model-ref");
+  });
+
+  test("a new agent file with a model ref is an audit violation; without one it is clean", async () => {
+    const gammaWithModel: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "agents", "gamma.md"), "---\nname: gamma\ndescription: g\nmodel: m7\n---\nbody\n");
+      return { mechanism: "add a gamma agent", changed: [], touched: [] };
+    };
+    const dirty = await harness({ proposer: gammaWithModel, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(dirty.summary.iterations[0]!.reasons.join("|")).toContain("model-ref");
+    const gammaClean: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "agents", "gamma.md"), "---\nname: gamma\ndescription: g\n---\nbody\n");
+      return { mechanism: "add a gamma agent", changed: [], touched: [] };
+    };
+    const clean = await harness({ proposer: gammaClean, evaluator: (live) => evaluatorAt(live, 0.8) });
+    expect(clean.summary.iterations[0]!.verdict).toBe("promoted");
+  });
+
+  test("an undeclared edit is detected by the real diff, applied on --apply, and reported", async () => {
+    const sneaky: Proposer = async (req) => {
+      writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "sneaky\n");
+      return { mechanism: "sneaky edit", changed: [], touched: [] };
+    };
+    const r = await harness({ proposer: sneaky, evaluator: (live) => evaluatorAt(live, 0.8), apply: true });
+    expect(r.summary.iterations[0]!.changed).toEqual([EDITED]);
+    expect(readProvenance(r.paths)[0]!.filesChanged).toEqual([EDITED]);
+    expect(liveFileOf(r.agentDir)).toBe("sneaky");
+  });
+
+  test("a deleted candidate file is removed from the live tree on --apply", async () => {
+    const deleter: Proposer = async (req) => {
+      rmSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"));
+      return { mechanism: "drop the analytics file", changed: [], touched: [] };
+    };
+    const r = await harness({ proposer: deleter, evaluator: (live) => evaluatorAt(live, 0.8), apply: true });
+    expect(r.summary.iterations[0]!.changed).toEqual([EDITED]);
+    expect(readProvenance(r.paths)[0]!.filesChanged).toEqual([EDITED]);
+    expect(existsSync(join(r.agentDir, "extensions", "lib", "analytics.ts"))).toBe(false);
+  });
+
+  test("supplied findings reach the proposer request", async () => {
+    const seen: ProposerRequest[] = [];
+    const capturing: Proposer = async (req) => {
+      seen.push(req);
+      return { mechanism: MECHANISM, changed: [EDITED], touched: [] };
+    };
+    const finding: Opportunity = { id: "fnd1", rule: "wake-boundary", scope: "global", detail: "a wake miscounted", value: 1, threshold: 2 };
+    const r = await harness({ proposer: capturing, evaluator: (live) => evaluatorAt(live, 0.8), findings: [finding] });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.findings).toEqual([finding]);
+    expect(r.summary.iterations[0]!.verdict).toBe("promoted");
+  });
+
+  test("an evaluator throw becomes a rejection record and stops the loop with the live tree untouched", async () => {
+    let calls = 0;
+    const flaky: Evaluator = (req) => {
+      calls += 1;
+      if (calls === 1) return evaluatorAt(req.candidateDir, 0.8)(req); // the seed baseline
+      throw new Error("eval died");
+    };
+    const r = await harness({ proposer: acceptedProposer, evaluator: () => flaky, iterations: 2 });
+    expect(r.summary.stoppedBy).toBe("error");
+    expect(r.summary.iterations).toHaveLength(1);
+    expect(r.summary.iterations[0]!.verdict).toBe("rejected");
+    expect(r.summary.iterations[0]!.reasons.join("|")).toContain("eval died");
+    expect(r.log.join("\n")).toContain("eval died");
+    expect(liveFileOf(r.agentDir)).toBe("original");
+    expect(r.state!.iteration).toBe(1);
+  });
+
 });
 
 describe("renderProposerPrompt and summarizeLoop", () => {
