@@ -39,7 +39,8 @@ const BAR = "#4472b8";
  * @param opportunities — this run's findings: the key findings' bullets.
  * @param diff — the diff against the prior sidecar: `open` fired in both runs
  *   (the current row), `closed` fired in the prior run and is gone (the
- *   prior row), `fresh` is new.
+ *   prior row), `fresh` is new. The two derive from ONE array: `diff` is
+ *   `diffOpportunities(prior, opportunities)` over this same `opportunities`.
  */
 export function renderReport(metrics: Metrics, opportunities: readonly Opportunity[], diff: OpportunityDiff): string {
 	const sources = new Map<string, string[]>();

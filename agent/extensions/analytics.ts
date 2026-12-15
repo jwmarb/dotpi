@@ -1,0 +1,121 @@
+/**
+ * analytics extension — the `/analytics` command: the analytics engine's
+ * compact in-session summary.
+ *
+ * `agent/extensions/analytics.ts` is a top-level extension, so its tests live
+ * in `lib/analytics.test.ts` (house pattern: the test imports the top-level
+ * file directly — see `changed-files.test.ts`). Registered only in the
+ * orchestrator: it bails on `PI_SUBAGENT_RUN_ID` (the inverse of `todo.ts`,
+ * which registers only in children) — the summary is a session-level view a
+ * child neither needs nor should spend its tokens on.
+ *
+ * `/analytics [--report]` runs the driver (`scripts/analytics-report.ts`'s
+ * `generateReport`, with its own defaults: corpus = this agent dir, out =
+ * `<corpus>/analytics`) and notifies the compact summary: the sample size and
+ * cost, the top wall-time segments, the opportunities (the first
+ * {@link SUMMARY_OPPORTUNITY_CAP}, the rest pointed at the report), and the
+ * report path. The driver writes the artifacts on every invocation — its
+ * documented job, and the outputs are gitignored — so `--report` is the
+ * explicit form of the same action, not a second behaviour.
+ */
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import { generateReport, parseDriverArgs } from "../../scripts/analytics-report.js";
+import { opportunities, type Metrics, type Opportunity, type Segments } from "./lib/analytics.js";
+
+/** The segment labels in the engine's segment order — the summary's top-segment ranking walks them. */
+const SEGMENT_LABELS = ["model", "tool", "subagent", "compaction", "gap"] as const;
+
+/** The opportunities the summary lists; the rest are pointed at the report (the renderer's key-findings shape, compacted). */
+const SUMMARY_OPPORTUNITY_CAP = 3;
+
+/** The wall-time segments the summary lists, by attributed time; the rest are the gap's own share of the story. */
+const SUMMARY_SEGMENT_CAP = 3;
+
+/** A millisecond span, humanized — the renderer's `formatMs` shape (its private twin; the extension stays self-contained). */
+const formatDuration = (ms: number): string =>
+	ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${(ms / 60_000).toFixed(1)} min`;
+
+/** The sum of every task's segments — the renderer's `segmentTotals` shape (its private twin): the sample-level segment view the top-segment line ranks. */
+const segmentTotals = (metrics: Metrics): Segments => {
+	const sum: Segments = { modelMs: 0, toolMs: 0, subagentMs: 0, compactionMs: 0, gapMs: 0 };
+	for (const tm of metrics.perTask) {
+		sum.modelMs += tm.segments.modelMs;
+		sum.toolMs += tm.segments.toolMs;
+		sum.subagentMs += tm.segments.subagentMs;
+		sum.compactionMs += tm.segments.compactionMs;
+		sum.gapMs += tm.segments.gapMs;
+	}
+	return sum;
+};
+
+/**
+ * The compact in-session summary: the sample size and cost, the top
+ * wall-time segments ({@link SUMMARY_SEGMENT_CAP}), the opportunities (the
+ * first {@link SUMMARY_OPPORTUNITY_CAP}, the rest pointed at the report), and
+ * the report path. Pure: the strings the command notifies.
+ *
+ * @param metrics — the run's metrics: the sample, its totals.
+ * @param opps — the run's opportunities: the findings' bullets and count.
+ * @param reportPath — where the driver wrote the report.
+ */
+export function analyticsSummary(metrics: Metrics, opps: readonly Opportunity[], reportPath: string): string {
+	const seg = segmentTotals(metrics);
+	const ranked = SEGMENT_LABELS
+		.map((label) => ({ label, ms: seg[`${label}Ms`] }))
+		.filter((entry) => entry.ms > 0)
+		.sort((a, b) => b.ms - a.ms);
+	const segments =
+		ranked.length === 0
+			? "none — no tasks in the sample"
+			: ranked
+					.slice(0, SUMMARY_SEGMENT_CAP)
+					.map((entry) => `${entry.label} ${formatDuration(entry.ms)}`)
+					.join(" · ");
+	const findings =
+		opps.length === 0
+			? "no rule fired on this sample"
+			: [
+					...opps.slice(0, SUMMARY_OPPORTUNITY_CAP).map((o) => `${o.rule} on ${o.scope}: ${o.detail}`),
+					...(opps.length > SUMMARY_OPPORTUNITY_CAP ? [`…and ${opps.length - SUMMARY_OPPORTUNITY_CAP} more — see the report`] : []),
+				].join("; ");
+	return [
+		`Analytics — ${metrics.samples.tasks} task(s), ${metrics.samples.runs} child run(s), cost $${metrics.totals.total.toFixed(2)}`,
+		`Top segments: ${segments}`,
+		`Opportunities (${opps.length}): ${findings}`,
+		`Report: ${reportPath}`,
+	].join("\n");
+}
+
+export default function (pi: ExtensionAPI) {
+	// The orchestrator has the session view; a child neither needs it nor
+	// should spend its tokens on it (the inverse of todo.ts's guard).
+	if (process.env.PI_SUBAGENT_RUN_ID) return;
+
+	pi.registerCommand("analytics", {
+		description: "Print the analytics summary: top segments, top opportunities, report path",
+		handler: async (args, ctx) => {
+			const arg = args.trim();
+			if (arg !== "" && arg !== "--report") {
+				ctx.ui.notify("usage: /analytics [--report]", "warning");
+				return;
+			}
+			// The driver's own defaults: corpus = this agent dir, out = <corpus>/analytics.
+			const parsed = parseDriverArgs([]);
+			if (typeof parsed === "string") {
+				// Unreachable with the empty argv (the defaults branch) — the type
+				// demands the branch; the driver's entry point shapes it the same way.
+				ctx.ui.notify(parsed, "error");
+				return;
+			}
+			const notes: string[] = [];
+			const result = generateReport({
+				...parsed,
+				excludeSessionFile: ctx.sessionManager.getSessionFile(),
+				log: (line) => notes.push(line),
+			});
+			const opps = opportunities(result.metrics);
+			ctx.ui.notify([...notes, analyticsSummary(result.metrics, opps, result.reportPath)].join("\n"), "info");
+		},
+	});
+}

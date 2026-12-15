@@ -4,7 +4,8 @@
  * (lib/analytics.ts) — the analytics engine's single reader of session JSONL,
  * its task splitter, its wall-time segmenter, the per-task totals +
  * named-threshold findings that build on them, and the provenance store the
- * improvement loop diffs against.
+ * improvement loop diffs against — plus the `/analytics` command
+ * (agent/extensions/analytics.ts): its summary builder and its registration.
  *
  * Run from the repo root: `bun test agent/extensions/lib/analytics.test.ts`
  */
@@ -35,6 +36,7 @@ import {
 	WAKE_PREFIXES,
 	writeSidecar,
 } from "./analytics.js";
+import analyticsExtension, { analyticsSummary } from "../analytics.js";
 import { exitPath, formatExitSidecar, runDir } from "../subagent-herdr/rundir.js";
 
 /** Writes a synthetic transcript to a unique tmp path and returns it. */
@@ -835,5 +837,56 @@ describe("sidecar", () => {
 		writeFileSync(path, JSON.stringify({ window: { startTs: 1, endTs: 2 }, tasks: [], opportunities: [{ id: "a", rule: "high-gap-share", scope: "global", detail: "d", value: 0.3, threshold: 0.25 }, { id: "b", rule: "high-tool-share" }] }));
 		const prior = readPriorSidecar(path);
 		expect(prior?.opportunities.map((o) => o.id)).toEqual(["a"]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// /analytics command (agent/extensions/analytics.ts)
+// ---------------------------------------------------------------------------
+
+describe("/analytics", () => {
+	type Command = { description?: string; handler: (args: string, ctx: never) => Promise<void> };
+
+	/** The fake pi `sessions.test.ts` uses: `registerCommand` captures, and the registration is the whole contract the child-bail test reads. */
+	const register = (): Map<string, Command> => {
+		const commands = new Map<string, Command>();
+		analyticsExtension({ registerCommand: (name: string, def: Command) => void commands.set(name, def) } as never);
+		return commands;
+	};
+
+	test("the summary contains the top segment and the opportunity count", () => {
+		const metrics = metricsOf(metricsFixture());
+		const summary = analyticsSummary(metrics, opportunities(metrics), "/tmp/analytics/report.html");
+		// The fixture's top segment: the child's 3 s subagent span beats the
+		// parent's 2.5 s model time; the fixture fires three opportunities.
+		expect(summary).toContain("subagent");
+		expect(summary).toContain("Opportunities (3)");
+		expect(summary).toContain("/tmp/analytics/report.html");
+	});
+
+	test("a child context (PI_SUBAGENT_RUN_ID) registers nothing", () => {
+		const saved = process.env.PI_SUBAGENT_RUN_ID;
+		process.env.PI_SUBAGENT_RUN_ID = "sub-test";
+		let commands: Map<string, Command>;
+		try {
+			commands = register();
+		} finally {
+			if (saved === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = saved;
+		}
+		expect(commands.size).toBe(0);
+	});
+
+	test("the parent registers /analytics", () => {
+		const saved = process.env.PI_SUBAGENT_RUN_ID;
+		delete process.env.PI_SUBAGENT_RUN_ID;
+		let commands: Map<string, Command>;
+		try {
+			commands = register();
+		} finally {
+			if (saved === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = saved;
+		}
+		expect(commands.has("analytics")).toBe(true);
 	});
 });
