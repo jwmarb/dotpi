@@ -43,6 +43,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { parseAgentFile } from "./agents.js";
+import type { GateResult } from "./analytics-gate.js";
 import { readAgentSettings } from "./settings.js";
 
 // ---------------------------------------------------------------------------
@@ -239,6 +240,188 @@ export function modelRefHash(agentDirPath: string): string {
     return isAgent ? [`${basename(f)}\0${model}\0${fallbacks}`] : [];
   });
   return createHash("sha256").update(settings + agentParts.join("")).digest("hex");
+}
+// ---------------------------------------------------------------------------
+// Frozen paths, the leakage audit, and the promotion rule
+// ---------------------------------------------------------------------------
+
+/**
+ * The spec's frozen list, verbatim: paths a candidate may never edit — the
+ * loop's own machinery, the gate, the fixture manifest and baselines, the
+ * loop state, and the model refs. Matching is the minimal glob: `**` spans
+ * `/`, `*` stops at `/`.
+ */
+export const FROZEN_PATTERNS: readonly string[] = [
+  "agent/extensions/lib/harness-loop.ts",
+  "agent/extensions/lib/harness-loop-fixtures.ts",
+  "agent/extensions/lib/harness-loop-replay.ts",
+  "agent/extensions/lib/harness-loop*.ts",
+  "agent/extensions/harness-loop.ts",
+  "agent/extensions/lib/analytics-gate.ts",
+  "agent/extensions/lib/analytics-fixtures.ts",
+  "scripts/harness-loop*",
+  "agent/analytics/meta-harness/**",
+];
+
+/** One glob in its regex form: `**` matches across `/`, `*` stops at `/`, the rest literal. */
+function patternMatcher(pattern: string): RegExp {
+  let source = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "*" && pattern[i + 1] === "*") {
+      source += ".*";
+      i += 1;
+    } else if (ch === "*") {
+      source += "[^/]*";
+    } else {
+      source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+const FROZEN_MATCHERS = FROZEN_PATTERNS.map(patternMatcher);
+
+/** A repo path in its normalized POSIX form: backslashes to slashes, a leading `./` stripped. */
+function normalizeRepoPath(repoPath: string): string {
+  return repoPath.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+/**
+ * Whether a repo-relative path is frozen — the candidate may never edit it.
+ * Patterns are the spec's, verbatim ({@link FROZEN_PATTERNS}); the path is
+ * normalized to POSIX (strip a leading `./`, collapse `\\`) before matching.
+ *
+ * @param repoPath - the repo-relative path, POSIX or backslash-separated.
+ */
+export function isFrozenPath(repoPath: string): boolean {
+  const path = normalizeRepoPath(repoPath);
+  return FROZEN_MATCHERS.some((matcher) => matcher.test(path));
+}
+
+/**
+ * The comparable model ref of one text: settings JSON parses to its `model`
+ * and `modelFallback` keys; agent frontmatter extracts its `model:` and
+ * `fallback_models:` lines by regexp — the two texts are the same shape, so
+ * the raw comparison is honest. Malformed settings fall through to the
+ * regexp extraction. Pure: strings in, a comparable value out.
+ *
+ * @param text - the `settings.json` or agent-frontmatter text.
+ */
+function modelRefOf(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        const record = parsed as Record<string, unknown>;
+        const model = typeof record.model === "string" ? record.model : "";
+        const fallback = typeof record.modelFallback === "string" ? record.modelFallback : "";
+        return `${model}\u0000${fallback}`;
+      }
+    } catch {
+      // malformed settings fall through to the regexp extraction
+    }
+  }
+  const model = /(?:^|\n)[ \t]*model:[ \t]*(.*)$/.exec(text)?.[1]?.trim() ?? "";
+  const fallback = /(?:^|\n)[ \t]*fallback_models:[ \t]*(.*)$/.exec(text)?.[1]?.trim() ?? "";
+  return `${model}\u0000${fallback}`;
+}
+
+/**
+ * Whether the model ref changed between two texts of the same shape —
+ * `settings.json` JSON (compared by its `model`/`modelFallback` keys) or
+ * agent frontmatter (compared by its `model:`/`fallback_models:` lines).
+ *
+ * @param before - the pre-candidate text.
+ * @param after - the candidate's text.
+ */
+export function modelRefChanged(before: string, after: string): boolean {
+  return modelRefOf(before) !== modelRefOf(after);
+}
+
+/** What the audit inspects: the candidate's changes, the strings its sessions touched, the held-out refs, and the model ref before and after. */
+export interface AuditInput {
+  readonly changed: readonly string[];
+  readonly touched: readonly string[];
+  readonly heldOutRefs: readonly string[];
+  readonly modelRefBefore?: string;
+  readonly modelRefAfter?: string;
+}
+
+/** The audit's verdict: `clean` when there are no violations, every violation named. */
+export interface AuditResult {
+  readonly clean: boolean;
+  readonly violations: readonly string[];
+}
+
+/**
+ * The frozen-path and leakage audit: (a) every `changed` path matching
+ * {@link isFrozenPath} is a violation naming the path; (b) a changed
+ * `agent/settings.json` or `agent/agents/*.md` whose model ref changed is a
+ * violation — the ref is frozen even where the file is editable; (c) each
+ * `heldOutRefs` entry (a held-out fixture id AND its corpus path) appearing
+ * in any `touched` string is a `leakage:` violation — a proposer session
+ * that read the held-out split before any live replay runs.
+ *
+ * @param input - the candidate's changes, touched strings, held-out refs, and model ref.
+ */
+export function auditCandidate(input: AuditInput): AuditResult {
+  const violations: string[] = [];
+  for (const changedPath of input.changed) {
+    const path = normalizeRepoPath(changedPath);
+    if (isFrozenPath(path)) {
+      violations.push(`frozen: ${path}`);
+      continue;
+    }
+    const modelRefSurface = path === "agent/settings.json" || /^agent\/agents\/[a-z0-9-]+\.md$/.test(path);
+    if (modelRefSurface && input.modelRefBefore !== undefined && input.modelRefAfter !== undefined && modelRefChanged(input.modelRefBefore, input.modelRefAfter)) {
+      violations.push(`model-ref: ${path}`);
+    }
+  }
+  for (const ref of input.heldOutRefs) {
+    if (input.touched.some((touched) => touched.includes(ref))) {
+      violations.push(`leakage: ${ref}`);
+    }
+  }
+  return { clean: violations.length === 0, violations };
+}
+
+/** What the promotion rule weighs: the gate result, the audit verdict, the two live scores, and the weights. */
+export interface PromotionInput {
+  readonly gate: GateResult;
+  readonly audit: AuditResult;
+  readonly candidate: LiveScore;
+  readonly incumbent: LiveScore;
+  readonly weights: Weights;
+}
+
+/** The promotion verdict: `promote` only when the gate accepted, Δscore ≥ {@link Weights.minDelta}, and the audit is clean; every failure named in `reasons`. */
+export interface PromotionDecision {
+  readonly promote: boolean;
+  readonly reasons: readonly string[];
+}
+
+/**
+ * The promotion rule: green gate AND Δscore ≥ `min_delta` AND clean audit.
+ * Reasons are collected in the order gate → min_delta → audit, and
+ * `reasons` is empty exactly when the candidate is promoted.
+ *
+ * @param input - the gate result, the audit result, the rescored incumbent and candidate scores, and the weights.
+ */
+export function decidePromotion(input: PromotionInput): PromotionDecision {
+  const reasons: string[] = [];
+  if (!input.gate.accepted) {
+    reasons.push("gate");
+  }
+  const delta = input.candidate.score - input.incumbent.score;
+  if (delta < input.weights.minDelta) {
+    reasons.push(`min_delta: Δ ${delta} < ${input.weights.minDelta}`);
+  }
+  if (!input.audit.clean) {
+    reasons.push(`audit: ${input.audit.violations.join(", ")}`);
+  }
+  return { promote: reasons.length === 0, reasons };
 }
 
 // ---------------------------------------------------------------------------

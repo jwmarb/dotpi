@@ -13,8 +13,12 @@ import { join } from "node:path";
 
 import {
   ALLPASS_WEIGHT,
+  auditCandidate,
   COST_LAMBDA,
+  decidePromotion,
   DEFAULT_WEIGHTS,
+  isFrozenPath,
+  LiveScore,
   loopPaths,
   MAX_BUDGET_USD,
   MAX_TURNS,
@@ -202,5 +206,46 @@ describe("modelRefHash", () => {
     const b = agentDirWith({ defaultModel: "m1" });
     writeFileSync(join(b, "agents", "README.md"), "---\nmodel: zzz\n---\nbody\n");
     expect(modelRefHash(a)).toBe(modelRefHash(b));
+  });
+});
+
+describe("frozen-path audit and promotion decision", () => {
+  test("isFrozenPath: the spec's frozen list is honoured verbatim", () => {
+    for (const p of ["agent/extensions/lib/harness-loop.ts", "agent/extensions/lib/harness-loop-fixtures.ts",
+                     "agent/extensions/harness-loop.ts", "agent/extensions/lib/analytics-gate.ts",
+                     "scripts/harness-loop.ts", "agent/analytics/meta-harness/fixtures/manifest.json"])
+      expect(isFrozenPath(p)).toBe(true);
+    for (const p of ["agent/extensions/lib/analytics.ts", "agent/skills/finance/fundamental-analysis/SKILL.md", "agent/agents/worker.md"])
+      expect(isFrozenPath(p)).toBe(false);
+  });
+
+  test("auditCandidate: a frozen-path edit is a violation naming the path", () => {
+    const a = auditCandidate({ changed: ["agent/extensions/lib/analytics-gate.ts"], touched: [], heldOutRefs: [] });
+    expect(a.clean).toBe(false);
+    expect(a.violations[0]).toContain("agent/extensions/lib/analytics-gate.ts");
+  });
+
+  test("auditCandidate: a held-out fixture id or path in the proposer session log is a leakage violation", () => {
+    const a = auditCandidate({ changed: [], touched: ["proposer_sessions/worker.jsonl#…  read fixtures/held-out/guard-7.json"], heldOutRefs: ["guard-7", "fixtures/held-out/guard-7.json"] });
+    expect(a.clean).toBe(false);
+    expect(a.violations.join("|")).toMatch(/leakage/);
+  });
+
+  test("auditCandidate: settings.json is editable harness surface, its model key is not", () => {
+    const base = '{"model":"m1","extensions":{"todo":true}}';
+    expect(auditCandidate({ changed: ["agent/settings.json"], touched: [], heldOutRefs: [], modelRefBefore: base, modelRefAfter: '{"model":"m1","extensions":{"todo":false}}' }).clean).toBe(true);
+    expect(auditCandidate({ changed: ["agent/settings.json"], touched: [], heldOutRefs: [], modelRefBefore: base, modelRefAfter: '{"model":"m2","extensions":{"todo":true}}' }).clean).toBe(false);
+  });
+
+  test("decidePromotion: green gate AND Δscore ≥ min_delta AND clean audit; every failure named", () => {
+    const gate = { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] };
+    const ok = (score: number): LiveScore => ({ pooledCriterionRate: score, allPassRate: 0, tokens: 0, cost: 0, score });
+    const clean = { clean: true, violations: [] };
+    expect(decidePromotion({ gate, audit: clean, candidate: ok(0.60), incumbent: ok(0.50), weights: DEFAULT_WEIGHTS }).promote).toBe(true);
+    const tied = decidePromotion({ gate, audit: clean, candidate: ok(0.505), incumbent: ok(0.50), weights: DEFAULT_WEIGHTS });
+    expect(tied.promote).toBe(false);
+    expect(tied.reasons.join("|")).toContain("min_delta");
+    expect(decidePromotion({ gate: { ...gate, accepted: false }, audit: clean, candidate: ok(0.9), incumbent: ok(0), weights: DEFAULT_WEIGHTS }).reasons.join("|")).toContain("gate");
+    expect(decidePromotion({ gate, audit: { clean: false, violations: ["frozen"] }, candidate: ok(0.9), incumbent: ok(0), weights: DEFAULT_WEIGHTS }).promote).toBe(false);
   });
 });
