@@ -34,9 +34,10 @@ import {
 	type ProposerResult,
 	type PromotionProvenance,
 	readState,
+	type TrialResult,
 	writeState,
 } from "../agent/extensions/lib/harness-loop.js";
-import { type ReplayFixture, writeCorpus } from "../agent/extensions/lib/harness-loop-replay.js";
+import { buildReplaySpecs, defaultSpawn, frozenModelRef, type ReplayFixture, recordBaselines, writeCorpus } from "../agent/extensions/lib/harness-loop-replay.js";
 import { type CliOptions, parseCliArgs, runCli, USAGE } from "./harness-loop.js";
 
 /** The base options every command test builds on: a tmp agent dir, the spec's defaults, no logging. */
@@ -68,6 +69,15 @@ const fakeEvaluator = (score: number): Evaluator =>
 		gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
 		live: { pooledCriterionRate: 1, allPassRate: 1, tokens: 0, cost: 0, score } satisfies LiveScore,
 		trials: [],
+		cost: 0,
+	});
+
+/** The fake evaluator with real evidence: one trial, 2 criteria, 1 pass → scoreLive 0.5. The rollback path re-measures the frontier with it — the next run's incumbent. */
+const halfPassEvaluator = (): Evaluator =>
+	async (): Promise<EvaluatorResult> => ({
+		gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
+		live: { pooledCriterionRate: 0.5, allPassRate: 0, tokens: 0, cost: 0, score: 0.5 } satisfies LiveScore,
+		trials: [{ fixtureId: "a".repeat(40), trial: 1, criteria: [{ id: "first", pass: true }, { id: "second", pass: false }], tokens: 0, cost: 0, completed: true }],
 		cost: 0,
 	});
 
@@ -110,6 +120,13 @@ describe("parseCliArgs", () => {
 		for (const name of ["run", "status", "rollback", "audit", "fixtures", "--iterations", "--trials", "--min-delta", "--apply", "--restart", "--dev", "--held-out"]) {
 			expect(USAGE).toContain(name);
 		}
+	});
+	test("run-only flags on rollback are the usage string; --apply parses on both", () => {
+		for (const argv of [["rollback", "f7", "--restart"], ["rollback", "f7", "--iterations", "2"], ["rollback", "f7", "--trials", "1"], ["rollback", "f7", "--dev", "1"], ["rollback", "f7", "--held-out", "1"], ["rollback", "f7", "--min-delta", "0.02"]]) {
+			expect(typeof parseCliArgs(argv)).toBe("string");
+		}
+		expect(parseCliArgs(["rollback", "f7", "--apply"])).toMatchObject({ command: "rollback", rollbackId: "f7", apply: true });
+		expect(parseCliArgs(["run", "--restart"])).toMatchObject({ command: "run", restart: true });
 	});
 });
 
@@ -204,7 +221,7 @@ describe("runCli rollback", () => {
 		writeFileSync(join(root, "skills", "x", "SKILL.md"), "v9\n");
 		const rollback = { ...baseOptions(root), command: "rollback", rollbackId: "f7" };
 
-		const applied = await runCli({ ...rollback, apply: true });
+		const applied = await runCli({ ...rollback, apply: true }, { evaluator: halfPassEvaluator() });
 		expect(readFileSync(join(root, "skills", "x", "SKILL.md"), "utf-8")).toBe("v7\n");
 		expect(applied).toContain("f7");
 		const state = readState(loopPaths(root));
@@ -214,14 +231,94 @@ describe("runCli rollback", () => {
 		expect(readFileSync(paths.frontierFile, "utf-8")).toContain('"f7"');
 
 		writeFileSync(join(root, "skills", "x", "SKILL.md"), "v9\n");
-		const pointer = await runCli(rollback);
+		const pointer = await runCli(rollback, { evaluator: halfPassEvaluator() });
 		expect(pointer).toContain("f7");
 		expect(readFileSync(join(root, "skills", "x", "SKILL.md"), "utf-8")).toBe("v9\n");
 		expect(readState(loopPaths(root))?.frontierId).toBe("f7");
 
 		const unknown = await runCli({ ...rollback, rollbackId: "nope" });
-		expect(unknown).toContain("unknown id");
+		expect(unknown).toContain("no frontier snapshot");
 		expect(unknown).not.toContain("v7");
+	});
+});
+
+describe("runCli rollback — the re-measured incumbent", () => {
+	test("rollback then run: the incumbent is the rolled-back frontier's evidence score — a candidate just under incumbent + min_delta must not promote", async () => {
+		const root = seededDir("hl-rollback-run-");
+		const paths = loopPaths(root);
+		const at = "2026-12-15T00:00:00.000Z";
+		appendProvenance(paths, [{ id: "f7", trigger: "the test mechanism", effect: "0 → 0.5", filesChanged: [], before: "0", after: "0.5", at }]);
+		appendHistory(paths, { iteration: 1, slug: "f7", mechanism: "the test mechanism", candidateDir: "x", changed: [], gateAccepted: true, audit: { clean: true, violations: [] }, liveScore: null, incumbentScore: 0, verdict: "promoted", reasons: [], cost: 0, at });
+		mkdirSync(join(paths.frontierDir, "f7", "skills", "x"), { recursive: true });
+		writeFileSync(join(paths.frontierDir, "f7", "skills", "x", "SKILL.md"), "v7\n");
+
+		const evidence: readonly TrialResult[] = [{ fixtureId: "a".repeat(40), trial: 1, criteria: [{ id: "first", pass: true }, { id: "second", pass: false }], tokens: 0, cost: 0, completed: true }];
+		await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "f7" }, {
+			evaluator: async (): Promise<EvaluatorResult> => ({
+				gate: { accepted: true, heldInResolved: true, heldOutRegressed: false, provenance: [] } satisfies GateResult,
+				live: { pooledCriterionRate: 0.5, allPassRate: 0, tokens: 0, cost: 0, score: 0.5 } satisfies LiveScore,
+				trials: evidence,
+				cost: 0,
+			}),
+		});
+		const state = readState(paths);
+		expect(state?.frontierId).toBe("f7");
+		expect(state?.frontierScore).toBe(0.5);
+		expect(state?.frontierEvidence).toEqual(evidence);
+
+		// The next run's incumbent is that evidence's score (0.5), so a candidate
+		// at 0.505 — just under incumbent + min_delta (0.51) — must not promote.
+		const text = await runCli({ ...baseOptions(root), command: "run" }, { proposer: fakeProposer("weak"), evaluator: fakeEvaluator(0.505) });
+		expect(text).toContain("rejected");
+		expect(text).toContain("min_delta");
+		expect(readState(paths)?.frontierId).toBe("f7");
+	});
+
+	test("a red re-measurement leaves the pointer where it was — fail closed", async () => {
+		const root = seededDir("hl-rollback-red-");
+		const paths = loopPaths(root);
+		appendProvenance(paths, [{ id: "f7", trigger: "m", effect: "0 → 0.5", filesChanged: [], before: "0", after: "0.5", at: "2026-12-15T00:00:00.000Z" }]);
+		mkdirSync(join(paths.frontierDir, "f7"), { recursive: true });
+		const text = await runCli({ ...baseOptions(root), command: "rollback", rollbackId: "f7" }, {
+			evaluator: async (): Promise<EvaluatorResult> => ({ gate: { accepted: false, heldInResolved: false, heldOutRegressed: false, provenance: [] }, live: null, trials: [], cost: 0 }),
+		});
+		expect(text).toContain("red");
+		expect(readState(paths)).toBeNull();
+		expect(existsSync(paths.frontierFile)).toBe(false);
+	});
+});
+
+describe("runCli corpus build", () => {
+	test("the build goes through the buildCorpusImpl seam: specs, then baselines, then the corpus", async () => {
+		const root = seededDir("hl-build-seam-");
+		const paths = loopPaths(root);
+		const calls: string[] = [];
+		await runCli({ ...baseOptions(root), command: "run", devCount: 2, heldOutCount: 1 }, {
+			buildCorpusImpl: async (buildPaths, knobs) => {
+				const fixtures = buildReplaySpecs({ agentDirPath: knobs.agentDirPath, devCount: knobs.devCount, heldOutCount: knobs.heldOutCount });
+				calls.push(`buildReplaySpecs:${knobs.devCount}:${knobs.heldOutCount}:${knobs.trials}`);
+				await recordBaselines(buildPaths, fixtures, { trials: knobs.trials, spawn: defaultSpawn, modelRef: frozenModelRef(knobs.agentDirPath), liveAgentDir: knobs.agentDirPath });
+				calls.push("recordBaselines");
+			},
+			proposer: fakeProposer("seam"),
+			evaluator: fakeEvaluator(0.5),
+		});
+		expect(calls).toEqual(["buildReplaySpecs:2:1:3", "recordBaselines"]);
+		expect(existsSync(join(paths.fixturesDir, "manifest.json"))).toBe(true);
+	});
+
+	test("a thrown build leaves no manifest for a later run to mistake", async () => {
+		const root = seededDir("hl-build-throw-");
+		const paths = loopPaths(root);
+		const thrown = await runCli({ ...baseOptions(root), command: "run" }, {
+			buildCorpusImpl: (): void => {
+				throw new Error("boom");
+			},
+			proposer: fakeProposer("x"),
+			evaluator: fakeEvaluator(0.5),
+		}).catch((error: Error) => error.message);
+		expect(thrown).toBe("boom");
+		expect(existsSync(join(paths.fixturesDir, "manifest.json"))).toBe(false);
 	});
 });
 

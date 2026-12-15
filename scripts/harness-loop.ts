@@ -1,17 +1,17 @@
 #!/usr/bin/env bun
 /**
  * harness-loop — the CLI driver over the meta-harness loop core:
- * `bun scripts/harness-loop.ts run | status | rollback <id> | audit | fixtures`.
- *
- * `run` builds the replay corpus when none exists (buildReplaySpecs +
- * writeCorpus, then recordBaselines on the live tree), then drives `runLoop`
+ * `run` builds the replay corpus when none exists (buildReplaySpecs, then
+ * recordBaselines on the live tree — which measures the baselines and writes
+ * the corpus itself), then drives `runLoop`
  * with the real seams — `piProposer()`, `piEvaluator()`, and the corpus seam
  * over `readCorpus`/`heldOutRefs` — and prints `summarizeLoop`'s summary.
  * The seams are injectable ({@link CliDeps}): a suite pays for neither a
  * model call nor a spawn. `status` prints the loop state, the frontier
  * score, and the last verdicts; `rollback <id>` restores the frontier
  * snapshot the provenance names (with `--apply`, into the live tree) and
- * re-points the state and `frontier.json`; `audit` prints the frozen list,
+ * re-points the state and `frontier.json` with the re-measured evidence (a
+ * red re-measurement leaves the pointer); `audit` prints the frozen list,
  * the state layout, the current frontier's deterministic-gate verdict, and
  * the per-iteration leakage verdicts; `fixtures` lists the corpus manifest.
  *
@@ -40,6 +40,7 @@ import {
 	readState,
 	rollbackProvenance,
 	runLoop,
+	scoreLive,
 	summarizeLoop,
 	TRIALS,
 	type Weights,
@@ -56,7 +57,6 @@ import {
 	readCorpus,
 	recordBaselines,
 	type CorpusManifest,
-	writeCorpus,
 } from "../agent/extensions/lib/harness-loop-replay.js";
 import { agentDir } from "../agent/extensions/lib/layout.js";
 
@@ -90,7 +90,7 @@ export interface CliOptions {
 	readonly log?: (line: string) => void;
 }
 
-/** The injectable seams: a suite replaces the proposer, the evaluator, or the whole loop driver. */
+/** The injectable seams: a suite replaces the proposer, the evaluator, the corpus build, or the whole loop driver. */
 export interface CliDeps {
 	/** The proposer seam; `piProposer()` by default. */
 	readonly proposer?: Proposer;
@@ -98,8 +98,32 @@ export interface CliDeps {
 	readonly evaluator?: Evaluator;
 	/** The loop driver itself; `runLoop` by default. */
 	readonly runLoopImpl?: typeof runLoop;
+	/** The corpus build; {@link buildCorpusDefault} by default — a suite injects a fake and pays for no spawn. */
+	readonly buildCorpusImpl?: BuildCorpus;
 }
 
+
+/** The corpus build's knobs: where the specs come from, the split sizes, and the trial count. */
+export interface CorpusBuildKnobs {
+	readonly agentDirPath: string;
+	readonly devCount: number;
+	readonly heldOutCount: number;
+	readonly trials: number;
+}
+
+/** The corpus-build seam: build the replay specs and record the baselines — {@link buildCorpusDefault} by default. */
+export type BuildCorpus = (paths: LoopPaths, knobs: CorpusBuildKnobs) => void | Promise<void>;
+
+/**
+ * The default corpus build: `buildReplaySpecs` over the live tree, then
+ * `recordBaselines` — which measures every baseline and writes the corpus
+ * itself (writeCorpus lands at its end), so a throw mid-measurement leaves no
+ * manifest for a later run to mistake for a built corpus.
+ */
+export const buildCorpusDefault: BuildCorpus = async (paths, knobs) => {
+	const fixtures = buildReplaySpecs({ agentDirPath: knobs.agentDirPath, devCount: knobs.devCount, heldOutCount: knobs.heldOutCount });
+	await recordBaselines(paths, fixtures, { trials: knobs.trials, spawn: defaultSpawn, modelRef: frozenModelRef(knobs.agentDirPath), liveAgentDir: knobs.agentDirPath });
+};
 /** The commands `parseCliArgs` accepts as the first argument. */
 const COMMANDS: readonly string[] = ["run", "status", "rollback", "audit", "fixtures"];
 
@@ -152,6 +176,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions | string {
 			apply = true;
 			continue;
 		}
+		// Run-only from here: rollback accepts --apply and nothing else.
+		if (command !== "run") return `${USAGE}\nunknown argument: ${arg}`;
 		if (arg === "--restart") {
 			restart = true;
 			continue;
@@ -302,11 +328,13 @@ function readManifest(paths: LoopPaths): CorpusManifest | null {
 /**
  * The driver's whole job: parse-free — the options arrive already parsed —
  * and the text the entry point prints. `run` builds the corpus when none
- * exists (buildReplaySpecs + writeCorpus, then recordBaselines over the live
- * tree with the real spawn) and drives `runLoop` with the injected or real
- * seams; `rollback` restores the frontier snapshot the provenance names
- * (with `--apply`, into the live tree) and re-points the state and
- * `frontier.json`, an unknown id reading as an error line, never a throw.
+ * exists (buildReplaySpecs, then recordBaselines over the live tree — which
+ * measures the baselines and writes the corpus itself) and drives `runLoop`
+ * with the injected or real seams; `rollback` restores the frontier snapshot
+ * the provenance names (with `--apply`, into the live tree), re-points the
+ * state and `frontier.json` with the re-measured evidence (a red
+ * re-measurement leaves the pointer), and an unknown id or a missing snapshot
+ * reads as an error line, never a throw.
  *
  * The only writes land under `<agentDir>/analytics/meta-harness/`.
  *
@@ -328,23 +356,41 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 		}
 		case "rollback": {
 			const id = options.rollbackId ?? "";
+			// The pointer move needs a snapshot to restore from: a provenance
+			// record alone is not restorable.
+			if (!existsSync(join(paths.frontierDir, id))) return `rollback: no frontier snapshot for "${id}" — nothing to restore`;
 			const record = readProvenance(paths).find((entry) => entry.id === id);
-			if (record === undefined && !existsSync(join(paths.frontierDir, id))) return `rollback: unknown id "${id}" — no provenance record and no frontier snapshot`;
+			// Re-measure the rolled-back frontier's evidence BEFORE the state
+			// write: the next run's incumbent is scoreLive(frontierEvidence), so
+			// the state must carry the frontier's own trials — an empty
+			// placeholder scores 0 and would promote any candidate.
+			const evaluator = deps.evaluator ?? piEvaluator();
+			const ev = await evaluator({ candidateDir: join(paths.frontierDir, id), fixtures: CORPUS_SEAM.readCorpus(paths), trials: options.trials, deterministic: HARNESS_FIXTURES });
+			if (ev.live === null) {
+				// Fail closed: a red gate (no live score) leaves the pointer where
+				// it was — the next run keeps the previous frontier's evidence
+				// rather than comparing against an unmeasured one.
+				const prior = readState(paths);
+				const stays = prior === null ? "(unset)" : prior.frontierId;
+				log(`rollback ${id}: the re-measurement came back red (no live score) — the frontier pointer stays ${stays}`);
+				return `rollback ${id}: the re-measurement came back red (no live score) — the frontier pointer stays ${stays}`;
+			}
 			const result = rollbackProvenance(paths, id, options.apply ? options.agentDirPath : undefined);
 			const prior = readState(paths);
 			const iterationRecord = readHistory(paths).find((entry) => entry.slug === id);
+			const weights = prior?.weights ?? DEFAULT_WEIGHTS;
 			const state: LoopState = {
 				iteration: iterationRecord?.iteration ?? prior?.iteration ?? 0,
 				frontierId: id,
 				modelRefHash: prior?.modelRefHash ?? modelRefHash(options.agentDirPath),
-				weights: prior?.weights ?? DEFAULT_WEIGHTS,
+				weights,
 				startedAt: prior?.startedAt ?? new Date().toISOString(),
-				frontierScore: record === undefined ? 0 : Number(record.after) || 0,
-				frontierEvidence: [],
+				frontierScore: scoreLive(ev.trials, weights).score,
+				frontierEvidence: ev.trials,
 			};
 			writeState(paths, state);
 			writeFileSync(paths.frontierFile, `${JSON.stringify({ id, iteration: state.iteration, candidateDir: join(paths.frontierDir, id), score: state.frontierScore, createdAt: record?.at ?? new Date().toISOString() }, null, 2)}\n`);
-			log(`rollback ${id}: restored ${result.restored.length} file(s)`);
+			if (options.apply) log(`rollback ${id}: installed ${result.restored.length} file(s) into the live tree`);
 			return options.apply
 				? `rollback ${id}: installed ${result.restored.length} file(s) into the live tree — frontier now ${id} (score ${state.frontierScore})`
 				: `rollback ${id}: frontier pointer now ${id} (score ${state.frontierScore}) — live tree untouched (rerun with --apply to install)`;
@@ -352,9 +398,8 @@ export async function runCli(options: CliOptions, deps: CliDeps = {}): Promise<s
 		case "run": {
 			if (!existsSync(join(paths.fixturesDir, "manifest.json"))) {
 				log(`building the replay corpus (${options.devCount} dev, ${options.heldOutCount} held-out)...`);
-				const fixtures = buildReplaySpecs({ agentDirPath: options.agentDirPath, devCount: options.devCount, heldOutCount: options.heldOutCount });
-				writeCorpus(paths, fixtures, []);
-				await recordBaselines(paths, fixtures, { trials: options.trials, spawn: defaultSpawn, modelRef: frozenModelRef(options.agentDirPath), liveAgentDir: options.agentDirPath });
+				const buildCorpusImpl = deps.buildCorpusImpl ?? buildCorpusDefault;
+				await buildCorpusImpl(paths, { agentDirPath: options.agentDirPath, devCount: options.devCount, heldOutCount: options.heldOutCount, trials: options.trials });
 			}
 			const runLoopImpl = deps.runLoopImpl ?? runLoop;
 			const summary = await runLoopImpl({
