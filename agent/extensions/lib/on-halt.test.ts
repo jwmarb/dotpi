@@ -13,6 +13,7 @@ import onHaltDefault, {
 	MAX_CAPTURED_CHARS,
 	MAX_TIMEOUT_SECONDS,
 	KILL_GRACE_MS,
+	WIN32_DRAIN_MS,
 	WAKE_MARKER,
 	classifyExit,
 	watchIdFor,
@@ -34,6 +35,11 @@ test("caps and constants match the spec", () => {
 	expect(MAX_OUTPUT_CHARS).toBe(16_000);
 	expect(KILL_GRACE_MS).toBe(5_000);
 	expect(WAKE_MARKER).toBe("[on_halt]");
+});
+
+test("the local effects carry the short win32 drain grace", () => {
+	const fx = createSpawnEffects(() => {});
+	expect(fx.drainMs).toBe(process.platform === "win32" ? WIN32_DRAIN_MS : undefined);
 });
 
 describe("classifyExit", () => {
@@ -646,11 +652,13 @@ test("nextId is process-unique across effects bags and has no spawn side effect"
 	expect(sent).toEqual([]);
 });
 
-
 // ---------------------------------------------------------------------------
 // Real-process integration — the `bash -c` contract against live processes.
-// Skipped on win32: `bash` resolved from PATH is POSIX (Assumption A5);
-// precedent: lib/kanban's `test.skipIf(!sh)` in kanban/lib.test.ts.
+// These run on win32 too: `bash` resolves from PATH (Git Bash). Three tests
+// skip there — the two signal-semantics ones (msys reports no WIFSIGNALED, no
+// trapped signals) and the process-group one (taskkill /F /T misses the
+// msys-forked backgrounded grandchild; the direct child is covered by the
+// timeout test).
 // ---------------------------------------------------------------------------
 
 /** Poll helper capped at 5 s — the plan's budget for a real wake. */
@@ -678,7 +686,7 @@ async function waitForGone(pid: number): Promise<void> {
 }
 
 describe("real bash -c watches", () => {
-	test.skipIf(process.platform === "win32")("success: exit 0 wakes with the output", async () => {
+	test("success: exit 0 wakes with the output", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		wd.watch({ command: "echo hi; exit 0", cwd: process.cwd(), timeoutMs: 30_000 });
@@ -689,7 +697,7 @@ describe("real bash -c watches", () => {
 		expect(msg).toContain("hi");
 	});
 
-	test.skipIf(process.platform === "win32")("error: a non-zero exit captures stderr", async () => {
+	test("error: a non-zero exit captures stderr", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		wd.watch({ command: "echo bad >&2; exit 3", cwd: process.cwd(), timeoutMs: 30_000 });
@@ -700,6 +708,8 @@ describe("real bash -c watches", () => {
 	});
 
 	test.skipIf(process.platform === "win32")("signal death: kill -TERM $$ names the signal", async () => {
+		// msys reports `{code: 0, signal: null}` — the POSIX WIFSIGNALED
+		// artifact is absent — so the signal name never surfaces.
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		wd.watch({ command: "kill -TERM $$", cwd: process.cwd(), timeoutMs: 30_000 });
@@ -708,7 +718,7 @@ describe("real bash -c watches", () => {
 		expect(msg).toContain("signal: SIGTERM");
 	});
 
-	test.skipIf(process.platform === "win32")("timeout: SIGTERM lands and the child is gone", async () => {
+	test("timeout: SIGTERM lands and the child is gone", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		const { pid } = wd.watch({ command: "sleep 30", cwd: process.cwd(), timeoutMs: 300 });
@@ -718,6 +728,8 @@ describe("real bash -c watches", () => {
 	});
 
 	test.skipIf(process.platform === "win32")("a SIGTERM-ignoring child is SIGKILLed after the grace", async () => {
+		// No trapped signals on Windows: TerminateProcess is immediate, so the
+		// SIGKILL escalation never fires and killPhase stays "(SIGTERM)".
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }, 300));
 		const { pid } = wd.watch({ command: 'trap "" TERM; sleep 30', cwd: process.cwd(), timeoutMs: 300 });
@@ -726,7 +738,7 @@ describe("real bash -c watches", () => {
 		await waitForGone(pid!);
 	});
 
-	test.skipIf(process.platform === "win32")("a runaway child is truncated into the message cap", async () => {
+	test("a runaway child is truncated into the message cap", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		wd.watch({ command: "yes | head -c 500000", cwd: process.cwd(), timeoutMs: 30_000 });
@@ -735,7 +747,7 @@ describe("real bash -c watches", () => {
 		expect(msg.length).toBeLessThan(20_000);
 	});
 
-	test.skipIf(process.platform === "win32")("multi-byte output arrives intact across chunk boundaries", async () => {
+	test("multi-byte output arrives intact across chunk boundaries", async () => {
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }));
 		// 200 000 bytes of 5-byte "é✓" sequences: the pipe's 64 KiB read buffer
@@ -767,6 +779,10 @@ describe("real bash -c watches", () => {
 	});
 
 	test.skipIf(process.platform === "win32")("timeout kills the whole process group: a compound command's grandchildren die too", async () => {
+		// POSIX-only: a process-group kill takes the backgrounded grandchild down;
+		// on Windows taskkill /F /T misses the msys-forked backgrounded grandchild
+		// (it survives ~30 s, unverifiable via the msys pid), and the direct child
+		// is already covered by the timeout test.
 		const sent: string[] = [];
 		const wd = createWatchdog(createSpawnEffects((text) => { sent.push(text); }, 300));
 		// The backgrounded `sleep 30` is not the watched process itself; only a

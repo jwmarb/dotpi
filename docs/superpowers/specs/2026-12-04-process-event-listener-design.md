@@ -84,6 +84,14 @@ on_halt("python3 ./process-that-takes-a-long-time.py", timeout=300)
 - **Interruption semantics:** if the turn is aborted while a watch runs, the
   process and watch continue; the wake still arrives.
 
+- **Windows divergence:** the kill is `taskkill /F /T` on the direct tree
+  instead of a process-group kill (no WIFSIGNALED semantics, no trapped
+  signals; msys-forked grandchildren can survive), plus a direct
+  `child.kill` fallback, and the local drain grace drops to 500 ms
+  (`WIN32_DRAIN_MS`) because every Windows kill leaves an outside pipe
+  writer. Remote effects are unaffected — they end the stream on the
+  terminal frame.
+
 ## What's left to the builder
 
 - Exact module layout (single file vs. `on-halt/` dir with a pure-logic

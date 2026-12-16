@@ -568,8 +568,9 @@ describe("defaultSpawn", () => {
 		// The child prints, then spawns a grandchild that inherits stdout and
 		// outlives the child; `process.exit(0)` keeps the child's own exit from
 		// waiting on the stdio flush, so `exit` arrives while `close` still
-		// waits on the grandchild — the drain grace (KILL_GRACE_MS = 5 s) must
-		// settle it with the child's output.
+		// waiting on the grandchild — the drain grace (KILL_GRACE_MS = 5 s on
+		// POSIX, WIN32_DRAIN_MS = 500 ms on Windows) must settle it with the
+		// child's output.
 		const script = `require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "inherit" }); console.log("hi"); process.exit(0);`;
 		const started = Date.now();
 		const res = await defaultSpawn(process.execPath, ["-e", script], { cwd: tmpdir(), env: process.env, timeoutMs: 10_000 });

@@ -42,6 +42,7 @@ import { currentEnvHost } from "./lib/remote-env.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
 import { releaseWatch, trackWatch } from "./lib/on-halt-watches.js";
 
+import { win32TreeKill } from "./lib/win32-kill.js";
 // ---------------------------------------------------------------------------
 // Pure logic (tested from lib/on-halt.test.ts)
 // ---------------------------------------------------------------------------
@@ -54,6 +55,9 @@ export const MAX_CAPTURED_CHARS = 64_000;
  * because it blocks a turn; a watch costs nothing. */
 export const MAX_TIMEOUT_SECONDS = 86_400;
 export const KILL_GRACE_MS = 5_000;
+/** Windows drain grace — short, because every Windows kill leaves an outside
+ * pipe writer (the msys fork of bash), so the drain must not wait the full grace. */
+export const WIN32_DRAIN_MS = 500;
 export const WAKE_MARKER = "[on_halt]";
 
 export type HaltOutcome = "success" | "error" | "timeout";
@@ -541,9 +545,10 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 					}
 				},
 				kill(signal: "SIGTERM" | "SIGKILL"): void {
-					// Kill the whole process group when there is one, so the
+					if (win32TreeKill(child, signal)) return;
+					// POSIX: kill the whole process group when there is one, so the
 					// compound command's grandchildren die with the child; fall
-					// back to the direct child (Windows, or no pid yet).
+					// back to the direct child (no pid yet).
 					try {
 						if (detached && child.pid !== undefined) {
 							process.kill(-child.pid, signal);
@@ -567,6 +572,7 @@ export function createSpawnEffects(send: (text: string) => void, graceMs?: numbe
 			return watchIdFor(nextSpawnSeq());
 		},
 		...(graceMs !== undefined ? { graceMs } : {}),
+		...(process.platform === "win32" ? { drainMs: WIN32_DRAIN_MS } : {}),
 	};
 }
 

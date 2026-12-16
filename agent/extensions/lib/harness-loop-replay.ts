@@ -30,7 +30,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-import { KILL_GRACE_MS } from "../on-halt.js";
+import { KILL_GRACE_MS, WIN32_DRAIN_MS } from "../on-halt.js";
+import { win32TreeKill } from "./win32-kill.js";
 import { parseAgentFile } from "./agents.js";
 import { computeMetrics, isWake, parseTranscript, segmentTasks, type Opportunity, type Task, type TranscriptEntry } from "./analytics.js";
 import { gate, type Split } from "./analytics-gate.js";
@@ -366,9 +367,12 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 			stderr += chunk;
 		});
 		// on-halt's kill ruling: signal the whole process group when there is one
-		// (POSIX, detached), so grandchildren die with the child; Windows and the
-		// no-pid race fall back to the direct child.
+		// (POSIX, detached), so grandchildren die with the child. Windows has no
+		// process-group kill: fire taskkill /F /T FIRST (once the child is dead,
+		// taskkill /T loses its anchor), then the direct child as fallback; the
+		// no-pid race falls back to the direct child everywhere.
 		const killGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+			if (win32TreeKill(child, signal)) return;
 			try {
 				if (detached && child.pid !== undefined) {
 					process.kill(-child.pid, signal);
@@ -405,7 +409,7 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 		// exit; `close` never arrives, so the grace guarantees the settle with
 		// whatever output was retained. `close` and `error` settle immediately.
 		child.on("exit", (code) => {
-			drainTimer = setTimeout(() => settle(code), KILL_GRACE_MS);
+			drainTimer = setTimeout(() => settle(code), process.platform === "win32" ? WIN32_DRAIN_MS : KILL_GRACE_MS);
 			void Promise.all([streamEnded(child.stdout), streamEnded(child.stderr)]).then(() => settle(code));
 		});
 		child.on("close", (code) => settle(code));
