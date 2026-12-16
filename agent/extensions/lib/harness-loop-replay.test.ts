@@ -579,6 +579,17 @@ describe("defaultSpawn", () => {
 		expect(res.killed).toBe(false);
 		expect(Date.now() - started).toBeLessThan(7_000); // the 8 s holder would hold `close` past the grace
 	}, 30_000);
+
+	test("a synchronous spawn failure (win32 EFTYPE on a .js entry) resolves with the error in stderr, never rejects", async () => {
+		if (process.platform !== "win32") return;
+		const dir = mkdtempSync(join(tmpdir(), "spawn-fail-"));
+		const jsPath = join(dir, "x.js");
+		writeFileSync(jsPath, "console.log('hi')\n");
+		const res = await defaultSpawn(jsPath, [], { cwd: tmpdir(), env: process.env, timeoutMs: 5_000 });
+		expect(res.code).not.toBe(0);
+		expect(res.killed).toBe(false);
+		expect(res.stderr).not.toBe("");
+	});
 });
 
 describe("runReplay", () => {
@@ -634,8 +645,7 @@ describe("runReplay", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
-
-		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1" });
+		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: { program: "pi", prefixArgs: [] } });
 
 		const childArgs = captured[0]!.args;
 		const promptPath = childArgs.at(-1)!.slice(1);
@@ -654,8 +664,7 @@ describe("runReplay", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
-
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1", launch: { program: "pi", prefixArgs: [] } });
 		expect(calls).toHaveLength(2);
 		const judge = calls[1]!;
 		expect(judge.slice(0, 6)).toEqual(["-p", "--no-session", "--model", "m1", "--tools", "read"]);
@@ -763,7 +772,7 @@ describe("piProposer", () => {
 		};
 		const req = PROPOSER_REQ();
 
-		const res = await piProposer({ spawn })(req);
+		const res = await piProposer({ spawn, launch: { program: "pi", prefixArgs: [] } })(req);
 
 		expect(captured[0]!.args[0]).toBe("-p");
 		expect(captured[0]!.args.at(-1)).toMatch(/proposer_prompt\.md$/);
@@ -964,5 +973,42 @@ describe("piEvaluator", () => {
 			expect(args).toContain("--model");
 			expect(args[args.indexOf("--model") + 1]).toBe("m1");
 		}
+	});
+});
+describe("piLaunch wiring", () => {
+	test("runReplay spawns launch.program with launch.prefixArgs ahead of the gate's argv — child and judge", async () => {
+		const captured: { program: string; args: readonly string[] }[] = [];
+		const spawn: SpawnPi = async (p, args) => {
+			captured.push({ program: p, args });
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+
+		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: { program: "node", prefixArgs: ["cli.js"] } });
+
+		expect(captured).toHaveLength(2);
+		const child = captured[0]!;
+		expect(child.program).toBe("node");
+		const promptPath = child.args.at(-1)!.slice(1);
+		expect(child.args).toEqual(["cli.js", ...replayArgs(RP_FIXTURE, promptPath, "m1")]); // the prefix rides ahead of the gate's argv
+		const judge = captured[1]!;
+		expect(judge.program).toBe("node");
+		expect(judge.args.slice(0, 7)).toEqual(["cli.js", "-p", "--no-session", "--model", "m1", "--tools", "read"]);
+	});
+
+	test("piProposer spawns launch.program with launch.prefixArgs ahead of its argv", async () => {
+		const captured: { program: string; args: readonly string[] }[] = [];
+		const spawn: SpawnPi = async (p, args) => {
+			captured.push({ program: p, args });
+			return { stdout: "MECHANISM: x\n", stderr: "", code: 0, killed: false };
+		};
+		const req = PROPOSER_REQ();
+
+		await piProposer({ spawn, launch: { program: "node", prefixArgs: ["cli.js"] } })(req);
+
+		expect(captured[0]!.program).toBe("node");
+		expect(captured[0]!.args[0]).toBe("cli.js");
+		expect(captured[0]!.args[1]).toBe("-p");
+		expect(captured[0]!.args.at(-1)).toMatch(/proposer_prompt\.md$/);
 	});
 });

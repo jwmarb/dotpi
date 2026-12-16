@@ -55,7 +55,7 @@ import {
 } from "./harness-loop.js";
 import { harnessFixtureId } from "./harness-loop-fixtures.js";
 import { agentDir, agentsDir } from "./layout.js";
-import { BE_BUN_ENV, piExecutable } from "./runtime.js";
+import { BE_BUN_ENV, piLaunch, type PiLaunch } from "./runtime.js";
 import { readAgentSettings } from "./settings.js";
 
 /**
@@ -354,7 +354,16 @@ function streamEnded(stream: NodeJS.ReadableStream | null): Promise<void> {
 export const defaultSpawn: SpawnPi = (program, args, options) =>
 	new Promise((resolve) => {
 		const detached = process.platform !== "win32";
-		const child = spawn(program, [...args], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached });
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(program, [...args], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached });
+		} catch (err) {
+			// A synchronous spawn failure (CreateProcess cannot exec a .js entry on
+			// Windows: libuv EFTYPE) fails this trial closed — the same shape as a
+			// killed/non-zero child — instead of rejecting the whole run.
+			resolve({ stdout: "", stderr: err instanceof Error ? err.message : String(err), code: 1, killed: false });
+			return;
+		}
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
@@ -528,6 +537,7 @@ export interface RunReplayOptions {
 	readonly trials: number;
 	readonly spawn: SpawnPi;
 	readonly modelRef: string;
+	readonly launch?: PiLaunch;
 	readonly tools?: readonly string[];
 	readonly maxWallMs?: number;
 	readonly maxTurns?: number;
@@ -581,7 +591,7 @@ function writeJudgePrompt(workdir: string, spec: ReplayFixture, transcriptPath: 
  * every criterion failed — its tokens still charged (Review Focus #3).
  */
 export async function runReplay(spec: ReplayFixture, candidateDir: string, options: RunReplayOptions): Promise<TrialResult[]> {
-	const program = piExecutable();
+	const launch = options.launch ?? piLaunch();
 	const tools = options.tools ?? DEFAULT_REPLAY_TOOLS;
 	const maxWallMs = options.maxWallMs ?? MAX_WALL_MS;
 	const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: candidateDir, PI_SUBAGENT_RUN_ID: undefined };
@@ -593,7 +603,7 @@ export async function runReplay(spec: ReplayFixture, candidateDir: string, optio
 			// The attribution snapshot: the candidate's session files as they are
 			// BEFORE the spawn — a pre-existing file never attributes to this trial.
 			const existingSessions = new Set(sessionsUnder(join(candidateDir, "sessions")));
-			const run = await options.spawn(program, replayArgs(spec, promptPath, options.modelRef, tools), { cwd: workdir, env, timeoutMs: maxWallMs });
+			const run = await options.spawn(launch.program, [...launch.prefixArgs, ...replayArgs(spec, promptPath, options.modelRef, tools)], { cwd: workdir, env, timeoutMs: maxWallMs });
 			const transcriptPath = newestSessionFile(candidateDir, 0, existingSessions);
 			const measured = transcriptPath !== undefined ? metricsOfRun(transcriptPath, candidateDir) : { tokens: 0, cost: 0, taskCount: 0 };
 			const completed = !run.killed && run.code === 0;
@@ -602,7 +612,7 @@ export async function runReplay(spec: ReplayFixture, candidateDir: string, optio
 				// The judge's transcript is never read: `--no-session` keeps its
 				// session out of the candidate dir (the gate's own flag order).
 				const judgePath = writeJudgePrompt(workdir, spec, transcriptPath);
-				const verdict = await options.spawn(program, ["-p", "--no-session", "--model", options.modelRef, "--tools", JUDGE_TOOLS.join(","), "--", `@${judgePath}`], {
+				const verdict = await options.spawn(launch.program, [...launch.prefixArgs, "-p", "--no-session", "--model", options.modelRef, "--tools", JUDGE_TOOLS.join(","), "--", `@${judgePath}`], {
 					cwd: workdir,
 					env,
 					timeoutMs: maxWallMs,
@@ -730,8 +740,9 @@ export function pathsTouchedInLog(logText: string): string[] {
  * is the child's own spend: the newest live-tree session file the run wrote,
  * measured through {@link metricsOfRun} — 0 when the child wrote none.
  */
-export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[]; liveAgentDir?: string } = {}): Proposer {
+export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[]; liveAgentDir?: string; launch?: PiLaunch } = {}): Proposer {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
+	const launch = options.launch ?? piLaunch();
 	const agent = options.agent ?? "worker";
 	const tools = options.tools ?? REPLAY_TOOLS;
 	const liveDir = options.liveAgentDir ?? agentDir();
@@ -756,7 +767,7 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 		const sinceMs = Date.now();
 		const preSessions = new Set(sessionsUnder(join(liveDir, "sessions")));
 		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR ?? liveDir, PI_SUBAGENT_RUN_ID: undefined };
-		const res = await run(piExecutable(), args, { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
+		const res = await run(launch.program, [...launch.prefixArgs, ...args], { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
 		const lines = [JSON.stringify({ type: "prompt", text: prompt })];
 		const output: string[] = [];
 		for (const line of res.stdout.split("\n")) {
@@ -807,7 +818,7 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
  * sums the cost. The frozen model ref — the candidate tree's own settings
  * `defaultModel`, the live tree's by construction — rides every spawn.
  */
-export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string } = {}): Evaluator {
+export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string; launch?: PiLaunch } = {}): Evaluator {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
 	return async (req: EvaluatorRequest): Promise<EvaluatorResult> => {
 		const gateResult = gate(req.deterministic, { candidateDir: req.candidateDir });
@@ -820,7 +831,7 @@ export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRe
 			// CorpusFixture is the structural view of ReplayFixture (the lib
 			// cycle rule): the driver injects the real fixtures, the cast
 			// unwraps them for the runner.
-			const results = await runReplay(fixture as ReplayFixture, req.candidateDir, { trials, spawn: run, modelRef });
+			const results = await runReplay(fixture as ReplayFixture, req.candidateDir, { trials, spawn: run, modelRef, launch: options.launch });
 			all.push(...results);
 			cost += results.reduce((total, trial) => total + trial.cost, 0);
 		}
