@@ -6,7 +6,7 @@
  * throwing, and stale-by-age leases are swept out of the count.
  */
 
-import { chmodSync, existsSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -15,6 +15,7 @@ import {
 	LEASE_TTL_MS,
 	acquireLease,
 	leaseDir,
+	newLeaseName,
 	releaseAll,
 	releaseLease,
 	resolveLeaseDir,
@@ -134,18 +135,37 @@ describe("concurrency lease store", () => {
 		expect(sweepDir(dir)).toBe(0);
 	});
 
-	test("an unwritable directory degrades to unlimited", () => {
-		const dir = tempDir();
-		chmodSync(dir, 0o555);
-		try {
-			const result = acquireLease(dir, "a/1", 1);
-			expect(result.ok).toBe(true);
-			if (result.ok) expect(result.lease.file).toBeUndefined();
-			expect(snapshotLeases(dir, ["a/1"])).toEqual({ "a/1": 0 });
-		} finally {
-			chmodSync(dir, 0o755);
-		}
-	});
+test("an unwritable directory degrades to unlimited", () => {
+	const dir = tempDir();
+	// A DIRECTORY at the lease file's path fails the `wx` create on both
+	// platforms (O_EXCL → EEXIST; a 0o555 chmod does not block writes on
+	// Windows). The name is `<encoded>__<pid>-<seq>-<rand>.lease`, so the
+	// rand is pinned by stubbing Math.random (→ "") and the seq by the
+	// probe's + 1: one throwaway newLeaseName burns the probe's seq, and
+	// the next acquire lands on the following one.
+	const realRandom = Math.random;
+	Math.random = () => 0;
+	try {
+		const probe = newLeaseName("a/1");
+		// The product's own name shape (`<encoded-key>__<pid>-<seq>-<rand>.lease`,
+		// the tail `isLeaseName` matches): a plain `split("-")` mis-assigns the
+		// fields for a key containing a dash, and the fixture would then create a
+		// directory the next `wx` create does not collide with — silently.
+		const m = /__(\d+)-([0-9a-f]+)-/.exec(probe);
+		expect(m, `unexpected lease name shape: ${probe}`).not.toBeNull();
+		const key = probe.slice(0, m!.index); // the encoded key, "__" excluded
+		const rand = probe.slice(m!.index + m![0].length); // the tail after the matched shape
+		const next = `${key}__${m![1]}-${(Number.parseInt(m![2]!, 16) + 1).toString(16)}-${rand}`;
+		// The directory the next acquire's `wx` create must collide with.
+		mkdirSync(join(dir, next));
+		const result = acquireLease(dir, "a/1", 1);
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.lease.file).toBeUndefined();
+		expect(snapshotLeases(dir, ["a/1"])).toEqual({ "a/1": 0 });
+	} finally {
+		Math.random = realRandom;
+	}
+});
 
 	test("a reference with slashes round-trips to one file key", () => {
 		const dir = tempDir();

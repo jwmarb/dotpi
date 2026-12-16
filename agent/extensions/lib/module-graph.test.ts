@@ -120,7 +120,7 @@ function resolveSource(spec: string, fromFile: string): string | null {
  */
 function consumerName(file: string): string | null {
   if (dirname(file) === LIB_DIR) return null;
-  const segments = relative(EXT_ROOT, file).split("/");
+  const segments = relative(EXT_ROOT, file).split(/[\\/]/);
   return segments.length === 1 ? basename(file, ".ts") : segments[0];
 }
 
@@ -165,7 +165,7 @@ interface Row {
  */
 function parseTable(): Row[] {
   if (!existsSync(AGENTS_MD)) return [];
-  const lines = readFileSync(AGENTS_MD, "utf8").split("\n");
+  const lines = readFileSync(AGENTS_MD, "utf8").split(/\r?\n/);
   const start = lines.findIndex((l) => l.startsWith("## lib/"));
   if (start === -1) return [];
   const end = lines.findIndex((l, i) => i > start && l.startsWith("## "));

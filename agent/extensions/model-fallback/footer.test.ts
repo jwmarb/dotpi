@@ -9,6 +9,7 @@
  * footer is installed in every session including subagent children in narrow
  * herdr panes — so a width regression here is not cosmetic.
  */
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { TUI } from "@earendil-works/pi-tui";
@@ -58,8 +59,9 @@ describe("formatCwdForFooter", () => {
 	});
 
 	test("~/… for a path inside home", () => {
-		expect(formatCwdForFooter("/home/joseph/agent", HOME)).toBe("~/agent");
-		expect(formatCwdForFooter("/home/joseph/a/b", HOME)).toBe("~/a/b");
+		// The separator is the platform's: win32 renders "~\agent".
+		expect(formatCwdForFooter("/home/joseph/agent", HOME)).toBe(join("~", "agent"));
+		expect(formatCwdForFooter("/home/joseph/a/b", HOME)).toBe(join("~", "a", "b"));
 	});
 
 	test("the raw path when outside home", () => {

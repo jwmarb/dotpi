@@ -12,7 +12,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { findSkills, findSkillsIn, isUnder } from "./skill-tree.js";
 
@@ -89,9 +89,13 @@ describe("findSkillsIn", () => {
 
 describe("isUnder", () => {
   test("a path is under its own root, and nesting is under too", () => {
-    expect(isUnder("/a/b", "/a/b")).toBe(true);
-    expect(isUnder("/a/b", "/a/b/c")).toBe(true);
-    expect(isUnder("/a/b", "/a/b/c/d/e")).toBe(true);
+    // The fixture is spelled with `join`, so the separator under test is the
+    // platform's own: a POSIX-only "/a/b" never matches `root + sep` on
+    // Windows, and the relationship would go untested.
+    const root = join("/a", "b");
+    expect(isUnder(root, root)).toBe(true);
+    expect(isUnder(root, join(root, "c"))).toBe(true);
+    expect(isUnder(root, join(root, "c", "d", "e"))).toBe(true);
   });
 
   test("a sibling with a shared prefix is NOT under the root (the separator is honored)", () => {
@@ -107,17 +111,21 @@ describe("isUnder", () => {
   });
 
   test("unresolved dots are honored textually — callers pass resolved paths", () => {
-    // Pure string logic: "/a/b/../c" is textually under "/a/b/". The callers
-    // (agents.ts:159 and project-layer.ts resourceRoots resolve) pass
-    // normalized paths, so the dot case never reaches the function in the wild.
-    expect(isUnder("/a/b", "/a/b/../c")).toBe(true);
+    // Pure string logic: "<root>/../c" is textually under "<root>/". The
+    // callers (agents.ts:159 and project-layer.ts resourceRoots resolve) pass
+    // normalized paths, so the dot case never reaches the function in the
+    // wild. Root and dotted path are both platform-spelled, so the prefix
+    // check is what is under test.
+    const root = join("/a", "b");
+    expect(isUnder(root, `${root}${sep}..${sep}c`)).toBe(true);
   });
 
   test("a root spelled with a trailing separator does not double it", () => {
     // The formula is the spec's: `p === root || startsWith(root + sep)`, so a
     // trailing-sep root matches same-spelling paths and nesting, nothing else.
-    expect(isUnder("/a/b/", "/a/b/")).toBe(true);
-    expect(isUnder("/a/b/", "/a/b/c")).toBe(true);
-    expect(isUnder("/a/b/", "/a/bc")).toBe(false);
+    const root = join("/a", "b") + sep;
+    expect(isUnder(root, root)).toBe(true);
+    expect(isUnder(root, join("/a", "b", "c"))).toBe(true);
+    expect(isUnder(root, join("/a", "bc"))).toBe(false);
   });
 });

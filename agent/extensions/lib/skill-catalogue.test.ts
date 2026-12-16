@@ -29,7 +29,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { readdirSync, existsSync, statSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 
 import { discoverSkillAgents } from "./agents.js";
 import { skillsDir } from "./layout.js";
@@ -182,7 +182,9 @@ describe("category layout", () => {
   test("no skill sits loose at the top level of the library", () => {
     // The point of the reorganization: every skill lives under a category. A
     // skill added flat still works, so only a test keeps the tree tidy.
-    const loose = skillFiles.filter((f) => relative(SKILLS, f).split("/").length < 3);
+    // The separator is the platform's: a hardcoded "/" split would call
+    // every Windows path one segment and report the whole tree as loose.
+    const loose = skillFiles.filter((f) => relative(SKILLS, f).split(sep).length < 3);
     expect(loose).toEqual([]);
   });
 });

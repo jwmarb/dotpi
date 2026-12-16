@@ -29,6 +29,18 @@ import {
   withinLifetime,
 } from "./rundir.js";
 
+// symlinkSync is denied on Windows without Developer Mode: probe it once so the
+// symlink test skips, instead of failing with EPERM the platform controls.
+const CAN_SYMLINK = (() => {
+  try {
+    const d = mkdtempSync(join(tmpdir(), "sh-sym-"));
+    symlinkSync(d, join(d, "l"));
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 const NOW = 1_700_000_000_000;
 
 /** One record, with the fields the predicates actually consult defaulted. */
@@ -565,7 +577,9 @@ describe("listRunCandidates", () => {
     expect(listRunCandidates([base]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
   });
 
-  test("a symlink planted at a run id is not admitted, though it points at a real run dir", () => {
+  // Skipped where symlinkSync is denied — Windows without Developer Mode
+  // refuses it with EPERM, which is the platform's doing, not the product's.
+  test.skipIf(!CAN_SYMLINK)("a symlink planted at a run id is not admitted, though it points at a real run dir", () => {
     // The runs dir is writable by every pi process, so a planted entry is a
     // realistic input. `readRunRecordFromDisk` reads `meta.json` *through* a
     // link, so a scan that filters only on the id shape admits a planted

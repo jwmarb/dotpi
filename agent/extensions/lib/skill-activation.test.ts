@@ -13,7 +13,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 
 import {
   SkillActivation,
@@ -228,34 +228,54 @@ describe("parseOwnedTools", () => {
 
 describe("loadSkillToolOwners", () => {
   /**
-   * A fake skills tree keyed by path relative to `/skills`.
+   * The fixture roots: resolved and platform-spelled, because the walker
+   * joins the root with each entry (`join(root, entry)`) and the fakes match
+   * roots by prefix — a raw POSIX "/skills/..." never matches on Windows.
+   * Keys stay relative to their root and are matched through
+   * `relative(root, ...)`.
+   */
+  const SKILLS = resolve("/skills");
+  const PROJ_SKILLS = resolve("/proj/.pi/skills");
+  const PROFILE_SKILLS = resolve("/home/u/.pi/agent/skills");
+
+  /**
+   * A fake skills tree keyed by path relative to the fixture root.
    *
    * `readdir` is path-aware on purpose. It used to ignore its argument and
    * always return the top-level listing, which worked only because the reader
    * scanned exactly one level; against a recursive walker that fake describes an
    * infinitely self-repeating tree. Deriving each directory's real children is
    * what lets these fixtures describe the nested layout the library actually has.
+   *
+   * Keys are matched relative to the root on the platform separator, so the
+   * fixture describes the tree the walker actually walks.
    */
-  const fake = (files: Record<string, string>) => ({
-    readdir: async (p: string) => {
-      const rel = p.replace(/^\/skills\/?/, "");
-      const prefix = rel ? `${rel}/` : "";
-      const children = new Set<string>();
-      for (const path of Object.keys(files)) {
-        if (!path.startsWith(prefix)) continue;
-        const next = path.slice(prefix.length).split("/")[0];
-        if (next) children.add(next);
-      }
+  const fake = (files: Record<string, string>) => {
+    const rel = new Map(
+      Object.entries(files).map(([k, v]) => [join(...k.split("/")), v] as const),
+    );
+    const childrenOf = (dir: string): string[] => {
+      const r = relative(SKILLS, dir);
+      const prefix = r ? r + sep : "";
+      const children = new Set(
+        [...rel.keys()]
+          .filter((k) => k.startsWith(prefix))
+          .map((k) => k.slice(prefix.length).split(sep)[0])
+          .filter(Boolean),
+      );
       // A path with no children is not a directory; the real readdir throws.
       if (children.size === 0) throw new Error("ENOTDIR");
       return [...children];
-    },
-    readFile: async (p: string) => {
-      const rel = p.replace(/^\/skills\//, "");
-      if (!(rel in files)) throw new Error("ENOENT");
-      return files[rel];
-    },
-  });
+    };
+    return {
+      readdir: async (p: string) => childrenOf(p),
+      readFile: async (p: string) => {
+        const hit = rel.get(relative(SKILLS, p));
+        if (hit === undefined) throw new Error("ENOENT");
+        return hit;
+      },
+    };
+  };
 
   test("maps a declared tool to its owning skill directory", async () => {
     const f = fake({
@@ -263,7 +283,7 @@ describe("loadSkillToolOwners", () => {
         "---\nname: technical-analysis\ntools: trade_journal\n---\nbody",
       "review/tdd/SKILL.md": "---\nname: tdd\ndescription: no tools\n---\nbody",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     // Keyed by the skill directory, never `finance/technical-analysis`: the
     // category is organizational and must not leak into the identity the gate
     // compares against the active set.
@@ -275,7 +295,7 @@ describe("loadSkillToolOwners", () => {
       "meta/broken/notes.md": "no skill file here",
       "finance/technical-analysis/SKILL.md": "---\nname: ta\ntools: trade_journal\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     expect(owners.get("trade_journal")).toBe("technical-analysis");
   });
 
@@ -284,7 +304,7 @@ describe("loadSkillToolOwners", () => {
       "one/aaa/SKILL.md": "---\nname: aaa\ntools: shared\n---\n",
       "two/zzz/SKILL.md": "---\nname: zzz\ntools: shared\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     // Ordered by skill name, so the winner does not depend on which category
     // happens to sort first.
     expect(owners.get("shared")).toBe("aaa");
@@ -297,7 +317,7 @@ describe("loadSkillToolOwners", () => {
     const f = fake({
       "loose-skill/SKILL.md": "---\nname: loose-skill\ntools: solo\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     expect(owners.get("solo")).toBe("loose-skill");
   });
 
@@ -308,7 +328,7 @@ describe("loadSkillToolOwners", () => {
       "research/digger/SKILL.md": "---\nname: digger\ntools: shovel\n---\n",
       "research/digger/nested/SKILL.md": "---\nname: nested\ntools: shovel\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     expect(owners.get("shovel")).toBe("digger");
     expect([...owners.values()]).not.toContain("nested");
   });
@@ -320,7 +340,7 @@ describe("loadSkillToolOwners", () => {
       "aaa/SKILL.md": "---\nname: aaa\ntools: first_tool\n---\n",
       "zzz/aaa/SKILL.md": "---\nname: aaa\ntools: second_tool\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     expect(owners.get("first_tool")).toBe("aaa");
     expect(owners.has("second_tool")).toBe(false);
   });
@@ -342,47 +362,56 @@ describe("loadSkillToolOwners", () => {
    *
    * The single-root fake above cannot express "the same tool claimed by two
    * roots": the path prefix would have to distinguish them, and it does not.
+   *
+   * Keys are matched relative to their root on the platform separator, for
+   * the same reason as `fake` above.
    */
-  const fakeRoots = (roots: Record<string, Record<string, string>>) => ({
-    readdir: async (p: string) => {
-      for (const [root, files] of Object.entries(roots)) {
-        if (p !== root && !p.startsWith(root + "/")) continue;
-        const rel = p.slice(root.length).replace(/^\//, "");
-        const prefix = rel ? `${rel}/` : "";
-        const children = new Set<string>();
-        for (const path of Object.keys(files)) {
-          if (!path.startsWith(prefix)) continue;
-          const next = path.slice(prefix.length).split("/")[0];
-          if (next) children.add(next);
-        }
+  const fakeRoots = (roots: Record<string, Record<string, string>>) => {
+    const byRoot = Object.entries(roots).map(([root, files]) => ({
+      root,
+      files: new Map(
+        Object.entries(files).map(([k, v]) => [join(...k.split("/")), v] as const),
+      ),
+    }));
+    return {
+      readdir: async (p: string) => {
+        const hit = byRoot.find(({ root }) => p === root || p.startsWith(root + sep));
+        if (!hit) throw new Error("ENOTDIR");
+        const r = relative(hit.root, p);
+        const prefix = r ? r + sep : "";
+        const children = new Set(
+          [...hit.files.keys()]
+            .filter((k) => k.startsWith(prefix))
+            .map((k) => k.slice(prefix.length).split(sep)[0])
+            .filter(Boolean),
+        );
         if (children.size === 0) throw new Error("ENOTDIR");
         return [...children];
-      }
-      throw new Error("ENOTDIR");
-    },
-    readFile: async (p: string) => {
-      for (const [root, files] of Object.entries(roots)) {
-        if (!p.startsWith(root + "/")) continue;
-        const rel = p.slice(root.length + 1);
-        if (rel in files) return files[rel];
-      }
-      throw new Error("ENOENT");
-    },
-  });
+      },
+      readFile: async (p: string) => {
+        for (const { root, files } of byRoot) {
+          if (p !== root && !p.startsWith(root + sep)) continue;
+          const hit = files.get(relative(root, p));
+          if (hit !== undefined) return hit;
+        }
+        throw new Error("ENOENT");
+      },
+    };
+  };
 
   test("merges an ordered dir list, first root winning a contested tool", async () => {
     // The project layer is the first root: a tool owned by both a project
     // skill and a profile skill is owned by the project skill.
     const f = fakeRoots({
-      "/proj/.pi/skills": {
+      [PROJ_SKILLS]: {
         "cat/aaa/SKILL.md": "---\nname: aaa\ntools: shared, proj_only\n---\n",
       },
-      "/home/u/.pi/agent/skills": {
+      [PROFILE_SKILLS]: {
         "cat/zzz/SKILL.md": "---\nname: zzz\ntools: shared, prof_only\n---\n",
       },
     });
     const owners = await loadSkillToolOwners(
-      ["/proj/.pi/skills", "/home/u/.pi/agent/skills"],
+      [PROJ_SKILLS, PROFILE_SKILLS],
       f.readFile,
       f.readdir,
     );
@@ -396,15 +425,15 @@ describe("loadSkillToolOwners", () => {
     // profile skill is SHADOWED wholesale, so its tools go dark — they are not
     // re-offered by the hidden skill.
     const f = fakeRoots({
-      "/proj/.pi/skills": {
+      [PROJ_SKILLS]: {
         "cat/foo/SKILL.md": "---\nname: foo\n---\n",
       },
-      "/home/u/.pi/agent/skills": {
+      [PROFILE_SKILLS]: {
         "cat/foo/SKILL.md": "---\nname: foo\ntools: t\n---\n",
       },
     });
     const owners = await loadSkillToolOwners(
-      ["/proj/.pi/skills", "/home/u/.pi/agent/skills"],
+      [PROJ_SKILLS, PROFILE_SKILLS],
       f.readFile,
       f.readdir,
     );
@@ -416,16 +445,16 @@ describe("loadSkillToolOwners", () => {
     // `zzz` owns it too: `zzz` is not shadowed, so `x` stays reachable through
     // it.
     const f = fakeRoots({
-      "/proj/.pi/skills": {
+      [PROJ_SKILLS]: {
         "cat/foo/SKILL.md": "---\nname: foo\n---\n",
       },
-      "/home/u/.pi/agent/skills": {
+      [PROFILE_SKILLS]: {
         "cat/foo/SKILL.md": "---\nname: foo\ntools: x\n---\n",
         "cat/zzz/SKILL.md": "---\nname: zzz\ntools: x\n---\n",
       },
     });
     const owners = await loadSkillToolOwners(
-      ["/proj/.pi/skills", "/home/u/.pi/agent/skills"],
+      [PROJ_SKILLS, PROFILE_SKILLS],
       f.readFile,
       f.readdir,
     );
@@ -433,15 +462,15 @@ describe("loadSkillToolOwners", () => {
   });
   test("reversing the root order reverses the winner", async () => {
     const f = fakeRoots({
-      "/proj/.pi/skills": {
+      [PROJ_SKILLS]: {
         "cat/aaa/SKILL.md": "---\nname: aaa\ntools: shared\n---\n",
       },
-      "/home/u/.pi/agent/skills": {
+      [PROFILE_SKILLS]: {
         "cat/zzz/SKILL.md": "---\nname: zzz\ntools: shared\n---\n",
       },
     });
     const owners = await loadSkillToolOwners(
-      ["/home/u/.pi/agent/skills", "/proj/.pi/skills"],
+      [PROFILE_SKILLS, PROJ_SKILLS],
       f.readFile,
       f.readdir,
     );
@@ -453,7 +482,7 @@ describe("loadSkillToolOwners", () => {
       "finance/technical-analysis/SKILL.md":
         "---\nname: technical-analysis\ntools: trade_journal\n---\n",
     });
-    const owners = await loadSkillToolOwners("/skills", f.readFile, f.readdir);
+    const owners = await loadSkillToolOwners(SKILLS, f.readFile, f.readdir);
     expect(owners.get("trade_journal")).toBe("technical-analysis");
   });
 

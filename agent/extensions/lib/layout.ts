@@ -49,7 +49,7 @@ export const ENV_AGENT_DIR = "PI_CODING_AGENT_DIR";
  * not implement, and treating it as a home-relative path would resolve it to the
  * wrong place rather than failing.
  */
-function expandTilde(p: string): string {
+export function expandTilde(p: string): string {
 	if (p === "~") return os.homedir();
 	if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
 	return p;

@@ -85,11 +85,11 @@ describe("agentDir", () => {
 describe("the files and directories inside it", () => {
 	test("every path hangs off the one resolved agent directory", () => {
 		process.env[ENV_AGENT_DIR] = "/srv/agent";
-		expect(agentsDir()).toBe("/srv/agent/agents");
-		expect(skillsDir()).toBe("/srv/agent/skills");
-		expect(envFile()).toBe("/srv/agent/.env");
-		expect(envExampleFile()).toBe("/srv/agent/.env.example");
-		expect(settingsFile()).toBe("/srv/agent/settings.json");
+		expect(agentsDir()).toBe(path.join("/srv/agent", "agents"));
+		expect(skillsDir()).toBe(path.join("/srv/agent", "skills"));
+		expect(envFile()).toBe(path.join("/srv/agent", ".env"));
+		expect(envExampleFile()).toBe(path.join("/srv/agent", ".env.example"));
+		expect(settingsFile()).toBe(path.join("/srv/agent", "settings.json"));
 	});
 
 	test("the repo root is the parent of the agent directory", () => {
@@ -105,7 +105,7 @@ describe("the files and directories inside it", () => {
 		const after = [agentsDir(), envFile(), skillsDir()];
 		for (const [i, p] of after.entries()) {
 			expect(p).not.toBe(before[i]);
-			expect(p.startsWith("/b/two")).toBe(true);
+			expect(p.startsWith(path.join("/b/two"))).toBe(true);
 		}
 	});
 });

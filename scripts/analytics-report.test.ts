@@ -22,6 +22,21 @@ import { exitPath, formatExitSidecar } from "../agent/extensions/subagent-herdr/
 const T = (sec: number): string => new Date(Date.parse("2026-12-01T00:00:00.000Z") + sec * 1000).toISOString();
 
 /**
+ * Measured capability: Windows without Developer Mode throws EPERM on
+ * `symlinkSync`. The corpus fixture's dangling symlink needs it, so probe once
+ * at load; when false the fixture omits the symlink and the ENOENT-note
+ * assertions skip.
+ */
+const CAN_SYMLINK = (() => {
+	try {
+		const d = mkdtempSync(join(tmpdir(), "ar-sym-"));
+		symlinkSync(d, join(d, "l"));
+		return true;
+	} catch {
+		return false;
+	}
+})();
+/**
  * A corpus in a fresh tmp dir: two sessions (the second tagged remote), one
  * run dir with the child's transcript and its `.exit`, one crash record.
  * Session A's task dispatches sub-0001; the child's transcript names the
@@ -131,8 +146,11 @@ const corpusFixture = (): { root: string; sessionA: string } => {
 	writeFileSync(exitPath(childFile), formatExitSidecar(Date.parse(T(10))));
 	writeFileSync(join(root, "crashes.json"), JSON.stringify([{ timestamp: T(0), version: "1.9.0", kind: "terminal_lost", message: "EIO: i/o error" }]));
 	// A dangling symlink in the sessions walk: listed by the readdir, ENOENT
-	// on read — the driver notes and skips it.
-	symlinkSync(join(projA, "gone.jsonl"), join(projA, "2026-12-03T00-00-00-000Z_gone.jsonl"));
+	// on read — the driver notes and skips it. Windows without Developer Mode
+	// throws EPERM on the symlink; there the fixture simply omits it.
+	if (CAN_SYMLINK) {
+		symlinkSync(join(projA, "gone.jsonl"), join(projA, "2026-12-03T00-00-00-000Z_gone.jsonl"));
+	}
 	return { root, sessionA };
 };
 
@@ -202,7 +220,11 @@ describe("generateReport", () => {
 
 		expect(existsSync(result.reportPath)).toBe(true);
 		expect(result.metrics.samples.tasks).toBe(2);
-		expect(lines.some((line) => line.includes("skipped") && line.includes("gone.jsonl"))).toBe(true);
+		// The ENOENT note needs the dangling symlink, which Windows without
+		// Developer Mode cannot create (the fixture omits it there).
+		if (CAN_SYMLINK) {
+			expect(lines.some((line) => line.includes("skipped") && line.includes("gone.jsonl"))).toBe(true);
+		}
 	});
 
 	test("a run whose child transcript cannot be read keeps its record, noted", () => {
@@ -211,12 +233,18 @@ describe("generateReport", () => {
 		const dir = join(root, "subagent-runs", "sub-0002");
 		mkdirSync(dir, { recursive: true });
 		writeFileSync(join(dir, "meta.json"), JSON.stringify({ runId: "sub-0002", agent: "worker", task: "do Z", cwd: "/tmp/proj-b", model: "fallback/auto", startedAt: Date.parse(T(5)) }));
-		symlinkSync(join(dir, "gone.jsonl"), join(dir, "2026-12-01T00-00-05-000Z_sub-0002.jsonl"));
+		if (CAN_SYMLINK) {
+			symlinkSync(join(dir, "gone.jsonl"), join(dir, "2026-12-01T00-00-05-000Z_sub-0002.jsonl"));
+		}
 
 		const result = generateReport({ corpusDir: root, outDir: join(root, "out"), log: (line) => lines.push(line) });
 
 		expect(result.metrics.samples.runs).toBe(2);
-		expect(lines.some((line) => line.includes("sub-0002") && line.includes("unreadable"))).toBe(true);
+		// The "unreadable" note needs the dangling symlink's ENOENT, which
+		// Windows without Developer Mode cannot create (the fixture omits it).
+		if (CAN_SYMLINK) {
+			expect(lines.some((line) => line.includes("sub-0002") && line.includes("unreadable"))).toBe(true);
+		}
 	});
 
 	test("the sidecar index is the environment's primary; the tail recovers a miss", () => {

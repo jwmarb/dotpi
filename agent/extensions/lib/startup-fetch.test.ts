@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { basename, join } from "node:path";
 import { setCapabilities, resetCapabilitiesCache, visibleWidth } from "@earendil-works/pi-tui";
@@ -36,6 +36,20 @@ afterEach(() => {
 	rmSync(projCwd, { recursive: true, force: true });
 });
 
+
+// symlinkSync throws EPERM on Windows without Developer Mode; probe it once so
+// only the tests that actually need a symlink gate on it.
+const CAN_SYMLINK = (() => {
+	const d = mkdtempSync(join(os.tmpdir(), "sf-sym-"));
+	try {
+		symlinkSync(d, join(d, "l"));
+		return true;
+	} catch {
+		return false;
+	} finally {
+		rmSync(d, { recursive: true, force: true });
+	}
+})();
 /** Write the temp agent dir's settings file — the one `writeSetting` will patch. */
 const writeGlobal = (obj: Record<string, unknown>) => writeFileSync(settingsFile(), JSON.stringify(obj));
 
@@ -127,7 +141,10 @@ describe("pickImage (agent dir with images/)", () => {
 	});
 	test("a broken symlink hides only itself; numeric sort", () => {
 		const base = agent();
-		symlinkSync("/nonexistent/x.png", join(base, "images", "broken.png"));
+		// Without Developer Mode the symlink itself cannot be made (EPERM); the
+		// numeric-sort expectation is identical without it, so only the symlink
+		// step is gated.
+		if (CAN_SYMLINK) symlinkSync("/nonexistent/x.png", join(base, "images", "broken.png"));
 		for (const f of ["img10.png", "img2.png"]) writeFileSync(join(base, "images", f), "");
 		expect(listImages(join(base, "images"))).toEqual(["a.png", "b.jpg", "c.gif", "img2.png", "img10.png"]);
 	});
@@ -215,6 +232,30 @@ describe("style setting", () => {
 });
 
 describe("renderArt (fake exec)", () => {
+	// findBin resolves catimg/chafa through <PREFIX>/bin/<name> before falling
+	// back to ~/.local/bin, so give it a temp bin dir with dummy executables:
+	// the suite then runs on any machine, not just ones where the install
+	// scripts ran.
+	const prefixBefore = { CATIMG_PREFIX: process.env.CATIMG_PREFIX, CHAFA_PREFIX: process.env.CHAFA_PREFIX };
+	let binDir = "";
+	beforeAll(() => {
+		binDir = mkdtempSync(join(os.tmpdir(), "sf-bins-"));
+		mkdirSync(join(binDir, "bin"));
+		for (const f of ["catimg", "chafa"]) {
+			const p = join(binDir, "bin", f);
+			writeFileSync(p, "");
+			chmodSync(p, 0o755);
+		}
+		process.env.CATIMG_PREFIX = binDir;
+		process.env.CHAFA_PREFIX = binDir;
+	});
+	afterAll(() => {
+		if (prefixBefore.CATIMG_PREFIX === undefined) delete process.env.CATIMG_PREFIX;
+		else process.env.CATIMG_PREFIX = prefixBefore.CATIMG_PREFIX;
+		if (prefixBefore.CHAFA_PREFIX === undefined) delete process.env.CHAFA_PREFIX;
+		else process.env.CHAFA_PREFIX = prefixBefore.CHAFA_PREFIX;
+		rmSync(binDir, { recursive: true, force: true });
+	});
 	const img = () => {
 		const f = join(mkdtempSync(join(os.tmpdir(), "sf-img-")), "x.png");
 		writeFileSync(f, "");

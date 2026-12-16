@@ -17,9 +17,17 @@
  */
 import { describe, expect, test } from "bun:test";
 
+import { join, resolve } from "node:path";
 import { derivePromptInputs, type DeriveInputsOptions } from "./prompt-inputs.js";
 
-const LIB = "/home/u/.pi/agent/skills";
+/**
+ * Fixture roots, spelled the way the derivation sees them: `isUnder`
+ * honors the platform separator (`root + sep`), and a POSIX-only
+ * "/home/u/..." root never matches a `join`-built path on Windows. Every
+ * fixture path is built with `join` from these same constants.
+ */
+const LIB = resolve("/home/u/.pi/agent/skills");
+const PROJ = resolve("/proj/.pi/skills");
 
 /** A minimal call; each test overrides only what it is about. */
 function inputs(overrides: Partial<DeriveInputsOptions> = {}) {
@@ -139,14 +147,14 @@ describe("derivePromptInputs", () => {
   test("skills carry their path category", () => {
     const out = inputs({
       skills: [
-        { name: "triage", description: "d", filePath: `${LIB}/review-and-verification/triage/SKILL.md` },
+        { name: "triage", description: "d", filePath: join(LIB, "review-and-verification", "triage", "SKILL.md") },
       ],
     });
     expect(out.skillInventory).toEqual([
       {
         name: "triage",
         description: "d",
-        filePath: `${LIB}/review-and-verification/triage/SKILL.md`,
+        filePath: join(LIB, "review-and-verification", "triage", "SKILL.md"),
         pathCategory: "review-and-verification",
       },
     ]);
@@ -158,11 +166,11 @@ describe("derivePromptInputs", () => {
   test("the disableModelInvocation flag is carried through", () => {
     const out = inputs({
       skills: [
-        { name: "plain", description: "d", filePath: `${LIB}/review/plain/SKILL.md` },
+        { name: "plain", description: "d", filePath: join(LIB, "review", "plain", "SKILL.md") },
         {
           name: "hidden",
           description: "d",
-          filePath: `${LIB}/review/hidden/SKILL.md`,
+          filePath: join(LIB, "review", "hidden", "SKILL.md"),
           disableModelInvocation: true,
         },
       ],
@@ -170,7 +178,7 @@ describe("derivePromptInputs", () => {
     expect(out.skillInventory[1]).toStrictEqual({
       name: "hidden",
       description: "d",
-      filePath: `${LIB}/review/hidden/SKILL.md`,
+      filePath: join(LIB, "review", "hidden", "SKILL.md"),
       disableModelInvocation: true,
       pathCategory: "review",
     });
@@ -198,10 +206,10 @@ describe("derivePromptInputs", () => {
   // category, and a skill under no root stays uncategorized.
   test("an ordered root set categorizes each skill under its own root", () => {
     const out = inputs({
-      skillsLibrary: ["/proj/.pi/skills", LIB],
+      skillsLibrary: [PROJ, LIB],
       skills: [
-        { name: "proj-skill", description: "d", filePath: "/proj/.pi/skills/local/proj-skill/SKILL.md" },
-        { name: "lib-skill", description: "d", filePath: `${LIB}/review/lib-skill/SKILL.md` },
+        { name: "proj-skill", description: "d", filePath: join(PROJ, "local", "proj-skill", "SKILL.md") },
+        { name: "lib-skill", description: "d", filePath: join(LIB, "review", "lib-skill", "SKILL.md") },
         { name: "pkg", description: "d", filePath: "/home/u/.pi/other/pkg/SKILL.md" },
       ],
     });
@@ -213,11 +221,11 @@ describe("derivePromptInputs", () => {
   // the "other" catch-all, the group for skills this repo does not own.
   test("a flat project skill gets the synthetic 'project' category; a flat profile skill does not", () => {
     const out = inputs({
-      skillsLibrary: ["/proj/.pi/skills", LIB],
+      skillsLibrary: [PROJ, LIB],
       skills: [
-        { name: "proj-skill", description: "d", filePath: "/proj/.pi/skills/proj-skill/SKILL.md" },
-        { name: "lib-skill", description: "d", filePath: `${LIB}/review/lib-skill/SKILL.md` },
-        { name: "flat-lib", description: "d", filePath: `${LIB}/flat-lib/SKILL.md` },
+        { name: "proj-skill", description: "d", filePath: join(PROJ, "proj-skill", "SKILL.md") },
+        { name: "lib-skill", description: "d", filePath: join(LIB, "review", "lib-skill", "SKILL.md") },
+        { name: "flat-lib", description: "d", filePath: join(LIB, "flat-lib", "SKILL.md") },
       ],
     });
     expect(out.skillInventory.map((s) => s.pathCategory)).toEqual(["project", "review", undefined]);
@@ -228,7 +236,7 @@ describe("derivePromptInputs", () => {
     // there stays uncategorized, as before.
     const out = inputs({
       skillsLibrary: LIB,
-      skills: [{ name: "flat-lib", description: "d", filePath: `${LIB}/flat-lib/SKILL.md` }],
+      skills: [{ name: "flat-lib", description: "d", filePath: join(LIB, "flat-lib", "SKILL.md") }],
     });
     expect(out.skillInventory.map((s) => s.pathCategory)).toEqual([undefined]);
   });

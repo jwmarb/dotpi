@@ -10,6 +10,7 @@
  * Run from the repo root: `bun test agent/extensions/trade-journal/lib.test.ts`
  */
 import { describe, expect, test } from "bun:test";
+import { join, sep } from "node:path";
 
 import {
   DEFAULT_READ_LIMIT,
@@ -32,7 +33,7 @@ function fakeFs(files: Record<string, string> = {}): JournalFs & { files: Record
   return {
     files: store,
     async readdir(dir) {
-      const prefix = `${dir}/`;
+      const prefix = dir + sep;
       const names = Object.keys(store)
         .filter((p) => p.startsWith(prefix))
         .map((p) => p.slice(prefix.length));
@@ -51,7 +52,9 @@ function fakeFs(files: Record<string, string> = {}): JournalFs & { files: Record
   };
 }
 
-const DIR = "/j";
+// Native, so the fake fs's keys and the module's `join(dir, file)` paths
+// agree on every platform: "/j" is "\j" on win32.
+const DIR = join("/j");
 
 // ---------------------------------------------------------------------------
 // selectDayFiles
@@ -149,12 +152,12 @@ describe("journalDir", () => {
 
   test("expands a leading ~/ in the override", () => {
     const out = journalDir({ AGENTIC_TRADING_JOURNAL: "~/alt/journal" });
-    expect(out.endsWith("/alt/journal")).toBe(true);
+    expect(out.endsWith(join("alt", "journal"))).toBe(true);
     expect(out).not.toContain("~");
   });
 
   test("defaults under the home directory", () => {
-    expect(journalDir({}).endsWith("/.agentic-trading/journal")).toBe(true);
+    expect(journalDir({}).endsWith(join(".agentic-trading", "journal"))).toBe(true);
   });
 });
 
@@ -232,7 +235,7 @@ describe("runJournal modes", () => {
     );
     expect(r.isError).toBeUndefined();
     expect(r.details.added).toBe(1);
-    expect(fs.files["/j/2026-09-23.md"]).toContain("## NVDA"); // ticker normalized
+    expect(fs.files[join(DIR, "2026-09-23.md")]).toContain("## NVDA"); // ticker normalized
     expect(r.text).toContain("(new file)");
   });
 
@@ -244,28 +247,28 @@ describe("runJournal modes", () => {
       DIR,
       new Date("2026-09-23T12:00:00Z"),
     );
-    expect(Object.keys(fs.files)).toEqual(["/j/2026-09-23.md"]);
+    expect(Object.keys(fs.files)).toEqual([join(DIR, "2026-09-23.md")]);
   });
 
   test("record preserves hand-written content already in the day file", async () => {
     // The interoperability guarantee in journal.md: the tool must not delete what
     // an agent wrote by hand.
     const fs = fakeFs({
-      "/j/2026-09-23.md": "# 2026-09-23\n\n## Patterns\nCurator note: watch the gamma flip.\n",
+      [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## Patterns\nCurator note: watch the gamma flip.\n",
     });
     await runJournal(
       { mode: "record", ticker: "NVDA", observations: ["held 221.71"], date: "2026-09-23" },
       fs,
       DIR,
     );
-    const out = fs.files["/j/2026-09-23.md"];
+    const out = fs.files[join(DIR, "2026-09-23.md")];
     expect(out).toContain("## Patterns");
     expect(out).toContain("Curator note: watch the gamma flip.");
     expect(out).toContain("held 221.71");
   });
 
   test("record skips an exact duplicate instead of inflating the count", async () => {
-    const fs = fakeFs({ "/j/2026-09-23.md": "# 2026-09-23\n\n## NVDA\n- held 221.71\n" });
+    const fs = fakeFs({ [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## NVDA\n- held 221.71\n" });
     const r = await runJournal(
       {
         mode: "record",
@@ -282,8 +285,8 @@ describe("runJournal modes", () => {
 
   test("read plays back a ticker across days, newest first", async () => {
     const fs = fakeFs({
-      "/j/2026-09-22.md": "# 2026-09-22\n\n## NVDA\n- older\n",
-      "/j/2026-09-23.md": "# 2026-09-23\n\n## NVDA\n- newer\n",
+      [join(DIR, "2026-09-22.md")]: "# 2026-09-22\n\n## NVDA\n- older\n",
+      [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## NVDA\n- newer\n",
     });
     const r = await runJournal({ mode: "read", ticker: "NVDA" }, fs, DIR);
     expect(r.details.entries).toBe(2);
@@ -298,7 +301,7 @@ describe("runJournal modes", () => {
   });
 
   test("read distinguishes an empty corpus from a ticker with no entries", async () => {
-    const fs = fakeFs({ "/j/2026-09-23.md": "# 2026-09-23\n\n## SPY\n- pinned\n" });
+    const fs = fakeFs({ [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## SPY\n- pinned\n" });
     const r = await runJournal({ mode: "read", ticker: "NVDA" }, fs, DIR);
     expect(r.details.files).toBe(1);
     expect(r.details.entries).toBe(0);
@@ -307,9 +310,9 @@ describe("runJournal modes", () => {
 
   test("non-day files in the directory are ignored", async () => {
     const fs = fakeFs({
-      "/j/2026-09-23.md": "# 2026-09-23\n\n## NVDA\n- kept\n",
-      "/j/README.md": "not a day file",
-      "/j/notes.txt": "nor this",
+      [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## NVDA\n- kept\n",
+      [join(DIR, "README.md")]: "not a day file",
+      [join(DIR, "notes.txt")]: "nor this",
     });
     const r = await runJournal({ mode: "read" }, fs, DIR);
     expect(r.details.files).toBe(1);
@@ -317,8 +320,8 @@ describe("runJournal modes", () => {
 
   test("stats reports the corpus shape and span", async () => {
     const fs = fakeFs({
-      "/j/2026-09-22.md": "# 2026-09-22\n\n## NVDA\n- a\n- b\n",
-      "/j/2026-09-23.md": "# 2026-09-23\n\n## SPY\n- c\n",
+      [join(DIR, "2026-09-22.md")]: "# 2026-09-22\n\n## NVDA\n- a\n- b\n",
+      [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## SPY\n- c\n",
     });
     const r = await runJournal({ mode: "stats" }, fs, DIR);
     expect(r.details.entries).toBe(3);
@@ -334,8 +337,8 @@ describe("runJournal modes", () => {
 
   test("dupes finds a bullet repeated across days", async () => {
     const fs = fakeFs({
-      "/j/2026-09-22.md": "# 2026-09-22\n\n## NVDA\n- held 221.71\n",
-      "/j/2026-09-23.md": "# 2026-09-23\n\n## NVDA\n- held 221.71\n",
+      [join(DIR, "2026-09-22.md")]: "# 2026-09-22\n\n## NVDA\n- held 221.71\n",
+      [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## NVDA\n- held 221.71\n",
     });
     const r = await runJournal({ mode: "dupes" }, fs, DIR);
     expect(r.details.entries).toBe(1);
@@ -343,7 +346,7 @@ describe("runJournal modes", () => {
   });
 
   test("dupes reports none when nothing repeats, and points at the curator", async () => {
-    const fs = fakeFs({ "/j/2026-09-23.md": "# 2026-09-23\n\n## NVDA\n- once\n" });
+    const fs = fakeFs({ [join(DIR, "2026-09-23.md")]: "# 2026-09-23\n\n## NVDA\n- once\n" });
     const r = await runJournal({ mode: "dupes" }, fs, DIR);
     expect(r.details.entries).toBe(0);
     expect(r.text).toContain("judgment call");

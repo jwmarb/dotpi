@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 
@@ -83,6 +83,18 @@ import {
   systemPromptPath,
   type RunRecord,
 } from "./rundir.js";
+
+// symlinkSync is denied on Windows without Developer Mode: probe it once so the
+// symlink tests skip, instead of failing with EPERM the platform controls.
+const CAN_SYMLINK = (() => {
+  try {
+    const d = mkdtempSync(join(tmpdir(), "sh-sym-"));
+    symlinkSync(d, join(d, "l"));
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 // ---------------------------------------------------------------------------
 // makeRunId
@@ -203,8 +215,12 @@ describe("rootsForRun", () => {
   });
 
   test("the granted dir, not the admission cwd, is the root", () => {
-    const r = rootsForRun({ cwd: "/other", projectDir: "/x/.pi", projectTrusted: true }, profile);
-    expect(r.projectDir).toBe("/x/.pi");
+    // A native absolute fixture root: resourceRoots resolves the .pi dir
+    // against the current drive on win32, which a "/x/.pi" literal can never
+    // match. The expected value is the same join() the product uses.
+    const granted = join(tmpdir(), "herdr-granted");
+    const r = rootsForRun({ cwd: "/other", projectDir: join(granted, ".pi"), projectTrusted: true }, profile);
+    expect(r.projectDir).toBe(join(granted, ".pi"));
   });
 
   test("a non-string projectDir is hostile: profile-only at the admission cwd", () => {
@@ -322,7 +338,9 @@ describe("childApproveFlag", () => {
     expect(childApproveFlag({ childCwd: "/r/.", projectDir: "/r/.pi", projectTrusted: true })).toBe("approve");
   });
 
-  test("realpath identity: a symlinked spelling of the same .pi still matches", () => {
+  // Skipped where symlinkSync is denied — Windows without Developer Mode
+  // refuses it with EPERM, which is the platform's doing, not the product's.
+  test.skipIf(!CAN_SYMLINK)("realpath identity: a symlinked spelling of the same .pi still matches", () => {
     // The child's cwd is an alias for the granted dir's parent: the `.pi`
     // the child sees is the same dir the trust grant was made for, so the
     // flag must cross.
@@ -1689,17 +1707,19 @@ describe("endedCleanly", () => {
 
 describe("rundir paths", () => {
   test("derives a run directory from the agent dir and run id", () => {
-    expect(runsDir("/home/u/.pi/agent")).toBe("/home/u/.pi/agent/subagent-runs");
-    expect(runDir("/home/u/.pi/agent", "sub-a3f1")).toBe(
-      "/home/u/.pi/agent/subagent-runs/sub-a3f1",
-    );
+    // Expected values are derived with join() — the same op runsDir/runDir use
+    // — so the fixture is platform-neutral: a "/..." literal never matches
+    // join() on win32, where it resolves against C:\.
+    const agentDir = "/home/u/.pi/agent";
+    expect(runsDir(agentDir)).toBe(join(agentDir, "subagent-runs"));
+    expect(runDir(agentDir, "sub-a3f1")).toBe(join(agentDir, "subagent-runs", "sub-a3f1"));
   });
 
   test("names the files inside a run directory", () => {
     const d = runDir("/agent", "sub-0001");
-    expect(metaPath(d)).toBe("/agent/subagent-runs/sub-0001/meta.json");
-    expect(reportsPath(d)).toBe("/agent/subagent-runs/sub-0001/reports.jsonl");
-    expect(systemPromptPath(d)).toBe("/agent/subagent-runs/sub-0001/system-prompt.md");
+    expect(metaPath(d)).toBe(join(d, "meta.json"));
+    expect(reportsPath(d)).toBe(join(d, "reports.jsonl"));
+    expect(systemPromptPath(d)).toBe(join(d, "system-prompt.md"));
   });
 
   test("hangs the sidecar off the session file, not the run directory", () => {
@@ -3163,29 +3183,33 @@ describe("lineageRejection: callable_by", () => {
 });
 
 describe("normalizeChildCwd", () => {
-  const base = "/home/u/work";
-  const home = "/home/u";
+  // Native absolute roots, not POSIX literals: on win32 a drive-relative
+  // "/x" resolves against C:\, so base, home and every expected value are
+  // derived with the same resolve()/join() the function itself uses.
+  const base = resolve(tmpdir(), "herdr-cwd-work");
+  const home = resolve(tmpdir(), "herdr-cwd");
 
   test('"." is the parent cwd itself', () => {
-    expect(normalizeChildCwd(".", base, home)).toBe(base);
+    expect(normalizeChildCwd(".", base, home)).toBe(resolve(base, "."));
   });
 
   test("a bare word is relative to the parent cwd, not the herdr server cwd", () => {
-    expect(normalizeChildCwd("repo", base, home)).toBe("/home/u/work/repo");
+    expect(normalizeChildCwd("repo", base, home)).toBe(resolve(base, "repo"));
   });
 
   test('"../x" climbs out of the parent cwd', () => {
-    expect(normalizeChildCwd("../x", base, home)).toBe("/home/u/x");
+    expect(normalizeChildCwd("../x", base, home)).toBe(resolve(base, "../x"));
   });
 
   test('"~/x" and "~" expand to the home dir', () => {
-    expect(normalizeChildCwd("~/x", base, home)).toBe("/home/u/x");
-    expect(normalizeChildCwd("~", base, home)).toBe("/home/u");
+    expect(normalizeChildCwd("~/x", base, home)).toBe(join(home, "x"));
+    expect(normalizeChildCwd("~", base, home)).toBe(join(home, ""));
   });
 
   test("an absolute cwd passes through, resolved", () => {
-    expect(normalizeChildCwd("/else/where", base, home)).toBe("/else/where");
-    expect(normalizeChildCwd("/else/./where", base, home)).toBe("/else/where");
+    const other = resolve(tmpdir(), "herdr-cwd-else-where");
+    expect(normalizeChildCwd(other, base, home)).toBe(resolve(other));
+    expect(normalizeChildCwd(join(other, "."), base, home)).toBe(resolve(other));
   });
 });
 

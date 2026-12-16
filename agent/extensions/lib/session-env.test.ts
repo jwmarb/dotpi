@@ -35,6 +35,11 @@ import {
 	type SessionEnvTag,
 } from "./session-env.js";
 
+/**
+ * NTFS has no POSIX mode bits: `statSync(f).mode & 0o777` reads 0o666
+ * whatever the umask, so the 0600 assertion is only checked off Windows.
+ */
+const MODES_ENFORCED = process.platform !== "win32";
 let dir = "";
 afterEach(() => {
 	if (dir) rmSync(dir, { recursive: true, force: true });
@@ -155,7 +160,8 @@ describe("writeSessionEnvTag", () => {
 		writeSessionEnvTag(d, "b.jsonl", LEGACY, ["a.jsonl", "b.jsonl"]);
 		const file = sessionEnvIndexPath(d);
 		expect(existsSync(file)).toBe(true);
-		expect(statSync(file).mode & 0o777).toBe(0o600);
+	// NTFS: `mode & 0o777` is 0o666 regardless of the write's mode bits.
+	if (MODES_ENFORCED) expect(statSync(file).mode & 0o777).toBe(0o600);
 		const index = readSessionEnvIndex(d);
 		expect(index.sessions["a.jsonl"]).toEqual(TAG);
 		expect(index.sessions["b.jsonl"]).toEqual(LEGACY);

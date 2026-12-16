@@ -10,6 +10,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 // pi's own retry classifier. Imported rather than reimplemented so the
 // "never retryable" invariant is checked against the real patterns.
@@ -2149,17 +2150,16 @@ describe("the premise that makes pair-chunking safe", () => {
 	// adds a 2-digit or 4-digit numeric atom fails here instead of silently making
 	// exhaustion retryable again.
 	test("every numeric atom in pi's retryable pattern is exactly three digits", async () => {
-		const retryJs = join(
-			homedir(),
-			".bun/install/global/node_modules/@earendil-works/pi-ai/dist/utils/retry.js",
-		);
+		// The copy the `@earendil-works/pi-ai` import at the top of this file
+		// resolves to — the same walk-up from the importing file — not the global
+		// bun install, which is a different pi-ai (1.10.0, 2-digit atoms 73/60
+		// against this repo's 1.2.0). An unresolvable source makes the invariant
+		// unprovable: fail rather than skip.
 		let source: string;
 		try {
-			source = await readFile(retryJs, "utf8");
+			source = await readFile(fileURLToPath(import.meta.resolve("@earendil-works/pi-ai/utils/retry")), "utf8");
 		} catch {
-			// The installed bundle is not part of this repo; skip rather than fail
-			// when it is absent (a fresh clone, or a different install layout).
-			return;
+			throw new Error("@earendil-works/pi-ai/utils/retry is not resolvable from this file");
 		}
 		const block = source
 			.split("RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([")[1]

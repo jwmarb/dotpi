@@ -66,6 +66,12 @@ const eaccesRenameSync = (from: string, to: string): void => {
 	realRenameSync(from, to);
 };
 
+/**
+ * NTFS has no POSIX mode bits: `statSync(f).mode & 0o777` reads 0o666
+ * whatever the umask, so the 0600 assertion is only checked off Windows.
+ */
+const MODES_ENFORCED = process.platform !== "win32";
+
 const envBefore = process.env[ENV_AGENT_DIR];
 const made: string[] = [];
 
@@ -108,7 +114,7 @@ function merge(files: StatesFile[]): MergedHost[] {
 
 describe("tunnelStatesDir: where a process publishes", () => {
 	test("XDG_RUNTIME_DIR when set, the agent-dir cache otherwise — never /tmp", () => {
-		expect(tunnelStatesDir({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe("/run/user/1000/pi-remote/tunnels");
+		expect(tunnelStatesDir({ XDG_RUNTIME_DIR: "/run/user/1000" })).toBe(join("/run/user/1000", "pi-remote", "tunnels"));
 		const agent = mkdtempSync(join(tmpdir(), "tunnel-states-agent-"));
 		try {
 			process.env[ENV_AGENT_DIR] = agent;
@@ -140,7 +146,8 @@ describe("writeStatesFile: the file's shape on disk", () => {
 		const name = statesFileName(4242);
 		expect(readdirSync(dir)).toEqual([name]);
 		expect(JSON.parse(readFileSync(join(dir, name), "utf8"))).toEqual(snapshot(4242, "2026-12-13T00:00:00.000Z", states));
-		expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+		// NTFS: `mode & 0o777` is 0o666 regardless of the write's mode bits.
+		if (MODES_ENFORCED) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
 	});
 
 	test("a second write over an existing target lands: EPERM, unlink, retry", () => {

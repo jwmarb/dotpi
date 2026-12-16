@@ -12,7 +12,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   projectConfigDir,
@@ -21,6 +21,34 @@ import {
   TrustRequiringSnapshot,
 } from "./project-layer.js";
 
+/**
+ * Fixture roots, spelled the way the module sees them: `resourceRoots`
+ * `resolve`s every path it computes, so the expected values must be resolved
+ * too. A raw POSIX "/work/repo" never equals `resolve("/work/repo")` on
+ * Windows, and the expectations below are derived from these constants with
+ * `join` — the same roots the module builds from.
+ */
+const PROFILE = resolve("/home/u/.pi/agent");
+const REPO = resolve("/work/repo");
+const OTHER = resolve("/home/u/other");
+const WORK_PI = resolve("/work/.pi");
+
+/**
+ * Measured, not assumed: `symlinkSync` needs Windows Developer Mode (EPERM
+ * without it), so only the two symlink-collapse tests gate on this probe.
+ */
+const CAN_SYMLINK = (() => {
+  try {
+    const d = mkdtempSync(join(tmpdir(), "pl-sym-"));
+    symlinkSync(d, join(d, "l"));
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+/** The two symlink-collapse tests run only where `symlinkSync` works. */
+const symlinkTest = CAN_SYMLINK ? test : test.skip;
 describe("projectConfigDir", () => {
   test("joins .pi onto the cwd, with no ancestor walk", () => {
     expect(projectConfigDir("/work/repo")).toBe(join("/work/repo", ".pi"));
@@ -30,33 +58,32 @@ describe("projectConfigDir", () => {
 });
 
 describe("resourceRoots", () => {
-  const profile = "/home/u/.pi/agent";
 
   test("trusted: project dirs first, projectDir set", () => {
-    const r = resourceRoots({ profileDir: profile, cwd: "/work/repo", projectTrusted: true });
-    expect(r.projectDir).toBe(join("/work/repo", ".pi"));
-    expect(r.agentsDirs).toEqual([join("/work/repo", ".pi", "agents"), join(profile, "agents")]);
-    expect(r.skillsDirs).toEqual([join("/work/repo", ".pi", "skills"), join(profile, "skills")]);
+    const r = resourceRoots({ profileDir: PROFILE, cwd: REPO, projectTrusted: true });
+    expect(r.projectDir).toBe(join(REPO, ".pi"));
+    expect(r.agentsDirs).toEqual([join(REPO, ".pi", "agents"), join(PROFILE, "agents")]);
+    expect(r.skillsDirs).toEqual([join(REPO, ".pi", "skills"), join(PROFILE, "skills")]);
   });
 
   test("untrusted: profile only, projectDir undefined", () => {
-    const r = resourceRoots({ profileDir: profile, cwd: "/work/repo", projectTrusted: false });
+    const r = resourceRoots({ profileDir: PROFILE, cwd: REPO, projectTrusted: false });
     expect(r.projectDir).toBeUndefined();
-    expect(r.agentsDirs).toEqual([join(profile, "agents")]);
-    expect(r.skillsDirs).toEqual([join(profile, "skills")]);
+    expect(r.agentsDirs).toEqual([join(PROFILE, "agents")]);
+    expect(r.skillsDirs).toEqual([join(PROFILE, "skills")]);
   });
 
   test("dedupes when the project dir resolves to the profile dir", () => {
     // Running inside a project whose `.pi` IS the profile (the profile dir
     // sits directly under the cwd as `.pi`) must not list the profile twice:
     // the project layer and the profile layer would be the same files.
-    const r = resourceRoots({ profileDir: "/work/.pi", cwd: "/work", projectTrusted: true });
+    const r = resourceRoots({ profileDir: WORK_PI, cwd: resolve("/work"), projectTrusted: true });
     expect(r.projectDir).toBeUndefined();
-    expect(r.agentsDirs).toEqual([join("/work/.pi", "agents")]);
-    expect(r.skillsDirs).toEqual([join("/work/.pi", "skills")]);
+    expect(r.agentsDirs).toEqual([join(WORK_PI, "agents")]);
+    expect(r.skillsDirs).toEqual([join(WORK_PI, "skills")]);
   });
 
-  test("dedupes when the project dir is a symlink to the profile dir", () => {
+  symlinkTest("dedupes when the project dir is a symlink to the profile dir", () => {
     // The realpath-then-fallback collapse: a `.pi` that is an alias spelling
     // of the profile dir is the same dir, and must not list the profile twice.
     const tmp = mkdtempSync(join(tmpdir(), "project-layer-symlink-"));
@@ -71,7 +98,7 @@ describe("resourceRoots", () => {
     expect(r.skillsDirs).toEqual([join(realProfile, "skills")]);
   });
 
-  test("dedupes entry by entry: a symlinked .pi/agents into the profile is listed once", () => {
+  symlinkTest("dedupes entry by entry: a symlinked .pi/agents into the profile is listed once", () => {
     // A real `.pi` whose `agents` (only) aliases the profile's: the agents
     // layer collapses to the profile entry while `skills` stays a real layer,
     // so the fleet is neither listed twice nor tagged as shadowing itself.
@@ -89,8 +116,8 @@ describe("resourceRoots", () => {
 
   test("a distinct project dir beside the profile is kept, not deduped", () => {
     // Only identity dedupes; a `.pi` in a different place is a real layer.
-    const r = resourceRoots({ profileDir: profile, cwd: "/home/u/other", projectTrusted: true });
-    expect(r.projectDir).toBe(join("/home/u/other", ".pi"));
+    const r = resourceRoots({ profileDir: PROFILE, cwd: OTHER, projectTrusted: true });
+    expect(r.projectDir).toBe(join(OTHER, ".pi"));
     expect(r.agentsDirs).toHaveLength(2);
     expect(r.skillsDirs).toHaveLength(2);
   });
@@ -98,51 +125,50 @@ describe("resourceRoots", () => {
   test("normalizes a relative cwd", () => {
     // A relative cwd is not a failure: it resolves against the process cwd,
     // the same way the trust gate would see it.
-    const r = resourceRoots({ profileDir: profile, cwd: "work/repo", projectTrusted: true });
-    expect(r.projectDir).toBe(join(process.cwd(), "work/repo", ".pi"));
+    const r = resourceRoots({ profileDir: PROFILE, cwd: "work/repo", projectTrusted: true });
+    const rel = join(process.cwd(), "work", "repo");
+    expect(r.projectDir).toBe(join(rel, ".pi"));
     expect(r.agentsDirs).toEqual([
-      join(process.cwd(), "work/repo", ".pi", "agents"),
-      join(profile, "agents"),
+      join(rel, ".pi", "agents"),
+      join(PROFILE, "agents"),
     ]);
     expect(r.skillsDirs).toEqual([
-      join(process.cwd(), "work/repo", ".pi", "skills"),
-      join(profile, "skills"),
+      join(rel, ".pi", "skills"),
+      join(PROFILE, "skills"),
     ]);
   });
 });
 describe("projectRoots", () => {
-  const profile = "/home/u/.pi/agent";
-
   test("the conjunction loads the layer only when both halves hold", () => {
     // Trusted AND carrying trust-requiring resources: the layer is active.
     const on = projectRoots({
-      profileDir: profile,
-      cwd: "/work/repo",
+      profileDir: PROFILE,
+      cwd: REPO,
       isProjectTrusted: true,
       hasTrustRequiringResources: true,
     });
-    expect(on.projectDir).toBe(join("/work/repo", ".pi"));
+    expect(on.projectDir).toBe(join(REPO, ".pi"));
 
     // Trusted with no trust-requiring resource (the agents-only shape): the
     // layer stays off — trust alone is not a load gate.
     const agentsOnly = projectRoots({
-      profileDir: profile,
-      cwd: "/work/repo",
+      profileDir: PROFILE,
+      cwd: REPO,
       isProjectTrusted: true,
       hasTrustRequiringResources: false,
     });
     expect(agentsOnly.projectDir).toBeUndefined();
-    expect(agentsOnly.agentsDirs).toEqual([join(profile, "agents")]);
+    expect(agentsOnly.agentsDirs).toEqual([join(PROFILE, "agents")]);
 
     // Not trusted, with resources: the layer stays off too.
     const untrusted = projectRoots({
-      profileDir: profile,
-      cwd: "/work/repo",
+      profileDir: PROFILE,
+      cwd: REPO,
       isProjectTrusted: false,
       hasTrustRequiringResources: true,
     });
     expect(untrusted.projectDir).toBeUndefined();
-    expect(untrusted.skillsDirs).toEqual([join(profile, "skills")]);
+    expect(untrusted.skillsDirs).toEqual([join(PROFILE, "skills")]);
   });
 });
 

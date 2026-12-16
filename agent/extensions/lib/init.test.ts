@@ -23,9 +23,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 
-import { parseInitArgs, planTiers, tierStatus } from "../init.js";
+import { fromGitPath, parseInitArgs, planTiers, tierStatus } from "../init.js";
 import { gitEnv } from "./git-env.js";
 
 const made: string[] = [];
@@ -313,5 +313,37 @@ describe("maxDepth and scope", () => {
     // Silently scanning the whole repo instead would be worse than failing.
     const root = scratch();
     expect(() => planTiers(root, "nope", 3)).toThrow(/nope/);
+  });
+});
+
+// The expectation side resolves with each platform's OWN resolver, so these pins
+// are about the rewrite (the msys mapping, the CR strip) and not about this
+// machine's path rules.
+const RES: Record<string, (base: string, p: string) => string> = {
+  win32: win32.resolve,
+  linux: posix.resolve,
+  darwin: posix.resolve,
+};
+
+const expectIn = (platform: NodeJS.Platform, p: string, base: string, expected: string): void => {
+  expect(fromGitPath(p, base, platform)).toBe(RES[platform]!(base, expected));
+};
+
+describe("fromGitPath", () => {
+  test("a native C:/x path is left alone on win32", () => {
+    expectIn("win32", "C:/x/y.ts", "D:/repo", "C:/x/y.ts");
+    expectIn("win32", "C:/x/y.ts\r", "D:/repo", "C:/x/y.ts");
+  });
+
+  test("the msys /c/x drive form maps to C:/x on win32 and only there", () => {
+    // The captured letter keeps its case: msys writes `/c/`, the result is `c:/`.
+    expectIn("win32", "/c/x/y.ts", "D:/repo", "c:/x/y.ts");
+    expectIn("linux", "/c/x/y.ts", "/repo", "/c/x/y.ts");
+    expectIn("darwin", "/c/app/x", "/repo", "/c/app/x");
+  });
+
+  test("a trailing CR is stripped, an interior one is content", () => {
+    expectIn("linux", "a.ts\r", "/repo", "a.ts");
+    expectIn("linux", "a\rb.ts", "/repo", "a\rb.ts");
   });
 });

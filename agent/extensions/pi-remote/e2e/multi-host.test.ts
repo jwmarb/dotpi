@@ -37,6 +37,7 @@ import { spawn as nodeSpawn, execSync, type ChildProcess } from "node:child_proc
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 import { controlPathFor } from "../../lib/remote-config.js";
@@ -54,9 +55,9 @@ const e2eTest = (name: string, fn: () => Promise<void>): void => {
 	test(name, fn, TEST_TIMEOUT_MS);
 };
 
-const LOCAL_BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "pi-remote-agent");
+const LOCAL_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "pi-remote-agent");
 /** The repo root, derived — the driver template and the child spawn below name no checkout. */
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "..", "..", "..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 const EXT_DIR = path.join(REPO_ROOT, "agent", "extensions");
 /**
  * The running pi's CLI — the package's `bin.pi` — derived, not hard-coded:
@@ -65,7 +66,7 @@ const EXT_DIR = path.join(REPO_ROOT, "agent", "extensions");
  * package, so the same walk-up resolves it wherever the child runs.
  */
 const PI_BIN = (() => {
-	const pkgDir = path.dirname(new URL(import.meta.resolve("@earendil-works/pi-coding-agent")).pathname);
+	const pkgDir = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
 	const pkgRoot = path.dirname(pkgDir); // the package root, above the main's dir
 	const bin = JSON.parse(readFileSync(path.join(pkgRoot, "package.json"), "utf8")).bin as { pi?: string };
 	return path.join(pkgRoot, bin.pi ?? "dist/bundle/cli.js");

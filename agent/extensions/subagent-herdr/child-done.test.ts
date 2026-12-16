@@ -986,6 +986,15 @@ describe("agent_end truncation continuation", () => {
   // ---------------------------------------------------------------------------
 
   describe("NOTICE_WALK_SCRIPT", () => {
+
+  // Windows: CreateProcess cannot execute the literal "/bin/sh", and the
+  // bare-path walk's child env holds only the walk dir — libuv resolves the
+  // executable against the CHILD's $PATH — so resolve sh.exe once, absolutely
+  // (git-bash's sh.exe is on PATH here and has the `command -v` builtin).
+  const SH =
+    process.platform === "win32"
+      ? process.env.PATH?.split(";").map((d) => join(d, "sh.exe")).find((p) => existsSync(p)) ?? "sh"
+      : "/bin/sh";
     /**
      * The fake herdr on PATH: records the pane it was prompted for, refuses
      * `DEAD` panes with the measured not-found code and `FLAKY` panes with a
@@ -1044,7 +1053,7 @@ exit 0
             STREAM: opts.stream ?? "stderr",
             ...(opts.timeoutLog ? { TIMEOUT_LOG: opts.timeoutLog } : {}),
           };
-      const res = spawnSync(opts.barePath ? "/bin/sh" : "sh", noticeWalkArgv(route), {
+      const res = spawnSync(opts.barePath ? SH : "sh", noticeWalkArgv(route), {
         env,
         encoding: "utf-8",
       });

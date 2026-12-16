@@ -25,7 +25,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, join, posix, relative, resolve, sep, win32 } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { gitEnv } from "./lib/git-env.js";
@@ -85,6 +85,20 @@ function git(cwd: string, args: string[]): string {
   }
 }
 
+/**
+ * A path as git emitted it, in this platform's form: strip the `\r` a CRLF
+ * checkout leaves at a line's END (an interior one is content, not a line end),
+ * map the msys `/c/...` drive form on WINDOWS ONLY — a POSIX `/c/app` is a real
+ * directory there, not a drive — then `resolve` against `base` so the result
+ * compares with `resolve`'s own output. The platform parameter picks the
+ * resolver, so a test can pin the win32 arm from any machine; the default is
+ * this process's.
+ */
+export function fromGitPath(p: string, base: string, platform: NodeJS.Platform = process.platform): string {
+  const stripped = p.replace(/\r$/, "");
+  const mapped = platform === "win32" ? stripped.replace(/^\/([a-zA-Z])\//, "$1:/") : stripped;
+  return (platform === "win32" ? win32 : posix).resolve(base, mapped);
+}
 function isCodeFile(name: string): boolean {
   const dot = name.lastIndexOf(".");
   return dot > 0 && CODE_EXTS.has(name.slice(dot));
@@ -168,7 +182,7 @@ function countMatches(root: string, pattern: string, paths: string[]): number {
   const out = git(root, ["grep", "-cE", pattern, "--", ...paths]);
   if (!out) return 0;
   let total = 0;
-  for (const line of out.split("\n")) {
+  for (const line of out.split(/\r?\n/)) {
     const idx = line.lastIndexOf(":");
     if (idx > 0) total += parseInt(line.slice(idx + 1), 10) || 0;
   }
@@ -182,8 +196,11 @@ function countReferences(root: string, rel: string, files: string[]): number {
   if (!out) return 0;
   const prefix = rel + sep;
   let n = 0;
-  for (const line of out.split("\n")) {
-    const f = line.trim();
+  for (const line of out.split(/\r?\n/)) {
+    // `git grep` prints index-style FORWARD-SLASH paths while `rel` is
+    // platform-spelled (`agent\extensions\lib` on win32). Normalise the parsed
+    // line once, or the subtree counts itself as an outside reference.
+    const f = line.trim().split("/").join(sep);
     if (f && f !== rel && !f.startsWith(prefix)) n++;
   }
   return n;
@@ -257,7 +274,7 @@ export interface TierPlan {
 export function planTiers(cwd: string, scopeRel: string | undefined, maxDepth: number): TierPlan {
   const gitRoot = git(cwd, ["rev-parse", "--show-toplevel"]);
   const isGit = gitRoot.length > 0;
-  const repoRoot = isGit ? gitRoot : cwd;
+  const repoRoot = isGit ? fromGitPath(gitRoot, cwd) : cwd;
   const scopeAbs = scopeRel ? resolve(cwd, scopeRel) : repoRoot;
   if (!existsSync(scopeAbs)) throw new Error(`Scope directory not found: ${scopeRel}`);
 
@@ -265,7 +282,7 @@ export function planTiers(cwd: string, scopeRel: string | undefined, maxDepth: n
   let prefixRel = "";
   if (isGit && (scopeAbs === repoRoot || scopeAbs.startsWith(repoRoot + sep))) {
     const out = git(cwd, ["ls-files", "-z"]);
-    files = out ? out.split("\0").filter(Boolean) : [];
+    files = out ? out.split("\0").filter(Boolean).map((f) => relative(repoRoot, fromGitPath(f, repoRoot))) : [];
     if (scopeAbs !== repoRoot) {
       prefixRel = relative(repoRoot, scopeAbs) + sep;
       files = files.filter((f) => f.startsWith(prefixRel));

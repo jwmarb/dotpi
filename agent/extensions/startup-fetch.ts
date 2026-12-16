@@ -21,8 +21,8 @@ import { convertToPng, InteractiveMode, resizeImage, VERSION } from "@earendil-w
 import { getCapabilities, getCellDimensions, getImageDimensions, renderImage, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { existsSync, readFileSync, statfsSync, statSync } from "node:fs";
 import os from "node:os";
-import { basename, extname, isAbsolute, join } from "node:path";
-import { agentDir, settingsFile } from "./lib/layout.js";
+import { basename, delimiter, extname, isAbsolute, join } from "node:path";
+import { agentDir, expandTilde, settingsFile } from "./lib/layout.js";
 import { patchSettingsKey, readSettingsKey } from "./lib/settings.js";
 import { pickLogo, renderLogo, truecolor } from "./lib/distro-logos.js";
 import { chooseImage, IMAGE_MODES, type ImageMode, listImages, parseMode, readState, writeState } from "./lib/startup-images.js";
@@ -257,7 +257,10 @@ export const parseStyle = (raw: unknown): ArtStyle =>
  */
 export function readConfig(raw: unknown = readSettingsKey("startupFetch")): FetchConfig {
 	const cfg = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-	const image = typeof cfg.image === "string" && cfg.image ? cfg.image.replace(/^~(?=\/|$)/, os.homedir()) : undefined;
+	// `expandTilde` is lib/layout.ts's own: bare `~` → home; `~/x` joined with
+	// home through path.join (a plain replace would leave mixed separators on
+	// Windows); `~user` left alone.
+	const image = typeof cfg.image === "string" && cfg.image ? expandTilde(cfg.image) : undefined;
 	const h = Number(cfg.height);
 	return {
 		mode: parseMode(cfg.mode),
@@ -341,15 +344,32 @@ export function cleanCatimg(stdout: string): string[] {
 		.map((l) => l + "\x1b[0m");
 }
 
-/** `name` on PATH, else ~/.local/bin (where scripts/install-*.sh put it; PATH may predate it). */
+/**
+ * `name` on PATH (split on the platform's path delimiter — `:` on Unix, `;` on
+ * Windows), else its <prefixEnv> dir, else ~/.local/bin (where
+ * scripts/install-*.sh put it; PATH may predate it).
+ *
+ * On win32 both spellings are tried in BOTH places: the installers write
+ * `name.exe` there, and a bare `name` resolves to nothing. The first candidate
+ * that exists wins, as an absolute path — a bare name would leave the `.exe`
+ * resolution to the shell.
+ */
 function findBin(name: string, prefixEnv: string): string | undefined {
-	for (const dir of (process.env.PATH ?? "").split(":")) {
-		if (dir && existsSync(join(dir, name))) return name;
+	const candidates = process.platform === "win32" ? [name, `${name}.exe`] : [name];
+	const firstExisting = (dir: string): string | undefined => {
+		for (const c of candidates) {
+			const p = join(dir, c);
+			if (existsSync(p)) return p;
+		}
+		return undefined;
+	};
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		const hit = firstExisting(dir);
+		if (hit) return hit;
 	}
-	const local = join(process.env[prefixEnv] ?? join(os.homedir(), ".local"), "bin", name);
-	return existsSync(local) ? local : undefined;
+	return firstExisting(join(process.env[prefixEnv] ?? join(os.homedir(), ".local"), "bin"));
 }
-
 /** Max image width in columns, so a wide image cannot starve the info column. */
 export const MAX_IMAGE_COLS = 40;
 
@@ -371,7 +391,7 @@ type Exec = (bin: string, args: string[]) => Promise<{ stdout: string; code: num
 
 async function catimgArt(exec: Exec, image: string, rows: number, full: boolean): Promise<Art | undefined> {
 	const bin = findBin("catimg", "CATIMG_PREFIX");
-	if (!bin) throw new MissingTool("catimg", "scripts/install-catimg.sh");
+	if (!bin) throw new MissingTool("catimg", installScript("catimg"));
 	// -r 2: one cell = 1×2 pixels, -r 1: 1×1. -w/-H count pixels; catimg
 	// honors the last size flag, so render by height, then width-capped if too wide.
 	const px = full ? 1 : 2;
@@ -387,7 +407,7 @@ async function catimgArt(exec: Exec, image: string, rows: number, full: boolean)
 
 async function chafaArt(exec: Exec, image: string, rows: number, symbols: string): Promise<Art | undefined> {
 	const bin = findBin("chafa", "CHAFA_PREFIX");
-	if (!bin) throw new MissingTool("chafa", "scripts/install-chafa.sh");
+	if (!bin) throw new MissingTool("chafa", installScript("chafa"));
 	const r = await exec(bin, [
 		"-f", "symbols", `--symbols=${symbols}`, `--size=${MAX_IMAGE_COLS}x${rows}`,
 		"--polite=on", "--animate=off", "-c", truecolor() ? "full" : "256", image,
@@ -434,12 +454,18 @@ async function pixelArt(image: string, rows: number, imageId: number): Promise<P
 	return { lines: [r.sequence, ...Array.from({ length: r.rows - 1 }, () => "")], width: r.columns, graphic: true };
 }
 
+/** How the repo's installer runs here: `bash` on POSIX, `-File` on Windows. */
+const RUN_INSTALLER = process.platform === "win32" ? "powershell -NoProfile -ExecutionPolicy Bypass -File " : "bash ";
+
+/** The repo's installer for `tool`: the `.ps1` twin on Windows, the `.sh` elsewhere. */
+const installScript = (tool: string): string =>
+	process.platform === "win32" ? `scripts/install-${tool}.ps1` : `scripts/install-${tool}.sh`;
+
 class MissingTool extends Error {
 	constructor(readonly tool: string, readonly script: string) {
-		super(`${tool} is not installed — run: bash ${script}`);
+		super(`${tool} is not installed — run: ${RUN_INSTALLER}${script}`);
 	}
 }
-
 const CHAFA_SYMBOLS: Partial<Record<ArtStyle, string>> = {
 	quad: "block+border+quad", sextant: "block+border+sextant", octant: "block+border+octant",
 	braille: "braille", ascii: "ascii",
