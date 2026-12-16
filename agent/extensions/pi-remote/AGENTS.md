@@ -110,7 +110,7 @@ is the local signal every consumer understands).
 
 The agent speaks eleven ops (`rust/src/codec.rs` `KNOWN_OPS`); the extension mirrors them in
 `lib/remote-protocol.ts` (`PROTOCOL_VERSION` 3, `AGENT_VERSION` 0.3.0 — the ping check and the
-version-line probe refuse a stale agent, so the musl rebuild + push is automatic).
+version-line probe refuse a stale agent; the musl rebuild + push is LAZY — it runs only when the version mismatches, and a matching remote version is ADOPTED).
 
 | op | answers | notes |
 |---|---|---|
@@ -152,6 +152,23 @@ delegation runs through `createBashToolDefinition(...).execute` — the five-arg
 keeps `ctx` — rather than the wrapped tool's four-argument `execute`; `relativizeFindResultPath`
 and `GREP_MAX_LINE_LENGTH` are mirrored locally because the package's exports map blocks the
 deep imports that would reach them.
+
+Measured rulings (2026-12-14, the Windows client + the Linux remote hornet.lan): (i) the
+LAZY build — the musl artifact is built ONLY when a push is required (the version probe
+mismatches); a matching remote version is ADOPTED (hornet.lan already runs 0.3.0, protocol
+3), and a host that cannot build (Windows: no cargo, no musl linker) is told the remedy —
+"cannot build the musl artifact on this host; run `cargo build --release --target
+x86_64-unknown-linux-musl` on a Linux host, or place the artifact at
+`agent/extensions/pi-remote/bin/pi-remote-agent`" — never a raw `spawn cargo ENOENT`.
+(ii) The Windows OpenSSH mux noise — OpenSSH_10.0p2's first probe can print
+"mux_client_request_session: read from master failed" and exit non-zero while the master it
+started survives; `ensureMaster` confirms the master with `ssh -O check` before failing, so
+the surviving master is used. (iii) Windows host, POSIX remote: the mux-noise verification
+and the lazy build both target that pairing; the askpass PASSWORD arm is POSIX-only on
+Windows (SSH_ASKPASS needs an executable; unexercised here — hornet.lan is key-auth), and
+the tests gate the POSIX-only assertions (the 0600/0700 mode bits — NTFS reports 0o666 and
+does not enforce chmod — and symlinks, which need Developer Mode) on the platform's
+capability, the assertions kept on POSIX.
 
 Reviewer-finding fixes (2026-12-13, cluster k23): C1 — a file payload over the single-frame cap (786336 raw bytes, `MAX_SINGLE_FRAME_BYTES`) rides `data` frames: `read_file` streams them before its `size`-only result, a chunked `write_file` declares the raw `size` and the payload follows as data frames; an over-cap line whose id is recoverable is answered `bad_request`, never dropped. W10 — every blocking fs/search op runs on `spawn_blocking`. W11 — `opFrame` defaults a 120 s op timeout; `grep`/`find` carry an `AbortSignal` that sends the wire's `cancel` frame. W4 — no `ssh -N` master: the serve channel's `ControlMaster=auto` creates the shared master. W5 — `controlPathFor` hashes the ssh target, not the host name. Suggestions: `Cargo.lock` counts as a source for build-if-stale; `write_file`'s temp opens `create_new`.
 
