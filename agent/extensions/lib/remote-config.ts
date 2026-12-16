@@ -32,6 +32,10 @@
  * `password` auth drops BatchMode and adds the three password options, and
  * `askpassEnv` keeps the password out of both argv and the env keys.
  *
+ * `sshArgs`'s `mux: false` omits the three ControlMaster options — the
+ * direct-ssh fallback for a mux-unsupported ssh (measured Windows OpenSSH
+ * 9.5p2: every ControlMaster use exits 127 "getsockname failed").
+ *
  * @module extensions/lib/remote-config
  */
 
@@ -371,19 +375,27 @@ export type SshMode = "mux" | "serve";
  * stream. The key path adds `BatchMode=yes` (a passphrase prompt can never
  * hang a session); the password path drops it and adds the three password
  * options — the password rides neither argv nor the env keys (`askpassEnv`).
+ * `mux: false` (the default is true) omits the three ControlMaster options —
+ * the direct-ssh fallback for a mux-unsupported ssh (measured Windows
+ * OpenSSH 9.5p2: every ControlMaster use exits 127 "getsockname failed").
  */
 export function sshArgs(
 	host: RemoteHostConfig,
 	mode: SshMode,
-	o: { controlPath: string; remoteCommand?: string; auth?: "key" | "password" },
+	o: { controlPath: string; remoteCommand?: string; auth?: "key" | "password"; mux?: boolean },
 ): string[] {
-	const args = [
-		"-o", "ControlMaster=auto",
-		"-o", `ControlPath=${o.controlPath}`,
-		"-o", "ControlPersist=1800",
-		"-o", "ServerAliveInterval=30",
-		"-o", "ServerAliveCountMax=3",
-	];
+	const args: string[] = [];
+	// `mux: false` — the direct-ssh fallback for a mux-unsupported ssh: the
+	// three ControlMaster options are OMITTED. The default (undefined) keeps
+	// the argv byte-identical to the Builder's Calls row.
+	if (o.mux !== false) {
+		args.push(
+			"-o", "ControlMaster=auto",
+			"-o", `ControlPath=${o.controlPath}`,
+			"-o", "ControlPersist=1800",
+		);
+	}
+	args.push("-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3");
 	if (o.auth === "password") {
 		args.push("-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1");
 	} else {

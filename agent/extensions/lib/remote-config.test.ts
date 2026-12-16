@@ -21,7 +21,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SENTINEL } from "./remote-protocol.js";
@@ -95,7 +95,7 @@ describe("settings shape (the list + the legacy migrate)", () => {
 		expect(c.hosts.prodbox).toEqual({ name: "prodbox", target: "ops@prodbox", password: "s3cr3t" });
 		expect(c.localCwd).toBe("/home/joe/pi");
 		expect(c.agentDir).toBe("/home/joe/.pi/agent");
-		expect(c.projectPiDir).toBe("/home/joe/pi/.pi");
+	expect(c.projectPiDir).toBe(join("/home/joe/pi", ".pi"));
 		expect(resolveHost(c)).toEqual({ host: c.hosts.devbox });
 		expect(resolveHost(c, "prodbox")).toEqual({ host: c.hosts.prodbox });
 	});
@@ -218,10 +218,14 @@ describe("path policy over the live cwd (Review Focus 1 + 2)", () => {
 	});
 
 	test("the out-of-root message names the live cwd and the cd remedy", () => {
-		const d = mapPath(cfg(), DEVBOX, "/etc/hosts", "/srv/a");
+		// A POSIX absolute ("/etc/hosts") is not out-of-root on Windows:
+		// path.resolve drive-relativizes it to C:\etc\hosts. A native
+		// absolute path fails the same way on every platform.
+		const outside = resolve(tmpdir(), "etc-hosts");
+		const d = mapPath(cfg(), DEVBOX, outside, "/srv/a");
 		expect(d.kind).toBe("error");
 		const message = (d as { message: string }).message;
-		for (const needle of ["devbox", '"/etc/hosts"', '"/home/joe/pi"', '"/srv/a"', "/home/joe/.pi/agent", "cd"]) {
+		for (const needle of ["devbox", JSON.stringify(outside), '"/home/joe/pi"', '"/srv/a"', "/home/joe/.pi/agent", "cd", "Nothing was resolved on any host"]) {
 			expect(message, `message must name ${needle}`).toContain(needle);
 		}
 	});
@@ -258,6 +262,29 @@ describe("ssh argv, askpass, staleness, ownership", () => {
 		// argument), so a bare file path there parses as the destination hostname.
 		const mux = sshArgs(DEVBOX, "mux", { controlPath, remoteCommand: "true" });
 		expect(mux).not.toContain("-n");
+	});
+
+
+	test("sshArgs mux:false omits the three ControlMaster options — the direct-ssh fallback (Windows OpenSSH 9.5p2)", () => {
+		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
+		const direct = sshArgs(DEVBOX, "mux", { controlPath, remoteCommand: "true", mux: false });
+		const joined = direct.join(" ");
+		expect(joined).not.toContain("ControlMaster");
+		expect(joined).not.toContain("ControlPath");
+		expect(joined).not.toContain("ControlPersist");
+		expect(joined).toContain("-o BatchMode=yes");
+		expect(joined).toContain("-o ServerAliveInterval=30");
+		expect(joined).toContain("-o ServerAliveCountMax=3");
+		expect(direct).toContain("-T");
+		expect(direct).toContain("--");
+		expect(direct.at(-2)).toBe("joseph@devbox");
+		expect(direct.at(-1)).toBe("true");
+		// The default (no mux field) is byte-identical to before.
+		const muxed = sshArgs(DEVBOX, "mux", { controlPath, remoteCommand: "true" });
+		const muxedJoined = muxed.join(" ");
+		expect(muxedJoined).toContain("-o ControlMaster=auto");
+		expect(muxedJoined).toContain(`-o ControlPath=${controlPath}`);
+		expect(muxedJoined).toContain("-o ControlPersist=1800");
 	});
 
 

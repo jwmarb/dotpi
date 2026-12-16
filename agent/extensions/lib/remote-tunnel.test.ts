@@ -129,6 +129,18 @@ interface Env {
 	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
 	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
 	muxExits: number[];
+	/** The `ssh -O check` master-liveness spawns (the controlMasterRunning confirmation). */
+	checks: { args: string[]; child: FakeChild }[];
+	/** Per-`-O check`-spawn exit codes; the default (empty) is NON-ZERO — the master is NOT running. */
+	/** Per-`-O check`-spawn exit codes; the default (empty) is NON-ZERO — the master is NOT running. */
+	controlExits: number[];
+	/** Makes every `-O check` spawn REJECT (a timeout / a spawn failure): the total-helper pin's knob. */
+	controlThrows?: boolean;
+	/** Makes every ControlPath-bearing ssh spawn exit 127 with the measured
+	 *  Windows OpenSSH 9.5p2 stderr ("getsockname failed: Not a socket") — the
+	 *  direct-fallback pin's knob. Default false (the mux works). */
+	muxFails?: boolean;
+
 	/** The cwd op's answer mode: "auto" (the default — a get answers /srv/a, a set
 	 *  echoes it), "no-cwd" (a result WITHOUT the cwd field: the mirror stays
 	 *  empty and the gate's not-established path is the only way through), or
@@ -199,6 +211,9 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 		serveArgs: new Map(),
 		mux: [],
 		muxExits: [],
+		checks: [],
+		controlExits: [],
+		muxFails: false,
 		serve: new Map(),
 		cargoFails: false,
 		probeOutputs: [EXPECTED_VERSION_LINE],
@@ -235,6 +250,35 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 		if (command !== "ssh") throw new Error(`fake spawn: unexpected command ${command}`);
 		if (args.includes("-N")) {
 			env.control.push(child);
+			return child as unknown as FakeChild;
+		}
+		if (env.muxFails && args.some((a) => a.startsWith("ControlPath="))) {
+			// Measured (Windows OpenSSH 9.5p2): ANY ControlMaster use fails with
+			// the getsockname stderr. The exit code varies with the caller (127
+			// console, 255 piped bun, 4294967295 under Node's child_process —
+			// the last is pinned here): ensureMaster reads the signature and
+			// falls back to DIRECT ssh (no ControlPath in any later argv).
+			env.mux.push({ args, child, options: _options });
+			setTimeout(() => {
+				child.stderr.emit("data", Buffer.from("getsockname failed: Not a socket\nRead from remote host hornet.lan: Unknown error\n"));
+				child.emit("exit", 4294967295, null);
+			}, 1);
+			return child as unknown as FakeChild;
+		}
+		if (args.includes("-O") && args.includes("check")) {
+			// The master-liveness check (controlMasterRunning): its own queue —
+			// the default is NON-ZERO, so an unconfigured -O check reads as "no
+			// master" and the password arm still runs.
+			env.checks.push({ args, child });
+			if (env.controlThrows) {
+				// runTool REJECTS on a spawn failure, so the helper's catch is the
+				// only thing between this and a down host.
+				setTimeout(() => child.emit("error", new Error("spawn ssh ENOENT")), 1);
+				return child as unknown as FakeChild;
+			}
+			setTimeout(() => {
+				child.emit("exit", env.controlExits.length > 0 ? env.controlExits.shift()! : 1, null);
+			}, 1);
 			return child as unknown as FakeChild;
 		}
 		const remote = args.at(-2)!;
@@ -365,8 +409,11 @@ describe("inert without configuration", () => {
 });
 
 describe("install flow", () => {
-	test("stale sources build first; probe, ping, ready", async () => {
+	test("stale sources build only when the version mismatch demands a push (the lazy build); probe, ping, ready", async () => {
 		env = makeEnv({ stale: true });
+		// The lazy build: the cargo run rides ensureRemoteBinary's mismatch arm —
+		// a matching version never builds. The probe must mismatch for the build.
+		env.probeOutputs = ["pi-remote-agent 0.0.9 (protocol 1)", EXPECTED_VERSION_LINE];
 		await startReady(env);
 		expect(env.cargo).toHaveLength(1);
 		expect(env.cargo[0]!.pid).toBeGreaterThan(0);
@@ -386,8 +433,10 @@ describe("install flow", () => {
 		env = makeEnv();
 		env.probeOutputs = ["pi-remote-agent 0.0.9 (protocol 1)", EXPECTED_VERSION_LINE];
 		await startReady(env);
-		// Per host: the ControlMaster check ("true"), then probe, push (stdin = the
-		// artifact), re-probe — ensureMaster runs between buildIfStale and the probe.
+		// Per host: the ControlMaster check ("true"), then the version probe, then
+		// — on the mismatch — the LAZY build (a no-op here: the artifact is fresh)
+		// and the push (stdin = the artifact), then the re-probe. ensureMaster
+		// runs BEFORE the version probe; the build rides the mismatch arm.
 		const devMux = env.mux.filter((m) => m.args.includes("user@devhost"));
 		expect(devMux[0]!.args.at(-1)).toBe("true");
 		expect(devMux[1]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
@@ -400,6 +449,69 @@ describe("install flow", () => {
 		expect(Buffer.concat(devMux[2]!.child.stdin.written).toString("utf8")).toBe("PREBUILT-BIN");
 		expect(devMux[3]!.args.at(-1)).toBe(`${REMOTE_BINARY} --version`);
 		expect(tunnelStates()[0]!.state).toBe("ready");
+	});
+
+	test("the Windows mux noise: a non-zero first probe + a surviving master (`ssh -O check` 0) reach ready — no build, no push, no `building`", async () => {
+		env = makeEnv();
+		// Measured (OpenSSH_10.0p2): the first probe can print
+		// "mux_client_request_session: read from master failed" and exit non-zero
+		// while the master it started survives. Both hosts' first probe exits
+		// 255; the -O check answers 0 → the master is used, the install proceeds.
+		env.muxExits = [255, 255];
+		env.controlExits = [0, 0];
+		const seen: string[] = [];
+		await startAll((s) => seen.push(s.state));
+		expect(tunnelStates().every((s) => s.state === "ready")).toBe(true);
+		expect(seen).toContain("ready");
+		expect(seen).not.toContain("building");
+		expect(env.cargo).toHaveLength(0);
+		// The -O check ran (once per host); nothing else did: no push, no re-probe.
+		expect(env.checks).toHaveLength(2);
+		expect(env.checks.every((c) => c.args.includes("-O"))).toBe(true);
+		expect(env.mux.every((m) => m.args.at(-1) !== pushCommandFor(REMOTE_BINARY))).toBe(true);
+	});
+
+	test("a mux-unsupported ssh (non-zero exit + getsockname on any ControlMaster use) falls back to DIRECT ssh: ready, no building, no ControlPath afterwards", async () => {
+		env = makeEnv();
+		// Measured (Windows OpenSSH 9.5p2): every ControlMaster use exits 127
+		// with "getsockname failed: Not a socket". The first probe's signature
+		// flips muxDisabled: the retry and every later ssh run DIRECT.
+		env.muxFails = true;
+		const seen: string[] = [];
+		await startAll((s) => seen.push(s.state));
+		expect(tunnelStates().every((s) => s.state === "ready")).toBe(true);
+		expect(seen).toContain("ready");
+		expect(seen).not.toContain("building");
+		// The failed first probes (one per host) carry a ControlPath; the
+		// retries and the version probes (both hosts) carry none.
+		const muxed = env.mux.filter((m) => m.args.some((a) => a.startsWith("ControlPath=")));
+		const direct = env.mux.filter((m) => !m.args.some((a) => a.startsWith("ControlPath=")));
+		expect(muxed).toHaveLength(2);
+		expect(direct.length).toBeGreaterThanOrEqual(4);
+		for (const m of direct) expect(m.args.join(" ")).not.toContain("ControlMaster");
+		// The serve channel is direct too: no ControlPath in its argv.
+		for (const args of env.serveArgs.values()) {
+			expect(args.join(" ")).not.toContain("ControlPath");
+			expect(args.join(" ")).not.toContain("ControlMaster");
+		}
+		expect(env.checks).toHaveLength(0); // controlMasterRunning never runs on the direct path
+	});
+
+
+	test("a rejecting `-O check` is a \"no master\", never a down host: the 255 password arm still runs", async () => {
+		env = makeEnv({ withConfig: "pw" });
+		env.muxExits = [255, 0];
+		env.controlThrows = true;
+		await startReady(env);
+		// The probe ran, its rejection read as "no master", and ensureMaster went
+		// on to the askpass pair — before the helper was total the rejection
+		// escaped it and the install died with the timeout detail instead.
+		expect(env.checks).toHaveLength(1);
+		const states = tunnelStates();
+		expect(states[0]!.state).toBe("ready");
+		expect(states[0]!.detail).toBeUndefined();
+		expect(env.mux).toHaveLength(3); // the key probe, the password probe, the version probe
+		expect(env.mux[1]!.args.join(" ")).toContain("-o PreferredAuthentications=password");
 	});
 
 	test("a stale-version agent is detected loudly, never silently accepted (C1)", async () => {
@@ -436,9 +548,11 @@ describe("install flow", () => {
 		await expect(p2).resolves.toBeUndefined();
 	});
 
-	test("a failed build marks every host down with the first cargo error, and spawns no ssh", async () => {
+	test("a failed build marks every host down with the first cargo error (the build rides the mismatch arm; a push never runs)", async () => {
 		env = makeEnv({ stale: true });
 		env.cargoFails = true;
+		// The lazy build: the probe must mismatch for the build to run at all.
+		env.probeOutputs = ["pi-remote-agent 0.1.0 (protocol 1)"];
 		await startReady(env);
 		const states = tunnelStates();
 		expect(states.every((s) => s.state === "down")).toBe(true);
@@ -453,6 +567,8 @@ describe("install flow", () => {
 		writeFileSync(join(env.rustDir, "Cargo.lock"), "version = 1\n");
 		const fresh = new Date(Date.now() + 60_000);
 		utimesSync(join(env.rustDir, "Cargo.lock"), fresh, fresh);
+		// The lazy build: the probe must mismatch for the build to run at all.
+		env.probeOutputs = ["pi-remote-agent 0.0.9 (protocol 1)", EXPECTED_VERSION_LINE];
 		await startReady(env);
 		expect(env.cargo).toHaveLength(1);
 	});
@@ -883,6 +999,10 @@ describe("the cwd client (Task 5)", () => {
 	// "d" — the registry, the mirror and opsFor are keyed by NAME, so every
 	// assertion below keys on "d"; the ssh destination ("u@d") keys the fake's
 	// serve map, which is why serveOf still takes it.
+
+	// NTFS reports 0o666 and does not enforce chmod: the mode bits are pinned
+	// only where the platform enforces them (POSIX).
+	const MODES_ENFORCED = process.platform !== "win32";
 	test("connect adopts the agent's cwd: the get frame, the answer stored", async () => {
 		env = makeEnv({ withConfig: "list" });
 		await startReady(env);
@@ -949,8 +1069,12 @@ describe("the cwd client (Task 5)", () => {
 		expect(existsSync(pass)).toBe(true);
 		expect(readFileSync(script, "utf8")).toContain("cat");
 		expect(readFileSync(pass, "utf8")).toContain("p@ss");
-		expect(statSync(script).mode & 0o777).toBe(0o700);
-		expect(statSync(pass).mode & 0o777).toBe(0o600);
+		if (MODES_ENFORCED) {
+			// NTFS reports 0o666 and does not enforce chmod: the mode bits are
+			// pinned only where the platform enforces them (POSIX).
+			expect(statSync(script).mode & 0o777).toBe(0o700);
+			expect(statSync(pass).mode & 0o777).toBe(0o600);
+		}
 		await stopAll();
 		expect(existsSync(script)).toBe(false);
 		expect(existsSync(pass)).toBe(false);

@@ -195,7 +195,15 @@ async function bringUp(opts: { cwdRefuse?: boolean; refuseReplay?: string; seedC
 			};
 			return child;
 		}
-		// The mux probes: the master check ("true") and the version probe.
+		if (args.includes("-O") && args.includes("check")) {
+			// The master-liveness check (controlMasterRunning): dead code here —
+			// the first probe always exits 0, so it never fires — kept total.
+			setTimeout(() => child.emit("exit", 0, null), 1);
+			return child;
+		}
+		// The mux probes: the master check ("true") — ensureMaster runs it FIRST —
+		// then the version probe; a non-zero first probe is confirmed with
+		// `ssh -O check` before failing (the Windows mux noise).
 		setTimeout(() => {
 			if (commandLine === `${REMOTE_BINARY} --version`) child.stdout.emit("data", Buffer.from(`${EXPECTED_VERSION_LINE}\n`));
 			child.emit("exit", 0, null);

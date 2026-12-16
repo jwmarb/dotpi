@@ -16,6 +16,11 @@
  * own serve children and stops; idle masters expire on `ControlPersist=1800`
  * (a sibling may still be riding the same master).
  *
+ * A mux-UNsupported ssh (measured Windows OpenSSH 9.5p2: ANY ControlMaster
+ * use exits non-zero with "getsockname failed: Not a socket") is detected on the first
+ * probe (`muxUnsupported`): every ssh call of the process then runs DIRECT —
+ * no ControlMaster/ControlPath/ControlPersist (`muxDisabled`).
+ *
  * Failure isolation (Review Focus 3): a serve channel dying rejects only
  * that host's in-flight requests with the exact
  * `tunnel unavailable for host "<h>": <detail>` grammar, marks that host
@@ -143,6 +148,8 @@ let configCache: ConfigProblem | undefined;
 let refusal: string | undefined;
 let stateListener: ((s: TunnelState) => void) | undefined;
 
+/** The mux-unsupported flag: once a probe proves the ssh binary cannot do ControlMaster (measured Windows OpenSSH 9.5p2 — exit 127 "getsockname failed: Not a socket"), every ssh call of this process runs DIRECT. Reset by `setTunnelDepsForTesting`. */
+let muxDisabled = false;
 /** A request without its id — the shape `request()` stamps and writes. */
 type RequestSpec =
 	| { op: "ping" }
@@ -194,6 +201,7 @@ export function setTunnelDepsForTesting(next: Partial<TunnelDeps> | undefined): 
 	refusal = undefined;
 	buildPromise = undefined;
 	stateListener = undefined;
+	muxDisabled = false;
 	for (const t of tunnels.values()) {
 		t.stopping = true;
 		if (t.timer) clearTimeout(t.timer);
@@ -542,7 +550,7 @@ function runTool(
 	});
 }
 
-/** Install step 1: build the static artifact when the crate sources are newer. */
+/** The LAZY build: build the static artifact when the crate sources are newer — ensureRemoteBinary's version-mismatch arm is its ONLY caller (a matching remote version is adopted, never rebuilt). */
 async function buildIfStale(t: HostTunnel): Promise<void> {
 	const srcMtime = newestSourceMtime(deps.rustDir);
 	const binMtime = fileMtime(deps.binFile);
@@ -583,18 +591,71 @@ function runSharedBuild(): Promise<void> {
 	return buildPromise;
 }
 
-/** Install step 2: the ControlMaster probe — key first, the askpass pair on 255. */
+/**
+ * The mux-unsupported signature (measured Windows OpenSSH 9.5p2): ANY
+ * ControlMaster use fails with the getsockname stderr. The EXIT CODE varies
+ * with the caller: 127 on a console, 255 when the child's stdio is piped
+ * (bun's spawnSync), and 4294967295 (-1 as an unsigned 32-bit Windows exit
+ * code) when Node's child_process reports it — so any non-zero exit plus the
+ * stderr signature is the discriminator.
+ */
+function muxUnsupported(run: { code: number; stderr: string }): boolean {
+	return run.code !== 0 && /getsockname failed/i.test(run.stderr);
+}
+
+/**
+ * The master-liveness check: `ssh -O check` answers whether the ControlPath's
+ * master SURVIVES. Windows OpenSSH (measured, OpenSSH_10.0p2) can print
+ * "mux_client_request_session: read from master failed" and exit non-zero on
+ * the FIRST probe while the master it started lives on — the confirmation keeps
+ * that master instead of failing the install.
+ *
+ * Total: `runTool` REJECTS on a timeout or a spawn failure, and an unanswerable
+ * liveness probe reads as "no master" — never a down host. A rejection escaping
+ * here would skip the 255 password arm entirely (and replace the first probe's
+ * real stderr with `ssh timed out after 15s`).
+ *
+ * Only the MUX path calls it: the direct path carries no ControlPath, and
+ * this helper's own ssh call carries the very options a mux-unsupported ssh
+ * fails on.
+ */
+async function controlMasterRunning(host: RemoteHostConfig, controlPath: string): Promise<boolean> {
+	try {
+		const run = await runTool("ssh", ["-o", `ControlPath=${controlPath}`, "-O", "check", host.target], { timeoutMs: 15_000 });
+		return run.code === 0;
+	} catch {
+		return false;
+	}
+}
+
+/** Install step 2: the ControlMaster probe — key first, the DIRECT-ssh fallback when the ssh binary cannot do ControlMaster (127 + "getsockname failed"), the master-liveness confirmation on a noisy failure, the askpass pair on 255. */
 async function ensureMaster(t: HostTunnel): Promise<void> {
 	const controlPath = controlPathFor(t.host);
 	const probe = async (auth?: "key" | "password") => {
-		const args = sshArgs(t.host, "mux", { controlPath, remoteCommand: "true", ...(auth === "password" ? { auth } : {}) });
+		const args = sshArgs(t.host, "mux", { controlPath, remoteCommand: "true", mux: !muxDisabled, ...(auth === "password" ? { auth } : {}) });
 		return runTool("ssh", args, {
 			timeoutMs: 60_000,
 			...(auth === "password" ? { env: askpassEnv(t.host, askpassDir()).env } : {}),
 		});
 	};
-	const first = await probe();
+	let first = await probe();
+	if (muxUnsupported(first)) {
+		// Measured (Windows OpenSSH 9.5p2): ANY ControlMaster use fails with
+		// "getsockname failed: Not a socket" — the direct-ssh fallback: every
+		// ssh call of this process drops the ControlMaster options.
+		// (No `!muxDisabled` guard here: parallel hosts' probes can fail with
+		// 127 while a sibling has already flipped the flag — each failing
+		// probe retries direct, the flag is idempotent.)
+		muxDisabled = true;
+		first = await probe();
+	}
 	if (first.code === 0) return;
+	// The Windows OpenSSH mux noise: the first probe can print
+	// "mux_client_request_session: read from master failed" and exit non-zero
+	// while the master it started survives. Confirm before failing. The
+	// DIRECT path has no master to confirm — controlMasterRunning's own ssh
+	// carries the very ControlPath options a mux-unsupported ssh fails on.
+	if (!muxDisabled && first.code !== 0 && (await controlMasterRunning(t.host, controlPath))) return;
 	if (first.code === 255 && t.host.password !== undefined) {
 		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
 		// The states dir may not exist yet — installs run in parallel and the
@@ -631,11 +692,19 @@ function askpassDir(): string {
 	return path.join(statesDir(), String(process.pid));
 }
 
-/** Install step 3: probe `--version` over the mux; on mismatch push the binary and re-probe. */
+/** The remedy sentence for a host that cannot build (or place) the musl artifact. */
+function cannotBuild(why?: string): string {
+	return (
+		`cannot build the musl artifact on this host; run \`cargo build --release --target ${TARGET_TRIPLE}\` on a Linux host, or place the artifact at \`${deps.binFile}\`` +
+		(why === undefined ? "" : ` — ${why}`)
+	);
+}
+
+/** Install step 3: probe `--version` over the mux (or DIRECT once the mux is unsupported — `muxDisabled`); on mismatch build the artifact LAZILY (this mismatch arm is the build's only caller), push it, and re-probe. */
 async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 	const controlPath = controlPathFor(t.host);
 	const probe = async (): Promise<string> => {
-		const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version` }), {
+		const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version`, mux: !muxDisabled }), {
 			timeoutMs: 60_000,
 		});
 		return run.stdout;
@@ -644,9 +713,22 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 	let out = await probe();
 	if (!versionLineMatches(out, EXPECTED_VERSION_LINE)) {
 		setState(t, "installing");
+		// The LAZY build: the artifact is built ONLY here — the push is its only
+		// consumer. A host that cannot build (Windows: no cargo, no musl linker)
+		// is told the remedy, never a raw `spawn cargo ENOENT`.
+		try {
+			await buildIfStale(t);
+		} catch (err) {
+			throw new Error(cannotBuild(errMessage(err)));
+		}
+		// A host with no crate at all no-ops buildIfStale (isLocalBinaryStale(0,0)
+		// is false) and leaves nothing to push: without this the raw ENOENT from
+		// `readFileSync(deps.binFile)` below would stand in for the remedy this
+		// arm already knows.
+		if (!existsSync(deps.binFile)) throw new Error(cannotBuild());
 		const push = await runTool(
 			"ssh",
-			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY) }),
+			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY), mux: !muxDisabled }),
 			{ stdinFile: deps.binFile, timeoutMs: 300_000 },
 		);
 		if (push.code !== 0) {
@@ -759,7 +841,7 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	}
 	const child = deps.spawn(
 		"ssh",
-		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host), remoteCommand: `${REMOTE_BINARY} serve` }),
+		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host), remoteCommand: `${REMOTE_BINARY} serve`, mux: !muxDisabled }),
 		{ stdio: ["pipe", "pipe", "pipe"] },
 	);
 	t.child = child;
@@ -864,10 +946,11 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 	t.stopping = false;
 	t.installing = (async () => {
 		try {
-			await buildIfStale(t);
-			// The ControlMaster probe runs BETWEEN the build and the version probe
-			// (plan T5): a key host is up with no auth later; a password host gets
-			// its askpass pair here, so the serve channel never authenticates.
+			// The ControlMaster probe runs FIRST (plan T5): a key host is up with
+			// no auth later; a password host gets its askpass pair here, so the
+			// serve channel never authenticates. The build is LAZY: it rides
+			// ensureRemoteBinary's version-mismatch arm — the push is its only
+			// consumer, and a matching remote version is adopted, never rebuilt.
 			await ensureMaster(t);
 			await ensureRemoteBinary(t);
 			await openServeChannel(t);
@@ -889,8 +972,9 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 }
 
 /**
- * Install every host (parallel, isolated): build-if-stale, ControlMaster,
- * version probe, push, serve + ping. Never rejects — a host that fails is
+ * Install every host (parallel, isolated): ControlMaster, version probe, push
+ * (the musl build is LAZY — it rides the mismatch arm), serve + ping. Never
+ * rejects — a host that fails is
  * marked down with the reason in its state, and calls aimed at it error
  * naming it (Review Focus 3).
  */
@@ -910,6 +994,7 @@ export async function startAll(onState: (s: TunnelState) => void): Promise<void>
  * channel) and stop reconnect timers. The ControlMaster sockets are
  * machine-scoped and shared (rev 5): this function never kills a master and
  * never runs `ssh -O exit` — idle masters expire via ControlPersist=1800.
+ * (a mux-unsupported ssh has no master at all — its every ssh is direct).
  */
 export async function stopAll(): Promise<void> {
 	const exits: Promise<void>[] = [];
