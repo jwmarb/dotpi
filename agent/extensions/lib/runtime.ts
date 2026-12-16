@@ -51,6 +51,32 @@ export function piExecutable(
 	return argv1 ?? "pi";
 }
 
+/** The program and argv prefix the harness loop spawns pi under. */
+export interface PiLaunch {
+	readonly program: string;
+	readonly prefixArgs: readonly string[];
+}
+
+/**
+ * WHY this exists: CreateProcess cannot exec a `.js` entry on Windows — the
+ * shebang is ignored, libuv throws EFTYPE, and `spawn(cli.js)` throws
+ * synchronously inside the Promise executor. The running executable
+ * (`process.execPath` — node.exe or bun.exe, whichever runs pi) becomes the
+ * program, the entry script rides argv. POSIX stays `spawn(cli.js)`: the
+ * shebang owns it, and herdr's process-name contract keys on the child's
+ * name (cf. `piShimDir`'s docs). Compiled Pi-Bolt: the executable itself.
+ * `piExecutable()` is left unchanged for its other consumers.
+ */
+export function piLaunch(
+	argv1: string | undefined = originalEntry(),
+	execPath: string = process.execPath,
+	platform: NodeJS.Platform = process.platform,
+): PiLaunch {
+	if (isCompiledEntry(argv1)) return { program: execPath, prefixArgs: [] };
+	if (platform === "win32" && argv1 !== undefined) return { program: execPath, prefixArgs: [argv1] };
+	return { program: argv1 ?? "pi", prefixArgs: [] };
+}
+
 /** Env that turns a compiled Bun executable into the `bun` CLI. */
 export const BE_BUN_ENV = { BUN_BE_BUN: "1" } as const;
 

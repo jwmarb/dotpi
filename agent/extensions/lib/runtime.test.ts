@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { parsePiBoltVersion, updateCommand } from "../auto-update/index.js";
 import { paneCommand } from "../kanban/lib.js";
 import { chmodSync, mkdirSync } from "node:fs";
-import { isCompiledEntry, piExecutable, piShimDir, prependPathCommand, runningCompiled } from "./runtime.js";
+import { isCompiledEntry, piExecutable, piLaunch, piShimDir, prependPathCommand, runningCompiled } from "./runtime.js";
 
 describe("runtime: compiled (Pi-Bolt) vs script pi", () => {
 	test("isCompiledEntry recognises Bun's virtual entry on every platform", () => {
@@ -19,6 +19,20 @@ describe("runtime: compiled (Pi-Bolt) vs script pi", () => {
 	test("piExecutable: the executable when compiled, the entry script otherwise", () => {
 		expect(piExecutable("/$bunfs/root/pi", "/opt/pi-bolt/pi")).toBe("/opt/pi-bolt/pi");
 		expect(piExecutable("/x/cli.js", "/usr/bin/bun")).toBe("/x/cli.js");
+	});
+	test("piLaunch: compiled is the executable; win32 script runs under execPath; POSIX script stays the entry", () => {
+		expect(piLaunch("/$bunfs/root/pi", "/opt/pi-bolt/pi", "win32")).toEqual({ program: "/opt/pi-bolt/pi", prefixArgs: [] });
+		expect(piLaunch("C:\\x\\cli.js", "C:\\node\\node.exe", "win32")).toEqual({ program: "C:\\node\\node.exe", prefixArgs: ["C:\\x\\cli.js"] });
+		expect(piLaunch("/x/cli.js", "/usr/bin/node", "linux")).toEqual({ program: "/x/cli.js", prefixArgs: [] });
+		// The no-entry fallback (`?? "pi"`): argv[1] undefined for the call. The
+		// swap makes it deterministic on every host — the stand-in describe's pattern.
+		const saved = process.argv[1];
+		process.argv[1] = undefined;
+		try {
+			expect(piLaunch(undefined, "C:\\node\\node.exe", "win32")).toEqual({ program: "pi", prefixArgs: [] });
+		} finally {
+			process.argv[1] = saved;
+		}
 	});
 	test("piShimDir links `pi` to the target, idempotently and retargetably", () => {
 		if (process.platform === "win32") return;
