@@ -597,6 +597,9 @@ describe("defaultSpawn", () => {
 	});
 });
 
+/** Hermetic launch for the fake-spawn tests: the host's argv never reaches a child — no prefixArgs on any host. */
+const HERMETIC_LAUNCH: PiLaunch = { program: "pi", prefixArgs: [] };
+
 describe("runReplay", () => {
 	test("trials runs, each isolated, scored into TrialResult", async () => {
 		const spawns: { env: Record<string, string | undefined>; cwd: string }[] = [];
@@ -652,7 +655,7 @@ describe("runReplay", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
-		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: { program: "pi", prefixArgs: [] } });
+		await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH });
 
 		const childArgs = captured[0]!.args;
 		const promptPath = childArgs.at(-1)!.slice(1);
@@ -671,7 +674,7 @@ describe("runReplay", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1", launch: { program: "pi", prefixArgs: [] } });
+		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH });
 		expect(calls).toHaveLength(2);
 		const judge = calls[1]!;
 		expect(judge.slice(0, 6)).toEqual(["-p", "--no-session", "--model", "m1", "--tools", "read"]);
@@ -746,9 +749,6 @@ describe("recordBaselines", () => {
 // --- Task 8: the pi subagent proposer and the replay evaluator. Every
 // assertion runs against a fake SpawnPi — no live model call in this suite.
 
-/** Hermetic launch for the fake-spawn tests: the host's argv never reaches a child — no prefixArgs on any host. */
-const HERMETIC_LAUNCH: PiLaunch = { program: "pi", prefixArgs: [] };
-
 /** A fresh proposer request over a tmp tree: an empty frontier and candidate, dirs ready. */
 const PROPOSER_REQ = (): ProposerRequest => {
 	const root = mkdtempSync(join(tmpdir(), "proposer-"));
@@ -785,7 +785,7 @@ describe("piProposer", () => {
 		};
 		const req = PROPOSER_REQ();
 
-		const res = await piProposer({ spawn, launch: { program: "pi", prefixArgs: [] } })(req);
+		const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 
 		expect(captured[0]!.args[0]).toBe("-p");
 		expect(captured[0]!.args.at(-1)).toMatch(/proposer_prompt\.md$/);
@@ -863,6 +863,17 @@ describe("piProposer", () => {
 		expect(existsSync(join(req.sessionLogDir, "proposer.jsonl"))).toBe(true);
 	});
 
+
+	test("piProposer: a spawn-level failure (empty stdout, non-zero code) reports one touched entry, never the program-prefixed stderr's junk paths", async () => {
+		const spawn: SpawnPi = async () => ({ stdout: "", stderr: "C:/Program Files/pi/cli.js: spawn EFTYPE\n", code: 1, killed: false });
+		const req = PROPOSER_REQ();
+
+		const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
+
+		expect(res.mechanism).toBe("");
+		expect(res.touched).toHaveLength(1);
+		expect(res.touched[0]).toContain("EFTYPE");
+	});
 	test("piProposer: touched is the child's output paths, never the prompt's echoed history (no self-poisoning)", async () => {
 		const spawn: SpawnPi = async () => ({ stdout: "read agent/extensions/lib/analytics.ts\nMECHANISM: wake guard\n", stderr: "", code: 0, killed: false });
 		const req = PROPOSER_REQ();
@@ -1066,5 +1077,26 @@ describe("piLaunch wiring", () => {
 		expect(captured).toHaveLength(2);
 		expect({ program: captured[0]!.program, prefixArgs: captured[0]!.args.slice(0, first.prefixArgs.length) }).toEqual(first);
 		expect({ program: captured[1]!.program, prefixArgs: captured[1]!.args.slice(0, second.prefixArgs.length) }).toEqual(second);
+	});
+
+	test("runReplay's default launch resolves piLaunch() per call: program and prefixArgs match the host's argv", async () => {
+		const captured: { program: string; args: readonly string[] }[] = [];
+		const spawn: SpawnPi = async (p, args) => {
+			captured.push({ program: p, args });
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+		const saved = process.argv[1];
+		try {
+			process.argv[1] = "/x/default.js";
+			await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1" });
+		} finally {
+			process.argv[1] = saved;
+		}
+		// The host's launch differs per argv1: the DEFAULT branch must honour the
+		// argv AT CALL TIME — win32 carries it in prefixArgs, POSIX in the program.
+		const expected = piLaunch("/x/default.js", process.execPath);
+		expect(captured).toHaveLength(2); // the child and its judge
+		expect({ program: captured[0]!.program, prefixArgs: captured[0]!.args.slice(0, expected.prefixArgs.length) }).toEqual(expected);
 	});
 });
