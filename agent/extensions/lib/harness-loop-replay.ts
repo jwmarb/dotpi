@@ -350,7 +350,7 @@ function streamEnded(stream: NodeJS.ReadableStream | null): Promise<void> {
 	});
 }
 
-/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. Settlement follows on-halt's drain-grace ruling: `close` normally, but on `exit` a bounded grace also settles — a process OUTSIDE the killed group can hold the write end of stdout open past the child's exit, and `close` would never arrive. */
+/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. Settlement follows on-halt's drain-grace ruling: `close` normally, but on `exit` a bounded grace also settles — a process OUTSIDE the killed group can hold the write end of stdout open past the child's exit, and `close` would never arrive. A synchronous spawn failure resolves `code: 1` with the program and the error in stderr; a TypeError rethrows — a programmer error, not a closed trial. */
 export const defaultSpawn: SpawnPi = (program, args, options) =>
 	new Promise((resolve) => {
 		const detached = process.platform !== "win32";
@@ -360,8 +360,11 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 		} catch (err) {
 			// A synchronous spawn failure (CreateProcess cannot exec a .js entry on
 			// Windows: libuv EFTYPE) fails this trial closed — the same shape as a
-			// killed/non-zero child — instead of rejecting the whole run.
-			resolve({ stdout: "", stderr: err instanceof Error ? err.message : String(err), code: 1, killed: false });
+			// killed/non-zero child — instead of rejecting the whole run: the program
+			// and the error ride stderr. A TypeError is a programmer error (bad argv,
+			// bad options), never a closed trial — it rethrows.
+			if (err instanceof TypeError) throw err;
+			resolve({ stdout: "", stderr: `${program}: ${err instanceof Error ? err.message : String(err)}`, code: 1, killed: false });
 			return;
 		}
 		let stdout = "";
@@ -739,10 +742,11 @@ export function pathsTouchedInLog(logText: string): string[] {
  * one violation-shaped touched entry naming the kill; it never throws. `cost`
  * is the child's own spend: the newest live-tree session file the run wrote,
  * measured through {@link metricsOfRun} — 0 when the child wrote none.
+ * The launch resolves per call — `options.launch` else `piLaunch()` — never
+ * stale at construction, matching {@link runReplay}.
  */
 export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: readonly string[]; liveAgentDir?: string; launch?: PiLaunch } = {}): Proposer {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
-	const launch = options.launch ?? piLaunch();
 	const agent = options.agent ?? "worker";
 	const tools = options.tools ?? REPLAY_TOOLS;
 	const liveDir = options.liveAgentDir ?? agentDir();
@@ -767,6 +771,8 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 		const sinceMs = Date.now();
 		const preSessions = new Set(sessionsUnder(join(liveDir, "sessions")));
 		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR ?? liveDir, PI_SUBAGENT_RUN_ID: undefined };
+		// Resolved per call, never stale at construction — matching runReplay's ruling.
+		const launch = options.launch ?? piLaunch();
 		const res = await run(launch.program, [...launch.prefixArgs, ...args], { cwd: req.candidateDir, env, timeoutMs: MAX_WALL_MS });
 		const lines = [JSON.stringify({ type: "prompt", text: prompt })];
 		const output: string[] = [];
@@ -818,7 +824,7 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
  * sums the cost. The frozen model ref — the candidate tree's own settings
  * `defaultModel`, the live tree's by construction — rides every spawn.
  */
-export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string; launch?: PiLaunch } = {}): Evaluator {
+export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string; launch?: PiLaunch | undefined } = {}): Evaluator {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
 	return async (req: EvaluatorRequest): Promise<EvaluatorResult> => {
 		const gateResult = gate(req.deterministic, { candidateDir: req.candidateDir });

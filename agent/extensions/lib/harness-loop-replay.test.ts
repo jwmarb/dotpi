@@ -49,6 +49,7 @@ import {
 	type ReplaySeed,
 	type SpawnPi,
 } from "./harness-loop-replay.js";
+import { piLaunch, type PiLaunch } from "./runtime.js";
 
 // --- JSONL record builders: the shapes `parseTranscript` accepts (the
 // analytics.test.ts fixtures' builders, scoped to this suite's tmp trees).
@@ -580,15 +581,19 @@ describe("defaultSpawn", () => {
 		expect(Date.now() - started).toBeLessThan(7_000); // the 8 s holder would hold `close` past the grace
 	}, 30_000);
 
-	test("a synchronous spawn failure (win32 EFTYPE on a .js entry) resolves with the error in stderr, never rejects", async () => {
+	test("a synchronous spawn failure (win32 EFTYPE on a .js entry) resolves with the program and error in stderr, never rejects", async () => {
 		if (process.platform !== "win32") return;
 		const dir = mkdtempSync(join(tmpdir(), "spawn-fail-"));
-		const jsPath = join(dir, "x.js");
-		writeFileSync(jsPath, "console.log('hi')\n");
-		const res = await defaultSpawn(jsPath, [], { cwd: tmpdir(), env: process.env, timeoutMs: 5_000 });
-		expect(res.code).not.toBe(0);
-		expect(res.killed).toBe(false);
-		expect(res.stderr).not.toBe("");
+		try {
+			const jsPath = join(dir, "x.js");
+			writeFileSync(jsPath, "console.log('hi')\n");
+			const res = await defaultSpawn(jsPath, [], { cwd: tmpdir(), env: process.env, timeoutMs: 5_000 });
+			expect(res.code).not.toBe(0);
+			expect(res.killed).toBe(false);
+			expect(res.stderr).toContain(jsPath); // the program names the failure
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -603,7 +608,7 @@ describe("runReplay", () => {
 		};
 		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
 
-		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 3, spawn, modelRef: "m1", log: (line) => logLines.push(line) });
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 3, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH, log: (line) => logLines.push(line) });
 
 		expect(trials).toHaveLength(3);
 		expect(new Set(spawns.map((s) => s.cwd)).size).toBe(3); // a fresh temp workdir per trial
@@ -622,6 +627,7 @@ describe("runReplay", () => {
 			trials: 1,
 			spawn: async () => ({ stdout: "", stderr: "", code: -1, killed: true }),
 			modelRef: "m1",
+			launch: HERMETIC_LAUNCH,
 		});
 
 		expect(trials[0]).toMatchObject({ completed: false, tokens: 0, criteria: RP_FIXTURE.rubric.map((id) => ({ id, pass: false })) });
@@ -632,6 +638,7 @@ describe("runReplay", () => {
 			trials: 1,
 			spawn: async () => ({ stdout: "the model rambled, no verdict json", stderr: "", code: 0, killed: false }),
 			modelRef: "m1",
+			launch: HERMETIC_LAUNCH,
 		});
 
 		expect(trials[0]!.completed).toBe(true);
@@ -680,15 +687,18 @@ describe("runReplay", () => {
 			return { stdout: "", stderr: "", code: -1, killed: true };
 		};
 
-		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
+
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH });
 
 		expect(trials[0]).toMatchObject({ completed: false, tokens: 150, criteria: RP_FIXTURE.rubric.map((id) => ({ id, pass: false })) });
 	});
 
 	test("a non-zero exit with killed:false fails closed, never a pass", async () => {
 		const spawn: SpawnPi = async () => ({ stdout: JUDGE_OK, stderr: "", code: 1, killed: false });
+		const candidateDir = mkdtempSync(join(tmpdir(), "cand-"));
 
-		const trials = await runReplay(RP_FIXTURE, mkdtempSync(join(tmpdir(), "cand-")), { trials: 1, spawn, modelRef: "m1" });
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH });
 
 		expect(trials[0]!.completed).toBe(false);
 		expect(trials[0]!.criteria.every((c) => !c.pass)).toBe(true);
@@ -707,11 +717,11 @@ describe("runReplay", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1" });
+		const trials = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH });
 
 		expect(trials[0]!.tokens).toBe(150); // the trial's own file, never the pre-existing one
 		// A child that writes nothing is charged zero even with a pre-existing file.
-		const silent = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn: async () => ({ stdout: "", stderr: "", code: 0, killed: false }), modelRef: "m1" });
+		const silent = await runReplay(RP_FIXTURE, candidateDir, { trials: 1, spawn: async () => ({ stdout: "", stderr: "", code: 0, killed: false }), modelRef: "m1", launch: HERMETIC_LAUNCH });
 		expect(silent[0]!.tokens).toBe(0);
 	});
 });
@@ -725,7 +735,7 @@ describe("recordBaselines", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-		const manifest = await recordBaselines(paths, [RP_FIXTURE], { trials: 1, spawn, modelRef: "m1", liveAgentDir: dir });
+	const manifest = await recordBaselines(paths, [RP_FIXTURE], { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH, liveAgentDir: dir });
 
 		expect(manifest.fixtures[0]!.baselineScore).toBeGreaterThan(0);
 		const [onDisk] = readCorpus(paths);
@@ -735,6 +745,9 @@ describe("recordBaselines", () => {
 
 // --- Task 8: the pi subagent proposer and the replay evaluator. Every
 // assertion runs against a fake SpawnPi — no live model call in this suite.
+
+/** Hermetic launch for the fake-spawn tests: the host's argv never reaches a child — no prefixArgs on any host. */
+const HERMETIC_LAUNCH: PiLaunch = { program: "pi", prefixArgs: [] };
 
 /** A fresh proposer request over a tmp tree: an empty frontier and candidate, dirs ready. */
 const PROPOSER_REQ = (): ProposerRequest => {
@@ -808,14 +821,14 @@ describe("piProposer", () => {
 		const saved = process.env.PI_CODING_AGENT_DIR;
 		try {
 			delete process.env.PI_CODING_AGENT_DIR;
-			const res = await piProposer({ spawn, liveAgentDir: liveDir })(req);
+			const res = await piProposer({ spawn, liveAgentDir: liveDir, launch: HERMETIC_LAUNCH })(req);
 			expect(captured[0]!.env.PI_CODING_AGENT_DIR).toBe(liveDir);
 			expect(captured[0]!.cwd).toBe(req.candidateDir);
 			expect(existsSync(join(req.candidateDir, "extensions", "lib", "live-edit.ts"))).toBe(true);
 			expect(existsSync(join(liveDir, "extensions", "lib", "live-edit.ts"))).toBe(false);
 			expect(res.cost).toBe(0.02);
 			process.env.PI_CODING_AGENT_DIR = "another-tree";
-			await piProposer({ spawn, liveAgentDir: liveDir })(req);
+			await piProposer({ spawn, liveAgentDir: liveDir, launch: HERMETIC_LAUNCH })(req);
 			expect(captured[1]!.env.PI_CODING_AGENT_DIR).toBe("another-tree");
 		} finally {
 			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -831,11 +844,11 @@ describe("piProposer", () => {
 		writeFileSync(join(req.frontierDir, "extensions", "lib", "analytics.ts"), "baseline\n");
 		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "baseline\n");
 
-		const untouched = await piProposer({ spawn })(req);
+	const untouched = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 		expect(untouched.changed).toEqual([]); // the staged prompt file is not a snapshot path
 
 		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
-		const edited = await piProposer({ spawn })(req);
+	const edited = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 		expect(edited.changed).toEqual(["agent/extensions/lib/analytics.ts"]);
 	});
 
@@ -843,7 +856,7 @@ describe("piProposer", () => {
 		const spawn: SpawnPi = async () => ({ stdout: "", stderr: "", code: -1, killed: true });
 		const req = PROPOSER_REQ();
 
-		const res = await piProposer({ spawn })(req);
+	const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 
 		expect(res.mechanism).toBe("");
 		expect(res.touched).toHaveLength(1);
@@ -868,7 +881,7 @@ describe("piProposer", () => {
 			cost: 0,
 		};
 
-		const res = await piProposer({ spawn })({ ...req, history: [record] });
+	const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })({ ...req, history: [record] });
 
 		// The prompt echoes the prior reasons — the leakage path IS in the prompt
 		// record; touched must never read it back.
@@ -916,7 +929,7 @@ describe("piEvaluator", () => {
 		};
 		const req: EvaluatorRequest = { candidateDir: mkdtempSync(join(tmpdir(), "red-cand-")), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES };
 
-		const result = await piEvaluator({ spawn: killSpawn })(req);
+	const result = await piEvaluator({ spawn: killSpawn, launch: HERMETIC_LAUNCH })(req);
 
 		expect(result.gate.accepted).toBe(false);
 		expect(result.live).toBeNull();
@@ -931,7 +944,7 @@ describe("piEvaluator", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-		const result = await piEvaluator({ spawn, trials: 3 })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES });
+	const result = await piEvaluator({ spawn, trials: 3, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES });
 
 		expect(result.gate.accepted).toBe(true);
 		expect(result.trials).toHaveLength(3);
@@ -948,7 +961,7 @@ describe("piEvaluator", () => {
 		};
 		const second: ReplayFixture = { ...RP_FIXTURE, id: harnessFixtureId("replay", "rp-2") };
 
-		const result = await piEvaluator({ spawn })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE, second], trials: 2, deterministic: HARNESS_FIXTURES });
+	const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE, second], trials: 2, deterministic: HARNESS_FIXTURES });
 
 		expect(result.gate.accepted).toBe(true);
 		expect(result.trials).toHaveLength(4); // 2 fixtures × 2 trials
@@ -965,7 +978,7 @@ describe("piEvaluator", () => {
 		const candidateDir = mkdtempSync(join(tmpdir(), "frozen-eval-"));
 		writeFileSync(join(candidateDir, "settings.json"), JSON.stringify({ defaultModel: "m1" }));
 
-		const result = await piEvaluator({ spawn })({ candidateDir, fixtures: [RP_FIXTURE], trials: 1, deterministic: [] });
+	const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir, fixtures: [RP_FIXTURE], trials: 1, deterministic: [] });
 
 		expect(result.gate.accepted).toBe(true); // vacuous: no fixtures
 		expect(captured).toHaveLength(2); // the child and its judge
@@ -1010,5 +1023,48 @@ describe("piLaunch wiring", () => {
 		expect(captured[0]!.args[0]).toBe("cli.js");
 		expect(captured[0]!.args[1]).toBe("-p");
 		expect(captured[0]!.args.at(-1)).toMatch(/proposer_prompt\.md$/);
+	});
+
+	test("piEvaluator passes its launch to runReplay: program and prefixArgs ahead of the gate's argv", async () => {
+		const captured: { program: string; args: readonly string[] }[] = [];
+		const spawn: SpawnPi = async (p, args) => {
+			captured.push({ program: p, args });
+			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
+		};
+		const req: EvaluatorRequest = { candidateDir: mkdtempSync(join(tmpdir(), "eval-cand-")), fixtures: [RP_FIXTURE], trials: 1, deterministic: [] };
+
+		await piEvaluator({ spawn, launch: { program: "node", prefixArgs: ["cli.js"] } })(req);
+
+		expect(captured.length).toBeGreaterThan(0); // the green gate spawned the child and its judge
+		for (const call of captured) {
+			expect(call.program).toBe("node");
+			expect(call.args[0]).toBe("cli.js");
+		}
+	});
+
+	test("piProposer resolves piLaunch per call, never stale at construction", async () => {
+		const captured: { program: string; args: readonly string[] }[] = [];
+		const spawn: SpawnPi = async (p, args) => {
+			captured.push({ program: p, args });
+			return { stdout: "", stderr: "", code: 0, killed: false };
+		};
+		const req = PROPOSER_REQ();
+		const proposer = piProposer({ spawn });
+		const saved = process.argv[1];
+		try {
+			process.argv[1] = "/x/first.js";
+			await proposer(req);
+			process.argv[1] = "/x/second.js";
+			await proposer(req);
+		} finally {
+			process.argv[1] = saved;
+		}
+		// The host's launch differs per argv1; each call must honour the argv AT
+		// CALL TIME — win32 carries it in prefixArgs, POSIX in the program.
+		const first = piLaunch("/x/first.js", process.execPath);
+		const second = piLaunch("/x/second.js", process.execPath);
+		expect(captured).toHaveLength(2);
+		expect({ program: captured[0]!.program, prefixArgs: captured[0]!.args.slice(0, first.prefixArgs.length) }).toEqual(first);
+		expect({ program: captured[1]!.program, prefixArgs: captured[1]!.args.slice(0, second.prefixArgs.length) }).toEqual(second);
 	});
 });

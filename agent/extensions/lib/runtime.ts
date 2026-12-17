@@ -73,8 +73,10 @@ export function piLaunch(
 	platform: NodeJS.Platform = process.platform,
 ): PiLaunch {
 	if (isCompiledEntry(argv1)) return { program: execPath, prefixArgs: [] };
-	if (platform === "win32" && argv1 !== undefined) return { program: execPath, prefixArgs: [argv1] };
-	return { program: argv1 ?? "pi", prefixArgs: [] };
+	// Truthy check, not `!== undefined`: an empty argv1 is no entry — it must not
+	// ride as an empty prefixArg, and the fallback says "pi" (never "").
+	if (platform === "win32" && argv1) return { program: execPath, prefixArgs: [argv1] };
+	return { program: argv1 || "pi", prefixArgs: [] };
 }
 
 /** Env that turns a compiled Bun executable into the `bun` CLI. */

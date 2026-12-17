@@ -24,6 +24,7 @@ describe("runtime: compiled (Pi-Bolt) vs script pi", () => {
 		expect(piLaunch("/$bunfs/root/pi", "/opt/pi-bolt/pi", "win32")).toEqual({ program: "/opt/pi-bolt/pi", prefixArgs: [] });
 		expect(piLaunch("C:\\x\\cli.js", "C:\\node\\node.exe", "win32")).toEqual({ program: "C:\\node\\node.exe", prefixArgs: ["C:\\x\\cli.js"] });
 		expect(piLaunch("/x/cli.js", "/usr/bin/node", "linux")).toEqual({ program: "/x/cli.js", prefixArgs: [] });
+	expect(piLaunch("", "C:\\node\\node.exe", "win32")).toEqual({ program: "pi", prefixArgs: [] }); // "" is no entry: the "pi" fallback, never an empty prefixArg
 		// The no-entry fallback (`?? "pi"`): argv[1] undefined for the call. The
 		// swap makes it deterministic on every host — the stand-in describe's pattern.
 		const saved = process.argv[1];
