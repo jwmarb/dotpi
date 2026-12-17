@@ -8,6 +8,16 @@
 
 The owner confirmed all five decisions with four refinements, now folded into the design doc (**authoritative**): **D1** notifications are a **bell icon** (webhook off by default); **D2** the mesh is **Pangolin** (phone enrolled); **D3** the session list is a **hierarchy tree**; **D4** start accepts **any path, always `--approve`** (no allowlist). These supersede the plan's default assumptions in the affected steps — **21** (start: any path, always `--approve`, drop the allowlist/trust matrix), **23** (bind: Pangolin interface as a config value), **25** (UI: bell icon + hierarchy tree instead of chips/collapsed groups). Where this plan and the design doc differ, the design doc wins.
 
+## Stack review outcome (2026-12-17): HOLD the dependency-free plan
+
+External research — 4 parallel librarian passes (Rust full-stack · Remix/React Router · SvelteKit · framework-vs-vanilla; full report at `~/reports/pi-web-stack-review.html`) — confirms the approved stack: **no full-stack framework satisfies this repo's hard constraints** (no build step, no npm at runtime), and SvelteKit's no-server mode (`adapter-static`) is disqualified because it forbids the `+server.js` endpoints this app needs. Three amendments carried into the build:
+
+1. **SSE idle-timeout — correctness fix for step 23.** `Bun.serve` closes idle connections after **10 seconds by default**; a quiet transcript stream would be cut mid-session (official Bun SSE guide). The `/api/events` SSE route must call `server.timeout(req, 0)` and set `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no` — SvelteKit's `adapter-bun` does exactly this for event-stream responses, independent corroboration of the trap. Step 23's verification gains one case: a stream idle >10 s survives.
+2. **Escape hatch — documented, not built.** If the UI outgrows a single page with complex client state, the sanctioned escalation is plain Svelte components (compile-time, no meta-framework) — not SvelteKit/Remix.
+3. **Watch item.** Remix 3-on-Bun (npm `next` tag) is the only Bun-native framework path found; it is beta, its HMR script is broken under Bun, and its production build story is unverified. Revisit only if it stabilizes and the vanilla UI gets painful.
+
+Evidence quality: the framework-vs-vanilla pass is directional (one opinion column, one small HN thread, one AI-generated comparison, official docs) — the load-bearing case is the constraint-fit analysis, not practitioner sentiment. SSE support is unverified for the Rust frameworks and React Router; Windows detached-daemon behavior is unverified for all three. The current plan's runtime path is the only one with live evidence on this host: the Phase A worker's `probe-pipe.ts` passed all three arms (named-pipe herdr endpoint under bun 1.4.3 on Windows).
+
 ---
 
 ## Goal
