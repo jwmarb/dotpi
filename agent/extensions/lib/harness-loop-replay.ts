@@ -350,7 +350,7 @@ function streamEnded(stream: NodeJS.ReadableStream | null): Promise<void> {
 	});
 }
 
-/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. Settlement follows on-halt's drain-grace ruling: `close` normally, but on `exit` a bounded grace also settles — a process OUTSIDE the killed group can hold the write end of stdout open past the child's exit, and `close` would never arrive. A synchronous spawn failure resolves `code: 1` with the program and the error in stderr; a TypeError rethrows — a programmer error, not a closed trial. */
+/** The real spawn: an argv array (no shell), stdout/stderr collected, the child killed at `timeoutMs` — detached on POSIX so the kill lands on the whole process group (on-halt's ruling), stdin ignored so the pipe never holds the child. Settlement follows on-halt's drain-grace ruling: `close` normally, but on `exit` a bounded grace also settles — a process OUTSIDE the killed group can hold the write end of stdout open past the child's exit, and `close` would never arrive. A spawn failure — a synchronous throw or an async `error` — resolves `code: 1` with the program and the error in stderr; a TypeError rethrows — a programmer error, not a closed trial. */
 export const defaultSpawn: SpawnPi = (program, args, options) =>
 	new Promise((resolve) => {
 		const detached = process.platform !== "win32";
@@ -425,7 +425,10 @@ export const defaultSpawn: SpawnPi = (program, args, options) =>
 			void Promise.all([streamEnded(child.stdout), streamEnded(child.stderr)]).then(() => settle(code));
 		});
 		child.on("close", (code) => settle(code));
-		child.on("error", () => settle(null));
+		child.on("error", (err) => {
+			stderr = `${program}: ${err instanceof Error ? err.message : String(err)}`;
+			settle(null);
+		});
 	});
 
 /**
@@ -739,7 +742,7 @@ export function pathsTouchedInLog(logText: string): string[] {
  * ({@link diffTrees}) under the driver's change-set rule ({@link
  * isChangeSetPath}): the snapshot surface only — the staged prompt and the
  * session log are not edits. A killed child resolves with `mechanism: ""` and
- * one violation-shaped touched entry naming the kill; it never throws. `cost`
+ * one violation-shaped touched entry naming the kill — as does a spawn-level failure (empty stdout, non-zero code); it never throws. `cost`
  * is the child's own spend: the newest live-tree session file the run wrote,
  * measured through {@link metricsOfRun} — 0 when the child wrote none.
  * The launch resolves per call — `options.launch` else `piLaunch()` — never
@@ -800,7 +803,12 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 		// touched comes from the child's own output records (event/stderr) only —
 		// never the prompt record, which echoes the frozen list and the history's
 		// reasons: one leakage rejection would self-poison every later iteration.
-		const touched = res.killed ? ["killed: true"] : pathsTouchedInLog(output.join("\n"));
+		// A spawn-level failure (empty stdout, non-zero code) carries the
+		// program's own diagnostic on stderr (`C:/Program Files/...: EFTYPE`) —
+		// its tokens would junk touched. The killed branch's shape instead:
+		// mechanism '' and one entry naming the failure.
+		const spawnFailed = !res.killed && res.code !== 0 && res.stdout === "" && res.stderr !== "";
+		const touched = res.killed ? ["killed: true"] : spawnFailed ? [res.stderr.trim()] : pathsTouchedInLog(output.join("\n"));
 		// staged prompt and the session log are not snapshot paths, and the
 		// real diff must not read them as edits.
 		const changed = diffTrees(req.frontierDir, req.candidateDir)
