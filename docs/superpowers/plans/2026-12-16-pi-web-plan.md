@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-16
 **Source:** drafted by the planner agent (run sub-3fa3) from the finalized design at `docs/superpowers/specs/2026-12-16-pi-web-design.md`.
-**Status:** Approved — owner confirmed all decisions 2026-12-17 (see "Owner decisions applied" below; the design doc is authoritative). Nothing is built yet; awaiting the go to start Phase A.
+**Status:** In build — owner approved all decisions 2026-12-17 (see "Owner decisions applied" below; the design doc is authoritative). Phase A spikes measured + committed (`72d480a`); step 4 (questionnaire keymap) in progress. **Phase A measurements revise some steps below — read "Phase A measurement revisions."**
 
 ## Owner decisions applied (2026-12-17)
 
@@ -17,6 +17,17 @@ External research — 4 parallel librarian passes (Rust full-stack · Remix/Reac
 3. **Strongest framework alternative (was "watch item," corrected 2026-12-17).** Remix 3 — a standalone, non-React framework — reached **stable 3.5.0 on 2026-12-16** (npm registry re-verified: `latest: 3.5.0`; the `next` tag is actually behind). It has **no build step** (routes run from source), is **Bun-native** (`engines: bun >=1.4.3` — the host satisfies it exactly), and SSE was spike-proven (caveat: the spike run's delivery was "not provable from disk"; the version/engines/deps facts were registry-reverified). It is still not adopted because it costs **~100 packages / 85 MB node_modules at runtime** (violates dependency-free, and adds a `bun install` step that complicates the detached-spawn lifecycle), it is **very young and fast-moving** (3.0.0 → 3.5.0 in 11 weeks; APIs shift between minors), its **HMR is broken under Bun** (workaround `bun --watch`; bundled `@remix-run/bun-hmr` is 0.x), and **Windows detached-daemon behavior is unverified** (spike was linux/amd64). **If dependency-free is ever relaxed, Remix 3 — not SvelteKit or React Router — is the framework path to revisit.**
 
 Evidence quality: the framework-vs-vanilla pass is directional (one opinion column, one small HN thread, one AI-generated comparison, official docs) — the load-bearing case is the constraint-fit analysis, not practitioner sentiment. SSE support is unverified for the Rust frameworks and React Router; Windows detached-daemon behavior is unverified for all three. The current plan's runtime path is the only one with live evidence on this host: the Phase A worker's `probe-pipe.ts` passed all three arms (named-pipe herdr endpoint under bun 1.4.3 on Windows).
+
+## Phase A measurement revisions (2026-12-17)
+
+Phase A spikes measured on the live host and committed (`72d480a` — `docs/pi-web-herdr-protocol.md` + `docs/pi-web-spikes.md`; the deviations table is protocol doc §8). **The design doc's "Phase A measurement revisions" section is the authoritative override**; where a step below contradicts it, the design doc + measurements win. Key changes by step:
+
+- **Steps 15 (prompt.ts) & 17 (questionnaire.ts):** delivery is a **verify-and-retry loop** — `agent.prompt` only *stages* text; socket `send_keys` Enter returns `{"type":"ok"}` but **silently drops it** (Enters lost stochastically). Recipe: `pane.send_text` → settle ~8 s → CLI `herdr agent send-keys <pane> enter` ×4 @ ~2 s → **verify** (status→working, or the session JSONL) → stop. `ok` is never proof; a retry stops the instant delivery is confirmed.
+- **Step 18 (stop.ts):** `ctrl+d` is GO 20/20 but the **post-exit grace must be ≥20 s** (median 14.4 s — D5's ~10 s is too short); one `ctrl+c ctrl+c` call is **NO-GO (10/20, one effective tap per call)** → prefer `Esc` → idle → `pane.close`; if ctrl+c×2 is used at all, **two calls with verification between**. Do not hard-code 1.1 s or 14.4 s (unreconciled) — ≥20 s is safe for both.
+- **Steps 11 & 23 (herdr-socket.ts / server.ts):** RPC is **one-shot per connection**; the subscription connection is **push-only** — no same-connection multiplexing (second request → `EPIPE`; a request on the subscription gets no reply). Daemon = persistent subscription connection + one-shot request connections (or CLI). `herdr api <method> <json>` **does not exist** — the fallback is the **CLI verb surface**. Status subscriptions are **pane-scoped** (`pane_id` required; one per tracked pane). Push names are inconsistent (dotted `pane.agent_status_changed`; underscored `pane_agent_detected`/`pane_exited`/`pane_closed`) — route on both. SSE routes need `server.timeout(req, 0)` (amendment 1 above).
+- **Step 21 (start.ts):** socket `agent.start` is async (returns `unknown`); **no `cwd` param** — the launch path comes from `tab.create{cwd}`. `--approve` is safe (trust.json byte-identical; interactive-ready ~4 s).
+- **Steps 19–20 (launcher/daemon):** runtime resolved — spawn with `process.execPath` (bun.exe) + the daemon.ts path under `scripts/pi-web/`; never `pi …` (`pi.exe` hangs as a JS runner). `node --experimental-strip-types` is the viable fallback. Still unmeasured: detached lifecycle (pid/lock, 60 s grace, crash restart), env scrubbing.
+- **Step 17's D6 constants stay frozen** until step 4 (questionnaire keymap) lands (in progress) — it must measure **partial key-program delivery** (a dropped Enter mid-program is exactly the "send to the next tab" corruption D6 forbids).
 
 ---
 
