@@ -8,11 +8,14 @@ Measured on this host, 2026-12-17 (herdr **0.9.3** / protocol 22, Windows 11,
 closed it in `finally`; nothing outside it was touched. `agent/trust.json` was
 md5-compared before and after every `--approve` launch — **byte-identical** each time.
 No push, no commit, no git-history change. Post-sweep: `w5:t1` (owner) and
-`w5:t57` (this worker) are the only tabs; no `piweb*` agents remain.
+`w5:t57` (this worker) are the only tabs; no `piweb*` agents remain. Step 4 re-verified
+this: `agent/trust.json` md5 `773171ee…` byte-identical across all 7 `--approve`
+launches, tab `pi-web-keys` closed in `finally` each time, post-sweep `w5:t1` + this
+worker's tab only, no `piwebkeys*` agent left.
 
 Scripts (all in `scripts/`, shebang'd so check.sh parses them as CLI entrypoints,
 none run by the gate): `pi-web-probe-pipe.ts` · `pi-web-probe-events.ts` ·
-`pi-web-probe-runtime.ts` · `pi-web-probe-stop.ts`.
+`pi-web-probe-runtime.ts` · `pi-web-probe-stop.ts` · `pi-web-probe-keys.ts`.
 
 ---
 
@@ -46,7 +49,14 @@ Two hard rules follow, and both are D6's anti-goal in code form: **`{"type":"ok"
 never proof of delivery**, and a retry must stop the instant delivery is confirmed —
 a blind extra Enter into an answered questionnaire tab is the corruption D6 forbids.
 This is also why the repo's own `subagent-herdr` has `PROMPT_RECOVERY_ATTEMPTS`: the
+This is also why the repo's own `subagent-herdr` has `PROMPT_RECOVERY_ATTEMPTS`: the
 race is known, its remedy is bounded-retry-plus-verify, and the daemon inherits it.
+
+⚠ **Scope, settled by step 4:** every "Enter dropped" arm above is the **composer /
+prompt-submit path** (a turn has to start). Inside an open questionnaire TUI the same
+socket `pane.send_keys` delivered a whole key program — arrows **and** Enter — **7/7
+trials** (step 4 › C8). The loss is composer-bound, not pane-wide; read "Enters are
+lost stochastically" as applying to prompt delivery, not to keystroke injection.
 
 ---
 
@@ -189,23 +199,133 @@ already permits the documented fallback (`Esc` → idle → `pane.close`) it is 
 Arms and flags: `--arm=a|b|all --trials=N`; own tab labelled `pi-web-stop`, closed in
 `finally`; per-trial output; go/no-go computed over **every trial that ran** (the
 first version filtered failures out of the denominator and reported a bogus "GO").
-## Step 4 — questionnaire keymap (D6) — **NOT RUN**
 
-`pi-web-probe-keys.ts` was **not written and no live `blocked` questionnaire was
-driven** — this spike is open, and D6's constants (step 17) must stay unfrozen until
-it runs. What is settled from source (`agent/extensions/ask-user.ts`), to be verified
-not assumed: `isMulti = questions.length > 1` (`:128`), `totalTabs = questions.length + 1`
-(`:129`), state `currentTab`/`optionIndex`/`inputMode` (`:132-134`), `allAnswered()`
-(`:178-180`), `advanceAfterAnswer()` (`:182-194`), `handleInput` (`:211-286`) —
-**Tab/Right wraps** modulo `totalTabs`, **Up/Down clamp** (no wrap, so `Up`×`opts.length`
-canonicalises to 0), Enter on an `isOther` option enters `inputMode`, Escape in input
-mode returns to the list, **Escape elsewhere submits `cancelled: true`**.
+## Step 4 — questionnaire keymap (D6) — **PASS 8/8 (C1–C8); 3 of D6's assumptions revised**
 
-The step-5b/§Headline finding raises the stakes here: if Enters are lost
-stochastically, the canonicalisation program (`Tab`×totalTabs, `Up`×N, `Down`×M) can
-land **partially** — which is precisely the "send to the next tab" corruption D6
-names. The probe must therefore measure **partial-program delivery**, not just the
-happy path, and prove each case from the resulting `toolResult`.
+`pi-web-probe-keys.ts` driven live, 7 runs (`--only=` in chunks), 20 questionnaires
+opened on one throwaway pi in tab `pi-web-keys` (cwd=TEMP). **Every outcome below is
+read from the session JSONL `toolResult`, never from a `send-keys` reply** — across
+the suite every key call returned `ok`, including the ones that produced corruption.
+
+**Key tokens herdr accepts** (measured, identical on both channels): CLI
+`up down left right tab shift+tab enter esc escape` → all `ok`; socket
+`pane.send_keys` `up down tab enter esc` → all `ok`. Lowercase. These are step 16's
+spellings, frozen.
+
+### The frozen keymap (tap → keystroke program)
+
+`L = options.length + 1` when `allowOther` is true — the "Type something." row **is a
+selectable row** (C1: 3 options + other → `L=4`; `down`×3 landed on `4. Type something.`,
+C3 proved it). Derived from the tool-call `arguments.questions[]`, never from a scrape.
+
+| tap | program (one CLI call per key, 350 ms apart) | measured `toolResult` |
+|---|---|---|
+| option *i*, 1 question | `up`×`L` `down`×*i* `enter` | `Q1: user selected: 3. Blue opt` (C1) |
+| option *i*, N questions | (`up`×`L` `down`×*t* `enter`)×N, then `enter` on Submit | `Q1: … 2 / Q2: … 3 / Q3: … 1`, all as targeted (C2) |
+| "Other" free text | `up`×`L` `down`×(`L`−1) `enter` → `pane.send_text` → `enter` | `Q1: user wrote: purple-ish spike answer` (C3) |
+| cancel | `esc` | `User cancelled the questionnaire` (C4) |
+
+- **Single question: Enter submits immediately** — no Submit tab (C1/C3, gate 19–60 ms).
+- **Multi-question: the last answer lands on the Submit tab** (`Ready to submit` +
+  `Press Enter to submit`) and **Submit needs its own Enter** (C2, C6).
+- **Normalisation rule — `up`×`L` is a stateless canonicaliser.** Up/Down clamp, so
+  `up`×`L` reaches index 0 from *any* start index and twice in a row is harmless;
+  C7 sent 8 consecutive `up`s from an unknown index and landed on 0. This is the
+  property that makes D6's canonicalisation safe, and it is **measured**, not inferred.
+- Source semantics from `ask-user.ts` all held: clamp-not-wrap, `isOther`→`inputMode`
+  (C3: `Your answer:` appeared), Escape→`cancelled: true` (C4), `allAnswered()` gating (C2).
+
+### `agent_status` at detection — the adjudication data
+
+**`blocked` was NEVER reported for an open questionnaire: 0 of 20 detections.** All 20
+were `agent_status: "working"`, detected by TUI text. The probe's own
+`st === "blocked"` arm never fired once in 7 runs, and no log line anywhere carries
+`blocked` as a status *value* (45 `working` samples, 2 `idle`, 2 `done`).
+
+| case | prompt Enter that confirmed delivery | status at detection | outcome |
+|---|---|---|---|
+| C1 | #4 | `working` | PASS `Q1: user selected: 3. Blue opt` (gate 19 ms) |
+| C1b | pre-status `done` | `working` (new questionnaire) | PASS — hazard reproduced, see below |
+| C2 | #1 (JSONL marker true) | `working` | PASS — drop→TIMEOUT, Enter-only recovery (24 ms) |
+| C3 | #1 | `working` | PASS `Q1: user wrote: purple-ish spike answer` (49 ms) |
+| C4 | #1 | `working` | PASS `User cancelled the questionnaire` (16 ms) |
+| C5 | pre-status `idle`/`done` | n/a (no questionnaire) | PASS — keys absorbed by the composer |
+| C6 | #1 / #3 | `working` | PASS — corruption proven (unchosen Q2 answer) |
+| C7 | #4 | `working` | PASS — shifted answers proven from the toolResult |
+| C8 | #1 ×4 | `working` ×4 | PASS — 4/4 full socket deliveries, 0 partial |
+
+**D6 revision: detection is JSONL-primary, not status-primary.** A pending
+questionnaire = a `questionnaire` `toolCall` with no matching `toolResult`; the
+questionnaire TUI's visible help line is the only herdr-side signal, and the webhook /
+bell badge / D10 matrix must all key on the JSONL. D3's `blocked`-driven tree status
+and D10's `blocked` row are **not** a reliable gate for pi questionnaires. The same bug
+in the probe itself was the proof: `ensureIdle`'s cancel arm keyed on `blocked`, so it
+never cancelled, and the leftover questionnaire poisoned the next case.
+
+### The delivery-verification loop, measured on the prompt path
+
+42 prompt deliveries: **28 confirmed on Enter #1, 2 on #3, 12 on #4** — 29 % needed the
+full 4-Enter budget, i.e. the turn start lagged the first Enter by ~6–8 s (the §Headline
+under-confirm, now quantified). Two corrections to the frozen loop:
+
+1. **A stale `working` false-confirms delivery.** With the pane left busy by the
+   previous case (C1b/C7 never reached idle), the loop confirmed at
+   `enter #1 (JSONL marker: false)` and the prompt was **never submitted** → 2 ×
+   `OPEN FAILED`. Status is only proof as a **transition from a non-busy pre-state**;
+   the JSONL marker is the gold standard. `promptAgent` now samples the pre-status and
+   requires `idle|done → working`, or the marker.
+2. **Longer confirm window, never a blind re-send.** 12/42 landing at Enter #4 means
+   4 Enters is at its bound; the loop now polls a further 20 s **without sending**
+   anything and treats a late turn start as success. (It fired 0/42 — the window is a
+   safety net, not a latency tax.) The reason it must not re-send is C1b, below.
+
+**`toolResult` latency after the completing Enter: 16–77 ms (n=25, median 17).**
+`DELIVERY_PROOF_MS` = 30 s is ~400× headroom; 3–5 s suffices, and the cost is paid only
+on a miss — so the gate stays long and the *fast* answer is "not delivered yet".
+
+### Partial-delivery hazard (the D6 anti-goal, reproduced from the toolResult)
+
+- **C6 — blind extra Enter = next-tab corruption.** User intends Q1 only; the TUI
+  auto-advances to Q2, the extra Enter answers **Q2 option 1**. toolResult:
+  `Q1: … 2. Q1 opt 2 / Q2: … 1. Q2 opt 1` — an answer the owner never chose, with every
+  call replying `ok`. Silent by every signal except the JSONL.
+- **C7 — a mid-program drop re-targets everything after it.** Intended
+  q1=opt1, q2=opt3 with Q1's Enter dropped; **landed q1=opt3, q2=opt1**
+  (`Q1: user selected: 3. Q1 opt 3 Q2: user selected: 1. Q2 opt 1`). A lost Enter is not
+  a lost keystroke, it is a shift: the Enter written as "Submit" is consumed answering
+  the next tab, so the program is left one Enter short and the gate correctly times out.
+- **C1b — a blind re-send of an answered program re-submits the PROMPT.** The Enter
+  recalled the prompt from **composer history**, started a NEW turn, and opened a NEW
+  questionnaire (TUI visible on screen, `status=working`); cleanup's Esc produced that
+  questionnaire's own `User cancelled the questionnaire`. The §Headline's "a blind extra
+  Enter into an answered questionnaire tab is the corruption D6 forbids" is real, and its
+  mechanism is composer history, not a second submit of the same answers.
+- **C5 — a key program into a non-questionnaire pane is inert**: `up`/`down` were
+  absorbed by composer history recall, no questionnaire, no toolResult, status unchanged.
+
+### What this changes for D6/D7 (surprises)
+
+1. **`blocked` is dead for pi questionnaires** (0/20) → detection JSONL-primary (above).
+2. **D6's `Tab`×totalTabs leg is unnecessary.** `up`×`L` normalises from any index with
+   **no tab knowledge**, so `keys.ts` keeps `tabTo` for completeness and
+   `questionnaire.ts` never calls it — one fewer class of shift corruption.
+3. **Enter loss is composer-bound, not pane-wide.** C8: the whole program in **ONE**
+   socket `pane.send_keys` call delivered 7/7 (3/3 + 4/4), arrows *and* Enter, gate
+   17–18 ms — the §Headline/§4.7 "arrows land, Enter drops" behaviour did **not**
+   reproduce inside the questionnaire TUI. So the socket single-call program is the
+   fast path for key programs; the prompt path keeps CLI `enter` ×4 + verify. `ok` is
+   still never proof: C6's corrupting Enter was one of these `ok` calls.
+4. **D7 stands, with a sharpened premise**: herdr has no lock signal, *and* its status
+   is not a transaction boundary (a stale `working` false-confirms). The per-pane queue
+   must serialise on JSONL evidence, not on `agent_status`.
+
+**Probe fixes found only by running it** (all in `pi-web-probe-keys.ts`, tsc-clean):
+(a) `promptAgent` required a status *transition*, killing the stale-`working`
+false-confirm; (b) `ensureIdle`'s cancel keyed on the TUI signature, not `blocked`;
+(c) C1b's "opened a NEW questionnaire" check keyed on the TUI — on the first run it
+reported `false` while the questionnaire was visibly on screen, i.e. the corruption was
+**under-reported**; (d) C7's Enter budget (the shift consumes the Submit Enter, so the
+toolResult is only readable if the case sends the one the drop stole).
 
 ## Not covered by Phase A (carried, deliberately)
 
