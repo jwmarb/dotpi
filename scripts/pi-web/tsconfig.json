@@ -1,0 +1,5 @@
+{
+  "extends": "../../agent/extensions/tsconfig.json",
+  "include": ["*.ts"],
+  "exclude": ["*.test.ts", "**/node_modules/**"]
+}

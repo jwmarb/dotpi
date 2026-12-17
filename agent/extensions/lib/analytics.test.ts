@@ -133,21 +133,25 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(6);
-	expect(entries[0]).toEqual({
-		kind: "session",
-		ts: "2026-11-30T03:17:15.010Z",
-		id: "01a22a74",
-		cwd: "/home/joseph/market",
-	});
+		expect(entries[0]).toEqual({
+			kind: "session",
+			ts: "2026-11-30T03:17:15.010Z",
+			id: "01a22a74",
+			cwd: "/home/joseph/market",
+		});
+		// The root of a tree writes `parentId: null`, which reads as no parent.
 		expect(entries[1]).toEqual({
 			kind: "model_change",
 			ts: "2026-11-30T03:17:15.682Z",
+			id: "83071388",
 			provider: "fallback",
 			modelId: "auto",
 		});
 		expect(entries[2]).toEqual({
 			kind: "message",
 			ts: "2026-11-30T03:19:37.977Z",
+			id: "a49036b9",
+			parentId: "8454f119",
 			role: "assistant",
 			provider: "litellm",
 			model: "qwen/qwen3.8-flash-next",
@@ -170,12 +174,16 @@ describe("parseTranscript", () => {
 		expect(entries[3]).toEqual({
 			kind: "tool_result",
 			ts: "2026-11-30T03:19:38.015Z",
+			id: "fb117c86",
+			parentId: "a49036b9",
 			durationMs: 33,
 			toolCallId: "call_67cd67bb2d9b4f4fb05906e1",
 		});
 		expect(entries[4]).toEqual({
 			kind: "compaction",
 			ts: "2026-12-11T15:37:58.230Z",
+			id: "d2ce1559",
+			parentId: "248fd40b",
 		});
 		expect(entries[5]).toEqual({
 			kind: "unknown",
@@ -200,11 +208,13 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(1);
-	expect(entries[0]).toEqual({
-		kind: "message",
-		ts: "2026-11-30T03:19:10.255Z",
-		role: "user",
-		text: "hello",
+		expect(entries[0]).toEqual({
+			kind: "message",
+			ts: "2026-11-30T03:19:10.255Z",
+			id: "8454f119",
+			parentId: "064cd705",
+			role: "user",
+			text: "hello",
 	});
 	});
 
@@ -235,11 +245,15 @@ describe("parseTranscript", () => {
 		expect(entries[0]).toEqual({
 			kind: "custom",
 			ts: "2026-12-01T00:00:00.000Z",
+			id: "c1",
+			parentId: "b1",
 			customType: "pi.virtual-model-state",
 		});
 		expect(entries[1]).toEqual({
 			kind: "custom",
 			ts: "2026-12-01T00:01:00.000Z",
+			id: "c2",
+			parentId: "b1",
 			customType: "kanban-reminder",
 		});
 	});
@@ -252,7 +266,8 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(1);
-		expect(entries[0]).toEqual({ kind: "unknown", line });
+	// An out-of-union type is still a node in the tree, so the link rides along.
+		expect(entries[0]).toEqual({ kind: "unknown", line, id: "bbbc6727", parentId: "83071388" });
 	});
 
 	test("a malformed line mid-file is recorded as unknown and parsing continues", () => {
@@ -281,6 +296,8 @@ describe("parseTranscript", () => {
 		expect(entries[2]).toEqual({
 			kind: "compaction",
 			ts: "2026-12-01T00:00:00.000Z",
+			id: "c1",
+			parentId: "s1",
 		});
 	});
 
@@ -341,12 +358,123 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(3);
-		for (const entry of entries) {
+		const ids = ["u1", "u2", "u3"];
+		for (const [i, entry] of entries.entries()) {
 			// toStrictEqual: a `usage: undefined` key must not pass either.
-			expect(entry).toStrictEqual({ kind: "message", ts, role: "assistant" });
+			expect(entry).toStrictEqual({ kind: "message", ts, id: ids[i], parentId: "s1", role: "assistant" });
 		}
 	});
 
+});
+
+// ---------------------------------------------------------------------------
+// The tree link (design D9): every entry carries its id and its parent's, so a
+// consumer can walk the active branch without a second reader of the format.
+// ---------------------------------------------------------------------------
+
+describe("parseTranscript tree link", () => {
+	test("a parentId chain is readable entry by entry, root to leaf", () => {
+		const path = fixture("chain", [
+			JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-12-01T00:00:00.000Z", cwd: "/tmp" }),
+			JSON.stringify({ type: "model_change", id: "m1", parentId: null, timestamp: "2026-12-01T00:00:01.000Z", provider: "p", modelId: "auto" }),
+			JSON.stringify({ type: "message", id: "a1", parentId: "m1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "user", content: [{ type: "text", text: "hi" }] } }),
+			JSON.stringify({ type: "message", id: "a2", parentId: "a1", timestamp: "2026-12-01T00:00:03.000Z", message: { role: "assistant", content: [] } }),
+			JSON.stringify({ type: "compaction", id: "c1", parentId: "a2", timestamp: "2026-12-01T00:00:04.000Z", summary: "x" }),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries.map((e) => e.id)).toEqual(["s1", "m1", "a1", "a2", "c1"]);
+		// The root writes `parentId: null`: absent on the entry, so the walk stops there.
+		expect(entries.map((e) => e.parentId)).toEqual([undefined, undefined, "m1", "a1", "a2"]);
+		// Every link points at an entry present in the same array — the walk's invariant.
+		const ids = new Set(entries.map((e) => e.id));
+		for (const entry of entries) {
+			if (entry.parentId !== undefined) expect(ids.has(entry.parentId)).toBe(true);
+		}
+	});
+
+	test("an out-of-union type still carries its link, so a branch through it is walkable", () => {
+		// Measured: 217 of this agent dir's 20832 entries hang off a
+		// `thinking_level_change` or `context_edit` parent. Without their ids the
+		// walk recovers 42.5% of entries instead of 99.6%.
+		const path = fixture("link-through-unknown", [
+			JSON.stringify({ type: "message", id: "m1", parentId: "root", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "user", content: [] } }),
+			'{"type":"thinking_level_change","id":"t1","parentId":"m1","timestamp":"2026-12-01T00:00:02.000Z","thinkingLevel":"xhigh"}',
+			JSON.stringify({ type: "message", id: "m2", parentId: "t1", timestamp: "2026-12-01T00:00:03.000Z", message: { role: "assistant", content: [] } }),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(3);
+		expect(entries[1]!.kind).toBe("unknown");
+		// The middle slot is unknown but still a node: the walk passes through it.
+		expect(entries[1]).toMatchObject({ id: "t1", parentId: "m1" });
+		expect(entries[2]).toMatchObject({ id: "m2", parentId: "t1" });
+	});
+
+	test("a questionnaire toolCall keeps its name and its parsed arguments", () => {
+		// D6 renders the modal from this structured arguments blob, never from a
+		// terminal scrape — so `questions[]` has to survive the parser.
+		const path = fixture("questionnaire", [
+			JSON.stringify({
+				type: "message",
+				id: "q1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "call_q1",
+							name: "questionnaire",
+							arguments: { questions: [{ id: "deploy", label: "Deploy", options: [{ label: "yes" }, { label: "no" }], allowOther: true }] },
+						},
+					],
+				},
+			}),
+		]);
+
+		const entries = parseTranscript(path);
+		const calls = entries[0]!.kind === "message" ? entries[0]!.toolCalls : undefined;
+
+		expect(calls).toHaveLength(1);
+		expect(calls![0]).toMatchObject({ id: "call_q1", name: "questionnaire" });
+		// Opaque to the parser, reachable to the consumer: the questions are here.
+		const args = calls![0]!.arguments as { questions: { id: string; options: { label: string }[] }[] };
+		expect(args.questions[0]!.id).toBe("deploy");
+		expect(args.questions[0]!.options.map((o) => o.label)).toEqual(["yes", "no"]);
+	});
+
+	test("a toolCall block with no arguments carries no arguments key", () => {
+		const path = fixture("no-args", [
+			JSON.stringify({ type: "message", id: "n1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash" }] } }),
+		]);
+
+		const entries = parseTranscript(path);
+		const calls = entries[0]!.kind === "message" ? entries[0]!.toolCalls : undefined;
+
+		expect(calls).toHaveLength(1);
+		// toStrictEqual: an `arguments: undefined` key must not pass either.
+		expect(calls![0]).toStrictEqual({ id: "c1", name: "bash" });
+	});
+
+	test("a truncated last line is unknown with its raw line, and parsing continues past it", () => {
+		const path = fixture("crash-tail", [
+			JSON.stringify({ type: "message", id: "ok1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "hi" }] } }),
+			'{"type":"message","id":"trunc","parentId":"ok1",',
+			JSON.stringify({ type: "message", id: "after", parentId: "ok1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "assistant", content: [] } }),
+		]);
+
+		const entries = parseTranscript(path);
+
+		expect(entries).toHaveLength(3);
+		expect(entries[1]).toEqual({ kind: "unknown", line: '{"type":"message","id":"trunc","parentId":"ok1",' });
+		// No id on a line that never parsed: the walk sees a dead end, not a node.
+		expect(entries[1]!.id).toBeUndefined();
+		expect(entries[2]!.id).toBe("after");
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -438,7 +566,13 @@ describe("segmentTasks", () => {
 
 		expect(tasks).toHaveLength(2);
 		expect(tasks[0]!.entries).toHaveLength(2);
-		expect(tasks[0]!.entries[1]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:02.000Z", role: "bashExecution" });
+		expect(tasks[0]!.entries[1]).toStrictEqual({
+			kind: "message",
+			ts: "2026-12-01T00:00:02.000Z",
+			id: `b-${"2026-12-01T00:00:02.000Z"}`,
+			parentId: "s1",
+			role: "bashExecution",
+		});
 	});
 
 	test("a transcript with no session header gets an empty projectId", () => {

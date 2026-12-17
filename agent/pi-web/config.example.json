@@ -1,0 +1,18 @@
+{
+  "_comment": "pi-web daemon config — TEMPLATE. Copy to agent/pi-web/config.json (gitignored) and edit; this file is the tracked reference. Unknown keys are ignored by the loader, which is why annotations live here. A malformed config falls back to these defaults with one warning: it never blocks the daemon's startup. Copy this file, never edit the copy's location: the daemon reads only agent/pi-web/config.json.",
+  "_comment_trust": "D2: \"mesh\" binds the mesh interfaces below and serves plaintext HTTP, which is accepted inside the Pangolin WireGuard tunnel (the owner's confirmed choice). \"lan-tls\" is the LAN opt-in and REFUSES TO START without tls.cert + tls.key, printing the scoped New-NetFirewallRule command as an elevated step. Nothing binds 0.0.0.0 or :: — a token drives pi's bash tool, so it is root-equivalent.",
+  "trust": "mesh",
+  "_comment_interfaces": "Interface names or addresses to bind, resolved at startup, never guessed. Set these to this machine's Pangolin address (verify with `pangolin list` / the OS interface list — this design's Phase A did not measure it). An empty list with trust \"mesh\" binds loopback only, which is the local-development shape and is unreachable from the phone.",
+  "interfaces": [],
+  "port": 8791,
+  "_comment_tls": "Required by trust \"lan-tls\", ignored by \"mesh\". Paths are read by the daemon at startup; a missing file refuses to start rather than serving plaintext on a LAN.",
+  "tls": { "cert": "", "key": "" },
+  "_comment_projects": "Shown in the browser's start-session picker as named starting points. D4 is \"any path, always --approve\": this list is a convenience, NOT an allowlist, and the free-text field is not limited to it. `trusted` is advisory metadata for the UI only; the daemon always passes --approve, which Phase A measured to leave agent/trust.json byte-identical.",
+  "projects": [{ "name": ".pi", "path": "C:\\Users\\diept\\.pi", "trusted": true }],
+  "_comment_graceMs": "D3/D11: with zero PARENT sessions live the daemon exits after this grace (children never keep it alive, never start it). 60 s is the design's value — insurance against herdr's ~3 s detection lag. Raise it if a launcher restart loop is ever suspected.",
+  "graceMs": 60000,
+  "_comment_maxInitialEntries": "D9: the transcript payload cap for the phone. The daemon sends the newest N entries of the ACTIVE BRANCH (leaf→root walk), never the whole file, and the UI lazy-loads older entries on scroll-up. Compaction can rewrite the file, so the tailer watches for a whole-file rewrite and re-walks.",
+  "maxInitialEntries": 200,
+  "_comment_webhook": "D1: off by default (the owner gave no target). When `on` is true the daemon POSTs to `url` on the edge-transition INTO a pending questionnaire, metadata only — {session, pane, label, status, ts} — never transcript text, never user text, never answers. Transcripts demonstrably carry sk-… keys and passwords.",
+  "webhook": { "url": "", "on": false }
+}

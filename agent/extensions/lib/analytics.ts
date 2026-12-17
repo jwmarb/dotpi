@@ -39,6 +39,14 @@
  * lookup key). All three are kept when present, as optional fields on their
  * variants.
  *
+ * NOTE: every variant carries the record's tree link — `id` and `parentId` —
+ * when the record has them, because a session file is a tree (design D9) and the
+ * active-branch walk keys on both. `unknown` carries the link too when the line
+ * parsed as JSON: an out-of-union type is still a node in the tree. Measured over
+ * this agent dir's 83 sessions, 217 entries hang off a `thinking_level_change`
+ * or `context_edit` parent, and dropping those ids cost the walk 57% of every
+ * transcript (42.5% of entries recovered vs 99.6%).
+ *
  * @module lib/analytics
  */
 import { createHash } from "node:crypto";
@@ -64,19 +72,37 @@ export interface Usage {
 	cost: UsageCost;
 }
 
-/** A toolCall reference: the `{id, name}` pair that links a toolResult to the message that issued it. */
+/**
+ * A toolCall reference: the `{id, name, arguments}` triple that links a toolResult
+ * to the message that issued it.
+ *
+ * `arguments` is kept parsed but **opaque**: the parser knows no tool's parameter
+ * schema, so a `questionnaire` call's `questions[]` stays reachable here without
+ * the union encoding one tool's shape (design D6).
+ */
 export interface ToolCallRef {
 	id: string;
 	name: string;
+	/** The call's arguments as parsed JSON, shape unvalidated. Absent when the block carries none. */
+	arguments?: unknown;
 }
 
-/** One parsed line of a session transcript. */
+/**
+ * One parsed line of a session transcript.
+ *
+ * Every variant except `unknown` carries the record's `timestamp` as `ts`, and
+ * every variant carries the tree link (`id`, `parentId`) when the record has one:
+ * a session file is a tree, and the active-branch walk in
+ * `scripts/pi-web/branch.ts` keys on both.
+ */
 export type TranscriptEntry =
-	| { kind: "session"; ts: string; id?: string; cwd?: string }
-	| { kind: "model_change"; ts: string; provider: string; modelId: string }
+	| { kind: "session"; ts: string; id?: string; parentId?: string; cwd?: string }
+	| { kind: "model_change"; ts: string; id?: string; parentId?: string; provider: string; modelId: string }
 	| {
 			kind: "message";
 			ts: string;
+			id?: string;
+			parentId?: string;
 			role: string;
 			text?: string;
 			provider?: string;
@@ -86,10 +112,10 @@ export type TranscriptEntry =
 			stopReason?: string;
 			toolCalls?: readonly ToolCallRef[];
 	  }
-	| { kind: "tool_result"; ts: string; durationMs?: number; toolCallId?: string; runId?: string }
-	| { kind: "compaction"; ts: string }
-	| { kind: "custom"; ts: string; customType: string }
-	| { kind: "unknown"; line: string };
+	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; runId?: string }
+	| { kind: "compaction"; ts: string; id?: string; parentId?: string }
+	| { kind: "custom"; ts: string; id?: string; parentId?: string; customType: string }
+	| { kind: "unknown"; line: string; id?: string; parentId?: string };
 
 /**
  * Parses a session transcript JSONL file into typed entries, one per line.
@@ -119,41 +145,58 @@ function mapEntry(record: unknown, line: string): TranscriptEntry {
 	if (typeof record !== "object" || record === null) return { kind: "unknown", line };
 	const rec = record as Record<string, unknown>;
 	const ts = str(rec["timestamp"]);
-	if (ts === undefined) return { kind: "unknown", line };
+	const link = treeLinkOf(rec);
+	if (ts === undefined) return { kind: "unknown", line, ...link };
 	switch (rec["type"]) {
 		case "session": {
 			const cwd = str(rec["cwd"]);
-			const id = str(rec["id"]);
-			return { kind: "session", ts, ...(id !== undefined ? { id } : {}), ...(cwd !== undefined ? { cwd } : {}) };
+			return { kind: "session", ts, ...link, ...(cwd !== undefined ? { cwd } : {}) };
 		}
 		case "model_change": {
 			const provider = str(rec["provider"]);
 			const modelId = str(rec["modelId"]);
-			if (provider === undefined || modelId === undefined) return { kind: "unknown", line };
-			return { kind: "model_change", ts, provider, modelId };
+			if (provider === undefined || modelId === undefined) return { kind: "unknown", line, ...link };
+			return { kind: "model_change", ts, ...link, provider, modelId };
 		}
 		case "message":
-			return mapMessage(rec, line, ts);
+			return mapMessage(rec, line, ts, link);
 		case "compaction":
-			return { kind: "compaction", ts };
+			return { kind: "compaction", ts, ...link };
 		case "custom":
 		case "custom_message": {
 			const customType = str(rec["customType"]);
-			if (customType === undefined) return { kind: "unknown", line };
-			return { kind: "custom", ts, customType };
+			if (customType === undefined) return { kind: "unknown", line, ...link };
+			return { kind: "custom", ts, ...link, customType };
 		}
 		default:
-			return { kind: "unknown", line };
+			return { kind: "unknown", line, ...link };
 	}
 }
 
-/** Maps a `message` entry: `toolResult` becomes `tool_result`, the rest stay `message`. */
-function mapMessage(rec: Record<string, unknown>, line: string, ts: string): TranscriptEntry {
+/** An entry's position in the session tree: its own id and its parent's. */
+type TreeLink = { id?: string; parentId?: string };
+
+/**
+ * The tree link a record carries: its own `id` and its `parentId`, each kept only
+ * when it is a string. The root of a tree writes `parentId: null`, so a null stays
+ * absent and reads as "no parent" to the walk.
+ */
+function treeLinkOf(rec: Record<string, unknown>): TreeLink {
+	const id = str(rec["id"]);
+	const parentId = str(rec["parentId"]);
+	return { ...(id !== undefined ? { id } : {}), ...(parentId !== undefined ? { parentId } : {}) };
+}
+
+/**
+ * Maps a `message` entry: `toolResult` becomes `tool_result`, the rest stay
+ * `message`. `link` is the record's tree link, carried through from `mapEntry`.
+ */
+function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link: TreeLink): TranscriptEntry {
 	const raw = rec["message"];
-	if (typeof raw !== "object" || raw === null) return { kind: "unknown", line };
+	if (typeof raw !== "object" || raw === null) return { kind: "unknown", line, ...link };
 	const message = raw as Record<string, unknown>;
 	const role = str(message["role"]);
-	if (role === undefined) return { kind: "unknown", line };
+	if (role === undefined) return { kind: "unknown", line, ...link };
 	const text = role === "user" ? textOf(message["content"]) : undefined;
 	if (role === "toolResult") {
 		const durationMs = num(message["durationMs"]);
@@ -162,6 +205,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string): Tra
 		return {
 			kind: "tool_result",
 			ts,
+			...link,
 			...(durationMs !== undefined ? { durationMs } : {}),
 			...(toolCallId !== undefined ? { toolCallId } : {}),
 			...(runId !== undefined ? { runId } : {}),
@@ -176,6 +220,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string): Tra
 	return {
 		kind: "message",
 		ts,
+		...link,
 		role,
 		...(text !== undefined ? { text } : {}),
 		...(provider !== undefined ? { provider } : {}),
@@ -239,7 +284,7 @@ function textOf(raw: unknown): string | undefined {
 	return texts.length > 0 ? texts.join("\n") : undefined;
 }
 
-/** A message's toolCall refs: `{id, name}` per `toolCall` content block, kept when at least one exists. */
+/** A message's toolCall refs: `{id, name, arguments}` per `toolCall` content block, kept when at least one exists. */
 function toolCallsOf(content: unknown): ToolCallRef[] | undefined {
 	if (!Array.isArray(content)) return undefined;
 	const calls: ToolCallRef[] = [];
@@ -249,7 +294,9 @@ function toolCallsOf(content: unknown): ToolCallRef[] | undefined {
 		if (b["type"] !== "toolCall") continue;
 		const id = str(b["id"]);
 		const name = str(b["name"]);
-		if (id !== undefined && name !== undefined) calls.push({ id, name });
+		if (id === undefined || name === undefined) continue;
+		const args = b["arguments"];
+		calls.push(args === undefined ? { id, name } : { id, name, arguments: args });
 	}
 	return calls.length > 0 ? calls : undefined;
 }
