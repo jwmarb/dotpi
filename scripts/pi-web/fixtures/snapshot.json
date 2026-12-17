@@ -1,0 +1,243 @@
+{
+  "_source": "Live capture from the Phase A spike (`herdr api schema` host, herdr 0.9.3, protocol 22, 2026-12-17). Raw capture: ~/pi-web-scratch/captures.json (session.snapshot). This file is the anti-guessing record for scripts/pi-web/snapshot.ts + sessions.ts: the wire shape below is byte-derived from the server reply, not hand-written.",
+  "request": {
+    "id": "cap-1",
+    "method": "session.snapshot",
+    "params": {}
+  },
+  "reply": {
+    "id": "cap-1",
+    "result": {
+      "type": "session_snapshot",
+      "snapshot": {
+        "version": "0.9.3",
+        "protocol": 22,
+        "focused_workspace_id": "w5",
+        "focused_tab_id": "w5:t57",
+        "focused_pane_id": "w5:p65",
+        "workspaces": [
+          {
+            "workspace_id": "w5",
+            "number": 1,
+            "label": ".pi",
+            "focused": true,
+            "pane_count": 3,
+            "tab_count": 2,
+            "active_tab_id": "w5:t57",
+            "agent_status": "working"
+          }
+        ],
+        "tabs": [
+          {
+            "tab_id": "w5:t1",
+            "workspace_id": "w5",
+            "number": 1,
+            "label": "1",
+            "focused": false,
+            "pane_count": 2,
+            "agent_status": "idle"
+          },
+          {
+            "tab_id": "w5:t57",
+            "workspace_id": "w5",
+            "number": 167,
+            "label": "worker sub-b545",
+            "focused": true,
+            "pane_count": 1,
+            "agent_status": "working"
+          }
+        ],
+        "panes": [
+          {
+            "pane_id": "w5:p1",
+            "terminal_id": "term_662cae058ad5b1",
+            "workspace_id": "w5",
+            "tab_id": "w5:t1",
+            "focused": false,
+            "cwd": "C:\\Users\\diept\\.pi",
+            "agent": "pi",
+            "terminal_title": "π - .pi",
+            "terminal_title_stripped": "π - .pi",
+            "agent_status": "idle",
+            "agent_session": {
+              "source": "herdr:pi",
+              "agent": "pi",
+              "kind": "path",
+              "value": "C:\\Users\\diept\\.pi\\agent\\sessions\\--C--Users-diept-.pi--\\2026-12-17T05-18-54-454Z_01a28270-67f5-75e9-922f-b3929b277f3e.jsonl"
+            },
+            "scroll": {
+              "offset_from_bottom": 0,
+              "max_offset_from_bottom": 0,
+              "viewport_rows": 48
+            },
+            "revision": 15
+          },
+          {
+            "pane_id": "w5:p61",
+            "terminal_id": "term_662cd2628c9dcb",
+            "workspace_id": "w5",
+            "tab_id": "w5:t1",
+            "focused": false,
+            "cwd": "C:\\Users\\diept\\.pi",
+            "label": "Kanban",
+            "terminal_title": "Kanban",
+            "terminal_title_stripped": "Kanban",
+            "agent_status": "unknown",
+            "scroll": {
+              "offset_from_bottom": 0,
+              "max_offset_from_bottom": 0,
+              "viewport_rows": 48
+            },
+            "revision": 1
+          },
+          {
+            "pane_id": "w5:p65",
+            "terminal_id": "term_662d52d5f7bb7f",
+            "workspace_id": "w5",
+            "tab_id": "w5:t57",
+            "focused": true,
+            "cwd": "C:\\Users\\diept\\.pi",
+            "label": "worker sub-b545",
+            "agent": "pi",
+            "terminal_title": "π - .pi",
+            "terminal_title_stripped": "π - .pi",
+            "agent_status": "working",
+            "agent_session": {
+              "source": "herdr:pi",
+              "agent": "pi",
+              "kind": "path",
+              "value": "C:\\Users\\diept\\.pi\\agent\\subagent-runs\\sub-b545\\2026-12-17T14-26-29-647Z_sub-b545.jsonl"
+            },
+            "scroll": {
+              "offset_from_bottom": 0,
+              "max_offset_from_bottom": 0,
+              "viewport_rows": 50
+            },
+            "revision": 7
+          }
+        ],
+        "layouts": [
+          {
+            "workspace_id": "w5",
+            "tab_id": "w5:t1",
+            "zoomed": false,
+            "area": {
+              "x": 0,
+              "y": 0,
+              "width": 183,
+              "height": 50
+            },
+            "focused_pane_id": "w5:p1",
+            "panes": [
+              {
+                "pane_id": "w5:p1",
+                "focused": true,
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "width": 128,
+                  "height": 50
+                }
+              },
+              {
+                "pane_id": "w5:p61",
+                "focused": false,
+                "rect": {
+                  "x": 128,
+                  "y": 0,
+                  "width": 55,
+                  "height": 50
+                }
+              }
+            ],
+            "splits": [
+              {
+                "id": "split_0_root",
+                "direction": "right",
+                "ratio": 0.7,
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "width": 183,
+                  "height": 50
+                }
+              }
+            ]
+          },
+          {
+            "workspace_id": "w5",
+            "tab_id": "w5:t57",
+            "zoomed": false,
+            "area": {
+              "x": 0,
+              "y": 0,
+              "width": 183,
+              "height": 50
+            },
+            "focused_pane_id": "w5:p65",
+            "panes": [
+              {
+                "pane_id": "w5:p65",
+                "focused": true,
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "width": 183,
+                  "height": 50
+                }
+              }
+            ],
+            "splits": []
+          }
+        ],
+        "agents": [
+          {
+            "terminal_id": "term_662cae058ad5b1",
+            "agent": "pi",
+            "terminal_title": "π - .pi",
+            "terminal_title_stripped": "π - .pi",
+            "agent_status": "idle",
+            "screen_detection_skipped": true,
+            "agent_session": {
+              "source": "herdr:pi",
+              "agent": "pi",
+              "kind": "path",
+              "value": "C:\\Users\\diept\\.pi\\agent\\sessions\\--C--Users-diept-.pi--\\2026-12-17T05-18-54-454Z_01a28270-67f5-75e9-922f-b3929b277f3e.jsonl"
+            },
+            "workspace_id": "w5",
+            "tab_id": "w5:t1",
+            "pane_id": "w5:p1",
+            "focused": false,
+            "state_change_seq": 82,
+            "completion_seq": 82,
+            "cwd": "C:\\Users\\diept\\.pi",
+            "revision": 15
+          },
+          {
+            "terminal_id": "term_662d52d5f7bb7f",
+            "name": "worker-sub-b545",
+            "agent": "pi",
+            "terminal_title": "π - .pi",
+            "terminal_title_stripped": "π - .pi",
+            "agent_status": "working",
+            "screen_detection_skipped": true,
+            "agent_session": {
+              "source": "herdr:pi",
+              "agent": "pi",
+              "kind": "path",
+              "value": "C:\\Users\\diept\\.pi\\agent\\subagent-runs\\sub-b545\\2026-12-17T14-26-29-647Z_sub-b545.jsonl"
+            },
+            "workspace_id": "w5",
+            "tab_id": "w5:t57",
+            "pane_id": "w5:p65",
+            "focused": true,
+            "interactive_ready": true,
+            "state_change_seq": 76,
+            "cwd": "C:\\Users\\diept\\.pi",
+            "revision": 7
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,528 @@
+/**
+ * Tests for scripts/pi-web/herdr-socket.ts — framing, correlation, push, fallback.
+ *
+ * No live herdr and no builtins faked: the transport and the timers are
+ * **injected** (the module's effects seam), so the suite drives real
+ * correlation logic against fake sockets and a manual scheduler. It keeps the
+ * file in check.sh's grouped run, and every measured protocol fact it pins is
+ * the protocol doc's, not the implementation's:
+ *
+ *   - NDJSON framing, frames split across chunk boundaries (§2);
+ *   - replies correlate by `id`; a malformed line and a reply whose id nobody
+ *     awaits are counted and dropped, never thrown (§2);
+ *   - push names route on BOTH spellings — dotted `pane.agent_status_changed`,
+ *     underscored `pane_agent_detected`/`pane_exited`/`pane_closed` (§5);
+ *   - RPC is one-shot per connection: two calls ⇒ two connections (§3);
+ *   - transport failure falls back to the CLI verb arm; a structured herdr
+ *     refusal does NOT (the CLI must never re-run a verb herdr answered, §6/§7).
+ *
+ * Run from the repo root: `bun test scripts/pi-web/herdr-socket.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+
+import {
+	PANE_SCOPED_SUBSCRIPTIONS,
+	RECONNECT_BASE_MS,
+	RECONNECT_CAP_MS,
+	cliArgsFor,
+	createHerdrSocket,
+	defaultCliCall,
+	normalizeEventName,
+	parseFrame,
+	reconnectDelayMs,
+	splitFrames,
+	subscriptionKey,
+	validateSubscription,
+} from "./herdr-socket.js";
+import type { HerdrEvent, HerdrEffects, SocketLike, SocketReply, SubscriptionSpec } from "./herdr-socket.js";
+import type { HerdrEndpoint } from "./endpoint.js";
+
+// ---------------------------------------------------------------------------
+// Framing codec (pure)
+// ---------------------------------------------------------------------------
+
+describe("splitFrames", () => {
+	test("complete lines split, the rest is carried", () => {
+		const r = splitFrames('{"a":1}\n{"b":2}\n');
+		expect(r.frames).toEqual(['{"a":1}', '{"b":2}']);
+		expect(r.rest).toBe("");
+	});
+
+	test("a frame split across a chunk boundary reassembles", () => {
+		const wire = '{"id":"x","result":{"type":"session_snapshot"}}\n{"id":"y","result":{"type":"ok"}}\n';
+		const nl1 = wire.indexOf("\n");
+		const first = splitFrames(wire.slice(0, 17)); // mid-first-frame
+		expect(first.frames).toEqual([]);
+		expect(first.rest).toBe(wire.slice(0, 17));
+		// Next chunk completes frame 1 and dies mid-frame-2.
+		const second = splitFrames(first.rest + wire.slice(17, nl1 + 21));
+		expect(second.frames).toEqual([wire.slice(0, nl1)]);
+		const third = splitFrames(second.rest + wire.slice(nl1 + 21));
+		expect(third.frames).toEqual([wire.slice(nl1 + 1, wire.length - 1)]);
+		expect(third.rest).toBe("");
+	});
+	test("a trailing \\r is trimmed; blank lines are not frames", () => {
+		const r = splitFrames('{"a":1}\r\n\n{"b":2}\n');
+		expect(r.frames).toEqual(['{"a":1}', '{"b":2}']);
+	});
+
+	test("no newline yet: nothing is a frame, everything is the rest", () => {
+		const r = splitFrames('{"partial":tr');
+		expect(r.frames).toEqual([]);
+		expect(r.rest).toBe('{"partial":tr');
+	});
+});
+
+describe("parseFrame", () => {
+	test("a result reply correlates by id", () => {
+		const f = parseFrame('{"id":"cap-1","result":{"type":"session_snapshot"}}');
+		expect(f).toEqual({ kind: "reply", id: "cap-1", result: { type: "session_snapshot" } });
+	});
+
+	test("an error reply carries the machine code", () => {
+		const f = parseFrame('{"id":"cap-1","error":{"code":"pane_not_found","message":"pane w5:p7M not found"}}');
+		expect(f.kind === "reply" && f.error).toEqual({ code: "pane_not_found", message: "pane w5:p7M not found" });
+	});
+
+	test("push frames have no id, and data arrives as an object (empty when absent)", () => {
+		const f = parseFrame('{"event":"pane_closed","data":{"pane_id":"w5:p1"}}');
+		expect(f.kind === "event" && f.data).toEqual({ pane_id: "w5:p1" });
+		const bare = parseFrame('{"event":"pane.closed"}');
+		expect(bare.kind === "event" && bare.data).toEqual({});
+	});
+
+	test("garbage is a malformed frame, never a throw", () => {
+		for (const line of ["not json", "", "[1,2]", '{"id":1}', '{"id":"x"}', '{"no":"id-no-event"}']) {
+			expect(parseFrame(line).kind, line).toBe("malformed");
+		}
+	});
+});
+
+describe("normalizeEventName — route on BOTH spellings (§5)", () => {
+	test("measured pushes", () => {
+		expect(normalizeEventName("pane.agent_status_changed")).toBe("pane.agent_status_changed"); // dotted, genuine underscores survive
+		expect(normalizeEventName("pane_agent_detected")).toBe("pane.agent_detected");
+		expect(normalizeEventName("pane_exited")).toBe("pane.exited");
+		expect(normalizeEventName("pane_closed")).toBe("pane.closed");
+	});
+
+	test("the wider set, and the passthrough rule", () => {
+		expect(normalizeEventName("workspace_created")).toBe("workspace.created");
+		expect(normalizeEventName("layout_updated")).toBe("layout.updated");
+		expect(normalizeEventName("tab.created")).toBe("tab.created");
+		expect(normalizeEventName("pane.agent.status.changed")).toBe("pane.agent.status.changed"); // mangling refused
+		expect(normalizeEventName("future_event_x")).toBe("future_event_x");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// CLI verb map
+// ---------------------------------------------------------------------------
+
+describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () => {
+	const P: Record<string, Record<string, unknown>> = {
+		snapshot: {},
+		agentGet: { target: "w5:p1" },
+		paneSendKeys: { pane_id: "w5:p1", keys: ["enter"] },
+		paneText: { pane_id: "w5:p1", text: "hi\n\n" },
+		tabCreate: { workspace_id: "w5", label: "pi-web", cwd: "C:\\x", focus: false },
+		agentStart: { name: "piweb01", kind: "pi", pane_id: "w5:p9", args: ["--approve"] },
+	};
+
+	test("measured argv shapes", () => {
+		expect(cliArgsFor("session.snapshot", P.snapshot!)).toEqual(["api", "snapshot"]);
+		expect(cliArgsFor("agent.get", P.agentGet!)).toEqual(["agent", "get", "w5:p1"]);
+		// pane.send_keys maps to the AGENT verb: the CLI Enter is the one that lands.
+		expect(cliArgsFor("pane.send_keys", P.paneSendKeys!)).toEqual(["agent", "send-keys", "w5:p1", "enter"]);
+		expect(cliArgsFor("pane.send_text", P.paneText!)).toEqual(["pane", "send-text", "w5:p1", "hi\n\n"]);
+		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "pi-web", "--cwd", "C:\\x", "--no-focus"]);
+		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
+	});
+
+	test("missing required params and unmapped methods produce null — no invented verbs", () => {
+		expect(cliArgsFor("agent.get", {})).toBeNull();
+		expect(cliArgsFor("pane.send_keys", { pane_id: "w5:p1", keys: "enter" })).toBeNull();
+		expect(cliArgsFor("events.subscribe", {})).toBeNull();
+		expect(cliArgsFor("server.stop", {})).toBeNull();
+	});
+
+	test("defaultCliCall reports cli_unsupported without spawning anything", async () => {
+		const r = await defaultCliCall("server.stop", {});
+		expect(r.ok).toBe(false);
+		expect(!r.ok && r.code).toBe("cli_unsupported");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Reconnect backoff curve
+// ---------------------------------------------------------------------------
+
+describe("reconnectDelayMs", () => {
+	test("500 ms base, doubling, 30 s ceiling", () => {
+		expect(reconnectDelayMs(0)).toBe(RECONNECT_BASE_MS);
+		expect(reconnectDelayMs(1)).toBe(1000);
+		expect(reconnectDelayMs(5)).toBe(16000);
+		expect(reconnectDelayMs(10)).toBe(RECONNECT_CAP_MS);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// The daemon seam, over fake sockets + a manual scheduler
+// ---------------------------------------------------------------------------
+
+class FakeSocket extends EventEmitter implements SocketLike {
+	writes: string[] = [];
+	destroyed = false;
+	write(s: string): void {
+		this.writes.push(s);
+	}
+	destroy(): void {
+		this.destroyed = true;
+	}
+	emitData(s: string): void {
+		this.emit("data", Buffer.from(s, "utf8"));
+	}
+	/** The last request line, parsed. */
+	lastRequest(): { id: string; method: string; params: Record<string, unknown> } {
+		return JSON.parse(this.writes[this.writes.length - 1] ?? "null");
+	}
+}
+
+/** Manual scheduler: fires every pending timer, recording the requested delays. */
+function scheduler() {
+	let seq = 0;
+	const timers = new Map<number, () => void>();
+	return {
+		delays: [] as number[],
+		setTimer(cb: () => void, ms: number): unknown {
+			this.delays.push(ms);
+			const id = ++seq;
+			timers.set(id, cb);
+			return id;
+		},
+		clearTimer(handle: unknown): void {
+			timers.delete(handle as number);
+		},
+		pending: () => timers.size,
+		fireAll(): void {
+			const due = [...timers.entries()];
+			timers.clear();
+			for (const [, cb] of due) cb();
+		},
+	};
+}
+
+const PIPE: HerdrEndpoint = { kind: "pipe", pipeName: "\\\\.\\pipe\\herdr-ctl-test", source: "env" };
+
+function harness(endpoint: HerdrEndpoint = PIPE) {
+	const sockets: FakeSocket[] = [];
+	const cliCalls: { method: string; params: Record<string, unknown> }[] = [];
+	const sched = scheduler();
+	const logs: string[] = [];
+	const events: HerdrEvent[] = [];
+	const effects: HerdrEffects = {
+		connect: () => {
+			const s = new FakeSocket();
+			sockets.push(s);
+			return s;
+		},
+		cliCall: async (method, params) => {
+			cliCalls.push({ method, params });
+			return { ok: true, result: { type: "ok", arm: "cli" } } satisfies SocketReply;
+		},
+		setTimer: (cb, ms) => sched.setTimer(cb, ms),
+		clearTimer: (h) => sched.clearTimer(h),
+		log: (m) => logs.push(m),
+	};
+	const hs = createHerdrSocket(endpoint, effects);
+	hs.onEvent((e) => events.push(e));
+	return { hs, sockets, cliCalls, sched, logs, events };
+}
+
+describe("call — RPC is one-shot per connection (§3)", () => {
+	test("one connection per request, correlated by id, destroyed after the reply", async () => {
+		const h = harness();
+		const p = h.hs.call("session.snapshot", {});
+		expect(h.sockets.length).toBe(1);
+		h.sockets[0]!.emit("connect");
+		const req = h.sockets[0]!.lastRequest();
+		expect(req.method).toBe("session.snapshot");
+		expect(req.params).toEqual({});
+		expect(typeof req.id).toBe("string");
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: req.id, result: { type: "session_snapshot", snapshot: { panes: [] } } })}\n`);
+		const reply = await p;
+		expect(reply.ok).toBe(true);
+		expect(reply.ok && reply.result.type).toBe("session_snapshot");
+		expect(h.sockets[0]!.destroyed).toBe(true);
+		expect(h.hs.status().cliFallbacks).toBe(0);
+	});
+
+	test("two concurrent calls ⇒ two connections, replies resolve out of order", async () => {
+		const h = harness();
+		const p1 = h.hs.call("pane.list", {});
+		const p2 = h.hs.call("agent.list", {});
+		expect(h.sockets.length).toBe(2);
+		h.sockets[0]!.emit("connect");
+		h.sockets[1]!.emit("connect");
+		const id1 = h.sockets[0]!.lastRequest().id;
+		const id2 = h.sockets[1]!.lastRequest().id;
+		expect(id1).not.toBe(id2); // unique ids: correlation across connections works
+		// The SECOND connection answers first.
+		h.sockets[1]!.emitData(`${JSON.stringify({ id: id2, result: { type: "agent_list", agents: [] } })}\n`);
+		const r2 = await p2;
+		expect(r2.ok && r2.result.type).toBe("agent_list");
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: id1, result: { type: "pane_list", panes: [] } })}\n`);
+		const r1 = await p1;
+		expect(r1.ok && r1.result.type).toBe("pane_list");
+	});
+
+	test("a reply split across chunk boundaries still resolves (framing on the wire)", async () => {
+		const h = harness();
+		const p = h.hs.call("session.snapshot", {});
+		h.sockets[0]!.emit("connect");
+		const id = h.sockets[0]!.lastRequest().id;
+		const line = `${JSON.stringify({ id, result: { type: "session_snapshot" } })}\n`;
+		h.sockets[0]!.emitData(line.slice(0, 9));
+		h.sockets[0]!.emitData(line.slice(9, 30) + line.slice(30));
+		const reply = await p;
+		expect(reply.ok).toBe(true);
+	});
+
+	test("a malformed line and an id nobody awaits are ignored; the matching reply still resolves", async () => {
+		const h = harness();
+		const p = h.hs.call("session.snapshot", {});
+		h.sockets[0]!.emit("connect");
+		const id = h.sockets[0]!.lastRequest().id;
+		h.sockets[0]!.emitData("this is not json\n");
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: "someone-elses-id", result: { type: "ok" } })}\n`);
+		h.sockets[0]!.emitData(`${JSON.stringify({ id, result: { type: "session_snapshot" } })}\n`);
+		const reply = await p;
+		expect(reply.ok && reply.result.type).toBe("session_snapshot");
+	});
+
+	test("a structured herdr refusal is an ANSWER: returned as-is, no CLI re-run", async () => {
+		const h = harness();
+		const p = h.hs.call("agent.prompt", { target: "w5:p1", text: "x" });
+		h.sockets[0]!.emit("connect");
+		const id = h.sockets[0]!.lastRequest().id;
+		h.sockets[0]!.emitData(`${JSON.stringify({ id, error: { code: "agent_blocked", message: "agent is blocked" } })}\n`);
+		const reply = await p;
+		expect(!reply.ok && reply.code).toBe("agent_blocked");
+		expect(h.cliCalls.length).toBe(0); // the CLI arm must not re-run a verb herdr answered
+		expect(h.hs.status().cliFallbacks).toBe(0);
+	});
+
+	test("a closed connection before the reply falls back to the CLI verb arm", async () => {
+		const h = harness();
+		const p = h.hs.call("pane.list", {});
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emit("end");
+		const reply = await p;
+		expect(reply.ok && reply.result.arm).toBe("cli");
+		expect(h.cliCalls[0]!.method).toBe("pane.list");
+		expect(h.hs.status().cliFallbacks).toBe(1);
+	});
+
+	test("ECONNREFUSED on connect falls back to the CLI arm", async () => {
+		const h = harness();
+		const p = h.hs.call("pane.list", {});
+		h.sockets[0]!.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
+		const reply = await p;
+		expect(reply.ok && reply.result.arm).toBe("cli");
+	});
+
+	test("a timed-out request falls back to the CLI arm (manual timer, no sleep)", async () => {
+		const h = harness();
+		const p = h.hs.call("session.snapshot", {});
+		h.sockets[0]!.emit("connect");
+		h.sched.fireAll(); // fires the request timeout
+		const reply = await p;
+		expect(reply.ok && reply.result.arm).toBe("cli");
+		expect(h.sockets[0]!.destroyed).toBe(true); // the wedged connection is destroyed
+	});
+
+	test("endpoint kind cli: connect is never attempted", async () => {
+		const h = harness({ kind: "cli" });
+		const reply = await h.hs.call("session.snapshot", {});
+		expect(h.sockets.length).toBe(0);
+		expect(reply.ok && reply.result.arm).toBe("cli");
+	});
+
+	test("after close(), calls refuse with a structured code (no silent hang)", async () => {
+		const h = harness();
+		h.hs.close();
+		const reply = await h.hs.call("pane.list", {});
+		expect(!reply.ok && reply.code).toBe("closed");
+	});
+});
+
+describe("subscriptions — the persistent push connection", () => {
+	test("pane-scoped specs missing pane_id are rejected; the rest is accepted", () => {
+		const h = harness();
+		const r = h.hs.subscribe([
+			{ type: "pane.agent_status_changed" }, // pane-scoped, no pane_id: refused, not sent
+			{ type: "pane.closed" },
+			{ type: "pane.agent_status_changed", pane_id: "w5:p1" },
+		]);
+		expect(r.accepted).toBe(2);
+		expect(r.rejected.length).toBe(1);
+		expect(r.rejected[0]!.reason).toContain("pane_id");
+		for (const t of PANE_SCOPED_SUBSCRIPTIONS) {
+			expect(validateSubscription({ type: t })).toContain("pane_id");
+			expect(validateSubscription({ type: t, pane_id: "w5:p1" })).toBeNull();
+		}
+	});
+
+	test("start opens ONE connection whose only write is events.subscribe", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.hs.start(); // idempotent
+		expect(h.sockets.length).toBe(1);
+		h.sockets[0]!.emit("connect");
+		expect(h.sockets[0]!.writes.length).toBe(1);
+		const req = h.sockets[0]!.lastRequest();
+		expect(req.method).toBe("events.subscribe");
+		expect(req.params.subscriptions).toEqual([{ type: "pane.closed" }]);
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.hs.status().subscribed).toBe(true);
+	});
+
+	test("no subscriptions ⇒ start opens nothing (there is no global firehose to grab)", () => {
+		const h = harness();
+		h.hs.start();
+		expect(h.sockets.length).toBe(0);
+	});
+
+	test("pushes dispatch on BOTH spellings, rawName preserved", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.agent_status_changed", pane_id: "w5:p1" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emitData('{"event":"pane.agent_status_changed","data":{"pane_id":"w5:p1","agent":{"agent_status":"working"}}}\n');
+		h.sockets[0]!.emitData('{"event":"pane_agent_detected","data":{"pane_id":"w5:p1"}}\n');
+		h.sockets[0]!.emitData('{"event":"pane_exited","data":{"pane_id":"w5:p1"}}\n');
+		expect(h.events.map((e) => e.name)).toEqual(["pane.agent_status_changed", "pane.agent_detected", "pane.exited"]);
+		expect(h.events[1]!.rawName).toBe("pane_agent_detected");
+	});
+
+	test("a push split across chunks dispatches once", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		const frame = '{"event":"pane_closed","data":{"pane_id":"w5:p9"}}\n';
+		h.sockets[0]!.emitData(frame.slice(0, 13));
+		h.sockets[0]!.emitData(frame.slice(13));
+		expect(h.events.length).toBe(1);
+		expect(h.events[0]!.name).toBe("pane.closed");
+	});
+
+	test("malformed frames and unknown ids are counted, not thrown, and pushes keep flowing", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emitData("garbage\n");
+		h.sockets[0]!.emitData('{"id":"nobody-awaits-this","result":{"type":"ok"}}\n');
+		h.sockets[0]!.emitData('{"event":"pane_closed","data":{}}\n');
+		const st = h.hs.status();
+		expect(st.malformedFrames).toBe(1);
+		expect(st.unknownIds).toBe(1);
+		expect(h.events.length).toBe(1);
+	});
+
+	test("drop ⇒ backoff reconnect ⇒ the FULL maintained set is re-sent", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }, { type: "pane.agent_status_changed", pane_id: "w5:p1" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		const first = h.sockets[0]!.lastRequest();
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
+
+		h.sockets[0]!.emit("close"); // herdr closes idle connections (measured, §3)
+		expect(h.hs.status().subscribed).toBe(false);
+		expect(h.hs.status().reconnects).toBe(1);
+		expect(h.sched.pending()).toBe(1);
+		expect(h.sched.delays[0]).toBe(RECONNECT_BASE_MS);
+		h.sched.fireAll();
+		expect(h.sockets.length).toBe(2);
+		h.sockets[1]!.emit("connect");
+		const re = h.sockets[1]!.lastRequest();
+		expect(re.method).toBe("events.subscribe");
+		const types = (re.params.subscriptions as SubscriptionSpec[]).map((s) => subscriptionKey(s)).sort();
+		expect(types).toEqual(["pane.agent_status_changed\u0000w5:p1", "pane.closed"]);
+		h.sockets[1]!.emitData(`${JSON.stringify({ id: re.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.hs.status().subscribed).toBe(true);
+	});
+
+	test("backoff doubles while the handshake keeps failing, and resets after one succeeds", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emit("close"); // outage 1 (never handshaked)
+		h.sched.fireAll();
+		h.sockets[1]!.emit("connect");
+		h.sockets[1]!.emit("close"); // outage 2 — handshake never completed, backoff doubles
+		h.sched.fireAll();
+		h.sockets[2]!.emit("connect");
+		const third = h.sockets[2]!.lastRequest();
+		h.sockets[2]!.emitData(`${JSON.stringify({ id: third.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.sched.delays).toEqual([500, 1000]);
+		h.sockets[2]!.emit("close"); // outage 3 — after a success, backoff is rebilled cheap
+		h.sched.fireAll();
+		expect(h.sched.delays[2]).toBe(500);
+	});
+
+	test("growing the set mid-session re-handshakes on a fresh connection with the union", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		const first = h.sockets[0]!.lastRequest();
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
+
+		h.hs.subscribe([{ type: "pane.agent_status_changed", pane_id: "w5:p2" }]);
+		expect(h.sockets[0]!.destroyed).toBe(true); // the old push connection is torn down
+		expect(h.sockets.length).toBe(2);
+		h.sockets[1]!.emit("connect");
+		const req = h.sockets[1]!.lastRequest();
+		expect((req.params.subscriptions as SubscriptionSpec[]).length).toBe(2); // the union, not a delta
+		h.sockets[1]!.emitData(`${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.hs.status().subscribed).toBe(true);
+		// Duplicates are idempotent: no extra connection churn for a re-subscribe.
+		const socketsBefore = h.sockets.length;
+		const r = h.hs.subscribe([{ type: "pane.closed" }]);
+		expect(r.accepted).toBe(0);
+		expect(h.sockets.length).toBe(socketsBefore);
+	});
+
+	test("close() stops the reconnect loop and clears the pending timer", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emit("close"); // the server closed it: no local destroy to assert
+		expect(h.sched.pending()).toBe(1);
+		h.hs.close();
+		expect(h.sched.pending()).toBe(0); // the armed reconnect timer is cleared
+		h.sched.fireAll();
+		expect(h.sockets.length).toBe(1); // no reconnect after close
+	});
+
+	test("onEvent returns a working unsubscribe", () => {
+		const h = harness();
+		let seen = 0;
+		const off = h.hs.onEvent(() => seen++);
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		h.sockets[0]!.emitData('{"event":"pane_closed","data":{}}\n');
+		expect(seen).toBe(1);
+		off();
+		h.sockets[0]!.emitData('{"event":"pane_closed","data":{}}\n');
+		expect(seen).toBe(1);
+	});
+});
