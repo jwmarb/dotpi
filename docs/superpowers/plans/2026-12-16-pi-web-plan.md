@@ -2,7 +2,11 @@
 
 **Date:** 2026-12-16
 **Source:** drafted by the planner agent (run sub-3fa3) from the finalized design at `docs/superpowers/specs/2026-12-16-pi-web-design.md`.
-**Status:** Plan only — nothing is built. Pending owner approval of the design (D1–D5) and this plan. Steps tagged **[PENDING Dn]** change if an owner decision differs from the advisor's recommended default.
+**Status:** Approved — owner confirmed all decisions 2026-12-17 (see "Owner decisions applied" below; the design doc is authoritative). Nothing is built yet; awaiting the go to start Phase A.
+
+## Owner decisions applied (2026-12-17)
+
+The owner confirmed all five decisions with four refinements, now folded into the design doc (**authoritative**): **D1** notifications are a **bell icon** (webhook off by default); **D2** the mesh is **Pangolin** (phone enrolled); **D3** the session list is a **hierarchy tree**; **D4** start accepts **any path, always `--approve`** (no allowlist). These supersede the plan's default assumptions in the affected steps — **21** (start: any path, always `--approve`, drop the allowlist/trust matrix), **23** (bind: Pangolin interface as a config value), **25** (UI: bell icon + hierarchy tree instead of chips/collapsed groups). Where this plan and the design doc differ, the design doc wins.
 
 ---
 
