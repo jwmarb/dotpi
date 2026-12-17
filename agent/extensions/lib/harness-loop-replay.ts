@@ -537,7 +537,7 @@ export function frozenModelRef(agentDirPath: string): string {
  * fake — no live model call in a suite), the frozen model ref, the child's
  * tool allowlist (pi's built-ins by default), the wall budget
  * ({@link MAX_WALL_MS} by default; `maxTurns` rides the budget contract — pi
- * exposes no turn flag, so the caller's budget governs), and a log sink.
+ * exposes no turn flag, so the caller's budget governs), the launch (`options.launch`, else {@link piLaunch} resolved per call — never stale), and a log sink.
  */
 export interface RunReplayOptions {
 	readonly trials: number;
@@ -594,7 +594,7 @@ function writeJudgePrompt(workdir: string, spec: ReplayFixture, transcriptPath: 
  * is never read), read-only, given the numbered rubric and the child's
  * transcript path, asked for one JSON object `{"1": true|false}` keyed by the
  * rubric line's number. A killed or non-zero child is `completed: false` with
- * every criterion failed — its tokens still charged (Review Focus #3).
+ * every criterion failed — its tokens still charged (Review Focus #3). The launch is `options.launch`, else {@link piLaunch} resolved per call — never stale at construction.
  */
 export async function runReplay(spec: ReplayFixture, candidateDir: string, options: RunReplayOptions): Promise<TrialResult[]> {
 	const launch = options.launch ?? piLaunch();
@@ -830,9 +830,9 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
  * {@link runReplay} per fixture for `trials` runs, aggregates the trials,
  * scores them ({@link scoreLive} over the whole set, the spec's weights), and
  * sums the cost. The frozen model ref — the candidate tree's own settings
- * `defaultModel`, the live tree's by construction — rides every spawn.
+ * `defaultModel`, the live tree's by construction — rides every spawn; the launch too (`options.launch`, else {@link piLaunch} resolved per call).
  */
-export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string; launch?: PiLaunch | undefined } = {}): Evaluator {
+export function piEvaluator(options: { spawn?: SpawnPi; trials?: number; modelRef?: string; launch?: PiLaunch } = {}): Evaluator {
 	const run: SpawnPi = options.spawn ?? defaultSpawn;
 	return async (req: EvaluatorRequest): Promise<EvaluatorResult> => {
 		const gateResult = gate(req.deterministic, { candidateDir: req.candidateDir });

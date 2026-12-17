@@ -42,6 +42,8 @@ export function runningCompiled(argv1: string | undefined = originalEntry()): bo
 /**
  * Absolute path to the running pi, usable as a command: the executable itself
  * when compiled, else the entry script (which owns pi's extension alias map).
+ * Note `piExecutable("")` returns `""` — the sibling call (piLaunch's no-entry
+ * branch) can hand it an empty string.
  */
 export function piExecutable(
 	argv1: string | undefined = originalEntry(),
@@ -74,7 +76,10 @@ export function piLaunch(
 ): PiLaunch {
 	if (isCompiledEntry(argv1)) return { program: execPath, prefixArgs: [] };
 	// Truthy check, not `!== undefined`: an empty argv1 is no entry — it must not
-	// ride as an empty prefixArg, and the fallback says "pi" (never "").
+	// ride as an empty prefixArg, and the fallback says "pi" (never ""). The
+	// no-entry fallback is not spawnable on win32 without a shell (a bare `pi`
+	// needs PATHEXT resolution): defaultSpawn's spawn catch makes it fail closed
+	// — code 1, program + error on stderr.
 	if (platform === "win32" && argv1) return { program: execPath, prefixArgs: [argv1] };
 	return { program: argv1 || "pi", prefixArgs: [] };
 }

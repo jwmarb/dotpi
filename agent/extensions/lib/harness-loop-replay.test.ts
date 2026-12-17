@@ -738,7 +738,7 @@ describe("recordBaselines", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-	const manifest = await recordBaselines(paths, [RP_FIXTURE], { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH, liveAgentDir: dir });
+		const manifest = await recordBaselines(paths, [RP_FIXTURE], { trials: 1, spawn, modelRef: "m1", launch: HERMETIC_LAUNCH, liveAgentDir: dir });
 
 		expect(manifest.fixtures[0]!.baselineScore).toBeGreaterThan(0);
 		const [onDisk] = readCorpus(paths);
@@ -844,11 +844,11 @@ describe("piProposer", () => {
 		writeFileSync(join(req.frontierDir, "extensions", "lib", "analytics.ts"), "baseline\n");
 		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "baseline\n");
 
-	const untouched = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
+		const untouched = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 		expect(untouched.changed).toEqual([]); // the staged prompt file is not a snapshot path
 
 		writeFileSync(join(req.candidateDir, "extensions", "lib", "analytics.ts"), "patched\n");
-	const edited = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
+		const edited = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 		expect(edited.changed).toEqual(["agent/extensions/lib/analytics.ts"]);
 	});
 
@@ -856,7 +856,7 @@ describe("piProposer", () => {
 		const spawn: SpawnPi = async () => ({ stdout: "", stderr: "", code: -1, killed: true });
 		const req = PROPOSER_REQ();
 
-	const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
+		const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })(req);
 
 		expect(res.mechanism).toBe("");
 		expect(res.touched).toHaveLength(1);
@@ -892,7 +892,7 @@ describe("piProposer", () => {
 			cost: 0,
 		};
 
-	const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })({ ...req, history: [record] });
+		const res = await piProposer({ spawn, launch: HERMETIC_LAUNCH })({ ...req, history: [record] });
 
 		// The prompt echoes the prior reasons — the leakage path IS in the prompt
 		// record; touched must never read it back.
@@ -940,7 +940,7 @@ describe("piEvaluator", () => {
 		};
 		const req: EvaluatorRequest = { candidateDir: mkdtempSync(join(tmpdir(), "red-cand-")), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES };
 
-	const result = await piEvaluator({ spawn: killSpawn, launch: HERMETIC_LAUNCH })(req);
+		const result = await piEvaluator({ spawn: killSpawn, launch: HERMETIC_LAUNCH })(req);
 
 		expect(result.gate.accepted).toBe(false);
 		expect(result.live).toBeNull();
@@ -955,7 +955,7 @@ describe("piEvaluator", () => {
 			return { stdout: JUDGE_OK, stderr: "", code: 0, killed: false };
 		};
 
-	const result = await piEvaluator({ spawn, trials: 3, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES });
+		const result = await piEvaluator({ spawn, trials: 3, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE], trials: 3, deterministic: HARNESS_FIXTURES });
 
 		expect(result.gate.accepted).toBe(true);
 		expect(result.trials).toHaveLength(3);
@@ -972,7 +972,7 @@ describe("piEvaluator", () => {
 		};
 		const second: ReplayFixture = { ...RP_FIXTURE, id: harnessFixtureId("replay", "rp-2") };
 
-	const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE, second], trials: 2, deterministic: HARNESS_FIXTURES });
+		const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir: GREEN_CANDIDATE(), fixtures: [RP_FIXTURE, second], trials: 2, deterministic: HARNESS_FIXTURES });
 
 		expect(result.gate.accepted).toBe(true);
 		expect(result.trials).toHaveLength(4); // 2 fixtures × 2 trials
@@ -989,7 +989,7 @@ describe("piEvaluator", () => {
 		const candidateDir = mkdtempSync(join(tmpdir(), "frozen-eval-"));
 		writeFileSync(join(candidateDir, "settings.json"), JSON.stringify({ defaultModel: "m1" }));
 
-	const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir, fixtures: [RP_FIXTURE], trials: 1, deterministic: [] });
+		const result = await piEvaluator({ spawn, launch: HERMETIC_LAUNCH })({ candidateDir, fixtures: [RP_FIXTURE], trials: 1, deterministic: [] });
 
 		expect(result.gate.accepted).toBe(true); // vacuous: no fixtures
 		expect(captured).toHaveLength(2); // the child and its judge
@@ -999,6 +999,7 @@ describe("piEvaluator", () => {
 		}
 	});
 });
+
 describe("piLaunch wiring", () => {
 	test("runReplay spawns launch.program with launch.prefixArgs ahead of the gate's argv — child and judge", async () => {
 		const captured: { program: string; args: readonly string[] }[] = [];
