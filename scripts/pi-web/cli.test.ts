@@ -141,6 +141,22 @@ describe("enroll (the QR moment)", () => {
 			t.cleanup();
 		}
 	});
+
+	test("#5: the URL's scheme follows the LISTENER — https under lan-tls, http under mesh", () => {
+		expect(enrollUrl("100.91.217.65", 8791, "abc123")).toBe("http://100.91.217.65:8791/#enroll=abc123");
+		expect(enrollUrl("100.91.217.65", 8791, "abc123", { tls: true })).toBe("https://100.91.217.65:8791/#enroll=abc123");
+	});
+
+	test("#5: enroll under lan-tls prints an https URL — a TLS listener's QR must not say http", () => {
+		const t = tempEffects();
+		try {
+			writeFileSync(t.effects.configPath(), JSON.stringify({ trust: "lan-tls", interfaces: ["100.91.217.65"], port: 8791 }));
+			runCli(["enroll", "--print-only"], t.effects);
+			expect(t.out[0]).toMatch(/^https:\/\/100\.91\.217\.65:8791\/#enroll=[A-Za-z0-9_-]+$/);
+		} finally {
+			t.cleanup();
+		}
+	});
 });
 
 describe("the QR block (the half-block renderer, over the real URL)", () => {

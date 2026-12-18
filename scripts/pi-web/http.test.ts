@@ -24,6 +24,7 @@ function fakeControls(calls: string[] = []): Controls {
 			return { ok: true, action: "prompt", pane };
 		},
 		answer: async (pane) => ok(`answer:${pane}`),
+		cancel: async (pane) => ok(`cancel:${pane}`),
 		abort: async (pane) => ok(`abort:${pane}`),
 		setModel: async (pane) => ok(`model:${pane}`),
 		setThinking: async (pane) => ok(`thinking:${pane}`),
@@ -121,6 +122,7 @@ describe("auth middleware (D2: the token is root-equivalent)", () => {
 			["/api/prompt", { method: "POST", body: "{}" }],
 			["/api/answer", { method: "POST", body: "{}" }],
 			["/api/abort", { method: "POST", body: "{}" }],
+			["/api/cancel", { method: "POST", body: "{}" }],
 			["/api/model", { method: "POST", body: "{}" }],
 			["/api/session/start", { method: "POST", body: "{}" }],
 			["/api/session/stop", { method: "POST", body: "{}" }],
@@ -225,6 +227,30 @@ describe("control × state is enforced SERVER-side (D10) — 409 + the reason", 
 		);
 		expect(res.status).toBe(200);
 		expect(calls.some((c) => c.startsWith("answer:"))).toBe(true);
+	});
+
+	test("POST /api/cancel with a pending questionnaire ⇒ 200 — the cancel control runs (#7: /api/cancel → controls.cancel → bridge.cancel, one esc)", async () => {
+		// A questionnaire reads `working` in the field (0/20 `blocked` — spikes §Step 4);
+		// the matrix gates `cancel` on `pending`, so this is the honest cell.
+		const { deps, calls } = makeDeps({ paneState: async () => ({ status: "working", pending: true }) });
+		const res = await createApp(deps)(
+			new Request("http://h/api/cancel", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(calls).toContain("cancel:w1:p1");
+	});
+
+	test("POST /api/cancel with NO pending questionnaire ⇒ 409 — the matrix gates cancel on pending (D10)", async () => {
+		const { deps, calls } = makeDeps({ paneState: async () => ({ status: "idle", pending: false }) });
+		const res = await createApp(deps)(
+			new Request("http://h/api/cancel", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(409);
+		const body = await res.json();
+		expect(body.control).toBe("cancel");
+		expect(calls).toHaveLength(0); // the gate ran BEFORE the control
 	});
 
 	test("stop is a lifecycle control: allowed in every state, gating is in lifecycle.stopSession", async () => {

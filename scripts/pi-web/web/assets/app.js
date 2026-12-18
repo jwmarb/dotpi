@@ -12,13 +12,13 @@
  *   - SSE rides `EventSource('/api/events')`: same-origin cookies go
  *     automatically, and the browser's auto-reconnect replays `Last-Event-ID`
  *     through the daemon's ring — no manual reconnect, no missed frames.
- *   - **The routes F1 ships** are prompt / answer / abort / model / thinking /
- *     session/start / session/stop. The matrix carries `steer`, `cancel` and
- *     `forceClose` with **no HTTP route** (verified: `CONTROL_ROUTES` in
- *     http.ts). The UI is honest about it: Steer renders disabled with that
- *     reason, the questionnaire's Cancel routes through stop (whose pipeline
- *     *begins* with Esc — D5 — which is exactly ask-user's cancel), and
- *     force-close uses stop's `force:true`. No 404s, no fake affordances.
+ *   - **The routes F1 ships** are prompt / answer / cancel / abort / model / thinking /
+ *     session/start / session/stop. The matrix carries `steer` and `forceClose` with
+ *     **no HTTP route** (verified: `CONTROL_ROUTES` in http.ts). The UI is honest
+ *     about it: Steer renders disabled with that reason, and force-close uses stop's
+ *     `force:true`. The questionnaire's Cancel is its own verb (#7/D6): one `esc` →
+ *     `cancelled:true` via /api/cancel — NOT the stop pipeline, which would terminate
+ *     a healthy session to cancel one questionnaire. No 404s, no fake affordances.
  *   - Every control call renders the server's refusal verbatim (`refusalText`):
  *     409 `{error:"control-not-allowed", control, reason}`, 422
  *     `{error:<code>, reason}`. One toast per failure.
@@ -660,6 +660,17 @@ function openQuestionnaire(found) {
 	$("q-submit").disabled = false;
 	const modal = $("q-modal");
 	modal.dataset.pane = state.selected;
+	// #6 (D6 fail-loud): the daemon latches a pane's modal DISABLED once a
+	// delivery went unproven (a blind re-send is the C6/C7/C1b corruption
+	// class). The latch rides the sessions row, so a reload/re-render opens
+	// the modal already disabled instead of offering taps the server would
+	// refuse.
+	const row = state.panes[state.selected];
+	if (row && row.modalDisabled === true) {
+		$("q-submit").disabled = true;
+		$("q-error").textContent = "a previous answer to this pane's questionnaire went unproven — the modal is disabled; answer at the terminal.";
+		$("q-error").hidden = false;
+	}
 	modal.showModal();
 	$("q-form").onsubmit = async (ev) => {
 		ev.preventDefault();
@@ -694,18 +705,23 @@ function openQuestionnaire(found) {
 	};
 }
 
-/** The questionnaire's Cancel: no /api/cancel route ships (verified against
- *  http.ts's CONTROL_ROUTES). D5's stop pipeline *begins* with Esc — ask-user's
- *  cancel — so the honest affordance is the stop confirm, explained in one line. */
+/**
+ * The questionnaire's Cancel (#7): /api/cancel → the daemon's bridge sends ONE
+ * `esc` — ask-user's cancel, which submits `cancelled:true` (the measured D6
+ * verb, spikes §Step 4 C4). Behind its own confirm (D6). It is NOT the stop
+ * pipeline: that would terminate a healthy session and discard an in-flight
+ * turn to cancel one questionnaire.
+ */
 $("q-cancel-btn").addEventListener("click", () => {
 	const modal = $("q-modal");
+	const pane = modal.dataset.pane;
 	modal.close();
 	openConfirm(
 		"Cancel the questionnaire?",
-		"No cancel route ships in this build; the stop pipeline's first step is Esc, which is ask-user's cancel. This stops the session.",
-		"Cancel via stop",
+		"Sends Esc — ask-user's cancel: the questionnaire submits cancelled:true. The session keeps running; only this questionnaire is cancelled.",
+		"Cancel questionnaire",
 		async () => {
-			await control("/api/session/stop", { pane: modal.dataset.pane, confirmed: true }, null);
+			await control("/api/cancel", { pane }, null);
 		},
 	);
 });
@@ -960,10 +976,47 @@ document.addEventListener("keydown", (ev) => {
 });
 
 // ---------------------------------------------------------------------------
+// QR enrollment bootstrap (#5)
+// ---------------------------------------------------------------------------
+
+/**
+ * The printed URL carries the one-time code in the hash (`#enroll=<code>`).
+ * The phone that scans the QR must exchange the code for the cookie and
+ * STRIP it — the code is a credential and the URL is history
+ * (docs/pi-web.md §3). Without this the scan lands on an empty gate, and the
+ * code stays in the URL.
+ */
+async function enrollFromHash() {
+	const match = /^#enroll=(.+)$/.exec(location.hash);
+	if (!match) return;
+	let code;
+	try {
+		code = decodeURIComponent(match[1]);
+	} catch {
+		code = match[1];
+	}
+	// Strip FIRST: a credential must not sit in the URL/history, and a failed
+	// exchange must not leave it there either (the code is single-use anyway).
+	history.replaceState(null, "", location.pathname + location.search);
+	const { status, payload } = await api("/api/enroll", { code });
+	if (status === 200) {
+		toast("enrolled", "info");
+		return;
+	}
+	// A refused code: api() already opened the gate on the 401 — put the
+	// server's reason in it rather than leaving a silently empty form.
+	openGate();
+	const err = $("gate-error");
+	err.textContent = VM.refusalText(payload);
+	err.hidden = false;
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
 (async function boot() {
+	await enrollFromHash(); // the QR bootstrap: exchange #enroll= and strip the hash
 	await fetchSessions();
 	connectEvents();
 	setInterval(fetchSessions, 30_000); // SSE-primary; this only catches a wedged stream

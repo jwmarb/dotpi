@@ -142,6 +142,8 @@ export interface PaneState {
 export interface Controls {
 	prompt(pane: string, text: string): Promise<ControlResult>;
 	answer(pane: string, answers: unknown): Promise<ControlResult>;
+	/** #7 (D6's measured cancel verb): one `esc` → `cancelled:true`. Not the stop pipeline. */
+	cancel(pane: string): Promise<ControlResult>;
 	abort(pane: string): Promise<ControlResult>;
 	setModel(pane: string, model: string): Promise<ControlResult>;
 	setThinking(pane: string, level: string): Promise<ControlResult>;
@@ -181,6 +183,7 @@ export interface AppDeps {
 const CONTROL_ROUTES: Record<string, ControlName> = {
 	"/api/prompt": "prompt",
 	"/api/answer": "answer",
+	"/api/cancel": "cancel",
 	"/api/abort": "abort",
 	"/api/model": "model",
 	"/api/thinking": "thinking",
@@ -287,6 +290,8 @@ async function runControl(deps: AppDeps, control: ControlName, pane: string, bod
 		}
 		case "answer":
 			return deps.controls.answer(pane, body.answers);
+		case "cancel":
+			return deps.controls.cancel(pane);
 		case "abort":
 			return deps.controls.abort(pane);
 		case "model":

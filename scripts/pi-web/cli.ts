@@ -11,8 +11,9 @@
  * Three rules this file is accountable for:
  *
  *   - **The URL is printed, never guessed.** The mesh address is a config value
- *     (`interfaces`), so `enroll` prints `http://<configured-host>:<port>/#enroll=<code>`
- *     from the config it loaded. With no interface configured it prints loopback
+ *     (`interfaces`), so `enroll` prints `<scheme>://<configured-host>:<port>/#enroll=<code>`
+ *     — https under `lan-tls`, http otherwise (#5) — from the config it loaded. With no
+ *     interface configured it prints loopback
  *     — the mesh is disconnected today, and a guessed address is a QR that scans
  *     to nothing.
  *   - **The code is the credential; the token never appears in the QR.** The
@@ -122,10 +123,13 @@ export const ROOT_WARNING = "root-equivalent: it drives pi's bash tool. Never pa
 
 
 /** The URL the owner scans: the printed mesh host, the code in the hash. */
-export function enrollUrl(host: string, port: number, code: string): string {
+export function enrollUrl(host: string, port: number, code: string, opts: { tls?: boolean } = {}): string {
 	// The hash, not the query: a fragment is never sent to the server, never
 	// lands in an access log, and `history.replaceState` strips it client-side.
-	return `http://${host}:${port}/#enroll=${code}`;
+	// #5: the scheme follows the LISTENER — `lan-tls` serves https (D2), so a
+	// QR of it must say https; mesh/loopback is plaintext http. Hardcoding
+	// `http://` pointed a LAN-TLS QR at the wrong scheme.
+	return `${opts.tls ? "https" : "http"}://${host}:${port}/#enroll=${code}`;
 }
 
 /**
@@ -174,7 +178,7 @@ export function runCli(argv: readonly string[], effects: CliEffects = defaultEff
 			// D2: the printed host is a config value, never a guess. No interface
 			// configured ⇒ loopback, which is the exchange path that is testable today.
 			const host = config.interfaces[0] ?? "127.0.0.1";
-			const url = enrollUrl(host, config.port, code.code);
+			const url = enrollUrl(host, config.port, code.code, { tls: config.trust === "lan-tls" });
 			effects.out(url);
 			if (!flags.has("--print-only")) {
 				for (const line of enrollQr(url)) effects.out(line);
