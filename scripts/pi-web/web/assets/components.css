@@ -419,3 +419,88 @@
 .diff-line.context {
 	color: var(--text);
 }
+
+/* ------------------------------------------------- motion + scroll-edge fades
+   Phase E: the reference's motion vocabulary (agegr globals.css "Motion") and
+   its scroll-driven edge fades (:593-660), ported. Everything that animates
+   on user intent lives inside prefers-reduced-motion: no-preference, and
+   app.css's prefers-reduced-motion: reduce kill switch still wins over all
+   of it. The reference's outline:none + box-shadow focus patterns are NOT
+   ported — app.css's :focus-visible outline stays the one focus style. */
+
+@media (prefers-reduced-motion: no-preference) {
+	/* Hover vocabulary: the fill shows at once (0s in) and fades out over
+	   --motion-hover-out. :where() keeps the specificity at zero, so every
+	   component rule in app.css/components.css still wins where it sets its
+	   own transition. The role list is the reference's, minus the roles this
+	   app does not use. */
+	:where(button, a[href], summary, label, [role="button"], [role="tab"], [role="menuitem"], .hover-fade) {
+		transition-property: color, background-color, border-color, box-shadow, opacity, text-decoration-color;
+		transition-duration: var(--motion-hover-out);
+		transition-timing-function: ease-out;
+	}
+	:where(button, a[href], summary, label, [role="button"], [role="tab"], [role="menuitem"], .hover-fade):where(:hover, :active, :focus-visible, [aria-selected="true"]) {
+		transition-duration: 0s;
+	}
+
+	/* Opening surfaces come in from their trigger's side: the bell menu drops
+	   4px and faded, a dialog scales up from 97%, its backdrop only shades in.
+	   Closing is instant — the next thing never waits on the last. The
+	   individual transform properties (translate, scale) leave a surface's
+	   own `transform` alone. */
+	.bell-menu { animation: motion-open-down var(--motion-open) var(--motion-ease); }
+	dialog[open] { animation: motion-open-dialog var(--motion-dialog) var(--motion-ease); }
+	dialog[open]::backdrop { animation: motion-open-backdrop var(--motion-dialog) ease-out; }
+
+	@keyframes motion-open-down {
+		from { opacity: 0; translate: 0 -4px; }
+	}
+	@keyframes motion-open-dialog {
+		from { opacity: 0; scale: 0.97; }
+	}
+	@keyframes motion-open-backdrop {
+		from { background-color: transparent; }
+	}
+}
+
+/* Scroll-edge fades: a scroller with more content past an edge fades its last
+   pixels there, so a cut row reads as "more this way". A scroll-driven
+   animation sizes each side's fade from the scroll position: none while the
+   scroller rests on that edge, full once it is --scroll-fade-size away, and
+   none at all when nothing overflows (the timeline is inactive and the
+   properties keep their initial 0px). No script, no re-render on scroll.
+   Browsers without scroll-driven animations (Firefox, Safari before 26)
+   show no fade. The reference's scrollbar-gutter masking is dropped: it needs
+   a JS-measured scrollbar width, and this app measures none. */
+@property --scroll-fade-start {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+@property --scroll-fade-end {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+@keyframes scroll-fade-start {
+	from { --scroll-fade-start: 0px; }
+	to { --scroll-fade-start: var(--scroll-fade-size); }
+}
+@keyframes scroll-fade-end {
+	from { --scroll-fade-end: var(--scroll-fade-size); }
+	to { --scroll-fade-end: 0px; }
+}
+@supports (animation-timeline: scroll()) {
+	.transcript,
+	.tree {
+		--scroll-fade-size: 20px;
+		animation-name: scroll-fade-start, scroll-fade-end;
+		animation-duration: auto;
+		animation-timing-function: linear;
+		animation-fill-mode: both;
+		animation-range: 0px var(--scroll-fade-size), calc(100% - var(--scroll-fade-size)) 100%;
+		animation-timeline: scroll(self block);
+		mask-repeat: no-repeat;
+		mask-image: linear-gradient(to bottom, transparent, #000 var(--scroll-fade-start), #000 calc(100% - var(--scroll-fade-end)), transparent);
+	}
+}

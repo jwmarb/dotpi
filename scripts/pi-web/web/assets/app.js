@@ -1225,7 +1225,11 @@ async function sendPrompt() {
 $("btn-send").addEventListener("click", () => sendPrompt());
 
 promptBox.addEventListener("keydown", (ev) => {
-	if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+	// Phase E: Enter sends only on a fine pointer (mouse/trackpad). On touch,
+	// Enter is an ordinary key and inserts a newline — the on-screen keyboard
+	// has no send-on-Enter convention, and a stray tap must not fire the
+	// prompt. Shift+Enter never sends, on any pointer.
+	if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && window.matchMedia("(pointer: fine)").matches) {
 		ev.preventDefault();
 		sendPrompt();
 	}

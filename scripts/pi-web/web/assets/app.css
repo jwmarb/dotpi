@@ -57,15 +57,39 @@ body {
 	padding: 6px 10px;
 	background: var(--bg-panel);
 	border-bottom: 1px solid var(--border);
-	min-height: var(--tap);
+	/* Phase E: the reference's shared bar height — 36px, a finger's 44px on
+	   touch (the same query that grows the tree rows). */
+	min-height: var(--top-bar-height);
+}
+@media (pointer: coarse) {
+	/* Touch: a finger's 44px bar and rows — the reference's shared heights,
+	   switched by one query so the topbar and the tree rows grow together. */
+	:root { --top-bar-height: 44px; --row-height: 44px; }
 }
 
 .brand { font-size: 16px; font-weight: 700; margin: 0; letter-spacing: 0.3px; }
 
-.conn { font-size: 11px; color: var(--text-muted); }
+/* The connection indicator (D1): a small dot beside an 11px label — the id,
+   the role=status text, and the live/down classes app.js writes all stay;
+   only the drawing is ours. The dot is a pseudo-element so the markup never
+   gains a node. */
+.conn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 11px;
+	color: var(--text-muted);
+}
+.conn::before {
+	content: "";
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: currentColor;
+	flex: none;
+}
 .conn.live { color: var(--success); }
 .conn.down { color: var(--danger); }
-
 .icon-btn {
 	min-width: var(--tap);
 	min-height: var(--tap);
@@ -186,26 +210,45 @@ body {
 	cursor: pointer;
 }
 
-.tree { overflow-y: auto; flex: 1; padding: 6px 0 20px; }
+/* Phase E: rows are rounded boxes inset from the panel's edges (the reference's
+   session-tree look), 28px on desktop, a finger's 44px on touch — the same
+   (pointer: coarse) query that grows the topbar. */
+.tree { overflow-y: auto; flex: 1; padding: 6px 8px 20px; }
 
 .tree-row {
+	position: relative;
 	display: flex;
 	align-items: center;
 	gap: 8px;
 	width: 100%;
-	min-height: var(--tap);
-	padding: 8px 12px;
+	min-height: var(--row-height);
+	padding: 4px 10px 4px 14px;
 	background: transparent;
 	border: none;
-	border-left: 3px solid transparent;
+	border-radius: 7px;
 	color: var(--text);
 	font: inherit;
 	text-align: left;
 	cursor: pointer;
+	/* The reference's hover motion: the fill shows at once, fades out over
+	   --motion-hover-out. */
+	transition: background-color var(--motion-hover-out) ease-out;
 }
-.tree-row:hover { background: var(--bg-hover); }
-.tree-row[aria-current="true"] { border-left-color: var(--accent); background: var(--bg-selected); }
-.tree-row.child { padding-left: 30px; font-size: 14px; }
+.tree-row:hover { background: var(--bg-hover); transition-duration: 0s; }
+/* The tree's one use of the accent: a 3px bar on the box's left edge, inset
+   top and bottom so the rounded corners never clip it. */
+.tree-row[aria-current="true"] { background: var(--bg-selected); }
+.tree-row[aria-current="true"]::before {
+	content: "";
+	position: absolute;
+	top: 25%;
+	bottom: 25%;
+	left: 0;
+	width: 3px;
+	border-radius: 0 2px 2px 0;
+	background: var(--accent);
+}
+.tree-row.child { padding-left: 28px; font-size: 14px; }
 .tree-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-row .cwd { color: var(--text-muted); font-size: 11.5px; display: block; overflow: hidden; text-overflow: ellipsis; }
 .tree-row .meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
@@ -221,11 +264,10 @@ body {
 	text-transform: uppercase;
 }
 .tree-toggle { background: none; border: none; color: var(--text-muted); font: inherit; cursor: pointer; padding: 0; display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px; }
-
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-muted); flex: none; }
 .dot.working { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
 .dot.blocked { background: var(--warning); }
-.dot.idle { background: var(--text-muted); }
+.dot.idle { background: var(--text-dim); }
 .dot.done { background: var(--success); }
 .dot.unknown { background: #55617a; }
 .dot.pending { background: var(--warning); box-shadow: 0 0 0 3px rgb(255 180 84 / 25%); }
@@ -331,36 +373,59 @@ body {
 
 /* --------------------------------------------------------- surfaces + composer */
 
+/* Phase E: a quiet shelf above the composer — panel background, muted 12px
+   text, a hairline on top, no card chrome. Both surfaces are informational,
+   never interactive. */
 .queue-strip, .busy-chip {
-	margin: 0 12px 6px;
-	padding: 7px 11px;
-	font-size: 12.5px;
-	border-radius: var(--radius);
+	margin: 0;
+	padding: 6px 12px;
+	font-size: 12px;
+	color: var(--text-muted);
 	background: var(--bg-panel);
-	border: 1px solid var(--border);
+	border: none;
+	border-top: 1px solid var(--border);
 }
-.queue-strip b { color: var(--accent); }
+.queue-strip b { color: var(--text); }
 .busy-chip { display: flex; gap: 8px; align-items: center; }
-.busy-chip.terminal { border-color: var(--warning); color: var(--warning); }
+.busy-chip.terminal { border-top-color: var(--warning); color: var(--warning); }
 .busy-chip .qchip { margin-left: auto; color: var(--warning); font-weight: 700; }
-
 .composer {
-	background: var(--bg-panel);
+	background: var(--bg);
 	border-top: 1px solid var(--border);
 	padding: 8px 10px calc(8px + var(--safe-bottom));
+}
+/* Phase E: one shell container — the textarea and the button row share a
+   single panel card with a 12px radius. The textarea carries no border of
+   its own; the shell's hairline is the boundary. */
+.composer-shell {
+	display: flex;
+	flex-direction: column;
+	background: var(--bg-panel);
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	overflow: hidden;
 }
 .composer textarea {
 	width: 100%;
 	resize: none;
 	max-height: 40vh;
-	background: var(--bg);
+	background: transparent;
 	color: var(--text);
-	border: 1px solid var(--border);
-	border-radius: var(--radius);
-	padding: 10px 12px;
+	border: none;
+	border-radius: 0;
+	padding: 10px 12px 6px;
 	font: inherit;
+	/* 16px, not the inherited 15px: iOS zooms the page when a smaller font
+	   gains focus. Every text field in the app carries this now. */
+	font-size: 16px;
 }
-.composer-row { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+/* The compact bottom row: smaller buttons, tight spacing — the shell is the
+   card, the row is its toolbar. Touch keeps the 44px targets. */
+.composer-row { display: flex; gap: 6px; padding: 0 6px 6px; flex-wrap: wrap; align-items: center; }
+.composer-row .btn { min-height: 36px; min-width: 0; padding: 4px 10px; font-size: 13px; }
+@media (pointer: coarse) {
+	.composer-row .btn { min-height: var(--tap); }
+}
 
 .btn {
 	min-height: var(--tap);
@@ -377,6 +442,7 @@ body {
 .btn:hover:not(:disabled) { border-color: var(--text-muted); }
 .btn:disabled { opacity: 0.38; cursor: not-allowed; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); }
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn.danger { border-color: var(--danger); color: var(--danger); }
 .btn.ghost { border-color: transparent; color: var(--text-muted); }
 .btn.busy { opacity: 0.6; pointer-events: none; }
@@ -419,8 +485,12 @@ dialog.modal {
 	border-radius: 8px;
 	padding: 10px;
 	font: inherit;
+	/* 16px: iOS focus-zoom fix (Phase E). */
+	font-size: 16px;
 }
-.sheet-actions { display: flex; gap: 8px; margin-top: 16px; }
+/* Phase E: the action row sticks to the bottom of the scrolling dialog — the
+   primary tap never scrolls away on a long questionnaire. */
+.sheet-actions { position: sticky; bottom: 0; display: flex; gap: 8px; margin-top: 16px; padding: 8px 0 2px; background: var(--bg-panel); }
 .sheet-actions .btn { flex: 1; }
 
 /* questionnaire (D6) */
@@ -434,16 +504,19 @@ dialog.modal {
 	align-items: flex-start;
 	padding: 10px 12px;
 	min-height: var(--tap);
+	background: var(--bg-panel);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
 	cursor: pointer;
+	transition: background-color var(--motion-hover-out) ease-out;
 }
+.q-option:hover { background: var(--bg-hover); transition-duration: 0s; }
 .q-option input { margin-top: 3px; accent-color: var(--accent); }
 .q-option.selected { border-color: var(--accent); background: var(--bg-selected); }
 .q-option .q-opt-label { font-weight: 600; }
 .q-option .q-opt-desc { color: var(--text-muted); font-size: 12.5px; }
 .q-other-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
-.q-other-row input[type="text"] { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; min-height: var(--tap); }
+.q-other-row input[type="text"] { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; font-size: 16px; min-height: var(--tap); }
 .q-error { color: var(--danger); font-size: 13px; }
 
 .q-body { max-height: 56vh; overflow-y: auto; }
@@ -513,6 +586,22 @@ dialog.modal {
 .tree-subagents-toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
 
 .tree-chip {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	min-height: 36px;
+	padding: 4px 10px 4px 28px;
+	background: transparent;
+	border: none;
+	border-radius: 7px;
+	color: var(--text-muted);
+	font: inherit;
+	font-size: 12.5px;
+	text-align: left;
+	cursor: pointer;
+	transition: background-color var(--motion-hover-out) ease-out;
+}
 	display: flex;
 	align-items: center;
 	gap: 10px;
