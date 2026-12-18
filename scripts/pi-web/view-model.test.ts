@@ -430,6 +430,30 @@ describe("describeEntry (D9)", () => {
 	test("model_change shows provider/model", () => {
 		expect(describeEntry({ kind: "model_change", ts: "t", provider: "qwen", modelId: "qwen4" })).toMatchObject({ kind: "model", collapsed: false, text: "qwen/qwen4" });
 	});
+
+	test("an assistant entry surfaces its prose and its thinking", () => {
+		const d = describeEntry({ kind: "message", role: "assistant", ts: "t", text: "the answer", thinking: "let me think" });
+		expect(d).toMatchObject({ kind: "assistant", text: "the answer", thinking: "let me think" });
+	});
+
+	test("an assistant entry with neither text nor thinking keeps the empty-text shape", () => {
+		const d = describeEntry({ kind: "message", role: "assistant", ts: "t" });
+		expect(d).toMatchObject({ kind: "assistant", collapsed: false, text: "" });
+		expect(d.thinking).toBeUndefined();
+	});
+
+	test("a tool result surfaces its name, text, error flag, and diff", () => {
+		const d = describeEntry({ kind: "tool_result", ts: "t", toolName: "edit", content: "edited 2 files", isError: true, diff: "--- a\n+++ b\n", contentTruncated: true });
+		expect(d).toMatchObject({ kind: "tool-result", toolName: "edit", resultText: "edited 2 files", isError: true, diff: "--- a\n+++ b\n", contentTruncated: true });
+	});
+
+	test("a tool result with nothing to show defaults to empty text, no error, no diff", () => {
+		const d = describeEntry({ kind: "tool_result", ts: "t" });
+		expect(d.resultText).toBe("");
+		expect(d.isError).toBeUndefined();
+		expect(d.diff).toBeUndefined();
+		expect(d.toolName).toBeUndefined();
+	});
 });
 
 describe("boundaryIndex (D9)", () => {

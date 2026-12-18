@@ -460,20 +460,26 @@ export function describeEntry(entry) {
 				text: "tool result",
 				durationMs: typeof entry.durationMs === "number" ? entry.durationMs : undefined,
 				toolCallId: typeof entry.toolCallId === "string" ? entry.toolCallId : undefined,
+				toolName: typeof entry.toolName === "string" ? entry.toolName : undefined,
+				resultText: typeof entry.content === "string" ? entry.content : "",
+				isError: typeof entry.isError === "boolean" ? entry.isError : undefined,
+				diff: typeof entry.diff === "string" ? entry.diff : undefined,
+				contentTruncated: entry.contentTruncated === true,
 			};
 		case "message": {
 			const role = typeof entry.role === "string" ? entry.role : "unknown";
 			if (role === "user") return { kind: "user", collapsed: false, ts, text: typeof entry.text === "string" ? entry.text : "" };
 			if (role === "system") return { kind: "system", collapsed: true, ts, text: typeof entry.text === "string" && entry.text ? entry.text : "system message" };
-			// assistant (or anything else that is not user/system): prose is not
-			// in the payload (the one parser keeps user text + tool-call refs);
-			// what IS here — the tool calls — renders collapsed by default.
+			// assistant (or anything else that is not user/system): prose and
+			// thinking are in the payload (the one parser keeps them for
+			// assistant); the tool calls render collapsed by default.
 			const calls = Array.isArray(entry.toolCalls) ? entry.toolCalls : [];
 			return {
 				kind: "assistant",
 				collapsed: calls.length > 0,
 				ts,
 				text: typeof entry.text === "string" ? entry.text : "",
+				thinking: typeof entry.thinking === "string" ? entry.thinking : undefined,
 				toolCalls: calls.map((c) => ({ id: typeof c.id === "string" ? c.id : "", name: typeof c.name === "string" ? c.name : "?", arguments: c.arguments })),
 				model: typeof entry.model === "string" ? entry.model : undefined,
 				durationMs: typeof entry.durationMs === "number" ? entry.durationMs : undefined,
