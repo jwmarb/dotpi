@@ -701,6 +701,286 @@ export function paneLabel(pane) {
 }
 
 // ---------------------------------------------------------------------------
+// Markdown & formatting (Phase C) — the pure helpers the DOM builders in
+// app.js compose into nodes. DOM-free so `bun test` pins the renderer's whole
+// decision surface; app.js builds every node through textContent only.
+// ---------------------------------------------------------------------------
+
+/** A fence line: 3+ backticks or tildes, with an optional info string. */
+const FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+
+/**
+ * Split a markdown blob into fenced-code and prose runs, in source order.
+ * A fence opens on a line of 3+ backticks or tildes (the rest of the line is
+ * the info string — the language tag) and closes on a line of the SAME
+ * character at least the opening length with no info string. An unbalanced
+ * fence runs to EOF: a half-written block in a streaming reply must still
+ * render, and must not swallow the rest of the message.
+ *
+ * @returns `Array<{kind:"code"; lang:string; text:string} | {kind:"prose"; text:string}>`.
+ */
+export function splitFences(text) {
+	const src = typeof text === "string" ? text : "";
+	if (src === "") return [];
+	const parts = [];
+	let prose = [];
+	let code = null; // {char, minLen, lang, lines}
+	const flushProse = () => {
+		if (prose.length > 0) {
+			parts.push({ kind: "prose", text: prose.join("\n") });
+			prose = [];
+		}
+	};
+	const flushCode = () => {
+		if (code) {
+			parts.push({ kind: "code", lang: code.lang, text: code.lines.join("\n") });
+			code = null;
+		}
+	};
+	for (const line of src.split("\n")) {
+		const m = FENCE_RE.exec(line);
+		if (!code && m) {
+			flushProse();
+			code = { char: m[1][0], minLen: m[1].length, lang: m[2].trim(), lines: [] };
+		} else if (code && m && m[1][0] === code.char && m[1].length >= code.minLen && m[2].trim() === "") {
+			flushCode();
+		} else if (code) {
+			code.lines.push(line);
+		} else {
+			prose.push(line);
+		}
+	}
+	flushProse();
+	flushCode(); // unbalanced fence: the code runs to EOF
+	return parts;
+}
+
+/**
+ * The only URL shapes the renderer will ever put in an `href`: absolute
+ * http/https/mailto. Everything else — `javascript:`, `data:`, `vbscript:`
+ * (scheme-obfuscated variants included: the grammar below rejects them before
+ * the URL parser can normalize tabs/newlines away), protocol-relative
+ * `//host/path`, relative paths, fragments — is `null`, and the link renders
+ * as inert label text.
+ */
+export function safeUrl(raw) {
+	if (typeof raw !== "string") return null;
+	const s = raw.trim();
+	if (!s || s.startsWith("//")) return null;
+	// A scheme must be present before parsing: relative paths, fragments and
+	// protocol-relative URLs carry none, and a tab/newline-obfuscated scheme
+	// does not match this grammar either — all rejected here, before URL ever
+	// sees them.
+	if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return null;
+	let url;
+	try {
+		url = new URL(s);
+	} catch {
+		return null;
+	}
+	const proto = url.protocol.toLowerCase();
+	return proto === "http:" || proto === "https:" || proto === "mailto:" ? url.href : null;
+}
+
+const INLINE_CODE_RE = /^(`+)([^`]+)\1(?!`)/;
+const INLINE_IMAGE_RE = /^!\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/;
+const INLINE_LINK_RE = /^\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/;
+const INLINE_BOLD_RE = /^(\*\*|__)(?=\S)([\s\S]*?\S)\1/;
+const INLINE_EM_STAR_RE = /^\*(?=\S)([^*]*?\S)\*/;
+const INLINE_EM_UNDER_RE = /^_(?=\S)([^_]*?\S)_(?!\w)/;
+
+/**
+ * Tokenize one line of inline markdown: code spans, images, links, bold,
+ * emphasis, plain text — in that precedence (a code span's content is never
+ * re-scanned for markup).
+ *
+ * `href` is present ONLY when `safeUrl` accepts the target: a link whose URL
+ * is refused (`javascript:`, `data:`, …) keeps its token type and label but
+ * carries no href, and app.js renders it as inert text — no anchor, no
+ * handler. Images follow the same rule and render as their label (alt text,
+ * falling back to the URL): this renderer never emits an `<img>`.
+ *
+ * @returns `Array<{type:"text"|"code"|"bold"|"em"|"link"; text:string; href?:string}>`.
+ */
+export function inlineTokens(line) {
+	const src = typeof line === "string" ? line : "";
+	const tokens = [];
+	const push = (type, text, href) => {
+		const last = tokens[tokens.length - 1];
+		if (type === "text" && last && last.type === "text" && href === undefined) last.text += text;
+		else tokens.push(href === undefined ? { type, text } : { type, text, href });
+	};
+	let i = 0;
+	let buf = "";
+	const flush = () => {
+		if (buf) {
+			push("text", buf);
+			buf = "";
+		}
+	};
+	while (i < src.length) {
+		const rest = src.slice(i);
+		const c = src[i];
+		let m;
+		if (c === "`" && (m = INLINE_CODE_RE.exec(rest))) {
+			flush();
+			push("code", m[2]);
+			i += m[0].length;
+		} else if (c === "!" && (m = INLINE_IMAGE_RE.exec(rest))) {
+			flush();
+			push("link", m[1] || m[2], safeUrl(m[2]) ?? undefined);
+			i += m[0].length;
+		} else if (c === "[" && (m = INLINE_LINK_RE.exec(rest))) {
+			flush();
+			push("link", m[1], safeUrl(m[2]) ?? undefined);
+			i += m[0].length;
+		} else if ((c === "*" || c === "_") && (m = INLINE_BOLD_RE.exec(rest))) {
+			flush();
+			push("bold", m[2]);
+			i += m[0].length;
+		} else if (c === "*" && (m = INLINE_EM_STAR_RE.exec(rest))) {
+			flush();
+			push("em", m[1]);
+			i += m[0].length;
+		} else if (c === "_" && (i === 0 || !/\w/.test(src[i - 1])) && (m = INLINE_EM_UNDER_RE.exec(rest))) {
+			flush();
+			push("em", m[1]);
+			i += m[0].length;
+		} else {
+			buf += c;
+			i += 1;
+		}
+	}
+	flush();
+	return tokens;
+}
+
+/**
+ * Split one pipe-table row into trimmed cells. The outer pipes are optional
+ * (`a | b` and `| a | b |` are the same row); empty cells are kept, so the
+ * column count survives a ragged row.
+ */
+export function splitRow(line) {
+	let s = typeof line === "string" ? line.trim() : "";
+	if (s.startsWith("|")) s = s.slice(1);
+	if (s.endsWith("|")) s = s.slice(0, -1);
+	return s.split("|").map((cell) => cell.trim());
+}
+
+/** True for a pipe-table delimiter row (`| --- | :--: |`), false for content. */
+export function isTableRule(line) {
+	if (typeof line !== "string") return false;
+	const s = line.trim();
+	if (!s) return false;
+	const body = s.startsWith("|") ? s.slice(1) : s;
+	const cells = (body.endsWith("|") ? body.slice(0, -1) : body).split("|");
+	return cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
+}
+
+/** "4.0" → "4": a meta line reads cleaner without a dead `.0` second. */
+function trimTrailingZero(s) {
+	return s.endsWith(".0") ? s.slice(0, -2) : s;
+}
+
+/**
+ * Human duration for meta lines and tool cards: sub-second in ms, under a
+ * minute in tenths of a second, then `2m 08s` / `1h 02m`. Anything that is
+ * not a finite non-negative number is `""` — a meta line never shows NaN.
+ */
+export function formatDuration(ms) {
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+	if (ms < 1000) return `${Math.round(ms)} ms`;
+	if (ms < 59_950) return `${trimTrailingZero((ms / 1000).toFixed(1))} s`;
+	const minutes = Math.floor(ms / 60_000);
+	if (minutes < 60) return `${minutes}m ${String(Math.floor((ms % 60_000) / 1000)).padStart(2, "0")}s`;
+	return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/** The one-line preview budget (~120 chars) for tool calls. */
+const PREVIEW_MAX = 120;
+
+/**
+ * The one-line preview of a tool call: the argument that identifies it —
+ * bash's command, a file tool's file (`file`, then `files[0].file`, then
+ * `path`), grep/find's pattern, a questionnaire's first question's label —
+ * with the first string-ish argument as the fallback. Whitespace is flattened
+ * (a preview is one line) and the result truncated at ~120 chars. Missing or
+ * unusable arguments give `""`: the preview degrades to silence, never to
+ * `undefined`.
+ */
+export function toolCallPreview(name, args) {
+	const rec = args && typeof args === "object" && !Array.isArray(args) ? args : null;
+	if (!rec) return "";
+	const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+	const tool = typeof name === "string" ? name : "";
+	let value;
+	if (tool === "bash") {
+		value = str(rec.command);
+	} else if (tool === "read" || tool === "write" || tool === "edit") {
+		const first = Array.isArray(rec.files) && rec.files[0] && typeof rec.files[0] === "object" ? str(rec.files[0].file) : undefined;
+		value = str(rec.file) ?? first ?? str(rec.path);
+	} else if (tool === "grep" || tool === "find") {
+		value = str(rec.pattern);
+	} else if (tool === QUESTIONNAIRE_TOOL) {
+		const q0 = Array.isArray(rec.questions) && rec.questions[0] && typeof rec.questions[0] === "object" ? rec.questions[0] : undefined;
+		value = q0 ? str(q0.label) : undefined;
+	}
+	if (value === undefined) {
+		for (const v of Object.values(rec)) {
+			if (typeof v === "string" && v.trim()) {
+				value = v.trim();
+				break;
+			}
+			if (typeof v === "number" && Number.isFinite(v)) {
+				value = String(v);
+				break;
+			}
+		}
+	}
+	if (value === undefined) return "";
+	const flat = value.replace(/\s+/g, " ");
+	return flat.length > PREVIEW_MAX ? `${flat.slice(0, PREVIEW_MAX)}…` : flat;
+}
+
+/**
+ * The identity key of a payload entry: its `id` when it carries one (the
+ * parser keeps the JSONL record's id), else kind+ts. Two arrays whose keys
+ * agree position-by-position are the same branch; any disagreement — a head
+ * eviction under the 200-cap, a compaction rewrite, a same-length edit —
+ * means the DOM no longer matches the data at its indices.
+ */
+function entryKeyOf(entry) {
+	if (!entry || typeof entry !== "object") return "?";
+	if (typeof entry.id === "string" && entry.id) return `id:${entry.id}`;
+	return `${typeof entry.kind === "string" ? entry.kind : "?"}:${typeof entry.ts === "string" ? entry.ts : "?"}`;
+}
+
+/**
+ * Append-or-rebuild for a transcript refetch (Phase C step 18 — the render
+ * cost trap: 200 entries re-rendered per SSE frame otherwise).
+ *
+ * `prev` is the entries array the previous paint drew from, `next` the new
+ * payload's entries, `start` the window start BOTH paints used — app.js
+ * clears its node cache whenever the window moves, so an append is only ever
+ * offered for an unmoved window. Append is allowed exactly when `next` is a
+ * pure tail-extension of `prev`: never shorter, and every previous entry
+ * still at its index by key.
+ *
+ * @returns `{mode:"append"; from:number}` — `from` is the index into `next`
+ *   where the new entries begin (`next.length` when nothing grew: a
+ *   zero-entry append is a no-op paint, not a rebuild) — or `{mode:"rebuild"}`.
+ */
+export function transcriptAppend(prev, next, start) {
+	if (!Array.isArray(prev) || !Array.isArray(next)) return { mode: "rebuild" };
+	if (!Number.isInteger(start) || start < 0) return { mode: "rebuild" };
+	if (next.length < prev.length) return { mode: "rebuild" };
+	for (let i = 0; i < prev.length; i++) {
+		if (entryKeyOf(prev[i]) !== entryKeyOf(next[i])) return { mode: "rebuild" };
+	}
+	return { mode: "append", from: prev.length };
+}
+
+// ---------------------------------------------------------------------------
 // Theme (Phase B) — the 13 palettes of themes.css, resolved without a DOM
 // ---------------------------------------------------------------------------
 

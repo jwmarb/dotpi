@@ -52,6 +52,9 @@ const ui = {
 	busyCalls: new Set(), // control names in flight (anti-double-tap)
 	transcriptStart: undefined, // lazy earlier-entries window start (D9)
 	keepScroll: undefined, // scroll preservation across a reveal
+	transcriptNodes: new Map(), // Phase C: entry key → rendered node, reused across rebuilds
+	transcriptNodesScope: "", // the `${session}|${start}` the node cache belongs to
+	transcriptShown: null, // Phase C: what the DOM currently shows (the append guard)
 	orphansOpen: false, // the one collapsible orphans group (D3)
 	sseAbort: undefined, // AbortController for the SSE reader loop
 };
@@ -160,9 +163,14 @@ function scheduleTranscript(ms = 600) {
 async function fetchTranscript() {
 	const pane = state.panes[state.selected];
 	if (!pane) return;
-	ui.transcriptLoading = true;
-	ui.transcriptError = "";
-	renderTranscript();
+	// First paint shows the loading line; a refetch over an already-visible
+	// transcript keeps it on screen (no flicker) and lets the incremental
+	// render path run.
+	if (!ui.transcript) {
+		ui.transcriptLoading = true;
+		ui.transcriptError = "";
+		renderTranscript();
+	}
 	const key = pane.sessionPath || pane.pane;
 	const { status, payload } = await api(`/api/transcript?session=${encodeURIComponent(key)}`);
 	ui.transcriptLoading = false;
@@ -172,8 +180,13 @@ async function fetchTranscript() {
 		renderTranscript();
 		return;
 	}
+	const prevSession = ui.transcript && ui.transcript.session;
 	ui.transcript = payload;
-	ui.transcriptStart = undefined; // a fresh payload re-windows from the tail
+	// Re-window from the tail only for a DIFFERENT session's payload: an
+	// append-driven refetch of the same session keeps its window — that is what
+	// lets renderTranscript take the incremental path, and it keeps a
+	// "Load earlier" window from collapsing under the next SSE frame.
+	if (prevSession !== payload.session) ui.transcriptStart = undefined;
 	renderTranscript();
 	maybeOpenQuestionnaire();
 }
@@ -398,30 +411,43 @@ function renderTabs() {
 	}
 }
 
+/** Auto-scroll slack (px): "at the bottom" means within this of the end. */
+const SCROLL_BOTTOM_SLOP = 24;
+
 function renderTranscript() {
 	const box = $("transcript");
-	box.replaceChildren();
+	// Remember whether the owner was at the bottom BEFORE the DOM is touched:
+	// a streaming refetch pins the scroll only in that case, and a reader in
+	// the middle of history is never yanked back to the tail.
+	const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= SCROLL_BOTTOM_SLOP;
+	// An early return replaces the box with a state line — whatever the DOM
+	// showed before is gone, so the append guard must forget it.
+	const showStateLine = (node) => {
+		ui.transcriptShown = null;
+		box.replaceChildren();
+		box.append(node);
+	};
 	if (!state.selected) {
-		box.append(el("p", { class: "muted", text: "Select a session." }));
+		showStateLine(el("p", { class: "muted", text: "Select a session." }));
 		return;
 	}
 	if (ui.transcriptLoading) {
-		box.append(el("p", { class: "muted", text: "Loading…" }));
+		showStateLine(el("p", { class: "muted", text: "Loading…" }));
 		return;
 	}
 	if (ui.transcriptError) {
-		box.append(el("p", { class: "muted", text: ui.transcriptError }));
+		showStateLine(el("p", { class: "muted", text: ui.transcriptError }));
 		return;
 	}
 	const t = ui.transcript;
 	if (!t) {
-		box.append(el("p", { class: "muted", text: "No transcript for this pane yet." }));
+		showStateLine(el("p", { class: "muted", text: "No transcript for this pane yet." }));
 		return;
 	}
 	const entries = Array.isArray(t.entries) ? t.entries : [];
 	const total = entries.length;
 	if (total === 0) {
-		box.append(el("p", { class: "muted", text: "Empty transcript." }));
+		showStateLine(el("p", { class: "muted", text: "Empty transcript." }));
 		return;
 	}
 	const { index: cut, beforeWindow } = VM.boundaryFor(entries, t.compaction);
@@ -429,6 +455,33 @@ function renderTranscript() {
 	if (cut >= 0 && cut < start) start = cut; // never hide the boundary behind the window
 	ui.transcriptStart = start;
 
+	// The node cache is scoped to one (session, window): a moved window or a
+	// changed session means the cached nodes belong to a different list.
+	const scope = `${typeof t.session === "string" ? t.session : ""}|${start}`;
+	if (ui.transcriptNodesScope !== scope) {
+		ui.transcriptNodes.clear();
+		ui.transcriptNodesScope = scope;
+	}
+
+	// Phase C step 18 — the incremental path. When the previous paint drew
+	// this same pane/session over the same window and the same boundary, and
+	// the new payload is a pure tail-extension of it, paint only the new tail.
+	// The alternative — rebuilding every visible entry on every SSE frame — is
+	// the performance trap this guards.
+	const shown = ui.transcriptShown;
+	if (shown && shown.pane === state.selected && shown.session === t.session && shown.start === start && shown.cut === cut && shown.beforeWindow === beforeWindow && ui.keepScroll === undefined) {
+		const verdict = VM.transcriptAppend(shown.entries, entries, start);
+		if (verdict.mode === "append") {
+			for (let i = verdict.from; i < entries.length; i++) appendEntryNode(box, entries, i);
+			ui.transcriptShown = { pane: state.selected, session: t.session, entries, start, cut, beforeWindow };
+			if (atBottom) requestAnimationFrame(() => {
+				box.scrollTop = box.scrollHeight;
+			});
+			return;
+		}
+	}
+
+	box.replaceChildren();
 	if (start > 0) {
 		const more = start;
 		box.append(
@@ -448,27 +501,251 @@ function renderTranscript() {
 	if (beforeWindow) {
 		box.append(el("div", { class: "muted", text: "context was compacted earlier in this branch — that boundary is outside the loaded payload." }));
 	}
-	const pre = cut >= 0 ? entries.slice(start, cut) : [];
-	if (pre.length > 0) {
-		box.append(el("details", { class: "collapse" }, [el("summary", { text: `${pre.length} earlier entries — before the last compaction` }), el("div", { class: "body" }, pre.map(entryNode))]));
-	}
 	if (cut >= 0) {
+		const pre = entries.slice(start, cut);
+		if (pre.length > 0) {
+			const preBody = el("div", { class: "body" });
+			for (let i = start; i < cut; i++) appendEntryNode(preBody, entries, i);
+			box.append(el("details", { class: "collapse" }, [el("summary", { text: `${pre.length} earlier entries — before the last compaction` }), preBody]));
+		}
 		const c = entries[cut];
 		box.append(el("div", { class: "boundary", role: "separator", "aria-label": "compaction boundary" }, [el("span", { text: `context compacted${c && c.tokensBefore ? ` · ${c.tokensBefore} tokens before` : ""}` })]));
 	}
-	const tail = cut >= 0 ? entries.slice(cut + 1) : entries.slice(start);
-	for (const entry of tail) box.append(entryNode(entry));
+	for (let i = cut >= 0 ? cut + 1 : start; i < entries.length; i++) appendEntryNode(box, entries, i);
+	ui.transcriptShown = { pane: state.selected, session: t.session, entries, start, cut, beforeWindow };
 	if (ui.keepScroll !== undefined) {
 		const keep = ui.keepScroll;
 		ui.keepScroll = undefined;
 		requestAnimationFrame(() => {
 			box.scrollTop = box.scrollHeight - keep;
 		});
-	} else {
+	} else if (atBottom) {
 		requestAnimationFrame(() => {
 			box.scrollTop = box.scrollHeight;
 		});
 	}
+	// Otherwise the owner is reading history: leave the scroll where it is.
+}
+
+// ---------------------------------------------------------------------------
+// Markdown rendering (Phase C) — DOM builders over the pure view-model
+// helpers. Every text node is built through el()/textContent: there is no
+// raw-HTML sink anywhere in this file, so payload strings can never become
+// markup.
+// ---------------------------------------------------------------------------
+
+const MD_HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const MD_HR_RE = /^\s{0,3}((?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
+const MD_BULLET_RE = /^[*+-]\s+(.*)$/;
+const MD_ORDERED_RE = /^\d{1,9}[.)]\s+(.*)$/;
+const MD_QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+const MD_TASK_RE = /^\[([ xX])\]\s+(.*)$/;
+
+/** view-model inline tokens → DOM nodes. An href comes only from safeUrl. */
+function inlineSpans(line) {
+	const nodes = [];
+	for (const tok of VM.inlineTokens(line)) {
+		if (tok.type === "code") nodes.push(el("code", { class: "md-inline-code", text: tok.text }));
+		else if (tok.type === "bold") nodes.push(el("strong", { text: tok.text }));
+		else if (tok.type === "em") nodes.push(el("em", { text: tok.text }));
+		else if (tok.type === "link" && tok.href) nodes.push(el("a", { href: tok.href, target: "_blank", rel: "noopener noreferrer", text: tok.text }));
+		else nodes.push(document.createTextNode(tok.text)); // plain text — and unsafe links: inert label, no anchor
+	}
+	return nodes;
+}
+
+/** One pipe table inside its scrollable frame. */
+function tableNode(headerLine, bodyLines) {
+	const headRow = el("tr", {}, VM.splitRow(headerLine).map((cell) => el("th", { dir: "auto" }, inlineSpans(cell))));
+	const table = el("table", {}, [el("thead", {}, [headRow])]);
+	if (bodyLines.length > 0) {
+		const tbody = el("tbody");
+		for (const line of bodyLines) {
+			tbody.append(el("tr", {}, VM.splitRow(line).map((cell) => el("td", { dir: "auto" }, inlineSpans(cell)))));
+		}
+		table.append(tbody);
+	}
+	return el("div", { class: "md-table-wrap" }, [table]);
+}
+
+/**
+ * The block grammar over one prose run: headings, one-level lists (task items
+ * as drawn spans, never inputs), blockquote, pipe tables, hr, paragraphs.
+ * Every text-carrying block gets dir="auto", so RTL prose reads correctly
+ * without the renderer guessing.
+ */
+function proseBlockNodes(text) {
+	const lines = text.split("\n");
+	const nodes = [];
+	let para = [];
+	const flushPara = () => {
+		if (para.length === 0) return;
+		nodes.push(el("p", { dir: "auto" }, inlineSpans(para.join("\n"))));
+		para = [];
+	};
+	let i = 0;
+	while (i < lines.length) {
+		const line = lines[i];
+		if (!line.trim()) {
+			flushPara();
+			i++;
+			continue;
+		}
+		const heading = MD_HEADING_RE.exec(line);
+		if (heading) {
+			flushPara();
+			nodes.push(el(`h${heading[1].length}`, { dir: "auto" }, inlineSpans(heading[2])));
+			i++;
+			continue;
+		}
+		if (MD_HR_RE.test(line)) {
+			flushPara();
+			nodes.push(el("hr"));
+			i++;
+			continue;
+		}
+		// A pipe table: a row whose next line is the delimiter rule.
+		if (line.includes("|") && i + 1 < lines.length && VM.isTableRule(lines[i + 1])) {
+			flushPara();
+			const headerLine = line;
+			i += 2;
+			const body = [];
+			while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+				body.push(lines[i]);
+				i++;
+			}
+			nodes.push(tableNode(headerLine, body));
+			continue;
+		}
+		const quote = MD_QUOTE_RE.exec(line);
+		if (quote) {
+			flushPara();
+			const inner = [quote[1]];
+			i++;
+			while (i < lines.length) {
+				const next = MD_QUOTE_RE.exec(lines[i]);
+				if (!next) break;
+				inner.push(next[1]);
+				i++;
+			}
+			nodes.push(el("blockquote", {}, [el("p", { dir: "auto" }, inlineSpans(inner.join("\n")))]));
+			continue;
+		}
+		const bullet = MD_BULLET_RE.exec(line);
+		const ordered = MD_ORDERED_RE.exec(line);
+		if (bullet || ordered) {
+			flushPara();
+			const items = [];
+			let anyTask = false;
+			while (i < lines.length) {
+				const m = bullet ? MD_BULLET_RE.exec(lines[i]) : MD_ORDERED_RE.exec(lines[i]);
+				if (!m) break; // a different marker type ends the list
+				const task = MD_TASK_RE.exec(m[1]);
+				const kids = [];
+				if (task) {
+					anyTask = true;
+					const done = task[1] !== " ";
+					kids.push(el("span", { class: `task-check${done ? " done" : ""}`, text: done ? "✓" : "" }));
+					kids.push(...inlineSpans(task[2]));
+				} else {
+					kids.push(...inlineSpans(m[1]));
+				}
+				items.push(el("li", { dir: "auto" }, kids));
+				i++;
+			}
+			nodes.push(el(bullet ? "ul" : "ol", anyTask ? { class: "md-task-list" } : {}, items));
+			continue;
+		}
+		para.push(line);
+		i++;
+	}
+	flushPara();
+	return nodes;
+}
+
+/**
+ * Render markdown text into nodes: fences first (as code blocks), then the
+ * block grammar over each prose run. `keepLineBreaks` makes paragraphs keep
+ * their source line breaks — for payloads that ARE prose but must not reflow.
+ * Images render as link labels (see inlineTokens): this never emits an <img>.
+ */
+function markdownNode(text, { keepLineBreaks = false } = {}) {
+	const frag = document.createDocumentFragment();
+	for (const part of VM.splitFences(typeof text === "string" ? text : "")) {
+		if (part.kind === "code") {
+			frag.append(codeBlockNode(part.lang, part.text));
+			continue;
+		}
+		for (const node of proseBlockNodes(part.text)) {
+			if (keepLineBreaks && node.nodeName === "P") node.style.whiteSpace = "pre-wrap";
+			frag.append(node);
+		}
+	}
+	return frag;
+}
+
+/**
+ * A fenced code block: a header (language + Copy) over a wrapping <pre>. The
+ * Copy button is OMITTED when the platform has no navigator.clipboard — a
+ * button that cannot work is worse than none — and is a real <button>, so it
+ * is Tab-reachable and never hover-gated.
+ */
+function codeBlockNode(lang, source) {
+	const head = el("div", { class: "codeblock-head" });
+	head.append(el("span", { class: "codeblock-lang", text: lang || "text" }));
+	if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+		const btn = el("button", { class: "codeblock-copy", type: "button", text: "Copy", "aria-label": "Copy code to clipboard" });
+		const flash = (label) => {
+			btn.textContent = label;
+			setTimeout(() => {
+				btn.textContent = "Copy";
+			}, 1500);
+		};
+		btn.addEventListener("click", () => {
+			navigator.clipboard.writeText(source).then(() => flash("Copied"), () => flash("Copy failed"));
+		});
+		head.append(btn);
+	}
+	return el("div", { class: "codeblock" }, [head, el("pre", { class: "codeblock-body" }, [el("code", { text: source })])]);
+}
+
+/**
+ * The 11px dim meta line under a message: model · duration · tool-call count
+ * · timestamp. Every piece is optional; the line is omitted entirely when
+ * there is nothing to say.
+ */
+function metaLine(d) {
+	const bits = [];
+	if (d.model) bits.push(d.model);
+	const dur = VM.formatDuration(d.durationMs);
+	if (dur) bits.push(dur);
+	const calls = Array.isArray(d.toolCalls) ? d.toolCalls.length : 0;
+	if (calls > 0) bits.push(`${calls} tool call${calls > 1 ? "s" : ""}`);
+	if (d.ts) bits.push(d.ts);
+	if (bits.length === 0) return null;
+	return el("div", { class: "entry-meta", text: bits.join(" · ") });
+}
+
+/** The node-cache key: the entry's id when it carries one, else index+ts. */
+function transcriptNodeKey(entry, i) {
+	const id = entry && typeof entry === "object" && typeof entry.id === "string" ? entry.id : "";
+	return id || `${i}:${entry ? entry.ts : ""}`;
+}
+
+/**
+ * Render one payload entry — or reuse its cached node — and append it. An
+ * entry that renders nothing (an assistant turn with no prose and no tool
+ * calls) is skipped and not cached: a null node is not a node.
+ */
+function appendEntryNode(box, entries, i) {
+	const key = transcriptNodeKey(entries[i], i);
+	let node = ui.transcriptNodes.get(key);
+	if (!node) {
+		node = entryNode(entries[i]);
+		if (!node) return;
+		ui.transcriptNodes.set(key, node);
+	}
+	box.append(node);
 }
 
 function entryNode(entry) {
@@ -477,24 +754,29 @@ function entryNode(entry) {
 		case "boundary":
 			return el("div", { class: "boundary" }, [el("span", { text: d.text })]);
 		case "user":
-			return el("div", { class: "entry user" }, [el("div", { class: "who", text: "you" }), el("div", { class: "body", text: d.text })]);
+			// User text is plain: pre-wrap, NO markdown pass (matches the
+			// reference's user bubble — a pasted `#` is a `#`, not a heading).
+			return el("div", { class: "entry user" }, [el("div", { class: "body", dir: "auto", text: d.text }), metaLine(d)]);
 		case "assistant": {
 			const calls = d.toolCalls || [];
-			const summary = `assistant${d.model ? ` · ${d.model}` : ""}${calls.length ? ` · ${calls.length} tool call${calls.length > 1 ? "s" : ""}` : ""}`;
-			if (d.collapsed) {
-				return el("details", { class: "collapse entry" }, [
-					el("summary", { text: summary }),
-					el(
-						"div",
-						{ class: "body" },
-						calls.map((c) => el("div", { class: "tool-call", text: `${c.name} ${trunc(safeJson(c.arguments), 240)}` })),
-					),
-				]);
-			}
-			return el("div", { class: "entry assistant" }, [el("div", { class: "who", text: summary }), el("div", { class: "body", text: d.text || "(no prose in the payload)" })]);
+			const meta = metaLine(d);
+			const prose = d.text ? el("div", { class: "md" }, [markdownNode(d.text)]) : null;
+			// Tool calls keep the existing collapsed block until Phase D
+			// replaces it with tool cards.
+			const tools =
+				calls.length > 0
+					? el("details", { class: "collapse tool-calls" }, [
+						el("summary", { text: `${calls.length} tool call${calls.length > 1 ? "s" : ""}` }),
+						el("div", { class: "body" }, calls.map((c) => el("div", { class: "tool-call", text: `${c.name} ${trunc(safeJson(c.arguments), 240)}` }))),
+					])
+					: null;
+			// An assistant turn with neither prose nor calls renders nothing
+			// (or the meta line alone when there is a timestamp to show).
+			if (!prose && !tools) return meta;
+			return el("div", { class: "entry assistant" }, [meta, prose, tools].filter(Boolean));
 		}
 		case "tool-result":
-			return el("details", { class: "collapse entry" }, [el("summary", { text: `tool result${typeof d.durationMs === "number" ? ` · ${d.durationMs} ms` : ""}` }), el("div", { class: "body", text: d.toolCallId || "" })]);
+			return el("details", { class: "collapse entry" }, [el("summary", { text: `tool result${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}` }), el("div", { class: "body", text: d.toolCallId || "" })]);
 		case "system":
 			return el("details", { class: "collapse entry" }, [el("summary", { text: "system" }), el("div", { class: "body", text: d.text })]);
 		case "model":
@@ -558,6 +840,9 @@ function selectPane(paneId) {
 	localStorage.setItem("pi-web.selected", paneId);
 	ui.transcript = null;
 	ui.transcriptError = "";
+	ui.transcriptShown = null; // the DOM no longer shows the previous pane's entries
+	ui.transcriptNodes.clear(); // node keys are per session — never reuse across panes
+	ui.transcriptNodesScope = "";
 	closeTree();
 	render();
 	fetchTranscript();

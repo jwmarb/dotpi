@@ -39,8 +39,11 @@ import {
 	findPendingQuestionnaire,
 	earlierStart,
 	formatAgo,
+	formatDuration,
 	groupSessions,
 	initialWindow,
+	inlineTokens,
+	isTableRule,
 	orderTree,
 	parseQuestions,
 	parseSSE,
@@ -49,15 +52,20 @@ import {
 	refusalText,
 	resolveTheme,
 	runIdFromName,
+	safeUrl,
 	shortCwd,
 	serializeSubagentsToggle,
 	shortCwd,
+	splitFences,
+	splitRow,
 	SUBAGENTS_DEFAULT,
 	SUBAGENTS_TOGGLE_KEY,
 	THEME_DARK_IDS,
 	THEME_IDS,
 	THEME_KEY,
 	themeMetaColor,
+	toolCallPreview,
+	transcriptAppend,
 	validateAnswers,
 	validateThemeId,
 } from "./web/assets/view-model.js";
@@ -721,5 +729,264 @@ describe("themes.css ↔ THEME_IDS (drift guard)", () => {
 
 	test("themes.css defines at least 13 data-theme blocks", () => {
 		expect((css.match(/\[data-theme="/g) ?? []).length).toBeGreaterThanOrEqual(13);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Phase C — markdown helpers, formatting, incremental rendering
+// ---------------------------------------------------------------------------
+
+describe("splitFences", () => {
+	test("splits prose and fenced code in source order, keeping the info string as lang", () => {
+		expect(splitFences("before\n```ts\nconst a = 1;\n```\nafter")).toEqual([
+			{ kind: "prose", text: "before" },
+			{ kind: "code", lang: "ts", text: "const a = 1;" },
+			{ kind: "prose", text: "after" },
+		]);
+	});
+
+	test("an unbalanced fence runs to EOF — a streaming half-block still renders", () => {
+		expect(splitFences("a\n```py\nx\ny")).toEqual([
+			{ kind: "prose", text: "a" },
+			{ kind: "code", lang: "py", text: "x\ny" },
+		]);
+	});
+
+	test("a fence of a different character does not close the block", () => {
+		expect(splitFences("```\na\n~~~\nb\n```")).toEqual([{ kind: "code", lang: "", text: "a\n~~~\nb" }]);
+	});
+
+	test("tilde fences work like backtick ones", () => {
+		expect(splitFences("~~~sh\necho hi\n~~~\ntail")).toEqual([
+			{ kind: "code", lang: "sh", text: "echo hi" },
+			{ kind: "prose", text: "tail" },
+		]);
+	});
+
+	test("empty text yields no parts; a non-string never throws", () => {
+		expect(splitFences("")).toEqual([]);
+		expect(splitFences(undefined)).toEqual([]);
+	});
+});
+
+describe("safeUrl", () => {
+	test("accepts http, https, mailto — normalized through new URL", () => {
+		expect(safeUrl("https://example.com/x")).toBe("https://example.com/x");
+		expect(safeUrl("http://example.com")).toBe("http://example.com/");
+		expect(safeUrl("mailto:a@b.c")).toBe("mailto:a@b.c");
+		expect(safeUrl("HTTPS://EXAMPLE.COM")).toBe("https://example.com/");
+	});
+
+	test("rejects script-bearing schemes", () => {
+		for (const raw of ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,x", "vbscript:msgbox", "file:///etc/passwd", "blob:https://x/y"]) {
+			expect(safeUrl(raw)).toBeNull();
+		}
+	});
+
+	test("rejects protocol-relative and relative targets", () => {
+		expect(safeUrl("//cdn/x")).toBeNull();
+		expect(safeUrl("/abs/path")).toBeNull();
+		expect(safeUrl("rel/path")).toBeNull();
+		expect(safeUrl("#anchor")).toBeNull();
+		expect(safeUrl("")).toBeNull();
+		expect(safeUrl("   ")).toBeNull();
+	});
+
+	test("scheme-obfuscated variants do not slip through", () => {
+		expect(safeUrl("java\nscript:alert(1)")).toBeNull();
+		expect(safeUrl("jav\tascript:alert(1)")).toBeNull();
+	});
+
+	test("non-strings are null", () => {
+		expect(safeUrl(null)).toBeNull();
+		expect(safeUrl(undefined)).toBeNull();
+		expect(safeUrl(42)).toBeNull();
+	});
+});
+
+describe("inlineTokens", () => {
+	test("plain text is one text token; adjacent plain runs merge", () => {
+		expect(inlineTokens("hello world")).toEqual([{ type: "text", text: "hello world" }]);
+		expect(inlineTokens("2 * 3 = 6")).toEqual([{ type: "text", text: "2 * 3 = 6" }]);
+		expect(inlineTokens("")).toEqual([]);
+	});
+
+	test("XSS: an html tag is inert text — one token, no element shape", () => {
+		expect(inlineTokens("<img src=x onerror=alert(1)>")).toEqual([{ type: "text", text: "<img src=x onerror=alert(1)>" }]);
+	});
+
+	test("XSS: a javascript: link keeps its label and carries NO href", () => {
+		const toks = inlineTokens("[x](javascript:alert(1))");
+		expect(toks).toEqual([{ type: "link", text: "x" }]);
+		expect("href" in toks[0]!).toBe(false);
+	});
+
+	test("XSS: data: and vbscript: targets are refused the same way", () => {
+		expect(inlineTokens("[x](data:text/html,y)")).toEqual([{ type: "link", text: "x" }]);
+		expect(inlineTokens("[x](vbscript:msgbox)")).toEqual([{ type: "link", text: "x" }]);
+		expect(inlineTokens("[x](//cdn/x)")).toEqual([{ type: "link", text: "x" }]);
+	});
+
+	test("http/https/mailto links keep their href", () => {
+		expect(inlineTokens("[docs](https://example.com/a?b=1)")).toEqual([{ type: "link", text: "docs", href: "https://example.com/a?b=1" }]);
+		expect(inlineTokens("[mail](mailto:a@b.c)")).toEqual([{ type: "link", text: "mail", href: "mailto:a@b.c" }]);
+		// a title after the URL is not part of it
+		expect(inlineTokens('[t](https://ok "the title")')).toEqual([{ type: "link", text: "t", href: "https://ok/" }]);
+	});
+
+	test("images render as their label — never an img", () => {
+		expect(inlineTokens("![alt text](https://x/y.png)")).toEqual([{ type: "link", text: "alt text", href: "https://x/y.png" }]);
+		expect(inlineTokens("![](https://x/y.png)")).toEqual([{ type: "link", text: "https://x/y.png", href: "https://x/y.png" }]);
+		expect(inlineTokens("![x](javascript:alert(1))")).toEqual([{ type: "link", text: "x" }]);
+	});
+
+	test("code spans win over emphasis inside them", () => {
+		expect(inlineTokens("use `a **b** c` here")).toEqual([
+			{ type: "text", text: "use " },
+			{ type: "code", text: "a **b** c" },
+			{ type: "text", text: " here" },
+		]);
+	});
+
+	test("bold and em tokenize; intraword underscores stay text", () => {
+		expect(inlineTokens("**bold** and *em* and _em2_")).toEqual([
+			{ type: "bold", text: "bold" },
+			{ type: "text", text: " and " },
+			{ type: "em", text: "em" },
+			{ type: "text", text: " and " },
+			{ type: "em", text: "em2" },
+		]);
+		expect(inlineTokens("snake_case_word")).toEqual([{ type: "text", text: "snake_case_word" }]);
+	});
+});
+
+describe("splitRow / isTableRule", () => {
+	test("a pipe row splits into trimmed cells, outer pipes optional", () => {
+		expect(splitRow("| a | b | c |")).toEqual(["a", "b", "c"]);
+		expect(splitRow("a | b")).toEqual(["a", "b"]);
+		expect(splitRow("| a |  | c |")).toEqual(["a", "", "c"]);
+		expect(splitRow("no pipes")).toEqual(["no pipes"]);
+		expect(splitRow("   ")).toEqual([""]);
+	});
+
+	test("delimiter rows are rules; content rows are not", () => {
+		expect(isTableRule("| --- | --- |")).toBe(true);
+		expect(isTableRule("|:--|--:|")).toBe(true);
+		expect(isTableRule("|-|-|")).toBe(true);
+		expect(isTableRule("|---")).toBe(true); // single-column rule
+		expect(isTableRule("| a | b |")).toBe(false);
+		expect(isTableRule("| --- | x |")).toBe(false);
+		expect(isTableRule("")).toBe(false);
+		expect(isTableRule("| |")).toBe(false);
+	});
+});
+
+describe("formatDuration", () => {
+	test("the documented forms", () => {
+		expect(formatDuration(812)).toBe("812 ms");
+		expect(formatDuration(4200)).toBe("4.2 s");
+		expect(formatDuration(128_000)).toBe("2m 08s");
+	});
+
+	test("boundaries and shapes", () => {
+		expect(formatDuration(0)).toBe("0 ms");
+		expect(formatDuration(999)).toBe("999 ms");
+		expect(formatDuration(1000)).toBe("1 s"); // a dead .0 second is dropped
+		expect(formatDuration(59_949)).toBe("59.9 s");
+		expect(formatDuration(59_950)).toBe("0m 59s"); // rolls into the minute form, not \"60 s\"
+		expect(formatDuration(3_723_000)).toBe("1h 02m");
+	});
+
+	test("non-numbers and nonsense are empty, never NaN", () => {
+		expect(formatDuration(undefined)).toBe("");
+		expect(formatDuration(null)).toBe("");
+		expect(formatDuration("4200")).toBe("");
+		expect(formatDuration(NaN)).toBe("");
+		expect(formatDuration(Infinity)).toBe("");
+		expect(formatDuration(-5)).toBe("");
+	});
+});
+
+describe("toolCallPreview", () => {
+	test("bash previews its command", () => {
+		expect(toolCallPreview("bash", { command: "ls -la" })).toBe("ls -la");
+	});
+
+	test("file tools preview the file: file → files[0].file → path", () => {
+		expect(toolCallPreview("read", { file: "a.ts" })).toBe("a.ts");
+		expect(toolCallPreview("write", { files: [{ file: "b.ts" }, { file: "c.ts" }] })).toBe("b.ts");
+		expect(toolCallPreview("edit", { path: "d.ts" })).toBe("d.ts");
+	});
+
+	test("grep/find preview the pattern", () => {
+		expect(toolCallPreview("grep", { pattern: "innerHTML" })).toBe("innerHTML");
+		expect(toolCallPreview("find", { pattern: "*.ts" })).toBe("*.ts");
+	});
+
+	test("questionnaire previews the first question's label", () => {
+		expect(toolCallPreview("questionnaire", { questions: [{ label: "Direction", options: [] }] })).toBe("Direction");
+		expect(toolCallPreview("questionnaire", { questions: [] })).toBe("");
+	});
+
+	test("an unknown tool falls back to the first string-ish value", () => {
+		expect(toolCallPreview("websearch", { query: "pi-web", limit: 5 })).toBe("pi-web");
+		expect(toolCallPreview("mystery", { n: 7 })).toBe("7");
+	});
+
+	test("missing or empty args give an empty preview, never a throw", () => {
+		expect(toolCallPreview("bash", undefined)).toBe("");
+		expect(toolCallPreview("bash", {})).toBe("");
+		expect(toolCallPreview("bash", { command: "   " })).toBe("");
+		expect(toolCallPreview("bash", { command: "line1\nline2" })).toBe("line1 line2"); // flattened to one line
+		const long = toolCallPreview("bash", { command: "x".repeat(200) });
+		expect(long).toHaveLength(121); // 120 chars + the ellipsis
+		expect(long.endsWith("…")).toBe(true);
+	});
+});
+
+describe("transcriptAppend", () => {
+	const e = (id: string) => ({ kind: "message", id, ts: `t-${id}` });
+
+	test("a pure tail-extension appends from prev.length", () => {
+		const prev = [e("a"), e("b")];
+		const next = [e("a"), e("b"), e("c"), e("d")];
+		expect(transcriptAppend(prev, next, 0)).toEqual({ mode: "append", from: 2 });
+	});
+
+	test("an unchanged payload is a zero-entry append — a no-op paint, not a rebuild", () => {
+		const prev = [e("a"), e("b")];
+		expect(transcriptAppend(prev, prev, 0)).toEqual({ mode: "append", from: 2 });
+		expect(transcriptAppend(prev, [...prev], 0)).toEqual({ mode: "append", from: 2 });
+	});
+
+	test("a shorter payload (cap eviction or rewrite) rebuilds", () => {
+		expect(transcriptAppend([e("a"), e("b")], [e("a")], 0)).toEqual({ mode: "rebuild" });
+	});
+
+	test("a changed prefix rebuilds — even when the tail matches", () => {
+		// a compaction rewrite / head eviction shifts every id: index 0 differs
+		expect(transcriptAppend([e("a"), e("b")], [e("z"), e("b"), e("c")], 0)).toEqual({ mode: "rebuild" });
+	});
+
+	test("a same-length rewrite rebuilds", () => {
+		expect(transcriptAppend([e("a"), e("b")], [e("a"), e("z")], 0)).toEqual({ mode: "rebuild" });
+	});
+
+	test("entries without ids key on kind+ts", () => {
+		const prev = [
+			{ kind: "message", ts: "t1" },
+			{ kind: "message", ts: "t2" },
+		];
+		const next = [...prev, { kind: "tool_result", ts: "t3" }];
+		expect(transcriptAppend(prev, next, 0)).toEqual({ mode: "append", from: 2 });
+		const rewritten = [{ kind: "message", ts: "tX" }, prev[1]];
+		expect(transcriptAppend(prev, rewritten, 0)).toEqual({ mode: "rebuild" });
+	});
+
+	test("a non-array or a bogus window start rebuilds", () => {
+		expect(transcriptAppend(null, [e("a")], 0)).toEqual({ mode: "rebuild" });
+		expect(transcriptAppend([e("a")], undefined, 0)).toEqual({ mode: "rebuild" });
+		expect(transcriptAppend([e("a")], [e("a")], -1)).toEqual({ mode: "rebuild" });
+		expect(transcriptAppend([e("a")], [e("a")], 1.5)).toEqual({ mode: "rebuild" });
 	});
 });
