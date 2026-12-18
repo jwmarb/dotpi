@@ -359,6 +359,19 @@ describe("applyEvent", () => {
 		expect(s2.dirtyPanes).toEqual([]);
 	});
 
+	test("W7: an `append` frame marks the pane dirty so the open transcript refetches", () => {
+		// The daemon's tailer reports growth; the client's job is to refetch, not to
+		// render text it was never sent. One dirty entry per pane, deduplicated.
+		const s1 = applyEvent(emptyState, { event: "append", data: '{"pane":"w1:p1","kind":"append"}' });
+		expect(s1.dirtyPanes).toEqual(["w1:p1"]);
+		const s2 = applyEvent(s1, { event: "append", data: '{"pane":"w1:p1","kind":"rewrite"}' });
+		expect(s2.dirtyPanes).toEqual(["w1:p1"]); // already dirty: not twice
+		// Metadata only — the frame carries no transcript text to leak.
+		expect(JSON.stringify(s1)).not.toMatch(/secret|sk-/);
+		// A malformed frame is noted, never thrown (the other arms' rule).
+		expect(() => applyEvent(emptyState, { event: "append", data: "{not json" })).not.toThrow();
+		expect(applyEvent(emptyState, { event: "append", data: "{}" }).dirtyPanes).toEqual([]);
+	});
 	test("frame ids are captured for Last-Event-ID replay", () => {
 		const s1 = applyEvent(emptyState, { id: "41", event: "ready", data: '{"pid":123}' });
 		expect(s1.lastEventId).toBe("41");

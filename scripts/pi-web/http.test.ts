@@ -222,13 +222,45 @@ describe("control × state is enforced SERVER-side (D10) — 409 + the reason", 
 	test("POST /api/answer WITH a pending questionnaire ⇒ 200", async () => {
 		const { deps, calls } = makeDeps({ paneState: async () => ({ status: "blocked", pending: true }) });
 		const res = await createApp(deps)(
-			new Request("http://h/api/answer", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", answers: {} }) }),
+			new Request("http://h/api/answer", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", answers: [{ option: 0 }] }) }),
 			fakeServer(),
 		);
 		expect(res.status).toBe(200);
 		expect(calls.some((c) => c.startsWith("answer:"))).toBe(true);
 	});
 
+	test("W2: a malformed `answers` (missing / non-array) is a 422 refusal — never a throw out of the handler", async () => {
+		// `validateAnswers` reads `answers.length` and `"other" in t`; an untyped
+		// non-array used to throw a TypeError, which rejected the request (a 500 at
+		// best, a dead socket under Bun). The gate is here, before the control.
+		for (const body of [{ pane: "w1:p1" }, { pane: "w1:p1", answers: {} }, { pane: "w1:p1", answers: "nope" }, { pane: "w1:p1", answers: null }]) {
+			const { deps, calls } = makeDeps({ paneState: async () => ({ status: "working", pending: true }) });
+			const res = await createApp(deps)(
+				new Request("http://h/api/answer", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify(body) }),
+				fakeServer(),
+			);
+			expect(res.status, JSON.stringify(body)).toBe(422);
+			expect((await res.json()).error).toBe("bad-answers");
+			expect(calls).toHaveLength(0); // the control never ran
+		}
+	});
+
+	test("W2: a control that THROWS is a 500 JSON body, not a rejected request", async () => {
+		const { deps } = makeDeps({
+			controls: {
+				...fakeControls(),
+				prompt: async () => {
+					throw new Error("boom sk-ant-secretvalue");
+				},
+			},
+		});
+		const res = await createApp(deps)(
+			new Request("http://h/api/prompt", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", text: "hi" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(500);
+		expect((await res.json()).error).toBe("internal-error");
+	});
 	test("POST /api/cancel with a pending questionnaire ⇒ 200 — the cancel control runs (#7: /api/cancel → controls.cancel → bridge.cancel, one esc)", async () => {
 		// A questionnaire reads `working` in the field (0/20 `blocked` — spikes §Step 4);
 		// the matrix gates `cancel` on `pending`, so this is the honest cell.
@@ -253,13 +285,39 @@ describe("control × state is enforced SERVER-side (D10) — 409 + the reason", 
 		expect(calls).toHaveLength(0); // the gate ran BEFORE the control
 	});
 
-	test("stop is a lifecycle control: allowed in every state, gating is in lifecycle.stopSession", async () => {
-		const { deps } = makeDeps({ paneState: async () => ({ status: "working", pending: true }) });
+	test("W3: stop with force but NO confirm is refused — the live pane is never closed on an unconfirmed force", async () => {
+		// The old rule pushed `force-close` whenever `force===true`, so this POST ran
+		// force-close with confirmed:false and closed a pane that was still alive.
+		for (const status of ["idle", "done", "working"] as const) {
+			const { deps, calls } = makeDeps({ paneState: async () => ({ status, pending: false }) });
+			const res = await createApp(deps)(
+				new Request("http://h/api/session/stop", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", force: true }) }),
+				fakeServer(),
+			);
+			expect(res.status, status).toBe(422);
+			expect((await res.json()).error, status).toBe("confirm-required");
+			expect(calls, status).toHaveLength(0); // the control never ran
+		}
+	});
+
+	test("W3: stop with force AND confirm reaches the control (the matrix's forceClose entry allowed it)", async () => {
+		const { deps, calls } = makeDeps({ paneState: async () => ({ status: "idle", pending: false }) });
 		const res = await createApp(deps)(
-			new Request("http://h/api/session/stop", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", force: true }) }),
+			new Request("http://h/api/session/stop", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1", force: true, confirmed: true }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(calls.some((c) => c.startsWith("stop:"))).toBe(true);
+	});
+
+	test("stop is a lifecycle control: allowed in every state, gating is in lifecycle.stopSession", async () => {
+		const { deps, calls } = makeDeps({ paneState: async () => ({ status: "working", pending: true }) });
+		const res = await createApp(deps)(
+			new Request("http://h/api/session/stop", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w1:p1" }) }),
 			fakeServer(),
 		);
 		expect(res.status).toBe(200); // 409 only from lifecycle.stopSession's confirm rule, not the matrix
+		expect(calls.some((c) => c.startsWith("stop:"))).toBe(true);
 	});
 });
 
@@ -303,6 +361,20 @@ describe("SSE (amendment 1: the 10s idle timeout must be lifted)", () => {
 		const dec = new TextDecoder();
 		const first = dec.decode(await reader.read().then((r) => r.value!));
 		expect(first).toContain("event: ready");
+	});
+
+	test("W11: closing the stream unsubscribes — a dead EventSource leaks no subscriber and gets no fan-out", async () => {
+		const { deps } = makeDeps();
+		const app = createApp(deps);
+		const res = await app(new Request("http://h/api/events", { headers: bearer(TOKEN) }), fakeServer());
+		const reader = res.body!.getReader();
+		await reader.read(); // the ready frame: the subscription is live
+		// The deps' own bookkeeping: one subscriber while the stream is open.
+		expect((deps.events as unknown as { size(): number }).size()).toBe(1);
+		await reader.cancel();
+		expect((deps.events as unknown as { size(): number }).size()).toBe(0); // cancel() ran the unsubscribe
+		// And a later publish writes nowhere (no throw into a dead stream).
+		expect(() => (deps.events as unknown as { publish(e: string, d: string): void }).publish("status", "{}")).not.toThrow();
 	});
 });
 

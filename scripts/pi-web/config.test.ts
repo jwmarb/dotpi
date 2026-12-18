@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 
-import { DEFAULT_CONFIG, firewallRule, isWildcardBind, loadConfig, parseConfig, resolveBind } from "./config.js";
+import { DEFAULT_CONFIG, firewallRule, isWildcardBind, loadConfig, parseConfig, readTlsPem, resolveBind } from "./config.js";
 import type { Config } from "./config.js";
 
 /** A config built over the defaults, for the bind tests. */
@@ -211,5 +211,54 @@ describe("firewallRule (the elevated operator step, scoped)", () => {
 		expect(firewallRule(8791)).toContain("-LocalPort 8791");
 		expect(firewallRule(8791)).toContain("-Profile Private");
 		expect(firewallRule(9000)).toContain("-LocalPort 9000");
+	});
+});
+describe("readTlsPem (W9: the config names PATHS, so they are read)", () => {
+	const tlsCfg = (cert: string, key: string): Config => cfg({ trust: "lan-tls", tls: { cert, key } });
+	/** A dir that exists and holds neither file. */
+	const tempDir = mkdtempSync(join(tmpdir(), "pi-web-tls-"));
+
+	test("both files are READ and their PEM strings pass through, in order", () => {
+		const read = new Map<string, string>([
+			["C:\\cert.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"],
+			["C:\\key.pem", "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----"],
+		]);
+		const asked: string[] = [];
+		const r = readTlsPem(tlsCfg("C:\\cert.pem", "C:\\key.pem"), (path) => {
+			asked.push(path);
+			return read.get(path)!;
+		});
+		expect(r.ok).toBe(true);
+		expect(asked).toEqual(["C:\\cert.pem", "C:\\key.pem"]);
+		if (r.ok) {
+			expect(r.tls.cert).toBe(read.get("C:\\cert.pem"));
+			expect(r.tls.key).toBe(read.get("C:\\key.pem"));
+		}
+	});
+
+	test("an unreadable path is a NAMED refusal carrying the field, the path and the errno", () => {
+		const r = readTlsPem(tlsCfg("C:\\cert.pem", "C:\\key.pem"), () => {
+			throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+		});
+		expect(r.ok).toBe(false);
+		if (!r.ok) {
+			expect(r.code).toBe("lan-tls-unreadable-tls");
+			expect(r.reason).toContain("tls.cert");
+			expect(r.reason).toContain("C:\\cert.pem");
+			expect(r.reason).toContain("ENOENT");
+			expect(r.firewallHint).toBe(firewallRule(DEFAULT_CONFIG.port));
+		}
+	});
+
+	test("an empty PEM file refuses too — an empty cert is not a certificate", () => {
+		const r = readTlsPem(tlsCfg("C:\\cert.pem", "C:\\key.pem"), (path) => (path.endsWith("key.pem") ? "" : "-----BEGIN CERTIFICATE-----"));
+		expect(r.ok).toBe(false);
+		if (!r.ok) expect(r.reason).toContain("tls.key");
+	});
+
+	test("the default reader reads the real filesystem (a missing file refuses, it does not throw)", () => {
+		const r = readTlsPem(tlsCfg(join(tempDir, "absent-cert.pem"), join(tempDir, "absent-key.pem")));
+		expect(r.ok).toBe(false);
+		if (!r.ok) expect(r.code).toBe("lan-tls-unreadable-tls");
 	});
 });

@@ -28,15 +28,19 @@
  * Run from the repo root: `bun test scripts/pi-web/daemon.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { buildSessionsPayload, runMetaFor, serve, transcriptPayload } from "./daemon.js";
+import { writeTokenFile } from "./auth.js";
+import { defaultCliCall } from "./herdr-socket.js";
 import type { HerdrEvent, HerdrSocket, SocketReply, SubscriptionSpec } from "./herdr-socket.js";
+import { createApp } from "./http.js";
 import type { AppDeps } from "./http.js";
+import type { SnapshotPane } from "./snapshot.js";
 import { snapshotFromReply } from "./snapshot.js";
 import type { PaneObservation } from "./webhook.js";
 import { boundaryFor, groupSessions } from "./web/assets/view-model.js";
@@ -384,7 +388,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	clocks?: { now(): number; sleep(ms: number): Promise<void> },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -402,7 +406,7 @@ async function withDaemon(
 					app = opts.app; // capture the wired app — the tests drive the REAL deps
 					return { urls: [], port: 0, url: "http://contract.fake", close() {} };
 				},
-				...clocks,
+				...extraSeams,
 			},
 		});
 		expect(result.fatal).toBeUndefined();
@@ -703,4 +707,242 @@ describe("daemon × herdr wire contract (protocol §4) — the REAL calls, no li
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+});
+
+// ---------------------------------------------------------------------------
+// The reviewer's in-scope Warnings — the daemon's OWN wiring, pinned
+// ---------------------------------------------------------------------------
+//
+// Each of these is a bug that passed a green suite because the tests injected
+// fake EFFECTS and never drove the daemon's real `serve()` wiring.
+
+/** The `token` file path under the temp agent dir `withDaemon` points at. */
+const tokenPath = (): string => join(process.env.PI_CODING_AGENT_DIR ?? "", "pi-web", "token");
+
+describe("W4: token rotation revokes a RUNNING daemon", () => {
+	test("`token --rotate` takes effect without a restart — the old token stops authenticating", async () => {
+		await withDaemon({ snapshots: [snapshotReply([])] }, async (app) => {
+			const stale = "0123456789abcdef0123456789abcdef";
+			writeTokenFile(tokenPath(), stale);
+			expect(app.token()).toBe(stale);
+
+			const rotated = "fedcba9876543210fedcba9876543210";
+			writeTokenFile(tokenPath(), rotated);
+			expect(app.token()).toBe(rotated); // read per request, not closed over at startup
+
+			// And that is the auth middleware's own subject: the stolen token is dead
+			// and the new one is alive, with no restart in between.
+			const bearer = (t: string): HeadersInit => ({ authorization: `Bearer ${t}` });
+			const fakeServer = { timeout: () => undefined };
+			const dead = await createApp(app)(new Request("http://h/api/sessions", { headers: bearer(stale) }), fakeServer);
+			expect(dead.status).toBe(401);
+			const alive = await createApp(app)(new Request("http://h/api/sessions", { headers: bearer(rotated) }), fakeServer);
+			expect(alive.status).toBe(200);
+		});
+	});
+});
+
+describe("W5: the D1 alert rolls up to the parent — one alert per parent, not N", () => {
+	test("a child's pending question alerts the PARENT, once, with the parent's metadata", async () => {
+		const observed: PaneObservation[] = [];
+		const panes: SnapshotPane[] = [
+			{ paneId: "w5:p1", focused: false, status: "idle", label: "parent-label", name: "parent-session", sessionPath: "C:\\x\\agent\\sessions\\--C--x--\\s.jsonl" },
+			{ paneId: "w5:p65", focused: false, status: "working", label: "worker sub-b545", name: "worker-sub-b545", sessionPath: "C:\\x\\agent\\subagent-runs\\sub-b545\\s.jsonl" },
+		];
+		await buildSessionsPayload(panes, {
+			metaFor: metaForOwner("w5:p1"), // the fixture's child w5:p65 is run sub-b545
+			questionnaireOf: async (paneId) => ({ pending: paneId === "w5:p65", modalDisabled: false }),
+			busyInfo: () => ({ ...IDLE_BUSY }),
+			observe: (o) => observed.push(o),
+		});
+		// ONE observation, on the PARENT: the old code observed the CHILD, so N
+		// children with open questions fired N alerts for one parent (D1's storm).
+		expect(observed).toEqual([{ pane: "w5:p1", session: "parent-session", label: "parent-label", status: "idle", pending: true }]);
+	});
+
+	test("a quiet tree still alerts once per pane, with the pane's own pending", async () => {
+		const observed: PaneObservation[] = [];
+		await buildSessionsPayload(snapshot.panes, {
+			metaFor: metaForOwner("w5:p1"),
+			questionnaireOf: async () => ({ pending: false, modalDisabled: false }),
+			busyInfo: () => ({ ...IDLE_BUSY }),
+			observe: (o) => observed.push(o),
+		});
+		expect(observed.find((o) => o.pane === "w5:p1")?.pending).toBe(false);
+	});
+
+	test("an orphan child (no live parent) alerts for ITSELF — a pending question is never invisible", async () => {
+		const observed: PaneObservation[] = [];
+		await buildSessionsPayload(snapshot.panes, {
+			metaFor: metaForOwner("w5:p99"), // names a pane that is not in the snapshot
+			questionnaireOf: async (paneId) => ({ pending: paneId === "w5:p65", modalDisabled: false }),
+			busyInfo: () => ({ ...IDLE_BUSY }),
+			observe: (o) => observed.push(o),
+		});
+		expect(observed.find((o) => o.pane === "w5:p65")?.pending).toBe(true);
+	});
+});
+
+describe("W6: the D7 queue arbitrates the daemon's mutating controls", () => {
+	test("an abort on a pane a prompt is delivering into is refused — no interleaved keystrokes", async () => {
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle" }])],
+				replies: { "pane.send_text": { ok: true, result: { type: "ok" } }, "pane.send_keys": { ok: true, result: { type: "ok" } } },
+			},
+			async (app, { rec }) => {
+				// `deliverPrompt` takes its lease synchronously on entry, so it is held
+				// by the time this line returns.
+				const inFlight = app.controls.prompt("w5:p1", "hello");
+				const aborted = await app.controls.abort("w5:p1");
+				expect(aborted.ok).toBe(false);
+				expect(aborted.code).toBe("lease-held"); // D7: structured refusal, never last-write-wins
+				expect(rec.calls.filter((c) => c.method === "pane.send_keys" && JSON.stringify(c.params.keys) === JSON.stringify(["esc"]))).toHaveLength(0);
+				await inFlight;
+				const after = await app.controls.abort("w5:p1"); // released: the lease did not leak
+				expect(after.ok).toBe(true);
+			},
+			{ ...makeClocks(), cliCall: async () => ({ ok: true, result: { type: "ok" } }) },
+		);
+	});
+});
+
+describe("W7: the transcript is parsed once per growth, and growth streams", () => {
+	test("a growing transcript publishes an `append` SSE event and the row re-reads it", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w7-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: jsonl } }])] },
+				async (app) => {
+					const first = (await app.sessions()) as { panes: { pending: boolean }[] };
+					expect(first.panes[0]!.pending).toBe(false);
+
+					// pi appends a questionnaire; the tailer must see the growth.
+					writeFileSync(jsonl, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+					const second = (await app.sessions()) as { panes: { pending: boolean }[] };
+					expect(second.panes[0]!.pending).toBe(true); // the cached branch was invalidated
+
+					// …and the UI is told without polling: `append` on the bus, metadata only.
+					const ring = (app.events as unknown as { ring: { since(id: number): { event: string; data: string }[] } }).ring;
+					const appends = ring.since(0).filter((item) => item.event === "append");
+					expect(appends.length).toBeGreaterThan(0);
+					expect(JSON.parse(appends[0]!.data)).toEqual({ pane: "w5:p1", kind: "append" });
+				},
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("W13: a model/thinking switch is proven from the transcript (D10)", () => {
+	/** The CLI arm lands the pane's Enters; `lines` are what the transcript gains. */
+	const cliWriting = (jsonl: string, lines: readonly string[]): typeof defaultCliCall => {
+		let written = false;
+		return (async () => {
+			if (!written) {
+				written = true;
+				for (const line of lines) appendFileSync(jsonl, `${line}\n`, "utf8");
+			}
+			return { ok: true, result: { type: "ok" } };
+		}) as unknown as typeof defaultCliCall;
+	};
+
+	const userLine = (id: string, text: string): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId: null, type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+	// The switch entry hangs off the user entry: `activeBranch` walks leaf→root, so
+	// two independent roots would leave the user entry off the served branch.
+	const modelChangeLine = (id: string, parentId: string): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "model_change", provider: "eagle", modelId: "gpt-x" });
+	const thinkingLine = (id: string, parentId: string): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "thinking_level_change", level: "high" });
+
+	test("setModel returns proof \"transcript\" when the model_change entry lands", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])], replies: { "pane.send_text": { ok: true, result: { type: "ok" } } } },
+				async (app, { rec }) => {
+					const outcome = (await app.controls.setModel("w5:p1", "gpt-x")) as { ok: boolean; proof?: string; code?: string; reason?: string };
+					expect(outcome.ok).toBe(true);
+					expect(outcome.proof).toBe("transcript"); // D10: proven from the branch, not from an `ok`
+					// It rode the prompt recipe: staged text, then the CLI Enters.
+					expect(rec.calls.some((c) => c.method === "pane.send_text")).toBe(true);
+				},
+				{ ...makeClocks(), cliCall: cliWriting(jsonl, [userLine("u1", "/model gpt-x"), modelChangeLine("m1", "u1")]) },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("setThinking proves a thinking_level_change entry (analytics records it as `unknown` + the raw line)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])], replies: { "pane.send_text": { ok: true, result: { type: "ok" } } } },
+				async (app) => {
+					const outcome = (await app.controls.setThinking("w5:p1", "high")) as { ok: boolean; proof?: string };
+					expect(outcome.proof).toBe("transcript");
+				},
+				{ ...makeClocks(), cliCall: cliWriting(jsonl, [userLine("u1", "/thinking high"), thinkingLine("t1", "u1")]) },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a switch that never lands is reported UNVERIFIED — delivered is not verified", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])], replies: { "pane.send_text": { ok: true, result: { type: "ok" } } } },
+				async (app, { log }) => {
+					const outcome = (await app.controls.setModel("w5:p1", "gpt-x")) as { ok: boolean; proof?: string; reason?: string };
+					expect(outcome.ok).toBe(true); // the COMMAND was delivered…
+					expect(outcome.proof).toBe("unverified"); // …but the switch is not proven
+					expect(outcome.reason).toMatch(/model_change/);
+					expect(log.join("\n")).toContain("UNVERIFIED");
+				},
+				{ ...makeClocks(), cliCall: cliWriting(jsonl, [userLine("u1", "/model gpt-x")]) },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("W1 at the daemon seam: `not_found` is herdr's own answer, not a snapshot reading", () => {
+	test("a `done` pane whose agent is GONE closes; a `done` pane whose agent is alive does not", async () => {
+		const gone = await withStop({ replies: { "agent.get": { ok: false, code: "agent_not_found", message: "gone" } } });
+		expect(gone.paneClosed).toBe(true);
+		const alive = await withStop({ replies: { "agent.get": { ok: true, result: { type: "agent", agent: { pane_id: "w5:p1", agent_status: "done" } } } } });
+		expect(alive.paneClosed).toBe(false); // the turn ended; the agent is alive: no close
+	});
+
+	/** One drain over a `done` pane, with `agent.get` scripted as given. */
+	async function withStop(script: { replies: Record<string, SocketReply> }): Promise<{ paneClosed: boolean; stepsRun: string[]; code?: string }> {
+		let outcome: { paneClosed: boolean; stepsRun: string[]; code?: string } = { paneClosed: false, stepsRun: [] };
+		await withDaemon(
+			{
+				// The snapshot always says `done`; only `agent.get` can prove absence.
+				snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "done" }])],
+				replies: { "pane.send_keys": { ok: true, result: { type: "ok" } }, "pane.close": { ok: true, result: { type: "ok" } }, ...script.replies },
+			},
+			async (app) => {
+				const res = (await app.controls.stopSession("w5:p1", { confirmed: true })) as { ok: boolean; paneClosed?: boolean; stepsRun?: string[]; code?: string };
+				outcome = { paneClosed: res.paneClosed === true, stepsRun: res.stepsRun ?? [], code: res.code };
+			},
+			makeClocks(),
+		);
+		return outcome;
+	}
 });

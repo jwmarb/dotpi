@@ -141,7 +141,8 @@ export interface PaneState {
 /** The control verbs, wired to the control modules by daemon.ts. */
 export interface Controls {
 	prompt(pane: string, text: string): Promise<ControlResult>;
-	answer(pane: string, answers: unknown): Promise<ControlResult>;
+	/** W2: the wire's `answers` array — validated here, never assumed shaped. */
+	answer(pane: string, answers: readonly unknown[]): Promise<ControlResult>;
 	/** #7 (D6's measured cancel verb): one `esc` → `cancelled:true`. Not the stop pipeline. */
 	cancel(pane: string): Promise<ControlResult>;
 	abort(pane: string): Promise<ControlResult>;
@@ -249,6 +250,20 @@ export function createApp(deps: AppDeps): AppHandler {
 }
 
 async function routeApi(deps: AppDeps, req: Request, url: URL, path: string, server: BunServerLike, cors: Record<string, string>): Promise<Response> {
+	// W2: a control that THROWS (a malformed body reaching a validator that assumes
+	// a shape) is a 500 with a JSON body, never a rejected promise: Bun turns a
+	// throwing fetch handler into a connection error, and the client sees a dead
+	// socket instead of the refusal it can render.
+	try {
+		return await routeApiInner(deps, req, url, path, server, cors);
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		deps.log?.(`500 on ${req.method} ${path}: ${redact(message)}`);
+		return withCors(json(500, { error: "internal-error", reason: err instanceof Error ? err.name : "error" }), cors);
+	}
+}
+
+async function routeApiInner(deps: AppDeps, req: Request, url: URL, path: string, server: BunServerLike, cors: Record<string, string>): Promise<Response> {
 	// GET /api/sessions
 	if (path === "/api/sessions" && req.method === "GET") {
 		return withCors(json(200, await deps.sessions()), cors);
@@ -274,13 +289,23 @@ async function routeApi(deps: AppDeps, req: Request, url: URL, path: string, ser
 		const decision = allowedControls(state)[control];
 		if (!decision.allowed) return withCors(conflict(decision.reason, control), cors);
 
+		// W3: force-close closes a LIVE pane, so it is gated by the matrix's own
+		// `forceClose` entry AND by the confirm sheet — in EVERY status, not only
+		// while `working` (where the confirm step used to be the only gate).
+		if (control === "stop" && body.force === true) {
+			const forced = allowedControls(state).forceClose;
+			if (!forced.allowed) return withCors(conflict(forced.reason, "forceClose"), cors);
+			if (body.confirmed !== true) {
+				return withCors(json(422, { error: "confirm-required", reason: "force-close closes a live pane — it needs confirmed:true in every status (D5)" }), cors);
+			}
+		}
+
 		const result = await runControl(deps, control, pane, body);
 		if (!result.ok) return withCors(json(422, { error: result.code, reason: result.reason ?? "" }), cors);
 		return withCors(json(200, result), cors);
 	}
 	return withCors(json(404, { error: "not-found" }), cors);
 }
-
 async function runControl(deps: AppDeps, control: ControlName, pane: string, body: Record<string, unknown>): Promise<ControlResult> {
 	switch (control) {
 		case "prompt": {
@@ -288,8 +313,15 @@ async function runControl(deps: AppDeps, control: ControlName, pane: string, bod
 			if (!text) return { ok: false, code: "missing-text" };
 			return deps.controls.prompt(pane, text);
 		}
-		case "answer":
+		case "answer": {
+			// W2: `answers` arrives untyped from the wire. A missing/non-array value
+			// used to throw out of `validateAnswers` (`answers.length`) and reject the
+			// whole request; it is a 422 refusal here instead.
+			if (!Array.isArray(body.answers)) {
+				return { ok: false, code: "bad-answers", reason: "answers must be an array of {option} | {other} targets" };
+			}
 			return deps.controls.answer(pane, body.answers);
+		}
 		case "cancel":
 			return deps.controls.cancel(pane);
 		case "abort":
@@ -300,8 +332,14 @@ async function runControl(deps: AppDeps, control: ControlName, pane: string, bod
 			return deps.controls.setThinking(pane, String(body.level ?? ""));
 		case "start":
 			return deps.controls.startSession(String(body.project ?? ""), String(body.cwd ?? ""), typeof body.firstPrompt === "string" ? body.firstPrompt : undefined);
-		case "stop":
-			return deps.controls.stopSession(pane, { confirmed: body.confirmed === true, force: body.force === true });
+		case "stop": {
+			const confirmed = body.confirmed === true;
+			const force = body.force === true;
+			// W3: the executor refuses a force without the confirm too — both layers,
+			// because the destructive verb is one POST away from a live pane.
+			if (force && !confirmed) return { ok: false, code: "confirm-required", reason: "force-close closes a live pane — it needs confirmed:true in every status (D5)" };
+			return deps.controls.stopSession(pane, { confirmed, force });
+		}
 		default:
 			// `ControlName` is a closed union and the router derives `control` from the
 			// route table, so every arm is covered; this is the exhaustiveness anchor.
@@ -322,6 +360,12 @@ function eventsResponse(deps: AppDeps, req: Request, server: BunServerLike, cors
 	const lastEventId = Number.parseInt(req.headers.get("last-event-id") ?? "", 10);
 	const afterId = Number.isFinite(lastEventId) ? lastEventId : 0;
 
+	// W11: the teardown lives in THIS closure, not on the controller. The old code
+	// hung it off `controller.__cleanup`, which nothing ever read, so every closed
+	// EventSource leaked its subscriber in `clients` forever and fan-out kept
+	// writing to dead streams. `cancel()` runs it for real.
+	let cleanup = (): void => {};
+
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			const enc = new TextEncoder();
@@ -338,17 +382,18 @@ function eventsResponse(deps: AppDeps, req: Request, server: BunServerLike, cors
 			for (const item of deps.events.ring.since(afterId)) send(item.event, item.data, item.id);
 			// The publisher already assigned the id; this client only writes it out.
 			const unsubscribe = deps.events.subscribe((event, data, id) => send(event, data, id));
-			// A comment frame opens the stream so the proxy/browser starts reading.
-			send("ready", "{}");
-			deps.log?.("sse client connected");
-			(controller as unknown as { __cleanup?: () => void }).__cleanup = () => {
+			cleanup = () => {
 				open = false;
 				unsubscribe();
 			};
+			// A comment frame opens the stream so the proxy/browser starts reading.
+			send("ready", "{}");
+			deps.log?.("sse client connected");
 		},
 		cancel() {
-			// Bun calls cancel when the client disconnects; the per-stream cleanup
-			// closes the subscription so fan-out does not leak dead clients.
+			// The client disconnected: close the subscription so fan-out stops
+			// writing to a dead stream and the client is dropped from `clients`.
+			cleanup();
 		},
 	});
 

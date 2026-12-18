@@ -27,7 +27,7 @@ import { join } from "node:path";
 
 import { createApp } from "./http.js";
 import type { AppDeps } from "./http.js";
-import { resolveBind } from "./config.js";
+import { readTlsPem, resolveBind } from "./config.js";
 import type { Config } from "./config.js";
 
 /** A running server, plus the resolved bind for the daemon's log. */
@@ -44,7 +44,7 @@ export interface RunningServer {
 /** A bind refusal: the daemon logs `reason` + `firewallHint` and exits nonzero. */
 export interface BindRefusal {
 	ok: false;
-	code: "wildcard-bind" | "lan-tls-missing-tls" | "bind-failed";
+	code: "wildcard-bind" | "lan-tls-missing-tls" | "lan-tls-unreadable-tls" | "bind-failed";
 	reason: string;
 	/** The scoped `New-NetFirewallRule` command, for the `lan-tls` refusal (D2). */
 	firewallHint?: string;
@@ -56,6 +56,11 @@ export interface ServeOptions {
 	app: AppDeps;
 	/** Where the built web UI lives (`web/dist`); `GET /` falls back to a placeholder. */
 	webRoot?: string;
+	/**
+	 * The TLS file reader (W9). Injectable so the suite pins the read/refusal split
+	 * without a real key file; defaults to `readFileSync(…, "utf8")`.
+	 */
+	readTlsFile?(path: string): string;
 	log?(message: string): void;
 }
 
@@ -101,9 +106,19 @@ export function startServer(opts: ServeOptions): RunningServer | BindRefusal {
 	const webRoot = opts.webRoot;
 	const app = createApp(opts.app);
 	const scheme = useTls ? "https" : "http";
-	// Bun's `tls` takes PEM strings; only lan-tls has them (mesh is plaintext on
-	// the mesh interface — Tailscale already encrypts, D2).
-	const tlsOptions = useTls ? { cert: opts.config.tls.cert, key: opts.config.tls.key } : undefined;
+	// W9: `tls.cert`/`tls.key` are PATHS (the config template says so), and
+	// `Bun.serve` takes PEM STRINGS. Reading them here turns "a correct config
+	// fails at bind with a parser error" into a named refusal before anything is
+	// bound. Mesh stays plaintext on the mesh interface — Tailscale encrypts (D2).
+	let tlsOptions: { cert: string; key: string } | undefined;
+	if (useTls) {
+		const material = opts.readTlsFile ? readTlsPem(opts.config, opts.readTlsFile) : readTlsPem(opts.config);
+		if (!material.ok) {
+			opts.log?.(`bind refused [${material.code}]: ${material.reason}`);
+			return { ok: false, code: material.code, reason: material.reason, firewallHint: material.firewallHint };
+		}
+		tlsOptions = material.tls;
+	}
 
 	// One listener per named address: `Bun.serve` binds a single hostname, and D2
 	// names addresses precisely (a mesh host is `100.x.y.z`, never `0.0.0.0`).

@@ -353,6 +353,10 @@ export function activityShapeFromEvent(name) {
  *     `pane_exited`, `pane_closed`, …). Lifecycle names mark the pane dirty so
  *     the app re-fetches sessions (and the transcript when it is the selected
  *     pane); anything else is noted without a re-fetch;
+ *   - `append` `{pane, kind}` — the daemon's tailer saw the session's transcript
+ *     GROW (or a compaction rewrote it). The open transcript is stale: the pane is
+ *     marked dirty so the app refetches it. Metadata only — never the new text,
+ *     which arrives on the refetch (W7);
  *   - `ready` / anything else — recorded (connection state), no state change.
  *
  * @param state - `{panes: {[paneId]: pane}, selected, dirtyPanes: Set-like array, lastEventId, connected, herdrEvent}`
@@ -381,6 +385,20 @@ export function applyEvent(state, frame) {
 		const changed = !prev || prev.status !== status;
 		next.panes = { ...next.panes, [paneId]: { ...(prev || { pane: paneId }), status, label, ...(changed ? { lastActivity: Date.now() } : prev && prev.lastActivity ? { lastActivity: prev.lastActivity } : {}) } };
 		if (changed && !next.dirtyPanes.includes(paneId)) next.dirtyPanes.push(paneId);
+		return next;
+	}
+	if (event === "append") {
+		// W7: the transcript grew under a cached parse. Mark the pane dirty so the
+		// app refetches the sessions row and, when it is the selected pane, the
+		// transcript itself. The payload carries no transcript text.
+		let payload;
+		try {
+			payload = JSON.parse(frame.data);
+		} catch {
+			return next; // a malformed frame is noted, never thrown
+		}
+		const paneId = payload && typeof payload.pane === "string" ? payload.pane : "";
+		if (paneId && !next.dirtyPanes.includes(paneId)) next.dirtyPanes.push(paneId);
 		return next;
 	}
 	if (event === "herdr") {

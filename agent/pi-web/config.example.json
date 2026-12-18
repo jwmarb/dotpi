@@ -5,7 +5,7 @@
   "_comment_interfaces": "Interface names or addresses to bind, resolved at startup, never guessed. Set these to this machine's Pangolin address (verify with `pangolin list` / the OS interface list — this design's Phase A did not measure it). An empty list with trust \"mesh\" binds loopback only, which is the local-development shape and is unreachable from the phone.",
   "interfaces": [],
   "port": 8791,
-  "_comment_tls": "Required by trust \"lan-tls\", ignored by \"mesh\". Paths are read by the daemon at startup; a missing file refuses to start rather than serving plaintext on a LAN.",
+  "_comment_tls": "Required by trust \"lan-tls\", ignored by \"mesh\". These are PATHS to PEM files (not PEM text), read by the daemon at startup and handed to the listener as PEM strings; an unreadable or empty file refuses to start with [lan-tls-unreadable-tls] naming the field, rather than serving plaintext on a LAN or failing inside the TLS layer at bind.",
   "tls": { "cert": "", "key": "" },
   "_comment_projects": "Shown in the browser's start-session picker as named starting points. D4 is \"any path, always --approve\": this list is a convenience, NOT an allowlist, and the free-text field is not limited to it. `trusted` is advisory metadata for the UI only; the daemon always passes --approve, which Phase A measured to leave agent/trust.json byte-identical.",
   "projects": [{ "name": ".pi", "path": "C:\\Users\\diept\\.pi", "trusted": true }],

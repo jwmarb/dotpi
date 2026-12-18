@@ -41,6 +41,7 @@ const PANE_ENV: Record<string, string> = {
 	PI_SUBAGENT_RUN_ID: "sub-a3f1",
 	PI_SUBAGENT_LINEAGE: "orchestrator>worker",
 	PI_KANBAN_CARD: "k3",
+	// locator (keep — W14: the launcher resolves its lock through this override)
 	PI_CODING_AGENT_DIR: "C:\\Users\\diept\\.pi\\agent",
 	// run-time floor (keep)
 	PATH: "C:\\Windows\\system32",
@@ -78,18 +79,20 @@ describe("scrubDaemonEnv — the tables", () => {
 		}
 	});
 
-	test("every PI_* var is stripped by prefix, including ones the table does not name", () => {
+	test("every PI_* var is stripped by prefix, including ones the table does not name (except the kept locators)", () => {
 		const { stripped } = scrubDaemonEnv({ ...PANE_ENV, PI_SOMETHING_FUTURE: "x" });
-		for (const name of ["PI_SUBAGENT_RUN_ID", "PI_SUBAGENT_LINEAGE", "PI_KANBAN_CARD", "PI_CODING_AGENT_DIR", "PI_SOMETHING_FUTURE"]) {
+		for (const name of ["PI_SUBAGENT_RUN_ID", "PI_SUBAGENT_LINEAGE", "PI_KANBAN_CARD", "PI_SOMETHING_FUTURE"]) {
 			expect(stripped, name).toContain(name);
 		}
+		expect(stripped).not.toContain("PI_CODING_AGENT_DIR");
 	});
 
-	test("the run-time floor survives: endpoint, PATH, home, appdata, temp", () => {
+	test("the run-time floor survives: endpoint, agent-dir locator, PATH, home, appdata, temp", () => {
 		const { kept } = scrubDaemonEnv(PANE_ENV);
-		for (const name of ["HERDR_SOCKET_PATH", "PATH", "HOME", "USERPROFILE", "APPDATA", "TEMP", "TMP", "SystemRoot"]) {
+		for (const name of ["HERDR_SOCKET_PATH", "PI_CODING_AGENT_DIR", "PATH", "HOME", "USERPROFILE", "APPDATA", "TEMP", "TMP", "SystemRoot"]) {
 			expect(name in kept, `${name} must survive`).toBe(true);
 		}
+		expect(kept.PI_CODING_AGENT_DIR).toBe("C:\\Users\\diept\\.pi\\agent");
 	});
 
 	test("KEEP_ENV × STRIP_EXACT cannot disagree: no kept name is strip-listed", () => {
@@ -109,7 +112,25 @@ describe("scrubDaemonEnv — the tables", () => {
 		const scrubbed = scrubDaemonEnv({ PI_WEB_DEBUG: "1", PI_SUBAGENT_RUN_ID: "r1", PI_CODING_AGENT_DIR: "/x" });
 		expect(scrubbed.kept.PI_WEB_DEBUG).toBe("1");
 		expect(scrubbed.kept.PI_SUBAGENT_RUN_ID).toBeUndefined();
-		expect(scrubbed.kept.PI_CODING_AGENT_DIR).toBeUndefined();
+		// W14: the agent dir is a locator, not wiring — it stays so the launcher and
+		// the daemon resolve the same state dir.
+		expect(scrubbed.kept.PI_CODING_AGENT_DIR).toBe("/x");
+	});
+
+	test("W8: suffix rules strip unlisted provider credentials and case-fold the exact check", () => {
+		expect(shouldStrip("DEEPSEEK_API_KEY")).toBe(true);
+		expect(shouldStrip("ANTHROPIC_AUTH_TOKEN")).toBe(true);
+		expect(shouldStrip("MY_SECRET")).toBe(true);
+		expect(shouldStrip("DB_PASSWORD")).toBe(true);
+		// Case-folded: Windows env keys are case-insensitive, so a lower-case
+		// spelling of an exact name must not slip through.
+		expect(shouldStrip("anthropic_api_key")).toBe(true);
+		expect(shouldStrip("Openai_Api_Key")).toBe(true);
+		expect(shouldStrip("herdr_pane_id")).toBe(true);
+		expect(shouldStrip("pi_something")).toBe(true);
+		const scrubbed = scrubDaemonEnv({ DEEPSEEK_API_KEY: "sk-d", ANTHROPIC_AUTH_TOKEN: "sk-t", OTHER_SECRET: "s", PATH: "x" });
+		expect(scrubbed.kept).toEqual({ PATH: "x" });
+		expect(scrubbed.stripped).toEqual(["ANTHROPIC_AUTH_TOKEN", "DEEPSEEK_API_KEY", "OTHER_SECRET"]);
 	});
 
 	test("shouldStrip is the single decision: KEEP wins over every prefix rule", () => {

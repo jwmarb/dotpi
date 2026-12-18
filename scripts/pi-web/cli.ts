@@ -32,6 +32,7 @@
  *
  * @module scripts/pi-web/cli
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,9 +64,26 @@ export interface CliEffects {
 	daemonPid(): number | null;
 	/** Signal the daemon (`stop`). */
 	kill(pid: number, signal: NodeJS.Signals): void;
-	/** Start the daemon detached (`serve` in the background). */
-	spawnDaemon(args: readonly string[]): void;
+	/**
+	 * Start the daemon. `foreground:false` is the detached spawn (the normal
+	 * `serve`); `true` runs it in THIS process's foreground — stdio inherited,
+	 * blocked until it exits (W10: the flag used to be forwarded as an argv the
+	 * daemon ignores, while the child stayed detached).
+	 */
+	spawnDaemon(args: readonly string[], foreground: boolean): void;
 	log?(message: string): void;
+}
+
+/**
+ * The daemon's spawn argv, as one pure function so the measured shape is
+ * pinnable without spawning anything (W10 / spikes §Step 5b).
+ *
+ * `process.execPath` — bun.exe or node.exe — never the literal `"bun"` (a PATH
+ * lookup that fails silently on a host without it) and never a `pi` program
+ * (`pi.exe` swallows the script as its own argv and hangs: ETIMEDOUT).
+ */
+export function daemonArgv(args: readonly string[] = []): string[] {
+	return [process.execPath, join(fileURLToPath(new URL("daemon.ts", import.meta.url))), ...args];
 }
 
 /** The default effects: the real files, the real signals, the real stdout. */
@@ -80,10 +98,21 @@ export function defaultEffects(): CliEffects {
 		out: (line) => process.stdout.write(`${line}\n`),
 		daemonPid: readDaemonPid,
 		kill: (pid, signal) => process.kill(pid, signal),
-		spawnDaemon: (args) => {
+		spawnDaemon: (args, foreground) => {
+			// W10: the argv is the MEASURED one (spikes §Step 5b):
+			// `[process.execPath, <repo>\scripts\pi-web\daemon.ts]`. The old
+			// `["bun", "run", …]` resolved `bun` off PATH, so on a host without it
+			// `pi-web serve` failed silently (stderr was "ignore").
+			const argv = daemonArgv(args);
+			if (foreground) {
+				// Foreground: block this CLI until the daemon exits, stdio inherited —
+				// the operator's "run it here" (Ctrl+C stops both).
+				spawnSync(argv[0]!, argv.slice(1), { stdio: "inherit" });
+				return;
+			}
 			// The repo's tsc base types `import.meta` as Node's (no Bun's `.dir`), and
 			// declares no `Bun` global — see the note at the foot of this file.
-			Bun.spawn(["bun", "run", join(fileURLToPath(new URL("daemon.ts", import.meta.url))), ...args], { stdout: "ignore", stderr: "ignore", detached: true });
+			Bun.spawn(argv, { stdout: "ignore", stderr: "ignore", detached: true });
 		},
 	};
 }
@@ -215,7 +244,9 @@ export function runCli(argv: readonly string[], effects: CliEffects = defaultEff
 				effects.out(`already running (pid ${pid})`);
 				return { exitCode: 0, stdout: [] };
 			}
-			effects.spawnDaemon(flags.has("--foreground") ? ["--foreground"] : []);
+			// W10: `--foreground` is a real mode now (it used to be forwarded as an
+			// argv the daemon ignores, while the child stayed detached anyway).
+			effects.spawnDaemon([], flags.has("--foreground"));
 			effects.out("daemon started");
 			return { exitCode: 0, stdout: [] };
 		}

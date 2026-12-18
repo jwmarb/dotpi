@@ -58,6 +58,11 @@ export const KEEP_ENV = [
 	// left to the `PI_` strip rule would make the documented flag unreachable.
 	// (Measured: a daemon run with PI_WEB_DEBUG=1 logged nothing to stderr.)
 	"PI_WEB_DEBUG",
+	// The agent dir is a LOCATOR, not a secret: the launcher resolves its lock
+	// under `agentDir()` (this override applied), so stripping it here made the
+	// daemon write its pid/token/config to a different directory than the
+	// launcher checks.
+	"PI_CODING_AGENT_DIR",
 	"PATH",
 	"HOME",
 	"USERPROFILE",
@@ -86,10 +91,10 @@ export const KEEP_ENV = [
 ] as const;
 
 /**
- * Stripped by exact name: the three pane-identity vars, and the provider keys /
- * session wiring the parent session owns. The provider list is the task's floor
- * plus the shape it names — `*_API_KEY` and friends vary by deployment, so the
- * prefix rules below carry the rest.
+ * Stripped by exact name (case-folded): the three pane-identity vars, and the
+ * provider keys / session wiring the parent session owns. The suffix rules
+ * below carry the deployment-specific spellings (`*_API_KEY`, `*_TOKEN`,
+ * `*_SECRET`, `*_PASSWORD`).
  */
 export const STRIP_EXACT = [
 	"HERDR_PANE_ID",
@@ -115,19 +120,32 @@ export const STRIP_PREFIXES = ["PI_"] as const;
  */
 export const STRIP_PREFIXES_HERDR = ["HERDR_"] as const;
 
+/**
+ * Stripped by suffix (case-folded): provider credentials whose exact names
+ * vary by deployment — `DEEPSEEK_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, anything
+ * `_SECRET` or `_PASSWORD`. Without these the exact list's ten names were the
+ * whole credential policy, and every unlisted key rode into the daemon.
+ */
+export const STRIP_SUFFIXES = ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"] as const;
+
 const KEEP_SET = new Set(KEEP_ENV.map((k) => k.toUpperCase()));
+const STRIP_EXACT_SET = new Set(STRIP_EXACT.map((k) => k.toUpperCase()));
 
 /** Case-insensitive KEEP check on Windows (env keys are case-insensitive there). */
 const isKept = (key: string): boolean => KEEP_SET.has(key.toUpperCase());
 
-const hasPrefix = (key: string, prefixes: readonly string[]): boolean =>
-	prefixes.some((p) => key.startsWith(p));
+const hasPrefix = (key: string, prefixes: readonly string[]): boolean => {
+	const upper = key.toUpperCase();
+	return prefixes.some((p) => upper.startsWith(p.toUpperCase()));
+};
 
 /** One key's decision: true = strip. Exported so the rules are pinned directly. */
 export function shouldStrip(key: string): boolean {
 	if (isKept(key)) return false; // KEEP wins: HERDR_SOCKET_PATH is a HERDR_* var
-	if ((STRIP_EXACT as readonly string[]).includes(key)) return true;
-	return hasPrefix(key, STRIP_PREFIXES) || hasPrefix(key, STRIP_PREFIXES_HERDR);
+	const upper = key.toUpperCase();
+	if (STRIP_EXACT_SET.has(upper)) return true;
+	if (hasPrefix(key, STRIP_PREFIXES) || hasPrefix(key, STRIP_PREFIXES_HERDR)) return true;
+	return STRIP_SUFFIXES.some((s) => upper.endsWith(s));
 }
 
 /**

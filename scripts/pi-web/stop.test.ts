@@ -26,6 +26,7 @@ import {
 import type { StopEffects, StopStepKind } from "./stop.js";
 import type { SocketReply } from "./herdr-socket.js";
 import type { AgentStatus } from "./snapshot.js";
+import { createInjectQueue } from "./queue.js";
 
 const ok: SocketReply = { ok: true, result: { type: "ok" } };
 const kinds = (steps: { kind: StopStepKind }[]): StopStepKind[] => steps.map((s) => s.kind);
@@ -83,8 +84,15 @@ describe("stopPlan (the measured order, as data)", () => {
 	test("force-close is UNREACHABLE without the flag — the plan is the only gate, and it is data", () => {
 		expect(kinds(stopPlan({ status: "idle", pending: false }))).not.toContain("force-close");
 		expect(kinds(stopPlan({ status: "idle", pending: false, force: false }))).not.toContain("force-close");
-		expect(kinds(stopPlan({ status: "working", pending: false, force: true }))).toEqual([
+		// W3: `force` alone is not enough — the confirm sheet gates force-close in EVERY
+		// status, because force-close is the verb that closes a LIVE pane.
+		expect(kinds(stopPlan({ status: "idle", pending: false, force: true }))).not.toContain("force-close");
+		expect(kinds(stopPlan({ status: "idle", pending: false, force: true, confirmed: false }))).not.toContain("force-close");
+		expect(kinds(stopPlan({ status: "working", pending: false, force: true, confirmed: true }))).toEqual([
 			"confirm", "esc", "wait-idle", "ctrl-d", "poll-exit", "pane-close", "force-close",
+		]);
+		expect(kinds(stopPlan({ status: "idle", pending: false, force: true, confirmed: true }))).toEqual([
+			"esc", "wait-idle", "ctrl-d", "poll-exit", "pane-close", "force-close",
 		]);
 	});
 });
@@ -141,8 +149,8 @@ function harness(opts: HarnessOptions) {
 }
 
 describe("stopSession: the plan is executed, in order", () => {
-	test("idle session exits on ctrl+d: every step runs, the persisted pane is closed", async () => {
-		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "working" /* poll-exit#1 */, "done" /* poll-exit#2 */] });
+	test("idle session exits on ctrl+d: every step runs, and the pane closes only on PROVEN absence", async () => {
+		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "working" /* poll-exit#1 */, "not_found" /* poll-exit#2: proven gone */] });
 		const out = await stopSession("w1:p1", {}, h.effects);
 		expect(out).toMatchObject({ ok: true, stopped: true, paneClosed: true });
 		expect(out.stepsRun).toEqual(["esc", "wait-idle", "ctrl-d", "poll-exit", "pane-close"]);
@@ -156,7 +164,7 @@ describe("stopSession: the plan is executed, in order", () => {
 		expect(refused).toMatchObject({ ok: false, code: "confirm-required", stepsRun: [] });
 		expect(h.calls).toHaveLength(0); // refused BEFORE any keystroke
 
-		const h2 = harness({ statuses: ["working" /* pre */, "idle" /* esc→wait-idle */, "done" /* poll-exit */] });
+		const h2 = harness({ statuses: ["working" /* pre */, "idle" /* esc→wait-idle */, "not_found" /* poll-exit */] });
 		const out = await stopSession("w1:p1", { confirmed: true }, h2.effects);
 		expect(out.stepsRun[0]).toBe("confirm");
 		expect(out.stopped).toBe(true);
@@ -170,9 +178,22 @@ describe("stopSession: the plan is executed, in order", () => {
 		expect(h.calls.some((c) => c.method === "pane.close")).toBe(false); // force NEVER auto-fires
 	});
 
-	test("force===true is the only path that closes a live pane", async () => {
+	test("W3: force WITHOUT the confirm is refused in every status — no keystroke, no close", async () => {
+		// The old rule pushed `force-close` on `force:true` alone, so a POST to an
+		// idle/done pane closed a LIVE pane with confirmed:false. The matrix's
+		// forceClose entry (never allowed without confirm) is consulted by http.ts;
+		// this is the executor's own gate.
+		for (const status of ["idle", "done", "working"] as const) {
+			const h = harness({ statuses: [status] });
+			const out = await stopSession("w1:p1", { force: true }, h.effects);
+			expect(out, status).toMatchObject({ ok: false, stopped: false, paneClosed: false, code: "confirm-required" });
+			expect(h.calls, `${status}: refused before any herdr call`).toHaveLength(0);
+		}
+	});
+
+	test("force===true WITH the confirm is the only path that closes a live pane", async () => {
 		const h = harness({ statuses: ["idle"] });
-		const out = await stopSession("w1:p1", { force: true }, h.effects);
+		const out = await stopSession("w1:p1", { force: true, confirmed: true }, h.effects);
 		expect(out).toMatchObject({ ok: true, stopped: true, paneClosed: true });
 		expect(out.stepsRun).toContain("force-close");
 		expect(h.calls.filter((c) => c.method === "pane.close")).toHaveLength(1); // closed once, not twice
@@ -191,16 +212,47 @@ describe("stopSession: the plan is executed, in order", () => {
 	});
 
 	test("pending questionnaire: the plan's Esc runs (it IS the cancel), the drain proceeds", async () => {
-		const h = harness({ statuses: ["working" /* pre */, "idle", "done"], pending: true });
+		const h = harness({ statuses: ["working" /* pre */, "idle", "not_found"], pending: true });
 		const out = await stopSession("w1:p1", { confirmed: true }, h.effects);
 		expect(out.stopped).toBe(true);
 		expect(h.keysSent()[0]).toBe(STOP_KEYS.esc);
+	});
+
+	// --- W1: `done` is a turn end, not a process exit (protocol §5) ---------------
+
+	test("W1: `done` is NOT an exit — the drain waits out the ≥20 s grace and never closes the live pane", async () => {
+		// pre idle; wait-idle idle; poll-exit exhausts its 20 s on a pane herdr keeps
+		// reporting `done` (a turn ended; the agent is alive and its pane persists).
+		// pre idle; wait-idle burns its 15 s bound on a `working` pane; poll-exit then
+		// exhausts its 20 s on a pane herdr keeps reporting `done` (a turn ended; the
+		// agent is alive and its pane persists).
+		const h = harness({ statuses: ["idle", ...Array(31).fill("working" as const), ...Array(41).fill("done" as const)] });
+		const out = await stopSession("w1:p1", {}, h.effects);
+		expect(out).toMatchObject({ ok: false, stopped: false, paneClosed: false, code: "exit-unproven" });
+		expect(out.stepsRun).toEqual(["esc", "wait-idle", "ctrl-d", "poll-exit"]);
+		// Both graces were actually waited, not slept past on the first `done` tick.
+		expect(h.now()).toBeGreaterThanOrEqual(DEFAULT_STOP_MEASUREMENTS.idleGraceMs + DEFAULT_STOP_MEASUREMENTS.ctrlDGraceMs - 500);
+		expect(h.calls.some((c) => c.method === "pane.close")).toBe(false); // a live pane is never closed here
+	});
+
+	test("W1: `unknown` (agent leaving) ends the drain's poll but is not PROOF — nothing closes", async () => {
+		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "unknown" /* poll-exit: leaving */] });
+		const out = await stopSession("w1:p1", {}, h.effects);
+		expect(out).toMatchObject({ ok: false, stopped: false, paneClosed: false, code: "exit-unproven" });
+		expect(h.calls.some((c) => c.method === "pane.close")).toBe(false);
+	});
+
+	test("W1: `not_found` IS proof — the same drain closes the pane on the first tick it appears", async () => {
+		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "not_found" /* poll-exit#1 */] });
+		const out = await stopSession("w1:p1", {}, h.effects);
+		expect(out).toMatchObject({ ok: true, stopped: true, paneClosed: true });
+		expect(out.stepsRun).toEqual(["esc", "wait-idle", "ctrl-d", "poll-exit", "pane-close"]);
 	});
 });
 
 describe("transcript tail: warn, never repair", () => {
 	test("a truncated last line yields a truncatedTail warning — the executor has no write seam to repair with", async () => {
-		const h = harness({ statuses: ["idle", "idle", "done"], lastLine: '{"type":"message","timestamp":"2026-12-1' });
+		const h = harness({ statuses: ["idle", "idle", "not_found"], lastLine: '{"type":"message","timestamp":"2026-12-1' });
 		const out = await stopSession("w1:p1", {}, h.effects);
 		expect(out.stopped).toBe(true);
 		expect(out.truncatedTail).toBe(true);
@@ -210,9 +262,53 @@ describe("transcript tail: warn, never repair", () => {
 	});
 
 	test("a clean tail carries no warning; a missing transcript is not an error", async () => {
-		const clean = harness({ statuses: ["idle", "idle", "done"], lastLine: '{"type":"message"}' });
+		const clean = harness({ statuses: ["idle", "idle", "not_found"], lastLine: '{"type":"message"}' });
 		expect((await stopSession("w1:p1", {}, clean.effects)).truncatedTail).toBeUndefined();
-		const missing = harness({ statuses: ["idle", "idle", "done"], lastLine: null });
+		const missing = harness({ statuses: ["idle", "idle", "not_found"], lastLine: null });
 		expect((await stopSession("w1:p1", {}, missing.effects)).truncatedTail).toBeUndefined();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// 3. D7 arbitration (W6): the drain holds the pane's lease
+// ---------------------------------------------------------------------------
+
+describe("stopSession × the D7 queue — no interleaved injector", () => {
+	const queued = (statuses: (AgentStatus | "not_found")[], holder?: string) => {
+		const h = harness({ statuses });
+		const queue = createInjectQueue({ now: () => 0, send: () => {} });
+		if (holder) queue.acquire("w1:p1", holder);
+		return { ...h, queue, effects: { ...h.effects, queue } };
+	};
+
+	test("a pane leased to another injector refuses the drain — structured refusal, not last-write-wins", async () => {
+		const h = queued(["idle"], "prompt:1700");
+		const out = await stopSession("w1:p1", {}, h.effects);
+		expect(out).toMatchObject({ ok: false, stopped: false, paneClosed: false, code: "lease-held" });
+		expect(h.calls).toHaveLength(0); // refused BEFORE the first keystroke
+		expect(out.detail).toContain("prompt:1700"); // names the holder
+	});
+
+	test("an uncontended drain takes the lease, runs, and RELEASES it (a second drain is not locked out)", async () => {
+		const h = queued(["idle", "idle", "not_found"]);
+		const first = await stopSession("w1:p1", {}, h.effects);
+		expect(first.ok).toBe(true);
+		expect(h.queue.busyInfo("w1:p1").busy).toBe(false); // released: the lease did not leak
+		const second = await stopSession("w1:p1", {}, h.effects);
+		expect(second.code).toBeUndefined();
+	});
+
+	test("the lease outlives the pipeline's own bounds (it never expires mid-drain)", async () => {
+		// The queue's clock is frozen at 0, so a lease shorter than the drain's bound
+		// would still be live here — assert the bound covers the plan's polling ms.
+		const h = queued(["idle", "idle", "not_found"]);
+		let heldDuringDrain = false;
+		const originalStatus = h.effects.status;
+		h.effects.status = async (paneId) => {
+			heldDuringDrain = h.queue.busyInfo(paneId).busy;
+			return originalStatus(paneId);
+		};
+		await stopSession("w1:p1", {}, h.effects);
+		expect(heldDuringDrain).toBe(true);
 	});
 });

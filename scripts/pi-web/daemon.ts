@@ -57,7 +57,7 @@ import { scrubDaemonEnv } from "./env-scrub.js";
 import { createHerdrSocket, defaultCliCall } from "./herdr-socket.js";
 import type { HerdrSocket, SubscriptionSpec } from "./herdr-socket.js";
 import { ReplayRing } from "./http.js";
-import type { AppDeps, Controls } from "./http.js";
+import type { AppDeps, ControlResult, Controls } from "./http.js";
 import type { AnswerTarget } from "./keys.js";
 import { abortRun } from "./abort.js";
 import { deliverPrompt } from "./prompt.js";
@@ -69,6 +69,7 @@ import { classify } from "./sessions.js";
 import { startSession } from "./start.js";
 import { stopSession } from "./stop.js";
 import { startServer } from "./server.js";
+import { createTranscriptCache } from "./transcript-cache.js";
 import { allowedControls } from "./state.js";
 import type { ControlMatrix } from "./state.js";
 import { createWebhook } from "./webhook.js";
@@ -81,6 +82,16 @@ import { snapshotFromReply } from "./snapshot.js";
 
 /** What this daemon is running: `/healthz` (Phase F) and the log both report it. */
 export const DAEMON_VERSION = "0.1.0";
+
+/**
+ * W13 (D10): the window in which a model/thinking switch must appear on the
+ * transcript to be PROVEN. The switch is a slash command whose entry pi writes
+ * with the turn's first record, so this is the prompt path's own bound plus the
+ * late-turn-start slack `prompt.ts` already measures.
+ */
+export const SWITCH_PROOF_MS = 20_000;
+/** Proof-poll cadence inside that window (the same cadence the questionnaire proof uses). */
+export const SWITCH_PROOF_POLL_MS = 500;
 
 /**
  * Step 4's seam. Phase F plugs `server.ts`/`http.ts`/`config.ts`/`auth.ts` in
@@ -396,28 +407,57 @@ export async function buildSessionsPayload(
 	for (const [ownerPane, children] of classify(panes, effects.metaFor).childrenByOwnerPane) {
 		for (const child of children) owners.set(child.pane.paneId, ownerPane);
 	}
-	return {
-		panes: await Promise.all(
-			panes.map(async (pane) => {
-				const q = await effects.questionnaireOf(pane.paneId);
-				effects.observe({ pane: pane.paneId, session: pane.name ?? pane.label ?? "", label: pane.label ?? "", status: pane.status, pending: q.pending });
-				const ownerPane = owners.get(pane.paneId);
-				return {
-					pane: pane.paneId,
-					status: pane.status,
-					label: pane.label ?? "",
-					name: pane.name ?? "",
-					cwd: pane.cwd ?? "",
-					sessionPath: pane.sessionPath ?? "",
-					pending: q.pending,
-					modalDisabled: q.modalDisabled,
-					busy: effects.busyInfo(pane.paneId),
-					controls: allowedControls({ status: pane.status, pending: q.pending }),
-					...(ownerPane === undefined ? {} : { ownerPane }),
-				};
-			}),
-		),
+	const rows: SessionRow[] = [];
+	for (const pane of panes) {
+		const q = await effects.questionnaireOf(pane.paneId);
+		const ownerPane = owners.get(pane.paneId);
+		rows.push({
+			pane: pane.paneId,
+			status: pane.status,
+			label: pane.label ?? "",
+			name: pane.name ?? "",
+			cwd: pane.cwd ?? "",
+			sessionPath: pane.sessionPath ?? "",
+			pending: q.pending,
+			modalDisabled: q.modalDisabled,
+			busy: effects.busyInfo(pane.paneId),
+			controls: allowedControls({ status: pane.status, pending: q.pending }),
+			...(ownerPane === undefined ? {} : { ownerPane }),
+		});
+	}
+
+	/**
+	 * W5 (D1): the alert observation is PARENT-ROLLED-UP. Observing a child pane
+	 * under the CHILD's id meant N children with an open question fired N alerts for
+	 * one parent — the alert storm D1 exists to prevent — and the payload named a
+	 * child the owner never sees in the bell. So: a child whose `ownerPane` is a row
+	 * in this payload contributes its `pending` to the PARENT's observation and
+	 * fires nothing of its own; an orphan (no live parent) alerts for itself, or a
+	 * pending child question would be invisible.
+	 */
+	const byPane = new Map(rows.map((row) => [row.pane, row]));
+	const rolled = new Map<string, PaneObservation>();
+	const merge = (key: string, meta: { session: string; label: string; status: string }, pending: boolean, authoritative: boolean): void => {
+		const existing = rolled.get(key);
+		if (existing) {
+			existing.pending = existing.pending || pending; // the parent's own question OR any child's
+			// A child never rewrites the parent's metadata; the owner's own row does.
+			if (authoritative) Object.assign(existing, meta);
+			return;
+		}
+		rolled.set(key, { pane: key, ...meta, pending });
 	};
+	for (const row of rows) {
+		const meta = { session: row.name || row.label, label: row.label, status: row.status };
+		const parent = row.ownerPane === undefined ? undefined : byPane.get(row.ownerPane);
+		// A child whose owner is a row in THIS payload rolls up: it fires nothing of
+		// its own, and its `pending` lands on the parent's observation.
+		const rollup = parent !== undefined && row.pane !== parent.pane;
+		merge(rollup ? parent!.pane : row.pane, meta, row.pending, !rollup);
+	}
+	for (const observation of rolled.values()) effects.observe(observation);
+
+	return { panes: rows };
 }
 
 /**
@@ -472,6 +512,11 @@ export interface ServeSeams {
 	/** Clocks for the control loops. Default: real time. */
 	now?(): number;
 	sleep?(ms: number): Promise<void>;
+	/**
+	 * The CLI verb arm (W13's proof loop needs a delivery to run at all). Default:
+	 * `defaultCliCall`, the repo's herdr seam.
+	 */
+	cliCall?: typeof defaultCliCall;
 }
 
 /**
@@ -491,16 +536,25 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const config = parsed.config;
 
 	// The token is root-equivalent: mint once at 0600, and never print it.
-	let token = readTokenFile(tokenFile());
-	if (!token) {
-		token = generateToken();
+	const initialToken = readTokenFile(tokenFile());
+	if (!initialToken) {
 		try {
-			writeTokenFile(tokenFile(), token);
+			writeTokenFile(tokenFile(), generateToken());
 			log("auth: minted a new token (mode 0600)");
 		} catch (err) {
 			return { fatal: { reason: `cannot write the token file (${err instanceof Error ? err.name : "error"})` } };
 		}
 	}
+
+	/**
+	 * W4: the LIVE token, re-read per request — not closed over at startup.
+	 *
+	 * `pi-web token --rotate` writes a new file (docs/pi-web.md §3: "--rotate mints
+	 * a new one and kills the old"), and a daemon holding the startup value kept
+	 * accepting the stolen token until it was restarted — rotation was not a
+	 * revocation. One small file read per request is the cost of that being true.
+	 */
+	const currentToken = (): string | null => readTokenFile(tokenFile());
 
 	const enroll = enrollStoreForFiles({ tokenFile: tokenFile(), enrollCodesFile: enrollCodesFile() });
 	const socket: HerdrSocket = seams.socket ?? createHerdrSocket(endpoint, { log });
@@ -534,6 +588,30 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	// The snapshot cache: the source for `paneState`, the session list, and the
 	// session-path lookup the transcript route needs.
 	let snapshot: Snapshot = { panes: [] };
+
+	/**
+	 * W7: one parsed transcript per session, invalidated by a tailer's growth — not
+	 * a whole-file parse per request. The old read path parsed every pane's JSONL
+	 * on every /api/sessions and the whole file again on every /api/transcript, on
+	 * a 30 s poll, for files this repo measures at 32 MB (D9): a synchronous
+	 * multi-MB parse on the event loop, blocking every other request behind it.
+	 *
+	 * A tailer per transcript path reports `append` / `rewrite`; each one invalidates
+	 * the cached branch and fans an `append` SSE event out, so a growing transcript
+	 * streams instead of appearing on the next reload.
+	 */
+	const transcripts = createTranscriptCache(
+		{
+			parse: (path) => activeBranch(parseTranscript(path)),
+			log,
+		},
+		(growth) => {
+			// Metadata only: the pane the transcript belongs to, never its text.
+			const pane = snapshot.panes.find((p) => p.sessionPath === growth.path);
+			if (!pane) return; // not a tracked pane (yet): nothing to fan out to
+			publish("append", JSON.stringify({ pane: pane.paneId, kind: growth.kind }));
+		},
+	);
 
 	/**
 	 * #3 (D3/D5): keep the subscription set in step with the snapshot. There is
@@ -570,12 +648,21 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		if (!next) return false;
 		snapshot = next;
 		syncSubscriptions();
+		// W7: memory follows the snapshot — a transcript whose pane left the tree is
+		// dropped (tailer stopped), so a long-lived daemon does not hold every
+		// session it ever listed.
+		transcripts.prune(
+			snapshot.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== ""),
+		);
 		return true;
 	};
 
 	/** fetchSnapshot + fan the tree's status out to SSE (the push-driven tree, D3). */
 	const refresh = async (): Promise<void> => {
 		if (!(await fetchSnapshot())) return;
+		// W7: the cheap signal over every watched transcript. One `stat` per pane —
+		// growth fires the `append` event even when no request is in flight.
+		transcripts.poll();
 		for (const pane of snapshot.panes) {
 			publish("status", JSON.stringify({ pane: pane.paneId, status: pane.status, label: pane.label ?? "" }));
 		}
@@ -608,11 +695,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const branchOf = async (paneId: string): Promise<readonly TranscriptEntry[]> => {
 		const path = paneById(paneId)?.sessionPath;
 		if (!path) return [];
-		try {
-			return activeBranch(parseTranscript(path));
-		} catch {
-			return []; // unreadable transcript: no evidence, not an error to the caller
-		}
+		return transcripts.branch(path); // cached; re-parsed only when the tailer saw growth
 	};
 
 	/** D6: pending is the JSONL signal, and it rolls up to the parent (D1/D3). */
@@ -648,21 +731,55 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	};
 	const bridgeFor = async (paneId: string): Promise<QuestionnaireBridge | null> => registerBridge(paneId, await pendingQuestionnaireOf(paneId));
 
+	/**
+	 * W13 (D10): a model/thinking switch is PROVEN from the transcript, not assumed
+	 * from a delivered slash command. The design names the entries —
+	 * `model_change` / `thinking_level_change` — and `lib/analytics.ts` types the
+	 * first and records the second as `unknown` carrying the raw line, so the match
+	 * reads both shapes.
+	 *
+	 * The delivery is the prompt loop's (its own proof: a new user entry or a status
+	 * transition); this adds the SWITCH's proof on top. Unproven is reported, never
+	 * retried — a second `/model` is a second switch, and the pane may have moved on.
+	 */
+	const verifiedSwitch = async (pane: string, command: string, what: string, matches: (entry: TranscriptEntry) => boolean): Promise<ControlResult> => {
+		const known = new Set((await branchOf(pane)).map((entry) => entry.id ?? ""));
+		const delivered = await controls.prompt(pane, command);
+		if (!delivered.ok) return delivered;
+		const deadline = (seams.now ?? Date.now)() + SWITCH_PROOF_MS;
+		for (;;) {
+			for (const entry of await branchOf(pane)) {
+				if (entry.id !== undefined && known.has(entry.id)) continue; // an entry that was already there
+				if (!matches(entry)) continue;
+				return { ...delivered, proof: "transcript" };
+			}
+			if ((seams.now ?? Date.now)() >= deadline) break;
+			await (seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(SWITCH_PROOF_POLL_MS);
+		}
+		log(`${what} switch on ${pane}: delivered but UNVERIFIED — no ${what} entry on the branch within ${SWITCH_PROOF_MS / 1000}s`);
+		return { ...delivered, proof: "unverified", reason: `no ${what}_change entry appeared on the transcript within ${SWITCH_PROOF_MS / 1000}s — the switch may not have taken` };
+	};
+
 	const controls: Controls = {
 		prompt: async (pane, text) => {
 			const outcome = await deliverPrompt(pane, text, {
 				call: (m, p) => socket.call(m, p),
-				cliCall: defaultCliCall,
+				cliCall: seams.cliCall ?? defaultCliCall,
 				status: statusOf, // #4: refreshed — a stale `idle` could pass the 409 gate mid-run
 				branch: branchOf,
-				sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
-				now: Date.now,
+				sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
+				now: seams.now ?? Date.now,
 				queue,
 				log,
 			});
 			return outcome.ok ? { ok: true, proof: outcome.proof } : { ok: false, code: outcome.code, reason: outcome.reason };
 		},
 		answer: async (pane, answers) => {
+			// W2: the wire's `answers` is untyped all the way down to
+			// `validateAnswers`, which reads `answers.length` — a non-array used to
+			// throw out of the control. Guarded here as well as in http.ts, because
+			// this seam is the daemon's, not the router's.
+			if (!Array.isArray(answers)) return { ok: false, code: "bad-answers", reason: "answers must be an array of {option} | {other} targets" };
 			// #6: the pane's ONE bridge — the unproven latch survives a second
 			// POST, so a blind re-send of the key program can never fire.
 			const bridge = await bridgeFor(pane);
@@ -682,13 +799,17 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			return outcome.ok ? { ok: true, delivered: outcome.result } : { ok: false, code: outcome.code, reason: outcome.reason };
 		},
 		abort: async (pane) => {
-			const outcome = await abortRun(pane, { call: (m, p) => socket.call(m, p), branch: branchOf, log });
+			// W6: the D7 queue. `abortRun` already takes one and the daemon was not
+			// passing it, so an abort's Esc could interleave with a prompt's 4-Enter
+			// loop or a questionnaire key program on the same pane.
+			const outcome = await abortRun(pane, { call: (m, p) => socket.call(m, p), branch: branchOf, log, queue });
 			return outcome.ok ? { ok: true } : { ok: false, code: outcome.code, reason: outcome.reason };
 		},
 		// A model/thinking switch is a slash command through the SAME verified
-		// delivery loop as a prompt (D10: verified from the transcript afterwards).
-		setModel: async (pane, model) => controls.prompt(pane, `/model ${model}`),
-		setThinking: async (pane, level) => controls.prompt(pane, `/thinking ${level}`),
+		// delivery loop as a prompt — and D10 requires the SWITCH itself to be
+		// proven from the transcript afterwards (W13), not merely delivered.
+		setModel: async (pane, model) => verifiedSwitch(pane, `/model ${model}`, "model", (entry) => entry.kind === "model_change"),
+		setThinking: async (pane, level) => verifiedSwitch(pane, `/thinking ${level}`, "thinking", (entry) => entry.kind === "unknown" && entry.line.includes("thinking_level_change")),
 		startSession: async (project, cwd, firstPrompt) => {
 			const outcome = await startSession(
 				{ project, cwd, firstPrompt },
@@ -748,7 +869,21 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				{ confirmed: opts.confirmed, force: opts.force },
 				{
 					call: (m, p) => socket.call(m, p),
-					status: statusOf, // #4: refreshed — poll-exit must see done/not_found, not a stale cache
+					/**
+					 * W1: the drain's absence PROOF. The snapshot's `agent_status` is a
+					 * turn state — a `done` pane hosts a live agent — so it can never
+					 * answer "is the process gone". §5: "absence is proven by a request's
+					 * `agent_not_found` error code, not by a push", and §4.5: `agent.get`
+					 * takes the pane id as `target`. So the two readings that could mean
+					 * "exited" are cross-checked, and only herdr's own error promotes them
+					 * to `not_found` — the one reading `stop.ts` closes on.
+					 */
+					status: async (id) => {
+						const s = await statusOf(id);
+						if (s !== "done" && s !== "unknown") return s;
+						const reply = await socket.call("agent.get", { target: id });
+						return !reply.ok && reply.code === "agent_not_found" ? "not_found" : s;
+					},
 					pending: pendingOf,
 					readLastLine: async (id) => {
 						const path = paneById(id)?.sessionPath;
@@ -760,8 +895,11 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 							return null;
 						}
 					},
-					sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
-					now: Date.now,
+					sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
+					now: seams.now ?? Date.now,
+					// W6: the drain holds the pane's lease, so a prompt's Enter loop or an
+					// abort's Esc cannot interleave with its keystrokes.
+					queue,
 					log,
 				},
 			);
@@ -786,7 +924,9 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	});
 
 	const app: AppDeps = {
-		token: () => token,
+		// W4: re-read per request, so `pi-web token --rotate` revokes the old token
+		// against a RUNNING daemon instead of waiting for a restart.
+		token: currentToken,
 		trust: config.trust,
 		sessions: async () => {
 			await refresh();
@@ -813,7 +953,8 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		transcript: async (session) => {
 			const pane = snapshot.panes.find((p) => p.paneId === session || p.name === session || p.sessionPath === session);
 			if (!pane?.sessionPath) return { error: "not-found", session };
-			const branch = activeBranch(parseTranscript(pane.sessionPath));
+			// W7: the cached branch — a 32 MB transcript is not re-parsed per request.
+			const branch = transcripts.branch(pane.sessionPath);
 			return transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, await pendingOf(pane.paneId));
 		},
 		paneState: async (pane) => {
@@ -848,6 +989,8 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			close: () => {
 				running.close();
 				socket.close();
+				// W7: drop the tailers (watchers/poll timers) with the server.
+				transcripts.stop();
 			},
 		},
 	};

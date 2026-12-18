@@ -214,6 +214,65 @@ export function loadConfig(path: string = configFile()): ParseResult {
 }
 
 // ---------------------------------------------------------------------------
+// The TLS material (W9: the config names PATHS, so they are READ)
+// ---------------------------------------------------------------------------
+
+/**
+ * The PEM strings `Bun.serve` actually takes. `tls.cert`/`tls.key` in the config
+ * are **file paths** (`config.example.json`'s own comment says so), and nothing
+ * read them: the path strings went to `Bun.serve` verbatim, so a correct config
+ * failed at bind with a PEM parser error instead of a named refusal.
+ */
+export interface TlsMaterial {
+	cert: string;
+	key: string;
+}
+
+export type TlsMaterialResult =
+	| { ok: true; tls: TlsMaterial }
+	| { ok: false; code: "lan-tls-unreadable-tls"; reason: string; firewallHint?: string };
+
+/**
+ * Read the two files a `lan-tls` config names into PEM strings.
+ *
+ * Only called when `trust === "lan-tls"` (`resolveBind` has already refused an
+ * empty cert/key by then). The reader is injected so the suite pins the
+ * read/refusal split without touching a real key file; an unreadable file is a
+ * NAMED refusal carrying the field and the errno, never a parse error from the
+ * TLS layer minutes later.
+ */
+export function readTlsPem(config: Config, readFile: (path: string) => string = (path) => readFileSync(path, "utf8")): TlsMaterialResult {
+	let cert: string | undefined;
+	let key: string | undefined;
+	for (const field of ["cert", "key"] as const) {
+		const path = config.tls[field].trim();
+		let pem: string;
+		try {
+			pem = readFile(path);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			return {
+				ok: false,
+				code: "lan-tls-unreadable-tls",
+				reason: `tls.${field} names "${path}", which cannot be read${code ? ` (${code})` : ""} — refusing to serve a token-guarded service as plaintext on a LAN`,
+				firewallHint: firewallRule(config.port),
+			};
+		}
+		if (pem.trim() === "") {
+			return {
+				ok: false,
+				code: "lan-tls-unreadable-tls",
+				reason: `tls.${field} ("${path}") is empty — refusing to serve a token-guarded service without a certificate`,
+				firewallHint: firewallRule(config.port),
+			};
+		}
+		if (field === "cert") cert = pem;
+		else key = pem;
+	}
+	return { ok: true, tls: { cert: cert!, key: key! } };
+}
+
+// ---------------------------------------------------------------------------
 // The bind guard (D2's anti-goal, as data)
 // ---------------------------------------------------------------------------
 

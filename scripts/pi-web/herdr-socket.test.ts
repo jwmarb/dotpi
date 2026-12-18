@@ -23,8 +23,10 @@ import { EventEmitter } from "node:events";
 
 import {
 	PANE_SCOPED_SUBSCRIPTIONS,
+	PRE_DELIVERY_FAILURE_CODES,
 	RECONNECT_BASE_MS,
 	RECONNECT_CAP_MS,
+	TRANSPORT_FAILURE_CODES,
 	cliArgsFor,
 	createHerdrSocket,
 	defaultCliCall,
@@ -215,7 +217,7 @@ function scheduler() {
 
 const PIPE: HerdrEndpoint = { kind: "pipe", pipeName: "\\\\.\\pipe\\herdr-ctl-test", source: "env" };
 
-function harness(endpoint: HerdrEndpoint = PIPE) {
+function harness(endpoint: HerdrEndpoint = PIPE, opts: { connectThrows?: boolean } = {}) {
 	const sockets: FakeSocket[] = [];
 	const cliCalls: { method: string; params: Record<string, unknown> }[] = [];
 	const sched = scheduler();
@@ -223,6 +225,7 @@ function harness(endpoint: HerdrEndpoint = PIPE) {
 	const events: HerdrEvent[] = [];
 	const effects: HerdrEffects = {
 		connect: () => {
+			if (opts.connectThrows) throw new Error("connect_failed");
 			const s = new FakeSocket();
 			sockets.push(s);
 			return s;
@@ -313,33 +316,73 @@ describe("call — RPC is one-shot per connection (§3)", () => {
 		expect(h.hs.status().cliFallbacks).toBe(0);
 	});
 
-	test("a closed connection before the reply falls back to the CLI verb arm", async () => {
+	// --- W12: the CLI fallback is restricted to failures PROVEN pre-delivery ------
+	//
+	// These two used to pin the opposite (a `closed` connection and a `timeout`
+	// both re-ran the verb through the CLI). A `pane.send_text`/`pane.send_keys`
+	// that was written and then timed out may already have executed, so re-running
+	// it duplicates the text or the keystrokes — D6's "no blind re-send".
+
+	test("W12: a connection closed before the reply is NOT re-run — the failure goes back to the caller to verify", async () => {
 		const h = harness();
-		const p = h.hs.call("pane.list", {});
+		const p = h.hs.call("pane.send_keys", { pane_id: "w5:p1", keys: ["enter"] });
 		h.sockets[0]!.emit("connect");
 		h.sockets[0]!.emit("end");
 		const reply = await p;
-		expect(reply.ok && reply.result.arm).toBe("cli");
-		expect(h.cliCalls[0]!.method).toBe("pane.list");
-		expect(h.hs.status().cliFallbacks).toBe(1);
+		expect(reply.ok).toBe(false);
+		expect(!reply.ok && reply.code).toBe("closed");
+		expect(h.cliCalls).toHaveLength(0); // the CLI arm must not re-run an unproven-delivery verb
+		expect(h.hs.status().cliFallbacks).toBe(0);
 	});
 
-	test("ECONNREFUSED on connect falls back to the CLI arm", async () => {
+	test("W12: a timed-out request is NOT re-run (manual timer, no sleep) — the wedged connection is still destroyed", async () => {
 		const h = harness();
-		const p = h.hs.call("pane.list", {});
-		h.sockets[0]!.emit("error", Object.assign(new Error("refused"), { code: "ECONNREFUSED" }));
-		const reply = await p;
-		expect(reply.ok && reply.result.arm).toBe("cli");
-	});
-
-	test("a timed-out request falls back to the CLI arm (manual timer, no sleep)", async () => {
-		const h = harness();
-		const p = h.hs.call("session.snapshot", {});
+		const p = h.hs.call("pane.send_text", { pane_id: "w5:p1", text: "hello" });
 		h.sockets[0]!.emit("connect");
 		h.sched.fireAll(); // fires the request timeout
 		const reply = await p;
-		expect(reply.ok && reply.result.arm).toBe("cli");
+		expect(reply.ok).toBe(false);
+		expect(!reply.ok && reply.code).toBe("timeout");
+		expect(h.cliCalls).toHaveLength(0); // a duplicate `send-text` is a duplicate prompt
 		expect(h.sockets[0]!.destroyed).toBe(true); // the wedged connection is destroyed
+	});
+
+	test("W12: EPIPE / ECONNRESET / socket_error are unproven too — no CLI re-run", async () => {
+		for (const code of ["EPIPE", "ECONNRESET", "socket_error", "ETIMEDOUT", "ENOTCONN"]) {
+			const h = harness();
+			const p = h.hs.call("pane.close", { pane_id: "w5:p1" });
+			h.sockets[0]!.emit("error", Object.assign(new Error(code), { code }));
+			const reply = await p;
+			expect(reply.ok, code).toBe(false);
+			expect(!reply.ok && reply.code, code).toBe(code);
+			expect(h.cliCalls, code).toHaveLength(0);
+		}
+	});
+
+	test("W12: a PRE-DELIVERY failure (connect refused / no such pipe / write threw / access denied) DOES fall back", async () => {
+		for (const code of ["ECONNREFUSED", "ENOENT", "EACCES", "EPERM"]) {
+			const h = harness();
+			const p = h.hs.call("pane.list", {});
+			h.sockets[0]!.emit("error", Object.assign(new Error(code), { code }));
+			const reply = await p;
+			expect(reply.ok && reply.result.arm, code).toBe("cli");
+			expect(h.cliCalls[0]?.method, code).toBe("pane.list");
+			expect(h.hs.status().cliFallbacks, code).toBe(1);
+		}
+		// A connect that throws locally is the same arm.
+		// A connect that throws locally is the same arm (`connect_failed`).
+		const h = harness(PIPE, { connectThrows: true });
+		const reply = await h.hs.call("pane.list", {});
+		expect(reply.ok && reply.result.arm).toBe("cli");
+		expect(h.cliCalls[0]?.method).toBe("pane.list");
+	});
+
+	test("W12: the pre-delivery set is a strict subset of the transport failures, and excludes the unproven ones", () => {
+		for (const code of PRE_DELIVERY_FAILURE_CODES) expect(TRANSPORT_FAILURE_CODES.has(code), code).toBe(true);
+		for (const code of ["timeout", "closed", "EPIPE", "ECONNRESET", "ETIMEDOUT", "ENOTCONN", "socket_error"]) {
+			expect(PRE_DELIVERY_FAILURE_CODES.has(code), code).toBe(false);
+			expect(TRANSPORT_FAILURE_CODES.has(code), code).toBe(true);
+		}
 	});
 
 	test("endpoint kind cli: connect is never attempted", async () => {

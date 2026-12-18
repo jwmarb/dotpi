@@ -169,6 +169,11 @@ const SPAWN_ENV_KEYS = [
 	"XDG_DATA_HOME",
 	// The endpoint, not identity: the one HERDR_* var that survives the scrub (D8).
 	"HERDR_SOCKET_PATH",
+	// The agent dir is a LOCATOR, not a secret — and the launcher's own lock check
+	// resolves through it (`lib/layout.ts` `agentDir()`). Dropping it here made the
+	// spawned daemon resolve the DEFAULT dir and write its pid/token/config
+	// somewhere the launcher never looks (W14).
+	"PI_CODING_AGENT_DIR",
 ] as const;
 
 function spawnEnv(compiled: boolean): Record<string, string> {

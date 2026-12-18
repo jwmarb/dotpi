@@ -110,6 +110,37 @@ describe("live bind (resolveBind reaches Bun.serve)", () => {
 		}
 	});
 
+	test("W9: lan-tls whose cert PATH cannot be read is a NAMED refusal, not a TLS parser error at bind", () => {
+		// The config names paths and `Bun.serve` takes PEM strings: nothing read the
+		// files, so a correct config failed inside the TLS layer. The refusal names
+		// the field and the path, before anything is bound.
+		const r = startServer({
+			config: baseConfig({ trust: "lan-tls", interfaces: ["127.0.0.1"], tls: { cert: "C:\\no\\such\\cert.pem", key: "C:\\no\\such\\key.pem" } }),
+			app: makeApp({ status: "idle", pending: false }),
+			readTlsFile: () => {
+				throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+			},
+		});
+		expect(isRefusal(r)).toBe(true);
+		if (isRefusal(r)) {
+			expect(r.code).toBe("lan-tls-unreadable-tls");
+			expect(r.reason).toContain("tls.cert");
+			expect(r.reason).toContain("ENOENT");
+			expect(r.firewallHint).toContain("New-NetFirewallRule");
+		}
+	});
+
+	test("W9: a readable cert with an unreadable KEY still refuses — and names the key", () => {
+		const r = startServer({
+			config: baseConfig({ trust: "lan-tls", interfaces: ["127.0.0.1"], tls: { cert: "C:\\cert.pem", key: "C:\\key.pem" } }),
+			app: makeApp({ status: "idle", pending: false }),
+			readTlsFile: (path) => (path.endsWith("cert.pem") ? "-----BEGIN CERTIFICATE-----" : (() => {
+				throw Object.assign(new Error("denied"), { code: "EACCES" });
+			})()),
+		});
+		expect(isRefusal(r)).toBe(true);
+		if (isRefusal(r)) expect(r.reason).toContain("tls.key");
+	});
 	test("boots on the named address; /healthz answers with no token", async () => {
 		const { server, base } = boot();
 		try {

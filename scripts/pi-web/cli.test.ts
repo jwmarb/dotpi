@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { enrollQr, enrollUrl, runCli, USAGE } from "./cli.js";
+import { daemonArgv, enrollQr, enrollUrl, runCli, USAGE } from "./cli.js";
 import type { CliEffects } from "./cli.js";
 import { enrollStoreForFiles, readEnrollCodes, readTokenFile } from "./auth.js";
 import { loadConfig } from "./config.js";
@@ -47,7 +47,7 @@ function tempEffects(now = 1_700_000_000_000) {
 		out: (line) => out.push(line),
 		daemonPid: () => pid,
 		kill: (p, signal) => killed.push([p, signal]),
-		spawnDaemon: (args) => spawned.push(args),
+		spawnDaemon: (args, foreground) => spawned.push({ args, foreground }),
 	};
 	return {
 		effects,
@@ -253,7 +253,7 @@ describe("the other verbs", () => {
 		const t = tempEffects();
 		try {
 			runCli(["serve"], t.effects);
-			expect(t.spawned).toEqual([[]]);
+			expect(t.spawned).toEqual([{ args: [], foreground: false }]);
 
 			t.setPid(4242);
 			t.spawned.length = 0;
@@ -264,6 +264,28 @@ describe("the other verbs", () => {
 		} finally {
 			t.cleanup();
 		}
+	});
+
+	test("W10: --foreground is a real mode, not an argv flag the daemon ignores", () => {
+		const t = tempEffects();
+		try {
+			runCli(["serve", "--foreground"], t.effects);
+			expect(t.spawned).toEqual([{ args: [], foreground: true }]);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("W10: the spawn argv is the MEASURED one — process.execPath + the daemon script, never a PATH lookup", () => {
+		// `["bun", "run", daemon.ts]` resolved `bun` off PATH: on a host without it
+		// `pi-web serve` failed silently (the child's stderr was "ignore"). Spikes
+		// §Step 5b pins `[process.execPath, "<repo>\\scripts\\pi-web\\daemon.ts"]`.
+		const argv = daemonArgv();
+		expect(argv[0]).toBe(process.execPath);
+		expect(argv[0]).not.toBe("bun");
+		expect(argv).toHaveLength(2);
+		expect(argv[1]!.replaceAll("\\", "/").endsWith("scripts/pi-web/daemon.ts")).toBe(true);
+		expect(daemonArgv(["--selftest"])).toEqual([...argv, "--selftest"]);
 	});
 
 	test("stop: SIGTERM to the live pid; a no-op when nothing runs", () => {

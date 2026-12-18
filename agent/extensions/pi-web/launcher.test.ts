@@ -259,6 +259,22 @@ describe("gate (c): the pinned spawn argv (spikes §Step 5b)", () => {
 			for (const [key, value] of Object.entries(saved)) process.env[key] = value;
 		}
 	});
+
+	test("W14: the agent-dir locator rides the spawn — the daemon must resolve the SAME state dir the launcher locks on", () => {
+		const saved = { ...process.env };
+		process.env.PI_CODING_AGENT_DIR = "C:\\custom\\agent";
+		try {
+			const f = fixture();
+			maybeStartDaemon(f.effects);
+			// A locator, not a secret: `PI_`-prefixed, but stripping it made the
+			// daemon write its pid/token/config to the DEFAULT dir while the
+			// launcher checked the override — two state dirs, one invisible daemon.
+			expect(f.spawns[0]!.env.PI_CODING_AGENT_DIR).toBe("C:\\custom\\agent");
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			for (const [key, value] of Object.entries(saved)) process.env[key] = value;
+		}
+	});
 });
 
 // ---------------------------------------------------------------------------

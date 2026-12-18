@@ -193,12 +193,16 @@ export type SocketReply =
 	| { ok: false; code: string; message?: string };
 
 /**
- * Transport-level failures of the pipe arm: no reply document was ever
- * delivered, so re-running the verb through the CLI arm cannot double-run it
- * (herdr never received the request). herdr's own structured codes are NOT in
- * this set — a refusal from a reachable herdr is an answer, not a failure to
- * retry. The errno names ride in from the socket's `error` event
- * (`ECONNREFUSED` on a dead pipe, `ENOENT` on a vanished POSIX socket).
+ * Transport-level failures of the pipe arm: no reply DOCUMENT came back. That is
+ * not the same as "herdr never received it" — the split W12 exists to make.
+ * herdr's own structured codes are NOT in this set: a refusal from a reachable
+ * herdr is an answer, not a failure to retry. The errno names ride in from the
+ * socket's `error` event (`ECONNREFUSED` on a dead pipe, `ENOENT` on a vanished
+ * POSIX socket).
+ *
+ * This set describes WHAT failed; the CLI arm's permission to re-run keys on the
+ * narrower {@link PRE_DELIVERY_FAILURE_CODES} subset, because "no reply came
+ * back" is not "herdr never got it".
  */
 export const TRANSPORT_FAILURE_CODES: ReadonlySet<string> = new Set([
 	"connect_failed",
@@ -212,6 +216,27 @@ export const TRANSPORT_FAILURE_CODES: ReadonlySet<string> = new Set([
 	"ENOENT",
 	"ETIMEDOUT",
 	"ENOTCONN",
+	"EACCES",
+	"EPERM",
+]);
+
+/**
+ * The subset a CLI re-run may NOT double-execute (W12 / D6's "no blind re-send").
+ *
+ * These are the failures proven to happen BEFORE herdr could have received the
+ * request: the connect was refused, the pipe name does not exist, the local
+ * write threw, or the OS refused access to the pipe. A `timeout` or a `closed`
+ * connection says nothing about delivery — herdr may well have taken the
+ * `pane.send_text` / `pane.send_keys` and be typing it now — so those go back to
+ * the caller to VERIFY (the transcript, the branch, a fresh `agent.get`) instead
+ * of being re-sent. A duplicated Enter is a duplicated prompt; a duplicated key
+ * program answers the next tab.
+ */
+export const PRE_DELIVERY_FAILURE_CODES: ReadonlySet<string> = new Set([
+	"connect_failed",
+	"write_failed",
+	"ENOENT",
+	"ECONNREFUSED",
 	"EACCES",
 	"EPERM",
 ]);
@@ -395,10 +420,13 @@ export interface HerdrSocket {
 	/**
 	 * One request. Pipe arm: a fresh one-shot connection (the server closes
 	 * after replying; a second request on the same connection is `EPIPE`).
-	 * Transport failure — connect refused, closed before reply, timeout,
-	 * malformed reply — falls back to the CLI verb arm. An app-level
-	 * `{"id","error"}` reply is herdr's answer, not a transport failure, and
-	 * is returned as-is.
+	 * Only a failure PROVEN pre-delivery ({@link PRE_DELIVERY_FAILURE_CODES}: connect
+	 * refused, no such pipe, the local write threw, access denied) falls back to the
+	 * CLI verb arm. Everything else — an app-level `{"id","error"}` reply, a
+	 * `timeout`, a connection `closed` before the reply — is returned as-is, because
+	 * delivery is UNPROVEN and re-running a mutating verb would double-execute it
+	 * (W12 / D6's no-blind-re-send). The caller verifies those from the transcript
+	 * or a fresh `agent.get`.
 	 */
 	call(method: string, params?: Record<string, unknown>): Promise<SocketReply>;
 	/**
@@ -514,15 +542,16 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 		}
 		const reply = await requestOverOneShot(method, params);
 		const code = reply.ok ? null : reply.code;
-		if (reply.ok || code === null || !TRANSPORT_FAILURE_CODES.has(code)) {
+		if (reply.ok || code === null || !PRE_DELIVERY_FAILURE_CODES.has(code)) {
 			// Herdr answered — success or a structured refusal (`agent_blocked`,
-			// `agent_name_taken`, `pane_not_found`, …). The socket arm works; the
-			// CLI arm must not re-run the verb — a blind CLI re-run of a call
-			// herdr already received would double-run it (D6's anti-goal).
+			// `agent_name_taken`, `pane_not_found`, …) — or the failure is one where
+			// delivery is UNPROVEN (`timeout`, `closed`, `EPIPE`, …). Neither may be
+			// re-run: a blind CLI re-send of a call herdr already received would
+			// double-run the verb (D6's anti-goal). The caller verifies instead.
 			return reply;
 		}
 		cliFallbacks++;
-		eff.log(`call ${method}: socket arm failed (${reply.code}), CLI verb arm`);
+		eff.log(`call ${method}: socket arm never delivered (${reply.code}), CLI verb arm`);
 		return eff.cliCall(method, params);
 	};
 
