@@ -237,3 +237,185 @@
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
+
+/* ------------------------------------------------- tool cards, thinking, diff
+   Phase D: the reference's MessageView tool-card header, thinking block, and
+   diff lines, in the tokens themes.css defines. State tints are the
+   reference's verbatim: pending var(--border), done rgba(34,197,94,.25),
+   error rgba(248,113,113,.45) — the tool name takes the matching status
+   colour (muted / --success / --danger). */
+
+.toolcard,
+.thinking {
+	border: 1px solid var(--border);
+	border-radius: 7px;
+	background: var(--bg-subtle);
+	font-size: 12px;
+	margin: 6px 0;
+	min-width: 0;
+	max-width: 100%;
+	overflow: hidden;
+}
+
+/* The reference's state borders, verbatim. --card-divider tints the body's
+   top rules to match, the same way the reference tints its divider. */
+.toolcard {
+	--card-divider: var(--border);
+}
+.toolcard[data-state="done"] {
+	border-color: rgba(34, 197, 94, 0.25);
+	--card-divider: rgba(34, 197, 94, 0.2);
+}
+.toolcard[data-state="error"] {
+	border-color: rgba(248, 113, 113, 0.45);
+	--card-divider: rgba(248, 113, 113, 0.25);
+}
+
+/* The summary IS the header: a flex row, mono, keyboard-reachable for free
+   (native <summary> — Tab focuses it, Enter/Space toggles; nothing is
+   hover-gated). */
+.toolcard > summary,
+.thinking > summary {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+	padding: 6px 10px;
+	cursor: pointer;
+	color: var(--text-muted);
+	list-style: none;
+}
+.toolcard > summary::-webkit-details-marker,
+.thinking > summary::-webkit-details-marker {
+	display: none;
+}
+
+.toolcard-name {
+	font-family: var(--font-mono);
+	font-weight: 600;
+	font-size: 11px;
+	flex-shrink: 0;
+}
+/* The three state colours: muted until the result lands, then success/danger. */
+.toolcard[data-state="pending"] .toolcard-name { color: var(--text-muted); }
+.toolcard[data-state="done"] .toolcard-name { color: var(--success); }
+.toolcard[data-state="error"] .toolcard-name { color: var(--danger); }
+
+.toolcard-preview {
+	font-family: var(--font-mono);
+	font-size: 11px;
+	color: var(--text-dim);
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.toolcard-dur,
+.thinking-dur {
+	font-size: 11px;
+	color: var(--text-dim);
+	flex-shrink: 0;
+	font-variant-numeric: tabular-nums;
+}
+.toolcard-chev,
+.thinking-chev {
+	flex-shrink: 0;
+	color: var(--text-dim);
+	font-size: 10px;
+}
+.toolcard[open] .toolcard-chev,
+.thinking[open] .thinking-chev {
+	transform: rotate(180deg);
+}
+
+/* Body sections — the pretty-printed arguments, the result, the truncation
+   note, the diff — each under a state-tinted rule. */
+.toolcard-args,
+.toolcard-result,
+.toolcard-note,
+.diff {
+	border-top: 1px solid var(--card-divider);
+}
+.toolcard-args {
+	margin: 0;
+	padding: 8px 10px;
+	background: var(--bg-subtle);
+	color: var(--text-muted);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.toolcard-result {
+	margin: 0;
+	padding: 8px 10px;
+	max-height: 420px;
+	overflow: auto;
+	background: var(--bg);
+	color: var(--text);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.toolcard-note {
+	padding: 4px 10px;
+	color: var(--text-dim);
+	font-size: 11px;
+}
+
+/* Thinking: the same subtle chrome, a mono collapsed summary, markdown body. */
+.thinking > summary {
+	font-family: var(--font-mono);
+	font-size: 11px;
+}
+.thinking-preview {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text-dim);
+}
+.thinking > .md {
+	padding: 8px 10px;
+	border-top: 1px solid var(--border);
+	color: var(--text-muted);
+}
+
+/* Diff lines: the mark decides the tint — added/removed on the reference's
+   diff backgrounds with success/danger text, hunk headers on the accent,
+   context plain. */
+.diff {
+	background: var(--bg);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	line-height: 1.55;
+}
+.diff-line {
+	padding: 0 10px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	border-left: 3px solid transparent;
+	color: var(--text);
+}
+.diff-line.added {
+	background: var(--diff-added-bg);
+	color: var(--success);
+	border-left-color: var(--success);
+}
+.diff-line.removed {
+	background: var(--diff-removed-bg);
+	color: var(--danger);
+	border-left-color: var(--danger);
+}
+.diff-line.hunk {
+	background: rgba(96, 165, 250, 0.12);
+	color: var(--accent);
+	border-left-color: var(--accent);
+}
+.diff-line.context {
+	color: var(--text);
+}

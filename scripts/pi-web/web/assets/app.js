@@ -455,6 +455,22 @@ function renderTranscript() {
 	if (cut >= 0 && cut < start) start = cut; // never hide the boundary behind the window
 	ui.transcriptStart = start;
 
+	// Phase D pairing: index the payload's tool results by toolCallId (the
+	// whole array, not the window — a call can sit outside the rendered slice
+	// while its result is inside it), and mark the calls whose card this paint
+	// actually draws: a window that opens between a call and its result leaves
+	// the earlier call without a card here, so its result must still render
+	// standalone rather than vanish as "consumed".
+	const results = VM.pairToolResults(entries);
+	const carded = new Set();
+	for (let i = start; i < entries.length; i++) {
+		const e = entries[i];
+		if (e && e.kind === "message" && Array.isArray(e.toolCalls)) {
+			for (const c of e.toolCalls) if (c && typeof c.id === "string" && c.id) carded.add(c.id);
+		}
+	}
+	const ctx = { results, carded };
+
 	// The node cache is scoped to one (session, window): a moved window or a
 	// changed session means the cached nodes belong to a different list.
 	const scope = `${typeof t.session === "string" ? t.session : ""}|${start}`;
@@ -472,7 +488,7 @@ function renderTranscript() {
 	if (shown && shown.pane === state.selected && shown.session === t.session && shown.start === start && shown.cut === cut && shown.beforeWindow === beforeWindow && ui.keepScroll === undefined) {
 		const verdict = VM.transcriptAppend(shown.entries, entries, start);
 		if (verdict.mode === "append") {
-			for (let i = verdict.from; i < entries.length; i++) appendEntryNode(box, entries, i);
+			for (let i = verdict.from; i < entries.length; i++) appendEntryNode(box, entries, i, ctx);
 			ui.transcriptShown = { pane: state.selected, session: t.session, entries, start, cut, beforeWindow };
 			if (atBottom) requestAnimationFrame(() => {
 				box.scrollTop = box.scrollHeight;
@@ -505,13 +521,13 @@ function renderTranscript() {
 		const pre = entries.slice(start, cut);
 		if (pre.length > 0) {
 			const preBody = el("div", { class: "body" });
-			for (let i = start; i < cut; i++) appendEntryNode(preBody, entries, i);
+			for (let i = start; i < cut; i++) appendEntryNode(preBody, entries, i, ctx);
 			box.append(el("details", { class: "collapse" }, [el("summary", { text: `${pre.length} earlier entries — before the last compaction` }), preBody]));
 		}
 		const c = entries[cut];
 		box.append(el("div", { class: "boundary", role: "separator", "aria-label": "compaction boundary" }, [el("span", { text: `context compacted${c && c.tokensBefore ? ` · ${c.tokensBefore} tokens before` : ""}` })]));
 	}
-	for (let i = cut >= 0 ? cut + 1 : start; i < entries.length; i++) appendEntryNode(box, entries, i);
+	for (let i = cut >= 0 ? cut + 1 : start; i < entries.length; i++) appendEntryNode(box, entries, i, ctx);
 	ui.transcriptShown = { pane: state.selected, session: t.session, entries, start, cut, beforeWindow };
 	if (ui.keepScroll !== undefined) {
 		const keep = ui.keepScroll;
@@ -726,29 +742,128 @@ function metaLine(d) {
 	return el("div", { class: "entry-meta", text: bits.join(" · ") });
 }
 
-/** The node-cache key: the entry's id when it carries one, else index+ts. */
-function transcriptNodeKey(entry, i) {
+// ---------------------------------------------------------------------------
+// Tool cards, thinking blocks, diff lines (Phase D) — the reference's
+// MessageView vocabulary in vanilla DOM: a <details> card per tool call,
+// state-tinted by whether its result has arrived. Every node goes through
+// el()/textContent: payload strings never become markup.
+// ---------------------------------------------------------------------------
+
+/** The first ~80 chars of a thinking block, one line, for the collapsed summary. */
+function thinkingPreview(text) {
+	const flat = String(text).replace(/\s+/g, " ").trim();
+	return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat;
+}
+
+/**
+ * A thinking block: collapsed by default, its summary the reference's
+ * one-liner — `thinking · <first ~80 chars>` plus the turn's duration when
+ * there is one — and its body the thinking text rendered as markdown.
+ */
+function thinkingNode(d) {
+	const preview = thinkingPreview(d.thinking);
+	const dur = VM.formatDuration(d.durationMs);
+	const summary = el("summary", {
+		"aria-label": `thinking: ${preview || "…"}`,
+		"aria-expanded": "false",
+	}, [
+		el("span", { class: "thinking-label", text: "thinking" }),
+		preview ? el("span", { class: "thinking-preview", dir: "auto", text: `· ${preview}` }) : null,
+		dur ? el("span", { class: "thinking-dur", text: `· ${dur}` }) : null,
+		el("span", { class: "thinking-chev", "aria-hidden": "true", text: "▾" }),
+	]);
+	const node = el("details", { class: "thinking" }, [summary, el("div", { class: "md" }, [markdownNode(d.thinking)])]);
+	node.addEventListener("toggle", () => summary.setAttribute("aria-expanded", node.open ? "true" : "false"));
+	return node;
+}
+
+/**
+ * A unified diff as marked lines (VM.splitDiffLines), coloured per mark by
+ * components.css: added/removed tinted with --diff-added-bg/--diff-removed-bg
+ * and --success/--danger, hunk headers with the accent, context plain. An
+ * empty diff is no block at all.
+ */
+function diffNode(diffText) {
+	const lines = VM.splitDiffLines(diffText);
+	if (lines.length === 0) return null;
+	const markClass = { "+": "added", "-": "removed", "@@": "hunk", " ": "context" };
+	return el("div", { class: "diff" }, lines.map((l) => el("div", { class: `diff-line ${markClass[l.mark]}`, text: l.text || "\u00a0" })));
+}
+
+/**
+ * One tool call as a card (the reference's ToolCallBlock header in vanilla
+ * DOM): a <details> whose summary is the tool name — tinted by state — its
+ * one-line argument preview, the result's duration, and a chevron; whose body
+ * is the pretty-printed arguments, the result text (with a truncation note),
+ * and the diff lines when the result carries one.
+ *
+ * `result` is the paired tool_result entry (VM.pairToolResults) or undefined:
+ * undefined renders data-state="pending" — the reference draws a call neutral
+ * until its result lands — isError true renders "error", else "done".
+ */
+function toolCardNode(call, result) {
+	const d = result ? VM.describeEntry(result) : null;
+	const state = d ? (d.isError === true ? "error" : "done") : "pending";
+	const preview = VM.toolCallPreview(call.name, call.arguments);
+	const dur = d ? VM.formatDuration(d.durationMs) : "";
+	const summary = el("summary", {
+		"aria-label": `tool call ${call.name}${preview ? `: ${preview}` : ""} — ${state === "pending" ? "running" : state === "error" ? "failed" : "completed"}`,
+		"aria-expanded": "false",
+	}, [
+		el("span", { class: "toolcard-name", text: call.name }),
+		preview ? el("span", { class: "toolcard-preview", dir: "auto", text: preview }) : null,
+		dur ? el("span", { class: "toolcard-dur", text: dur }) : null,
+		el("span", { class: "toolcard-chev", "aria-hidden": "true", text: "▾" }),
+	]);
+	const body = [];
+	const args = safeJson(call.arguments, 2);
+	if (args) body.push(el("pre", { class: "toolcard-args", text: args }));
+	if (d) {
+		if (d.resultText) body.push(el("pre", { class: "toolcard-result", text: d.resultText }));
+		if (d.contentTruncated) body.push(el("div", { class: "toolcard-note", text: "output truncated" }));
+		const diff = diffNode(d.diff);
+		if (diff) body.push(diff);
+	}
+	const card = el("details", { class: "toolcard", "data-state": state }, [summary, ...body]);
+	card.addEventListener("toggle", () => summary.setAttribute("aria-expanded", card.open ? "true" : "false"));
+	return card;
+}
+
+/**
+ * The node-cache key: the entry's id when it carries one, else index+ts. An
+ * assistant entry with tool calls folds in WHICH of its calls have their
+ * result paired: a tool_result arriving on the append path flips a card from
+ * pending to done, so that entry must miss the cache and repaint — while
+ * every other entry keeps its cached node.
+ */
+function transcriptNodeKey(entry, i, ctx) {
 	const id = entry && typeof entry === "object" && typeof entry.id === "string" ? entry.id : "";
-	return id || `${i}:${entry ? entry.ts : ""}`;
+	const base = id || `${i}:${entry ? entry.ts : ""}`;
+	if (ctx && entry && entry.kind === "message" && Array.isArray(entry.toolCalls) && entry.toolCalls.length > 0) {
+		const paired = entry.toolCalls.map((c) => (ctx.results.has(c && typeof c.id === "string" ? c.id : "") ? "1" : "0")).join("");
+		return `${base}|${paired}`;
+	}
+	return base;
 }
 
 /**
  * Render one payload entry — or reuse its cached node — and append it. An
- * entry that renders nothing (an assistant turn with no prose and no tool
- * calls) is skipped and not cached: a null node is not a node.
+ * entry that renders nothing (an assistant turn with no prose, thinking, and
+ * no tool calls; a tool_result consumed by a card) is skipped and not cached:
+ * a null node is not a node.
  */
-function appendEntryNode(box, entries, i) {
-	const key = transcriptNodeKey(entries[i], i);
+function appendEntryNode(box, entries, i, ctx) {
+	const key = transcriptNodeKey(entries[i], i, ctx);
 	let node = ui.transcriptNodes.get(key);
 	if (!node) {
-		node = entryNode(entries[i]);
+		node = entryNode(entries[i], ctx);
 		if (!node) return;
 		ui.transcriptNodes.set(key, node);
 	}
 	box.append(node);
 }
 
-function entryNode(entry) {
+function entryNode(entry, ctx) {
 	const d = VM.describeEntry(entry);
 	switch (d.kind) {
 		case "boundary":
@@ -761,21 +876,23 @@ function entryNode(entry) {
 			const calls = d.toolCalls || [];
 			const meta = metaLine(d);
 			const prose = d.text ? el("div", { class: "md" }, [markdownNode(d.text)]) : null;
-			// Tool calls keep the existing collapsed block until Phase D
-			// replaces it with tool cards.
-			const tools =
-				calls.length > 0
-					? el("details", { class: "collapse tool-calls" }, [
-						el("summary", { text: `${calls.length} tool call${calls.length > 1 ? "s" : ""}` }),
-						el("div", { class: "body" }, calls.map((c) => el("div", { class: "tool-call", text: `${c.name} ${trunc(safeJson(c.arguments), 240)}` }))),
-					])
-					: null;
-			// An assistant turn with neither prose nor calls renders nothing
-			// (or the meta line alone when there is a timestamp to show).
-			if (!prose && !tools) return meta;
-			return el("div", { class: "entry assistant" }, [meta, prose, tools].filter(Boolean));
+			// Phase D: thinking collapses into its own block, and every tool
+			// call becomes a card paired with its tool_result from the payload
+			// (VM.pairToolResults) — a call whose result has not arrived yet
+			// draws pending, the reference's neutral pre-result state.
+			const thinking = d.thinking ? thinkingNode(d) : null;
+			const cards = calls.map((c) => toolCardNode(c, ctx && ctx.results ? ctx.results.get(c.id) : undefined));
+			// An assistant turn with neither prose, thinking, nor calls renders
+			// nothing (or the meta line alone when there is a timestamp to show).
+			if (!prose && !thinking && cards.length === 0) return meta;
+			return el("div", { class: "entry assistant" }, [meta, thinking, prose, ...cards].filter(Boolean));
 		}
 		case "tool-result":
+			// A result whose call drew a card in this paint is consumed by it —
+			// the card IS the row now. Orphans (no matching call in the payload,
+			// or the matching call sits before the rendered window) still render
+			// their own row.
+			if (ctx && typeof d.toolCallId === "string" && ctx.results.has(d.toolCallId) && ctx.carded.has(d.toolCallId)) return null;
 			return el("details", { class: "collapse entry" }, [el("summary", { text: `tool result${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}` }), el("div", { class: "body", text: d.toolCallId || "" })]);
 		case "system":
 			return el("details", { class: "collapse entry" }, [el("summary", { text: "system" }), el("div", { class: "body", text: d.text })]);
@@ -1249,16 +1366,12 @@ function toast(text, kind) {
 // Misc
 // ---------------------------------------------------------------------------
 
-function safeJson(value) {
+function safeJson(value, indent) {
 	try {
-		return JSON.stringify(value) ?? "";
+		return JSON.stringify(value, null, indent) ?? "";
 	} catch {
 		return "[unserialisable]";
 	}
-}
-
-function trunc(s, n) {
-	return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 
 // Topbar + drawer events

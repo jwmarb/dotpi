@@ -942,6 +942,72 @@ export function toolCallPreview(name, args) {
 	return flat.length > PREVIEW_MAX ? `${flat.slice(0, PREVIEW_MAX)}…` : flat;
 }
 
+// ---------------------------------------------------------------------------
+// Tool cards (Phase D) — pairing results to calls, and unified-diff parsing
+// ---------------------------------------------------------------------------
+
+/**
+ * Pair the payload's tool results to the calls that issued them: one entry
+ * per `tool_result` whose `toolCallId` matches a tool-call id carried by an
+ * assistant message in `entries` (`toolCalls: [{id, …}]`).
+ *
+ * The map deliberately holds ONLY the paired results, so its misses ARE the
+ * orphan signal: a result whose id matches no call in the slice — or that
+ * carries no id at all — is absent, and the renderer draws those as their own
+ * row. A call whose result is absent renders pending. On a duplicate id the
+ * first result wins (the JSONL branch carries one result per call; a
+ * duplicate would be a replay, and the first is the settled one).
+ *
+ * @param entries - the transcript payload's entries — the whole array, not
+ *   the rendered window: a call can sit outside the window while its result
+ *   is inside it.
+ * @returns Map<toolCallId, tool_result entry>.
+ */
+export function pairToolResults(entries) {
+	const list = Array.isArray(entries) ? entries : [];
+	const callIds = new Set();
+	for (const entry of list) {
+		if (entry && entry.kind === "message" && Array.isArray(entry.toolCalls)) {
+			for (const c of entry.toolCalls) {
+				if (c && typeof c.id === "string" && c.id) callIds.add(c.id);
+			}
+		}
+	}
+	const paired = new Map();
+	for (const entry of list) {
+		if (!entry || entry.kind !== "tool_result") continue;
+		const id = typeof entry.toolCallId === "string" ? entry.toolCallId : "";
+		if (!id || !callIds.has(id)) continue;
+		if (!paired.has(id)) paired.set(id, entry);
+	}
+	return paired;
+}
+
+/** One diff line's mark, per the reference's PatchTextView classification. */
+function diffMarkOf(line) {
+	if (line.startsWith("@@")) return "@@";
+	if (line.startsWith("+") && !line.startsWith("+++")) return "+";
+	if (line.startsWith("-") && !line.startsWith("---")) return "-";
+	return " ";
+}
+
+/**
+ * Parse a unified diff into marked lines for the renderer: each line keeps
+ * its text verbatim (marker included) and gains a `mark` — `"@@"` for a hunk
+ * header, `"+"`/`"-"` for added/removed lines (the `+++`/`---` file headers
+ * are context), `" "` for everything else. An empty string — or anything
+ * that is not a string — is no lines at all; a trailing newline is a
+ * terminator, not a final empty line.
+ *
+ * @returns Array<{mark:"+"|"-"|" "|"@@"; text:string}>.
+ */
+export function splitDiffLines(text) {
+	if (typeof text !== "string" || text === "") return [];
+	const lines = text.split(/\r?\n/);
+	if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+	return lines.map((line) => ({ mark: diffMarkOf(line), text: line }));
+}
+
 /**
  * The identity key of a payload entry: its `id` when it carries one (the
  * parser keeps the JSONL record's id), else kind+ts. Two arrays whose keys

@@ -48,6 +48,7 @@ import {
 	parseQuestions,
 	parseSSE,
 	parseSubagentsToggle,
+	pairToolResults,
 	paneLabel,
 	refusalText,
 	resolveTheme,
@@ -56,6 +57,7 @@ import {
 	shortCwd,
 	serializeSubagentsToggle,
 	shortCwd,
+	splitDiffLines,
 	splitFences,
 	splitRow,
 	SUBAGENTS_DEFAULT,
@@ -988,5 +990,89 @@ describe("transcriptAppend", () => {
 		expect(transcriptAppend([e("a")], undefined, 0)).toEqual({ mode: "rebuild" });
 		expect(transcriptAppend([e("a")], [e("a")], -1)).toEqual({ mode: "rebuild" });
 		expect(transcriptAppend([e("a")], [e("a")], 1.5)).toEqual({ mode: "rebuild" });
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Phase D — tool cards: pairing results to calls, and diff-line parsing
+// ---------------------------------------------------------------------------
+
+describe("pairToolResults", () => {
+	const assistant = (id: string, calls: { id: string; name: string }[]) => ({ kind: "message", role: "assistant", ts: `t-${id}`, toolCalls: calls });
+	const result = (toolCallId: string | undefined, extra: Record<string, unknown> = {}) => ({ kind: "tool_result", ts: "t-result", toolCallId, ...extra });
+
+	test("a call whose result never arrives is absent from the map", () => {
+		const paired = pairToolResults([assistant("a", [{ id: "c1", name: "bash" }])]);
+		expect(paired.size).toBe(0);
+		expect(paired.has("c1")).toBe(false);
+	});
+
+	test("two calls pair independently with their own results", () => {
+		const r1 = result("c1", { content: "one" });
+		const r2 = result("c2", { content: "two", isError: true });
+		const paired = pairToolResults([assistant("a", [{ id: "c1", name: "bash" }, { id: "c2", name: "read" }]), r1, r2]);
+		expect(paired.get("c1")).toBe(r1);
+		expect(paired.get("c2")).toBe(r2);
+		expect(paired.size).toBe(2);
+	});
+
+	test("a result whose id matches no call is absent — the orphan signal", () => {
+		const paired = pairToolResults([assistant("a", [{ id: "c1", name: "bash" }]), result("ghost")]);
+		expect(paired.size).toBe(0);
+		expect(paired.has("ghost")).toBe(false);
+	});
+
+	test("a result without a toolCallId is never keyed", () => {
+		expect(pairToolResults([result(undefined, { content: "x" })]).size).toBe(0);
+	});
+
+	test("the first result wins on a duplicate id", () => {
+		const first = result("c1", { content: "first" });
+		const second = result("c1", { content: "second" });
+		const paired = pairToolResults([assistant("a", [{ id: "c1", name: "bash" }]), first, second]);
+		expect(paired.get("c1")).toBe(first);
+		expect(paired.size).toBe(1);
+	});
+
+	test("non-array and empty input give an empty Map", () => {
+		expect(pairToolResults(null).size).toBe(0);
+		expect(pairToolResults(undefined).size).toBe(0);
+		expect(pairToolResults([]).size).toBe(0);
+	});
+});
+
+describe("splitDiffLines", () => {
+	test("the empty string — and non-strings — are no lines", () => {
+		expect(splitDiffLines("")).toEqual([]);
+		expect(splitDiffLines(null)).toEqual([]);
+		expect(splitDiffLines(undefined)).toEqual([]);
+		expect(splitDiffLines(42)).toEqual([]);
+	});
+
+	test("unified-diff marks: hunk header, context, removed, added", () => {
+		expect(splitDiffLines("@@ -1,3 +1,4 @@\n ctx\n-old\n+new")).toEqual([
+			{ mark: "@@", text: "@@ -1,3 +1,4 @@" },
+			{ mark: " ", text: " ctx" },
+			{ mark: "-", text: "-old" },
+			{ mark: "+", text: "+new" },
+		]);
+	});
+
+	test("+++ / --- file headers are context, not added/removed", () => {
+		const marks = splitDiffLines("--- a.ts\n+++ b.ts\n+x").map((l: { mark: string }) => l.mark);
+		expect(marks).toEqual([" ", " ", "+"]);
+	});
+
+	test("CRLF splits, and a trailing newline is a terminator, not a line", () => {
+		const texts = splitDiffLines("+a\r\n+b\r\n").map((l: { text: string }) => l.text);
+		expect(texts).toEqual(["+a", "+b"]);
+	});
+
+	test("an interior blank context line survives", () => {
+		expect(splitDiffLines("+a\n\n+b")).toEqual([
+			{ mark: "+", text: "+a" },
+			{ mark: " ", text: "" },
+			{ mark: "+", text: "+b" },
+		]);
 	});
 });
