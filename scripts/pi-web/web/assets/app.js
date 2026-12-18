@@ -24,7 +24,7 @@
  *     `{error:<code>, reason}`. One toast per failure.
  *   - All payload data reaches the DOM through `textContent` — the transcript,
  *     labels, and reasons are untrusted strings, and this file has no
- *     `innerHTML` for a reason.
+ *     raw-HTML sink for a reason.
  *
  * @module scripts/pi-web/web/assets/app
  */
@@ -577,6 +577,19 @@ function closeTree() {
 	$("tree-toggle").setAttribute("aria-expanded", "false");
 }
 
+/* The HTML ships the panel inert — the mobile drawer must not trap Tab while
+   closed — but ≥768px shows it as a permanent rail, where inert would make
+   the tree (and the theme picker in its head) unreachable. Keep the attribute
+   in step with the viewport instead. */
+const wideScreen = window.matchMedia("(min-width: 768px)");
+function syncTreeInert() {
+	const panel = $("tree-panel");
+	if (wideScreen.matches) panel.removeAttribute("inert");
+	else if (!panel.classList.contains("open")) panel.setAttribute("inert", "");
+}
+wideScreen.addEventListener("change", syncTreeInert);
+syncTreeInert();
+
 function toggleBell(force) {
 	const menu = $("bell-menu");
 	const open = force !== undefined ? force : menu.hidden;
@@ -1024,10 +1037,85 @@ async function enrollFromHash() {
 }
 
 // ---------------------------------------------------------------------------
+// Theme (Phase B) — resolve the saved palette, apply it, keep the picker synced
+// ---------------------------------------------------------------------------
+
+/** Human labels for the picker; "auto" is the reference's System entry. */
+const THEME_LABELS = {
+	light: "Light",
+	dark: "Dark",
+	mist: "Mist",
+	rose: "Rose",
+	pine: "Pine",
+	sand: "Sand",
+	slate: "Slate",
+	dusk: "Dusk",
+	lilac: "Lilac",
+	ember: "Ember",
+	"contrast-light": "Contrast (light)",
+	"contrast-dark": "Contrast (dark)",
+	zenburn: "Zenburn",
+};
+
+/** The stored preference, or "auto" when absent or not one of the 13 ids. */
+function currentThemePref() {
+	try {
+		return VM.validateThemeId(localStorage.getItem(VM.THEME_KEY)) ?? "auto";
+	} catch {
+		return "auto"; // storage blocked: run on the OS preference, persist nothing
+	}
+}
+
+/**
+ * Apply `pref` ("auto" or a theme id): resolve it against the OS, paint it,
+ * persist the preference, and sync the theme-color meta and the picker.
+ */
+function applyTheme(pref) {
+	const theme = VM.resolveTheme(pref, window.matchMedia("(prefers-color-scheme: dark)").matches);
+	document.documentElement.dataset.theme = theme;
+	document.documentElement.classList.toggle("dark", VM.THEME_DARK_IDS.includes(theme));
+	try {
+		localStorage.setItem(VM.THEME_KEY, pref);
+	} catch {
+		// Storage blocked (private mode): the theme applies for this page; it
+		// just does not survive reload — the pre-paint script falls back to auto.
+	}
+	const meta = document.querySelector('meta[name="theme-color"]');
+	if (meta) meta.setAttribute("content", VM.themeMetaColor(theme));
+	const select = $("theme-select");
+	if (select && select.value !== pref) select.value = pref;
+}
+
+/** Initial resolve + the OS-flip listener while the preference is "auto". */
+function initTheme() {
+	applyTheme(currentThemePref());
+	// One listener, re-reading storage on every OS flip: an explicit theme
+	// picked later wins, "auto" keeps following the OS.
+	window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+		if (currentThemePref() === "auto") applyTheme("auto");
+	});
+}
+
+/** The picker: a native <select> in the tree head — keyboard-operable for free. */
+function buildThemePicker() {
+	const select = el("select", {
+		id: "theme-select",
+		class: "theme-select",
+		"aria-label": "Color theme",
+		onchange: () => applyTheme(select.value),
+	});
+	select.append(el("option", { value: "auto", text: "System (auto)" }));
+	for (const id of VM.THEME_IDS) select.append(el("option", { value: id, text: THEME_LABELS[id] }));
+	document.querySelector(".tree-head").append(select);
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
 (async function boot() {
+	buildThemePicker(); // before applyTheme, so the picker exists to be synced
+	initTheme();
 	await enrollFromHash(); // the QR bootstrap: exchange #enroll= and strip the hash
 	await fetchSessions();
 	connectEvents();

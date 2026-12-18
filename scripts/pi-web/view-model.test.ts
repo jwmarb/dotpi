@@ -16,6 +16,8 @@
  * Run from the repo root: `bun test scripts/pi-web/view-model.test.ts`
  */
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { allowedControls } from "./state.js";
 import type { AgentStatus } from "./snapshot.js";
@@ -45,13 +47,19 @@ import {
 	parseSubagentsToggle,
 	paneLabel,
 	refusalText,
+	resolveTheme,
 	runIdFromName,
 	shortCwd,
 	serializeSubagentsToggle,
 	shortCwd,
 	SUBAGENTS_DEFAULT,
 	SUBAGENTS_TOGGLE_KEY,
+	THEME_DARK_IDS,
+	THEME_IDS,
+	THEME_KEY,
+	themeMetaColor,
 	validateAnswers,
+	validateThemeId,
 } from "./web/assets/view-model.js";
 
 // ---------------------------------------------------------------------------
@@ -623,5 +631,95 @@ describe("lazy earlier window (D9)", () => {
 		expect(earlierStart(60, 40)).toBe(20);
 		expect(earlierStart(20, 40)).toBe(0);
 		expect(earlierStart(0, 40)).toBe(0);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Theme helpers (Phase B) — the 13 palettes, resolved without a DOM
+// ---------------------------------------------------------------------------
+
+describe("theme ids and key", () => {
+	test("THEME_IDS is the 13 themes.css palettes, in picker order", () => {
+		expect(THEME_IDS).toEqual([
+			"light", "dark", "mist", "rose", "pine", "sand", "slate",
+			"dusk", "lilac", "ember", "contrast-light", "contrast-dark", "zenburn",
+		]);
+	});
+
+	test("the persisted key is the documented one", () => {
+		expect(THEME_KEY).toBe("pi-web.theme");
+	});
+
+	test("the dark subset drives the html.dark class and is a subset of THEME_IDS", () => {
+		expect(THEME_DARK_IDS).toEqual(["dark", "pine", "slate", "dusk", "ember", "contrast-dark", "zenburn"]);
+		for (const id of THEME_DARK_IDS) expect(THEME_IDS).toContain(id);
+	});
+});
+
+describe("validateThemeId", () => {
+	test("accepts exactly the 13 ids", () => {
+		for (const id of THEME_IDS) expect(validateThemeId(id)).toBe(id);
+	});
+
+	test("rejects everything else — including injection-ish strings", () => {
+		const bad = [
+			"", "auto", "Auto", "DARK", " dark", "dark ", "light\n", "  ",
+			";--bg:red", "}", "<script>alert(1)</script>", '" onload="x', "null", "undefined", "[]",
+		];
+		for (const value of bad) expect(validateThemeId(value)).toBeNull();
+		expect(validateThemeId(null)).toBeNull();
+		expect(validateThemeId(undefined)).toBeNull();
+		expect(validateThemeId(42)).toBeNull();
+		expect(validateThemeId({})).toBeNull();
+		expect(validateThemeId(["dark"])).toBeNull();
+	});
+});
+
+describe("resolveTheme", () => {
+	test("auto follows the OS", () => {
+		expect(resolveTheme("auto", true)).toBe("dark");
+		expect(resolveTheme("auto", false)).toBe("light");
+	});
+
+	test("a valid id passes through under either OS preference", () => {
+		for (const id of THEME_IDS) {
+			expect(resolveTheme(id, true)).toBe(id);
+			expect(resolveTheme(id, false)).toBe(id);
+		}
+	});
+
+	test("an unknown preference falls back to the OS", () => {
+		expect(resolveTheme("bogus", true)).toBe("dark");
+		expect(resolveTheme("bogus", false)).toBe("light");
+		expect(resolveTheme(null, true)).toBe("dark");
+		expect(resolveTheme(undefined, false)).toBe("light");
+	});
+});
+
+describe("themeMetaColor", () => {
+	test("every theme has a hex — matching its --bg", () => {
+		for (const id of THEME_IDS) expect(themeMetaColor(id)).toMatch(/^#[0-9a-f]{6}$/);
+		expect(themeMetaColor("light")).toBe("#ffffff");
+		expect(themeMetaColor("dark")).toBe("#1a1a1a");
+		expect(themeMetaColor("contrast-dark")).toBe("#000000");
+		expect(themeMetaColor("zenburn")).toBe("#3f3f3f");
+	});
+
+	test("an unknown theme gets the dark default, never a prototype's value", () => {
+		expect(themeMetaColor("nonsense")).toBe("#1a1a1a");
+		expect(themeMetaColor("constructor")).toBe("#1a1a1a");
+		expect(themeMetaColor("__proto__")).toBe("#1a1a1a");
+	});
+});
+
+describe("themes.css ↔ THEME_IDS (drift guard)", () => {
+	const css = readFileSync(join(import.meta.dir, "web", "assets", "themes.css"), "utf8");
+
+	test("every THEME_ID has a [data-theme] block in themes.css", () => {
+		for (const id of THEME_IDS) expect(css).toContain(`[data-theme="${id}"]`);
+	});
+
+	test("themes.css defines at least 13 data-theme blocks", () => {
+		expect((css.match(/\[data-theme="/g) ?? []).length).toBeGreaterThanOrEqual(13);
 	});
 });

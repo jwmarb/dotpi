@@ -699,3 +699,80 @@ export function paneLabel(pane) {
 	if (pane.name) return pane.name;
 	return String(pane.pane ?? "").slice(0, 12);
 }
+
+// ---------------------------------------------------------------------------
+// Theme (Phase B) — the 13 palettes of themes.css, resolved without a DOM
+// ---------------------------------------------------------------------------
+
+/**
+ * The 13 theme ids themes.css defines, in picker order. "auto" is NOT one of
+ * them: it is the absence of a choice, resolved by `resolveTheme` — and by the
+ * pre-paint script in index.html, which cannot import this module and restates
+ * the list verbatim.
+ */
+export const THEME_IDS = [
+	"light",
+	"dark",
+	"mist",
+	"rose",
+	"pine",
+	"sand",
+	"slate",
+	"dusk",
+	"lilac",
+	"ember",
+	"contrast-light",
+	"contrast-dark",
+	"zenburn",
+];
+
+/**
+ * The subset that renders dark. themes.css hangs the lighter status colours
+ * (--danger/--warning/--success) on `html.dark`, so whoever applies a theme
+ * must toggle that class — this list is its single source.
+ */
+export const THEME_DARK_IDS = ["dark", "pine", "slate", "dusk", "ember", "contrast-dark", "zenburn"];
+
+/** The localStorage key, namespaced like pi-web.selected / pi-web.show-subagents. */
+export const THEME_KEY = "pi-web.theme";
+
+/**
+ * A stored preference is only ever one of the 13 ids — anything else (empty,
+ * "auto", case variants, CSS/HTML-injection-ish strings, non-strings) is
+ * `null`, and callers fall back to "auto".
+ */
+export function validateThemeId(value) {
+	return typeof value === "string" && THEME_IDS.includes(value) ? value : null;
+}
+
+/**
+ * Resolve a preference to a concrete theme: "auto" (and every unknown) follows
+ * the OS; a valid id passes through untouched.
+ */
+export function resolveTheme(pref, prefersDark) {
+	const id = validateThemeId(pref);
+	if (id) return id;
+	return prefersDark ? "dark" : "light";
+}
+
+/** Each theme's --bg, for <meta name="theme-color">. */
+const THEME_META_COLORS = {
+	light: "#ffffff",
+	dark: "#1a1a1a",
+	mist: "#f4f8f7",
+	rose: "#fcf7f8",
+	pine: "#19201f",
+	sand: "#faf6ee",
+	slate: "#161b26",
+	dusk: "#1e1a24",
+	lilac: "#f8f6fc",
+	ember: "#1f1a16",
+	"contrast-light": "#ffffff",
+	"contrast-dark": "#000000",
+	zenburn: "#3f3f3f",
+};
+
+/** The hex for <meta name="theme-color">; an unknown theme gets the dark default. */
+export function themeMetaColor(theme) {
+	return Object.hasOwn(THEME_META_COLORS, theme) ? THEME_META_COLORS[theme] : "#1a1a1a";
+}

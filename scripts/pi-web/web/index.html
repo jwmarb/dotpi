@@ -6,7 +6,26 @@
 		<meta name="theme-color" content="#0b1220" />
 		<title>pi-web</title>
 		<link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2032%2032%22%3E%3C/svg%3E" />
+		<!-- Pre-paint theme init (mirrors agegr's THEME_INIT_SCRIPT): resolve the saved
+		     preference BEFORE the stylesheets paint, so a reload never flashes the wrong
+		     palette. Validates against the 13 ids; "auto" — or anything invalid or absent —
+		     follows the OS. The daemon sends no CSP header, so an inline script runs. -->
+		<script>
+			(function () {
+				var t = "auto";
+				try {
+					var s = localStorage.getItem("pi-web.theme");
+					if (["light", "dark", "mist", "rose", "pine", "sand", "slate", "dusk", "lilac", "ember", "contrast-light", "contrast-dark", "zenburn"].includes(s)) t = s;
+				} catch (e) {}
+				if (t === "auto") t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+				var r = document.documentElement;
+				r.dataset.theme = t;
+				r.classList.toggle("dark", ["dark", "pine", "slate", "dusk", "ember", "contrast-dark", "zenburn"].includes(t));
+			})();
+		</script>
+		<link rel="stylesheet" href="/assets/themes.css" />
 		<link rel="stylesheet" href="/assets/app.css" />
+		<link rel="stylesheet" href="/assets/components.css" />
 	</head>
 	<body>
 		<a class="skip-link" href="#transcript">Skip to transcript</a>
