@@ -132,16 +132,21 @@ describe("index.html pre-paint theme script", () => {
 		expect(inline).not.toHaveLength(0);
 	});
 
-	test("every THEME_IDS id is validated by the inline script", () => {
-		for (const id of THEME_IDS) {
-			expect(inline, `index.html's pre-paint script never mentions the theme id "${id}"`).toContain(`"${id}"`);
-		}
+	test("the inline script's validated id list equals THEME_IDS exactly", () => {
+		const m = /if \(\[([^\]]*)\]\.includes\(s\)\)/.exec(inline);
+		expect(m, "index.html's pre-paint script has no [...].includes(s) id list").not.toBeNull();
+		const ids = [...m![1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!).sort();
+		expect(ids).toEqual([...THEME_IDS].sort());
 	});
 
-	test("every THEME_DARK_IDS id is in the inline script's dark list", () => {
-		for (const id of THEME_DARK_IDS) {
-			expect(inline, `index.html's pre-paint script never mentions the dark theme id "${id}"`).toContain(`"${id}"`);
-		}
+	test("the inline script's dark list equals THEME_DARK_IDS exactly", () => {
+		// The validation array above quotes all 13 ids, so `toContain` on the whole
+		// script proves nothing — extract the classList.toggle("dark", [...]) list
+		// itself and diff it both ways against THEME_DARK_IDS.
+		const m = /classList\.toggle\("dark",\s*\[([^\]]*)\]/.exec(inline);
+		expect(m, "index.html's pre-paint script has no classList.toggle(\"dark\", [...]) list").not.toBeNull();
+		const ids = [...m![1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!).sort();
+		expect(ids).toEqual([...THEME_DARK_IDS].sort());
 	});
 
 	test("the theme-color map mirrors themeMetaColor for every id", () => {

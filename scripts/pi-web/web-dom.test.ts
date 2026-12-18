@@ -212,18 +212,24 @@ const ENTRIES = [
 	{ kind: "message", role: "user", ts: "t1", id: "e1", text: "# not a heading\n<img src=x onerror=alert(1)>" },
 	{ kind: "message", role: "assistant", ts: "t2", id: "e2", model: "qwen/qwen4", durationMs: 4200, text: ASSISTANT_TEXT, toolCalls: [{ id: "c1", name: "bash", arguments: { command: "ls -la" } }] },
 	{ kind: "message", role: "assistant", ts: "t3", id: "e6", toolCalls: [{ id: "c2", name: "read", arguments: { file: "C:\\x\\notes.txt" } }] },
+	// One assistant turn with TWO calls (c3, c4): both results land in the same
+	// batch below — the multi-result-per-entry path.
+	{ kind: "message", role: "assistant", ts: "t4", id: "e9", toolCalls: [{ id: "c3", name: "grep", arguments: { pattern: "x" } }, { id: "c4", name: "find", arguments: { pattern: "y" } }] },
 	{ kind: "message", role: "assistant", ts: ISO_TS, id: "e4" },
 	{ kind: "tool_result", ts: "t8", id: "e8", toolCallId: "cX", toolName: "bash", content: "ORPHAN_OUT", durationMs: 5, isError: true },
 ];
 const PAYLOAD = { session: "sess-1", entries: ENTRIES, compaction: 0, pending: false };
-// Paint 2: ONE batch with TWO results (c1 and c2 — several repaints in one
-// pass) plus a new user turn. Pure tail-extension of PAYLOAD, index by index.
+// Paint 2: ONE batch with FOUR results — c1, c2, and BOTH calls (c3, c4) of the
+// same entry (the multi-result-per-entry case) — plus a new user turn. Pure
+// tail-extension of PAYLOAD, index by index.
 const PAYLOAD2 = {
 	session: "sess-1",
 	entries: [
 		...ENTRIES,
 		{ kind: "tool_result", ts: "t5", id: "e3", toolCallId: "c1", toolName: "bash", content: "RESULT_C1", durationMs: 12 },
 		{ kind: "tool_result", ts: "t6", id: "e7", toolCallId: "c2", toolName: "read", content: "RESULT_C2", durationMs: 34 },
+		{ kind: "tool_result", ts: "t9", id: "e10", toolCallId: "c3", toolName: "grep", content: "RESULT_C3", durationMs: 5 },
+		{ kind: "tool_result", ts: "t10", id: "e11", toolCallId: "c4", toolName: "find", content: "RESULT_C4", durationMs: 6 },
 		{ kind: "message", role: "user", ts: "t7", id: "e5", text: "second wave" },
 	],
 	compaction: 0,
@@ -375,6 +381,9 @@ beforeAll(async () => {
 	await import("./web/assets/app.js");
 	await until(() => byClass("boundary").length === 1, "the first paint");
 	firstPaint = snapshot();
+	// The reader had the first card expanded when its result arrived: the
+	// repaint must keep it open (and must not reset the reader's view).
+	firstPaint.cards[0]!.open = true;
 	// The SSE `append` frame drove the app's own 600 ms refetch: PAYLOAD2 —
 	// both results + the new user turn — must ride the incremental path and
 	// repaint the two pending cards in place.
@@ -386,26 +395,28 @@ afterAll(() => restoreShim());
 
 // ------------------------------------------------- paint 1: the first render
 describe("first paint — pending cards and the shipped markup", () => {
-	test("draws the entry tree: boundary + five entry rows", () => {
-		expect(firstPaint.childCount).toBe(6);
+	test("draws the entry tree: boundary + six entry rows", () => {
+		expect(firstPaint.childCount).toBe(7);
 		expect(firstPaint.kids[0]?._classes.has("boundary")).toBe(true);
 		expect(firstPaint.kids[1]?._classes.has("user")).toBe(true);
 		expect(firstPaint.kids[2]?._classes.has("assistant")).toBe(true);
 		expect(firstPaint.kids[3]?._classes.has("assistant")).toBe(true);
-		expect(firstPaint.kids[4]?._classes.has("entry-meta")).toBe(true);
-		expect(firstPaint.kids[5]?._classes.has("collapse")).toBe(true);
+		expect(firstPaint.kids[4]?._classes.has("assistant")).toBe(true);
+		expect(firstPaint.kids[5]?._classes.has("entry-meta")).toBe(true);
+		expect(firstPaint.kids[6]?._classes.has("collapse")).toBe(true);
 	});
 
-	test("both tool cards exist and are PENDING (no result in the payload yet)", () => {
-		expect(firstPaint.cards.length).toBe(2);
-		expect(firstPaint.cards[0]?.getAttribute("data-state")).toBe("pending");
-		expect(firstPaint.cards[1]?.getAttribute("data-state")).toBe("pending");
+	test("all four tool cards exist and are PENDING (no result in the payload yet)", () => {
+		expect(firstPaint.cards.length).toBe(4);
+		for (const card of firstPaint.cards) expect(card.getAttribute("data-state")).toBe("pending");
 		expect(cardText(firstPaint.cards[0]!, "toolcard-name")).toBe("bash");
 		expect(cardText(firstPaint.cards[1]!, "toolcard-name")).toBe("read");
+		expect(cardText(firstPaint.cards[2]!, "toolcard-name")).toBe("grep");
+		expect(cardText(firstPaint.cards[3]!, "toolcard-name")).toBe("find");
 	});
 
-	test("the two card-bearing turns are .entry.assistant; the empty turn is meta-only", () => {
-		expect(byClass("assistant").length).toBe(2);
+	test("the three card-bearing turns are .entry.assistant; the empty turn is meta-only", () => {
+		expect(byClass("assistant").length).toBe(3);
 	});
 
 	test("markdown: headings, bold, inline code, task list, quote, table, hr, lists", () => {
@@ -463,8 +474,8 @@ describe("first paint — pending cards and the shipped markup", () => {
 		// short LOCAL time; compute the expectation the same way the app does.
 		const d = new Date(ISO_TS);
 		const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-		expect(firstPaint.kids[4]!.textContent).toBe(hhmm);
-		expect(firstPaint.kids[4]!.textContent.includes("2026-12-18")).toBe(false);
+		expect(firstPaint.kids[5]!.textContent).toBe(hhmm);
+		expect(firstPaint.kids[5]!.textContent.includes("2026-12-18")).toBe(false);
 	});
 
 	test("user body keeps raw text (no markdown pass)", () => {
@@ -491,22 +502,33 @@ describe("append path — cards repaint in place when results land", () => {
 		expect(transcriptCalls).toBeGreaterThanOrEqual(2);
 	});
 
-	test("both cards flipped pending → done, as NEW nodes carrying their result", () => {
-		expect(secondPaint.cards.length).toBe(2); // no duplicate cards
+	test("all four cards flipped pending → done, as NEW nodes carrying their result", () => {
+		expect(secondPaint.cards.length).toBe(4); // no duplicate cards
 		expect(secondPaint.cards[0]).not.toBe(firstPaint.cards[0]);
 		expect(secondPaint.cards[1]).not.toBe(firstPaint.cards[1]);
-		expect(secondPaint.cards[0]!.getAttribute("data-state")).toBe("done");
-		expect(secondPaint.cards[1]!.getAttribute("data-state")).toBe("done");
+		expect(secondPaint.cards[2]).not.toBe(firstPaint.cards[2]);
+		expect(secondPaint.cards[3]).not.toBe(firstPaint.cards[3]);
+		for (const card of secondPaint.cards) expect(card.getAttribute("data-state")).toBe("done");
 		expect(cardText(secondPaint.cards[0]!, "toolcard-result")).toBe("RESULT_C1");
 		expect(cardText(secondPaint.cards[0]!, "toolcard-dur")).toBe("12 ms");
 		expect(cardText(secondPaint.cards[1]!, "toolcard-result")).toBe("RESULT_C2");
 		expect(cardText(secondPaint.cards[1]!, "toolcard-dur")).toBe("34 ms");
+		// the multi-call entry: BOTH of its cards flipped (two results, one entry)
+		expect(cardText(secondPaint.cards[2]!, "toolcard-result")).toBe("RESULT_C3");
+		expect(cardText(secondPaint.cards[2]!, "toolcard-dur")).toBe("5 ms");
+		expect(cardText(secondPaint.cards[3]!, "toolcard-result")).toBe("RESULT_C4");
+		expect(cardText(secondPaint.cards[3]!, "toolcard-dur")).toBe("6 ms");
+		// the open card stayed open across the repaint; the closed one stayed closed
+		expect(secondPaint.cards[0]!.open).toBe(true);
+		expect(secondPaint.cards[1]!.open).toBe(false);
 	});
 
 	test("the results are NOT separate rows — the cards ARE their rows", () => {
 		expect(resultRows(secondPaint).length).toBe(1); // still only the orphan
 		expect(secondPaint.text.includes("RESULT_C1")).toBe(true);
 		expect(secondPaint.text.includes("RESULT_C2")).toBe(true);
+		expect(secondPaint.text.includes("RESULT_C3")).toBe(true);
+		expect(secondPaint.text.includes("RESULT_C4")).toBe(true);
 	});
 
 	test("the repaint replaced the assistant nodes in place; everything else kept identity", () => {
@@ -515,14 +537,16 @@ describe("append path — cards repaint in place when results land", () => {
 		expect(secondPaint.kids[1]).toBe(firstPaint.kids[1]); // user turn untouched
 		expect(secondPaint.kids[2]).not.toBe(firstPaint.kids[2]); // c1's entry: replaced…
 		expect(secondPaint.kids[3]).not.toBe(firstPaint.kids[3]); // c2's entry: replaced…
+		expect(secondPaint.kids[4]).not.toBe(firstPaint.kids[4]); // c3+c4's entry: replaced once
 		expect(secondPaint.kids[2]?._classes.has("assistant")).toBe(true); // …in place, same slot
 		expect(secondPaint.kids[3]?._classes.has("assistant")).toBe(true);
-		expect(secondPaint.kids[4]).toBe(firstPaint.kids[4]); // empty turn untouched
-		expect(secondPaint.kids[5]).toBe(firstPaint.kids[5]); // orphan row untouched
+		expect(secondPaint.kids[4]?._classes.has("assistant")).toBe(true);
+		expect(secondPaint.kids[5]).toBe(firstPaint.kids[5]); // empty turn untouched
+		expect(secondPaint.kids[6]).toBe(firstPaint.kids[6]); // orphan row untouched
 	});
 
 	test("the appended tail entry rendered; scroll stable; no window drift", () => {
-		expect(secondPaint.kids[6]?._classes.has("user")).toBe(true);
+		expect(secondPaint.kids[7]?._classes.has("user")).toBe(true);
 		expect(secondPaint.text.includes("second wave")).toBe(true);
 		expect(secondPaint.scrollTop).toBe(firstPaint.scrollTop); // the swap adds no scroll drift
 		expect(byClass("boundary").length).toBe(1);

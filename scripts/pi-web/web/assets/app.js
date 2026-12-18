@@ -55,6 +55,7 @@ const ui = {
 	transcriptNodes: new Map(), // Phase C: entry key → rendered node, reused across rebuilds
 	transcriptNodesScope: "", // the `${session}|${start}` the node cache belongs to
 	transcriptEntryNodes: new Map(), // payload index → the node drawn for it; the append path's in-place repaints key off this
+	transcriptEntryKeys: new Map(), // payload index → the transcriptNodes key that node is cached under (retire exactly this key)
 	transcriptShown: null, // Phase C: what the DOM currently shows (the append guard)
 	orphansOpen: false, // the one collapsible orphans group (D3)
 	sseAbort: undefined, // AbortController for the SSE reader loop
@@ -478,6 +479,7 @@ function renderTranscript() {
 	if (ui.transcriptNodesScope !== scope) {
 		ui.transcriptNodes.clear();
 		ui.transcriptEntryNodes.clear(); // the index → node map dies with the cache
+		ui.transcriptEntryKeys.clear();
 		ui.transcriptNodesScope = scope;
 	}
 
@@ -506,6 +508,7 @@ function renderTranscript() {
 	}
 
 	ui.transcriptEntryNodes.clear(); // the full paint redraws every window index — resync the map
+	ui.transcriptEntryKeys.clear();
 	box.replaceChildren();
 	if (start > 0) {
 		const more = start;
@@ -884,6 +887,7 @@ function appendEntryNode(box, entries, i, ctx) {
 	}
 	box.append(node);
 	ui.transcriptEntryNodes.set(i, node); // index → node: repaintPairedCard replaces a card in place
+	ui.transcriptEntryKeys.set(i, key); // the exact cache key it was stored under — the repaint retires this one
 }
 
 /**
@@ -918,17 +922,61 @@ function repaintPairedCard(entries, resultIndex, ctx, start) {
 	if (j < 0) return;
 	const oldNode = ui.transcriptEntryNodes.get(j);
 	if (!oldNode) return; // the call drew no node in this window — nothing to repaint
+	// Retire the key the node was ACTUALLY cached under (index → key). Removing
+	// just this id from the pairing map would miss the key when two results for
+	// the same entry land in one batch (the other slot is already "1" there), so
+	// the recorded key is the only reliable retirement. Same-batch call+result:
+	// the card was appended already-paired, so old === new and nothing swaps.
+	const oldKey = ui.transcriptEntryKeys.get(j);
+	const newKey = transcriptNodeKey(entries[j], j, ctx);
+	if (oldKey !== undefined && oldKey === newKey) return;
 	const newNode = entryNode(entries[j], ctx);
 	if (!newNode) return; // defensive: an entry with tool calls always draws a node
-	// Retire the stale key — the pairing as it was when the node was cached,
-	// this call's slot still "0" — so the old node is never reused, then cache
-	// the rebuilt node under its new key and swap it into the DOM.
-	const staleResults = new Map(ctx.results);
-	staleResults.delete(id);
-	ui.transcriptNodes.delete(transcriptNodeKey(entries[j], j, { results: staleResults, carded: ctx.carded }));
-	ui.transcriptNodes.set(transcriptNodeKey(entries[j], j, ctx), newNode);
+	// A repaint must not throw away what the reader was looking at: an open
+	// tool card stays open, and focus inside the entry is put back.
+	restoreOpenCards(oldNode, newNode);
+	const hadFocus = containsActive(oldNode);
+	if (oldKey !== undefined) ui.transcriptNodes.delete(oldKey);
+	ui.transcriptNodes.set(newKey, newNode);
+	ui.transcriptEntryKeys.set(j, newKey);
 	ui.transcriptEntryNodes.set(j, newNode);
 	oldNode.replaceWith(newNode);
+	if (hadFocus) focusFirstControl(newNode);
+}
+
+/** Every .toolcard <details> under a node, in document order (a child walk — no querySelector dependency). */
+function toolCardsUnder(node) {
+	const out = [];
+	const walk = (n) => {
+		for (const c of (n && n.children) || []) {
+			if (c && c.classList && c.classList.contains("toolcard")) out.push(c);
+			walk(c);
+		}
+	};
+	walk(node);
+	return out;
+}
+
+/** Carry each open tool card's state across a card repaint (same order — same entry). */
+function restoreOpenCards(oldNode, newNode) {
+	const before = toolCardsUnder(oldNode);
+	const after = toolCardsUnder(newNode);
+	for (let k = 0; k < Math.min(before.length, after.length); k++) {
+		if (before[k].open) after[k].open = true;
+	}
+}
+
+/** Was focus inside this node? (real DOM only — the shim has no activeElement) */
+function containsActive(node) {
+	const active = typeof document !== "undefined" ? document.activeElement : null;
+	return !!active && active !== document.body && typeof node.contains === "function" && node.contains(active);
+}
+
+/** Put focus back on the repainted entry's first summary/control. */
+function focusFirstControl(node) {
+	if (!node || typeof node.querySelector !== "function") return;
+	const target = node.querySelector("summary, button, a[href], [tabindex]");
+	if (target && typeof target.focus === "function") target.focus();
 }
 
 function entryNode(entry, ctx) {
@@ -1034,6 +1082,7 @@ function selectPane(paneId) {
 	ui.transcriptShown = null; // the DOM no longer shows the previous pane's entries
 	ui.transcriptNodes.clear(); // node keys are per session — never reuse across panes
 	ui.transcriptEntryNodes.clear(); // the index → node map dies with the cache
+	ui.transcriptEntryKeys.clear();
 	ui.transcriptNodesScope = "";
 	closeTree();
 	render();
