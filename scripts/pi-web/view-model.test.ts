@@ -1,0 +1,590 @@
+/**
+ * Tests for scripts/pi-web/web/assets/view-model.js — the F2 SPA's pure reducers.
+ *
+ * The plan's F2 verification lines that live in the view-model (no browser
+ * needed): the tree grouping (D3), the bell count with children rolled up (D1),
+ * the busyInfo chip text (D7), the questionnaire modal's parse/validate/payload
+ * (D6), the transcript's render decisions incl. the compaction boundary (D9),
+ * and the SSE reducers. **D10's "matrix-driven UI" is verified here by driving
+ * `controlViews` with the REAL `allowedControls` table** for all ten
+ * (status × pending) cells: the view must mirror the server's verdicts, control
+ * for control — the UI never re-derives legality.
+ *
+ * The `.js` is imported directly: bun resolves the extensionless TS-style
+ * specifier to the ESM file, and the module is dependency-free by design.
+ *
+ * Run from the repo root: `bun test scripts/pi-web/view-model.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+
+import { allowedControls } from "./state.js";
+import type { AgentStatus } from "./snapshot.js";
+
+import {
+	activityShapeFromEvent,
+	answerPayload,
+	applyEvent,
+	attentionList,
+	badgeCount,
+	boundaryFor,
+	boundaryIndex,
+	busyChip,
+	classifyPane,
+	controlViews,
+	describeEntry,
+	documentTitle,
+	faviconDataUri,
+	findPendingQuestionnaire,
+	earlierStart,
+	formatAgo,
+	groupSessions,
+	initialWindow,
+	orderTree,
+	parseQuestions,
+	parseSSE,
+	parseSubagentsToggle,
+	paneLabel,
+	refusalText,
+	runIdFromName,
+	shortCwd,
+	serializeSubagentsToggle,
+	shortCwd,
+	SUBAGENTS_DEFAULT,
+	SUBAGENTS_TOGGLE_KEY,
+	validateAnswers,
+} from "./web/assets/view-model.js";
+
+// ---------------------------------------------------------------------------
+// Fixtures — shapes copied from the shipped payloads (daemon snapshot,
+// questionnaire.ts's parseQuestions output, the transcript response)
+// ---------------------------------------------------------------------------
+
+const PARENT = {
+	pane: "w1:p1",
+	status: "idle",
+	label: "pi",
+	name: "pi-a1b2",
+	cwd: "C:\\Users\\diept\\.pi",
+	sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\2026-12-17\\s1.jsonl",
+	pending: false,
+	busy: { busy: false, reason: "idle", queueDepth: 0 },
+	controls: {},
+};
+
+const childPane = (pane: string, runId: string, overrides: Record<string, unknown> = {}) => ({
+	pane,
+	status: "working",
+	label: `worker-${runId}`,
+	name: runId,
+	cwd: "C:\\Users\\diept\\.pi",
+	sessionPath: `C:\\Users\\diept\\.pi\\agent\\subagent-runs\\${runId}\\2026-12-17.jsonl`,
+	pending: false,
+	busy: { busy: false, reason: "idle", queueDepth: 0 },
+	controls: {},
+	...overrides,
+});
+
+const SHELL = {
+	pane: "w9:p9",
+	status: "idle",
+	label: "shell",
+	name: "",
+	cwd: "C:\\Users\\diept",
+	sessionPath: "",
+	pending: false,
+	busy: { busy: false, reason: "idle", queueDepth: 0 },
+	controls: {},
+};
+
+const QUESTIONS_ARGS = {
+	questions: [
+		{ label: "Direction", prompt: "Which way?", options: [{ label: "Push", description: "push now" }, { label: "Hold", value: "hold-val" }] },
+		{ label: "Scope", allowOther: false, options: [{ label: "Touch-ups", value: "touch-ups" }, { label: "Rewrite", value: "rewrite" }] },
+	],
+};
+
+// ---------------------------------------------------------------------------
+// D3 — classification and tree grouping
+// ---------------------------------------------------------------------------
+
+describe("classifyPane (D3)", () => {
+	test("parent by session path", () => {
+		expect(classifyPane(PARENT)).toEqual({ role: "parent" });
+	});
+
+	test("child by subagent-runs path, run id from the file stem", () => {
+		expect(classifyPane(childPane("w2:p3", "sub-b545"))).toEqual({ role: "child", runId: "sub-b545" });
+	});
+
+	test("child by name tail when the session path marks nothing (the live herdr case)", () => {
+		const pane = { ...childPane("w2:p3", "sub-9baf"), sessionPath: "" };
+		expect(classifyPane(pane)).toEqual({ role: "child", runId: "sub-9baf" });
+	});
+
+	test("the name grammar takes `worker-sub-XXXX` and `worker sub-XXXX` alike", () => {
+		expect(runIdFromName("worker-sub-b545")).toBe("sub-b545");
+		expect(runIdFromName("worker sub-b545")).toBe("sub-b545");
+		expect(runIdFromName("librarian sub-9baf")).toBe("sub-9baf");
+		expect(runIdFromName("pi-main")).toBeUndefined();
+		expect(runIdFromName("sub-b54g")).toBeUndefined(); // hex-only run ids
+	});
+
+	test("a shell pane belongs to no group", () => {
+		expect(classifyPane(SHELL)).toEqual({ role: "none" });
+	});
+});
+
+describe("groupSessions (D3)", () => {
+	test("children nest under a unique cwd-matched parent; shells appear nowhere", () => {
+		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545"), SHELL]);
+		expect(g.parents).toHaveLength(1);
+		expect(g.parents[0]!.pane.pane).toBe("w1:p1");
+		expect(g.parents[0]!.children.map((c) => c.pane)).toEqual(["w2:p3"]);
+		expect(g.orphans).toEqual([]);
+	});
+
+	test("an explicit ownerPane keys the nesting when the payload ever carries it", () => {
+		const child = { ...childPane("w2:p3", "sub-b545"), cwd: "D:\\elsewhere", ownerPane: "w1:p1" };
+		const g = groupSessions([PARENT, child]);
+		expect(g.parents[0]!.children.map((c) => c.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("an unattributable child is an orphan — never a top-level group", () => {
+		const g = groupSessions([childPane("w2:p3", "sub-b545", { cwd: "D:\\nowhere" })]);
+		expect(g.parents).toHaveLength(0);
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("an ambiguous cwd (two parents share it) matches no one: the child is an orphan", () => {
+		const second = { ...PARENT, pane: "w1:p8", label: "pi-2" };
+		const g = groupSessions([PARENT, second, childPane("w2:p3", "sub-b545")]);
+		expect(g.parents).toHaveLength(2);
+		expect(g.parents[0]!.children).toHaveLength(0);
+		expect(g.parents[1]!.children).toHaveLength(0);
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("path wins over cwd: a subagent-runs pane classifies child by path alone", () => {
+		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545", { cwd: "" })]);
+		expect(g.parents[0]!.children).toHaveLength(0);
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("a Windows path with backslashes classifies identically to slashes", () => {
+		const winPath = childPane("w2:p3", "sub-b545");
+		expect(winPath.sessionPath).toContain("\\");
+		expect(classifyPane(winPath).role).toBe("child");
+	});
+});
+
+describe("orderTree (D3)", () => {
+	test("attention first, then status rank, then name", () => {
+		const g = groupSessions([
+			{ ...PARENT, pane: "w1:pa", label: "a" },
+			{ ...PARENT, pane: "w1:pb", label: "b", status: "working" },
+			{ ...PARENT, pane: "w1:pc", label: "c", status: "blocked" },
+			{ ...PARENT, pane: "w1:pd", label: "d", status: "idle", pending: true },
+		]);
+		const t = orderTree(g);
+		expect(t.parents.map((n) => n.pane.label)).toEqual(["d", "b", "c", "a"]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D1 — the bell: parents only, children roll up, title + favicon mirrors
+// ---------------------------------------------------------------------------
+
+describe("attention/badge (D1)", () => {
+	test("a pending parent is a self entry", () => {
+		const g = orderTree(groupSessions([{ ...PARENT, pending: true }]));
+		const list = attentionList(g);
+		expect(list).toHaveLength(1);
+		expect(list[0]).toMatchObject({ via: "self", pane: { pane: "w1:p1" } });
+	});
+
+	test("pending children ROLL UP into one parent entry — no alert storm", () => {
+		const g = orderTree(
+			groupSessions([PARENT, childPane("w2:p3", "sub-b545", { pending: true }), childPane("w2:p4", "sub-9baf", { pending: true })]),
+		);
+		const list = attentionList(g);
+		expect(list).toHaveLength(1);
+		expect(list[0]).toMatchObject({ via: "child", pendingChildren: 2 });
+		expect(badgeCount(g)).toBe(1); // ONE, not two
+	});
+
+	test("self-pending wins the entry and still reports the child roll-up", () => {
+		const g = orderTree(groupSessions([{ ...PARENT, pending: true }, childPane("w2:p3", "sub-b545", { pending: true })]));
+		const list = attentionList(g);
+		expect(list).toHaveLength(1);
+		expect(list[0]).toMatchObject({ via: "self", pendingChildren: 1 });
+	});
+
+	test("an orphan's pending is not a bell entry (the count is over parents)", () => {
+		const g = orderTree(groupSessions([childPane("w2:p3", "sub-b545", { pending: true, cwd: "D:\\nowhere" })]));
+		expect(badgeCount(g)).toBe(0);
+	});
+
+	test("document title mirrors the badge: (3) pi-web, plain pi-web at zero", () => {
+		expect(documentTitle(3)).toBe("(3) pi-web");
+		expect(documentTitle(0)).toBe("pi-web");
+	});
+
+	test("the favicon carries a count bubble only when the badge is non-zero", () => {
+		const zero = faviconDataUri(0);
+		const three = faviconDataUri(3);
+		expect(zero.startsWith("data:image/svg+xml,")).toBe(true);
+		expect(decodeURIComponent(zero)).not.toContain(">3<");
+		expect(decodeURIComponent(three)).toContain(">3<");
+		expect(decodeURIComponent(faviconDataUri(12))).toContain(">9+<");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D7 — busyInfo chip
+// ---------------------------------------------------------------------------
+
+describe("busyChip (D7)", () => {
+	test("idle pane → no chip", () => {
+		expect(busyChip(PARENT)).toBeNull();
+	});
+
+	test("terminal-activity reads 'in use at the terminal' — the human wins", () => {
+		expect(busyChip(childPane("w2:p3", "sub-b545", { busy: { busy: true, reason: "terminal-activity", queueDepth: 0 } }))).toEqual({
+			text: "in use at the terminal",
+			kind: "terminal",
+		});
+	});
+
+	test("a machine lease reports the queue depth", () => {
+		expect(busyChip(childPane("w2:p3", "sub-b545", { busy: { busy: true, reason: "queue-inject", queueDepth: 3 } }))).toEqual({
+			text: "pane busy — 3 queued",
+			kind: "machine",
+		});
+		expect(busyChip(childPane("w2:p3", "sub-b545", { busy: { busy: true, reason: "queue-inject", queueDepth: 0 } }))).toEqual({
+			text: "pane busy — inject in flight",
+			kind: "machine",
+		});
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D10 — controlViews mirrors the REAL matrix for all ten (status × pending) cells
+// ---------------------------------------------------------------------------
+
+const STATUSES: AgentStatus[] = ["working", "idle", "blocked", "done", "unknown"];
+const CONTROL_NAMES = ["prompt", "steer", "answer", "cancel", "abort", "model", "thinking", "start", "stop", "forceClose"] as const;
+
+describe("controlViews (D10)", () => {
+	for (const status of STATUSES) {
+		for (const pending of [true, false]) {
+			test(`${status} × pending=${pending}: the view mirrors allowedControls cell-for-cell`, () => {
+				const matrix = allowedControls({ status, pending });
+				const pane = { ...PARENT, status, pending, controls: matrix };
+				const views = controlViews(pane);
+				for (const name of CONTROL_NAMES) {
+					const view = name === "prompt" ? views.composer : views[name as Exclude<(typeof CONTROL_NAMES)[number], "prompt">];
+					expect([name, view.enabled]).toEqual([name, matrix[name].allowed]);
+					// every refusal carries the server's reason, for the tooltip/409 surface
+					if (!matrix[name].allowed) expect(typeof view.reason).toBe("string");
+				}
+				// D5: the confirm sheet is for `working` only (the matrix says so in its reason)
+				expect(views.stop.needsConfirm).toBe(status === "working");
+			});
+		}
+	}
+
+	test("a pane with no matrix renders every control disabled, never enabled-by-absence", () => {
+		const views = controlViews({ ...PARENT, controls: undefined });
+		expect(views.composer.enabled).toBe(false);
+		expect(views.stop.enabled).toBe(false);
+		expect(views.stop.reason).toBe("not offered for this pane");
+	});
+});
+
+describe("refusalText (409/422 surfaces)", () => {
+	test("renders the server's reason verbatim", () => {
+		expect(refusalText({ error: "control-not-allowed", control: "abort", reason: "the questionnaire owns the pane's input — answer it (Esc is ask-user's cancel)" })).toBe(
+			"the questionnaire owns the pane's input — answer it (Esc is ask-user's cancel)",
+		);
+		expect(refusalText({ error: "invalid-shape", reason: "answers[] must be a non-empty array" })).toBe("answers[] must be a non-empty array");
+	});
+
+	test("falls back to the error code, then a generic line", () => {
+		expect(refusalText({ error: "not-found" })).toBe("not-found");
+		expect(refusalText(null)).toBe("the server refused the action");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// SSE — frame parsing and the event reducers
+// ---------------------------------------------------------------------------
+
+describe("parseSSE", () => {
+	test("parses id/event/data frames, keeps the incomplete tail", () => {
+		const { frames, rest } = parseSSE(
+			'id: 5\nevent: status\ndata: {"pane":"w1:p2","status":"working","label":"pi"}\n\nid: 6\nevent: herdr\ndata: {"event":"pane_exited","pane":"w1:p3"}\n\ndata: half-a-fr',
+		);
+		expect(frames).toEqual([
+			{ id: "5", event: "status", data: '{"pane":"w1:p2","status":"working","label":"pi"}' },
+			{ id: "6", event: "herdr", data: '{"event":"pane_exited","pane":"w1:p3"}' },
+		]);
+		expect(rest).toBe("data: half-a-fr");
+	});
+
+	test("skips comment heartbeats; joins multi-line data", () => {
+		const { frames } = parseSSE(': heartbeat\n\ndata: line1\ndata: line2\n\n');
+		expect(frames).toEqual([{ event: "message", data: "line1\nline2" }]);
+	});
+});
+
+describe("applyEvent", () => {
+	const emptyState = { panes: {}, selected: "w1:p1", dirtyPanes: [], lastEventId: undefined, connected: false };
+
+	test("status: updates the pane, stamps activity on a change, marks it dirty", () => {
+		const s1 = applyEvent(emptyState, { event: "status", data: '{"pane":"w1:p1","status":"working","label":"pi"}' });
+		expect(s1.panes["w1:p1"].status).toBe("working");
+		expect(Number.isFinite(s1.panes["w1:p1"].lastActivity)).toBe(true);
+		expect(s1.dirtyPanes).toEqual(["w1:p1"]);
+		// same status again: no new activity stamp, no re-dirty
+		const s2 = applyEvent({ ...s1, dirtyPanes: [] }, { event: "status", data: '{"pane":"w1:p1","status":"working","label":"pi"}' });
+		expect(s2.panes["w1:p1"].lastActivity).toBe(s1.panes["w1:p1"].lastActivity);
+		expect(s2.dirtyPanes).toEqual([]);
+	});
+
+	test("herdr lifecycle events mark the pane dirty; routine pushes do not", () => {
+		const s1 = applyEvent(emptyState, { event: "herdr", data: '{"event":"pane.agent_status_changed","pane":"w1:p1"}' });
+		expect(s1.dirtyPanes).toEqual(["w1:p1"]);
+		expect(s1.herdrEvent).toBe("pane.agent_status_changed");
+		const s2 = applyEvent(emptyState, { event: "herdr", data: '{"event":"pane.output_chunked","pane":"w1:p1"}' });
+		expect(s2.dirtyPanes).toEqual([]);
+	});
+
+	test("frame ids are captured for Last-Event-ID replay", () => {
+		const s1 = applyEvent(emptyState, { id: "41", event: "ready", data: '{"pid":123}' });
+		expect(s1.lastEventId).toBe("41");
+		expect(s1.connected).toBe(true);
+	});
+
+	test("a malformed payload is survived, not thrown", () => {
+		const s1 = applyEvent(emptyState, { event: "status", data: "{not json" });
+		expect(s1.panes).toEqual({});
+	});
+
+	test("is immutable: the input state is untouched", () => {
+		applyEvent(emptyState, { event: "status", data: '{"pane":"w1:p1","status":"working","label":"pi"}' });
+		expect(emptyState.panes).toEqual({});
+		expect(emptyState.dirtyPanes).toEqual([]);
+	});
+});
+
+describe("activityShapeFromEvent", () => {
+	test("lifecycle pushes are shapes, routine pushes are null", () => {
+		expect(activityShapeFromEvent("pane.agent_status_changed")).toBe("status");
+		expect(activityShapeFromEvent("pane_exited")).toBe("exit");
+		expect(activityShapeFromEvent("pane_closed")).toBe("exit");
+		expect(activityShapeFromEvent("pane.output_chunked")).toBeNull();
+		expect(activityShapeFromEvent("")).toBeNull();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D9 — transcript render decisions
+// ---------------------------------------------------------------------------
+
+describe("describeEntry (D9)", () => {
+	test("compaction is the visible boundary", () => {
+		const d = describeEntry({ kind: "compaction", ts: "t", summary: "…", tokensBefore: 42 });
+		expect(d).toMatchObject({ kind: "boundary", collapsed: false });
+	});
+
+	test("user prose renders; assistant tool calls collapse by default", () => {
+		expect(describeEntry({ kind: "message", role: "user", ts: "t", text: "do it" })).toMatchObject({ kind: "user", collapsed: false, text: "do it" });
+		const a = describeEntry({ kind: "message", role: "assistant", ts: "t", model: "m", toolCalls: [{ id: "c1", name: "bash", arguments: {} }] });
+		expect(a).toMatchObject({ kind: "assistant", collapsed: true });
+	});
+
+	test("thinking_level_change lands as a collapsed record with a sniffable label", () => {
+		const d = describeEntry({ kind: "unknown", ts: "t", line: JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }) });
+		expect(d).toMatchObject({ kind: "collapsed-record", collapsed: true, text: "thinking level change", detail: "thinking: high" });
+	});
+
+	test("an unparsable unknown line reports honestly, never throws", () => {
+		const d = describeEntry({ kind: "unknown", ts: "t", line: "{broken" });
+		expect(d.kind).toBe("collapsed-record");
+		expect(d.detail).toContain("unparsable");
+	});
+
+	test("model_change shows provider/model", () => {
+		expect(describeEntry({ kind: "model_change", ts: "t", provider: "qwen", modelId: "qwen4" })).toMatchObject({ kind: "model", collapsed: false, text: "qwen/qwen4" });
+	});
+});
+
+describe("boundaryIndex (D9)", () => {
+	test("the LAST compaction marker; -1 when the branch has none", () => {
+		expect(boundaryIndex([{ kind: "message" }, { kind: "compaction" }, { kind: "message" }, { kind: "compaction" }, { kind: "message" }])).toBe(3);
+		expect(boundaryIndex([{ kind: "message" }])).toBe(-1);
+		expect(boundaryIndex([])).toBe(-1);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D6 — questionnaire modal
+// ---------------------------------------------------------------------------
+
+describe("parseQuestions (D6)", () => {
+	test("parses the shipped shape with its defaults", () => {
+		const qs = parseQuestions(QUESTIONS_ARGS);
+		expect(qs).toHaveLength(2);
+		expect(qs[0]).toMatchObject({ id: "Q1", label: "Direction", prompt: "Which way?", allowOther: true });
+		expect(qs[0]!.options[0]).toEqual({ label: "Push", description: "push now", value: "Push" });
+		expect(qs[0]!.options[1]).toEqual({ label: "Hold", value: "hold-val" });
+		expect(qs[1]!.allowOther).toBe(false);
+	});
+
+	test("an unusable shape yields null (pending stays true; nothing renderable)", () => {
+		expect(parseQuestions({})).toBeNull();
+		expect(parseQuestions({ questions: [] })).toBeNull();
+		expect(parseQuestions({ questions: [{ label: "x" }] })).toBeNull(); // no options
+		expect(parseQuestions({ questions: [{ options: [{}] }] })).toBeNull(); // option without a label
+	});
+});
+
+describe("findPendingQuestionnaire (D6, JSONL-primary)", () => {
+	test("a questionnaire toolCall with no matching tool_result is pending", () => {
+		const entries = [
+			{ kind: "message", role: "user", ts: "t1", text: "go" },
+			{ kind: "message", role: "assistant", ts: "t2", toolCalls: [{ id: "call_1", name: "questionnaire", arguments: QUESTIONS_ARGS }] },
+		];
+		const pending = findPendingQuestionnaire(entries);
+		expect(pending).not.toBeNull();
+		expect(pending!.toolCallId).toBe("call_1");
+		expect(pending!.questions).toHaveLength(2);
+	});
+
+	test("a matching tool_result closes it", () => {
+		const entries = [
+			{ kind: "message", role: "assistant", ts: "t2", toolCalls: [{ id: "call_1", name: "questionnaire", arguments: QUESTIONS_ARGS }] },
+			{ kind: "tool_result", ts: "t3", toolCallId: "call_1", content: [{ type: "text", text: "ok" }], durationMs: 9 },
+		];
+		expect(findPendingQuestionnaire(entries)).toBeNull();
+	});
+
+	test("the NEWEST open call wins; a non-questionnaire call is ignored", () => {
+		const entries = [
+			{ kind: "message", role: "assistant", ts: "t1", toolCalls: [{ id: "c1", name: "bash", arguments: {} }] },
+			{ kind: "message", role: "assistant", ts: "t2", toolCalls: [{ id: "c2", name: "questionnaire", arguments: { questions: [{ label: "old", options: [{ label: "a" }] }] } }] },
+			{ kind: "tool_result", ts: "t3", toolCallId: "c2", durationMs: 1 },
+			{ kind: "message", role: "assistant", ts: "t4", toolCalls: [{ id: "c3", name: "questionnaire", arguments: { questions: [{ label: "new", options: [{ label: "b" }] }] } }] },
+		];
+		const pending = findPendingQuestionnaire(entries);
+		expect(pending!.toolCallId).toBe("c3");
+	});
+
+	test("unusable arguments: pending detection survives, questions are null", () => {
+		const entries = [{ kind: "message", role: "assistant", ts: "t", toolCalls: [{ id: "c9", name: "questionnaire", arguments: {} }] }];
+		expect(findPendingQuestionnaire(entries)).toEqual({ toolCallId: "c9", questions: null });
+	});
+});
+
+describe("validateAnswers + answerPayload (D6)", () => {
+	const qs = parseQuestions(QUESTIONS_ARGS)!;
+
+	test("a complete selection set is submittable", () => {
+		expect(validateAnswers(qs, [{ option: 0 }, { option: 1 }])).toBeNull();
+	});
+
+	test("allAnswered() gates Submit: a missing answer is named, not swallowed", () => {
+		expect(validateAnswers(qs, [{ option: 0 }])).toContain("allAnswered()");
+	});
+
+	test("free text needs the question's Other row (allowOther:false has none)", () => {
+		expect(validateAnswers(qs, [{ other: "typed" }, { option: 0 }])).toBeNull();
+		expect(validateAnswers(qs, [{ option: 0 }, { other: "typed" }])).toContain("allowOther:false");
+		expect(validateAnswers(qs, [{ other: "   " }, { option: 0 }])).toContain("empty");
+	});
+
+	test("an out-of-range option index is refused with the legal range", () => {
+		expect(validateAnswers(qs, [{ option: 5 }, { option: 0 }])).toContain("outside 0…1");
+	});
+
+	test("the payload is the ordered [{option}|{other}] the keymap takes", () => {
+		expect(answerPayload(qs, [{ option: 1 }, { other: "ship it" }])).toEqual([{ option: 1 }, { other: "ship it" }]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Misc helpers
+// ---------------------------------------------------------------------------
+
+describe("formatAgo / shortCwd / paneLabel", () => {
+	const now = Date.parse("2026-12-17T12:00:00Z");
+	test("human-relative ages", () => {
+		expect(formatAgo(now - 5_000, now)).toBe("just now");
+		expect(formatAgo(now - 45_000, now)).toBe("45s ago");
+		expect(formatAgo(now - 5 * 60_000, now)).toBe("5m ago");
+		expect(formatAgo(now - 3 * 3_600_000, now)).toBe("3h ago");
+		expect(formatAgo(undefined, now)).toBe("");
+	});
+
+	test("cwd shows the last two segments", () => {
+		expect(shortCwd("C:\\Users\\diept\\.pi")).toBe("diept/.pi");
+		expect(shortCwd("")).toBe("");
+	});
+
+	test("pane label falls back name → pane id", () => {
+		expect(paneLabel({ pane: "w1:p1", label: "pi", name: "pi-a1b2" })).toBe("pi");
+		expect(paneLabel({ pane: "w1:p1", label: "", name: "pi-a1b2" })).toBe("pi-a1b2");
+		expect(paneLabel({ pane: "w1:p1longname", label: "", name: "" })).toBe("w1:p1longnam");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D3 collapse default + persisted toggle
+// ---------------------------------------------------------------------------
+
+describe("subagents toggle (D3)", () => {
+	test("collapsed by default; the persisted key is the documented one", () => {
+		expect(SUBAGENTS_DEFAULT).toBe(false);
+		expect(SUBAGENTS_TOGGLE_KEY).toBe("pi-web.show-subagents");
+		expect(parseSubagentsToggle(null)).toBe(false);
+		expect(parseSubagentsToggle(undefined)).toBe(false);
+		expect(parseSubagentsToggle("0")).toBe(false);
+		expect(parseSubagentsToggle("1")).toBe(true);
+		expect(serializeSubagentsToggle(true)).toBe("1");
+		expect(serializeSubagentsToggle(false)).toBe("0");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// D9 — capped payload: boundary resolution + lazy earlier window
+// ---------------------------------------------------------------------------
+
+describe("boundaryFor (D9 capped payload)", () => {
+	const branch = [
+		{ kind: "message", role: "user", ts: "t1", text: "a" },
+		{ kind: "compaction", ts: "t2", tokensBefore: 99 },
+		{ kind: "message", role: "user", ts: "t3", text: "b" },
+	];
+	test("an in-range payload index that lands on the compaction entry is trusted", () => {
+		expect(boundaryFor(branch, 1)).toEqual({ index: 1, beforeWindow: false });
+	});
+	test("a shifted (uncapped-branch) index falls back to scanning the served slice", () => {
+		expect(boundaryFor(branch, 5)).toEqual({ index: 1, beforeWindow: false });
+	});
+	test("a compaction that fell off the capped head reports beforeWindow, not none", () => {
+		const capped = [{ kind: "message", role: "user", ts: "t9", text: "tail" }];
+		expect(boundaryFor(capped, 41)).toEqual({ index: -1, beforeWindow: true });
+		expect(boundaryFor(capped, -1)).toEqual({ index: -1, beforeWindow: false });
+	});
+});
+
+describe("lazy earlier window (D9)", () => {
+	test("initial window is the tail; earlierStart walks back a chunk, clamped at 0", () => {
+		expect(initialWindow(100, 40)).toEqual({ start: 60, total: 100 });
+		expect(initialWindow(10, 40)).toEqual({ start: 0, total: 10 });
+		expect(initialWindow(0, 40)).toEqual({ start: 0, total: 0 });
+		expect(earlierStart(60, 40)).toBe(20);
+		expect(earlierStart(20, 40)).toBe(0);
+		expect(earlierStart(0, 40)).toBe(0);
+	});
+});

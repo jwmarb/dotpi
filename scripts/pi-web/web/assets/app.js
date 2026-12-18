@@ -1,0 +1,971 @@
+/**
+ * app.js — the F2 SPA's shell: fetch/SSE wiring + DOM rendering on top of the
+ * pure reducers in view-model.js. No framework, no build step: this file is
+ * served verbatim at `/assets/app.js` (the F1 server's static set is exactly
+ * `/`, `/index.html`, `/assets/*`).
+ *
+ * Contract notes (all verified against scripts/pi-web/{http,daemon}.ts):
+ *
+ *   - Auth is the HttpOnly cookie the `/api/enroll` exchange sets. Any `/api/*`
+ *     401 (including the EventSource failing its handshake) opens the enroll
+ *     sheet; a successful exchange re-bootstraps. The token never touches JS.
+ *   - SSE rides `EventSource('/api/events')`: same-origin cookies go
+ *     automatically, and the browser's auto-reconnect replays `Last-Event-ID`
+ *     through the daemon's ring — no manual reconnect, no missed frames.
+ *   - **The routes F1 ships** are prompt / answer / abort / model / thinking /
+ *     session/start / session/stop. The matrix carries `steer`, `cancel` and
+ *     `forceClose` with **no HTTP route** (verified: `CONTROL_ROUTES` in
+ *     http.ts). The UI is honest about it: Steer renders disabled with that
+ *     reason, the questionnaire's Cancel routes through stop (whose pipeline
+ *     *begins* with Esc — D5 — which is exactly ask-user's cancel), and
+ *     force-close uses stop's `force:true`. No 404s, no fake affordances.
+ *   - Every control call renders the server's refusal verbatim (`refusalText`):
+ *     409 `{error:"control-not-allowed", control, reason}`, 422
+ *     `{error:<code>, reason}`. One toast per failure.
+ *   - All payload data reaches the DOM through `textContent` — the transcript,
+ *     labels, and reasons are untrusted strings, and this file has no
+ *     `innerHTML` for a reason.
+ *
+ * @module scripts/pi-web/web/assets/app
+ */
+import * as VM from "./view-model.js";
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+const state = {
+	panes: {}, // paneId -> payload pane (sessions) + client stamps (lastActivity)
+	selected: localStorage.getItem("pi-web.selected") || "",
+	dirtyPanes: [],
+	lastEventId: undefined,
+	connected: false,
+};
+
+const ui = {
+	grouped: { parents: [], orphans: [] },
+	transcript: null, // {session, entries, compaction, pending} | null
+	transcriptLoading: false,
+	transcriptError: "",
+	qOpenFor: new Set(), // `${paneId}::${toolCallId}` — the modal auto-opens once per questionnaire
+	gateOpen: false,
+	busyCalls: new Set(), // control names in flight (anti-double-tap)
+	transcriptStart: undefined, // lazy earlier-entries window start (D9)
+	keepScroll: undefined, // scroll preservation across a reveal
+	orphansOpen: false, // the one collapsible orphans group (D3)
+	sseAbort: undefined, // AbortController for the SSE reader loop
+};
+
+let refreshTimer = 0;
+let transcriptTimer = 0;
+
+const $ = (id) => document.getElementById(id);
+
+/** Tiny DOM builder. Text always via textContent — payload strings are untrusted. */
+function el(tag, props = {}, kids = []) {
+	const n = document.createElement(tag);
+	for (const [k, v] of Object.entries(props)) {
+		if (v === undefined || v === null || v === false) continue;
+		if (k === "class") n.className = v;
+		else if (k === "text") n.textContent = v;
+		else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+		else n.setAttribute(k, v === true ? "" : String(v));
+	}
+	for (const kid of [].concat(kids)) {
+		if (kid === null || kid === undefined || kid === false) continue;
+		n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+	}
+	return n;
+}
+
+// ---------------------------------------------------------------------------
+// The API surface (routes exactly as http.ts ships them)
+// ---------------------------------------------------------------------------
+
+async function api(path, body) {
+	const res = await fetch(path, {
+		method: body ? "POST" : "GET",
+		credentials: "same-origin",
+		headers: body ? { "content-type": "application/json" } : undefined,
+		body: body ? JSON.stringify(body) : undefined,
+	});
+	let payload = null;
+	try {
+		payload = await res.json();
+	} catch {
+		payload = null;
+	}
+	if (res.status === 401) openGate();
+	return { status: res.status, payload };
+}
+
+async function control(route, body, btn) {
+	if (ui.busyCalls.has(route)) return null; // one in-flight call per control
+	ui.busyCalls.add(route);
+	if (btn) btn.classList.add("busy");
+	try {
+		const { status, payload } = await api(route, body);
+		if (status === 200) {
+			toast(`${route} ok`, "info");
+			scheduleRefresh(300);
+			return payload;
+		}
+		toast(VM.refusalText(payload));
+		scheduleRefresh(0); // the refusal means our matrix is stale — re-read it
+		return null;
+	} catch (err) {
+		toast(`network error: ${String(err && err.message ? err.message : err)}`);
+		return null;
+	} finally {
+		ui.busyCalls.delete(route);
+		if (btn) btn.classList.remove("busy");
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Boot + refresh loop (SSE-primary; a 30 s poll covers a wedged stream)
+// ---------------------------------------------------------------------------
+
+async function fetchSessions() {
+	const { status, payload } = await api("/api/sessions");
+	if (status !== 200 || !payload || !Array.isArray(payload.panes)) return;
+	const next = {};
+	for (const pane of payload.panes) {
+		const prev = state.panes[pane.pane];
+		next[pane.pane] = { ...pane, ...(prev && prev.lastActivity ? { lastActivity: prev.lastActivity } : {}) };
+	}
+	state.panes = next;
+	state.dirtyPanes = [];
+	if (state.selected && !next[state.selected]) {
+		state.selected = "";
+		localStorage.removeItem("pi-web.selected");
+		ui.transcript = null;
+	}
+	render();
+}
+
+function scheduleRefresh(ms = 600) {
+	clearTimeout(refreshTimer);
+	refreshTimer = setTimeout(async () => {
+		await fetchSessions();
+		if (state.selected) scheduleTranscript(0);
+	}, ms);
+}
+
+function scheduleTranscript(ms = 600) {
+	clearTimeout(transcriptTimer);
+	transcriptTimer = setTimeout(fetchTranscript, ms);
+}
+
+async function fetchTranscript() {
+	const pane = state.panes[state.selected];
+	if (!pane) return;
+	ui.transcriptLoading = true;
+	ui.transcriptError = "";
+	renderTranscript();
+	const key = pane.sessionPath || pane.pane;
+	const { status, payload } = await api(`/api/transcript?session=${encodeURIComponent(key)}`);
+	ui.transcriptLoading = false;
+	if (status !== 200 || !payload || payload.error) {
+		ui.transcript = null;
+		ui.transcriptError = status === 401 ? "sign-in required" : `transcript unavailable (${VM.refusalText(payload)})`;
+		renderTranscript();
+		return;
+	}
+	ui.transcript = payload;
+	ui.transcriptStart = undefined; // a fresh payload re-windows from the tail
+	renderTranscript();
+	maybeOpenQuestionnaire();
+}
+
+// ---------------------------------------------------------------------------
+// SSE — fetch-based reader: explicit backoff + Last-Event-ID replay (D9 ring)
+// ---------------------------------------------------------------------------
+
+let sseStarted = false;
+
+function connectEvents() {
+	if (sseStarted) return;
+	sseStarted = true;
+	const conn = $("conn");
+	const setConn = (text, cls) => {
+		conn.textContent = text;
+		conn.className = `conn ${cls}`;
+	};
+
+	const loop = async () => {
+		let backoff = 1000;
+		for (;;) {
+			try {
+				const headers = {};
+				if (state.lastEventId !== undefined) headers["last-event-id"] = String(state.lastEventId);
+				const res = await fetch("/api/events", { headers, credentials: "same-origin", signal: ui.sseAbort?.signal });
+				if (res.status === 401) {
+					openGate();
+					throw new Error("unauthorized");
+				}
+				if (!res.ok || !res.body) throw new Error(`events ${res.status}`);
+				state.connected = true;
+				setConn("live", "live");
+				backoff = 1000;
+				const reader = res.body.getReader();
+				const decoder = new TextDecoder();
+				let buf = "";
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					buf += decoder.decode(value, { stream: true });
+					const { frames, rest } = VM.parseSSE(buf);
+					buf = rest;
+					for (const frame of frames) {
+						const before = state.dirtyPanes.length;
+						Object.assign(state, VM.applyEvent(state, frame));
+						render();
+						if (state.dirtyPanes.length > before) {
+							scheduleRefresh();
+							if (state.selected && state.dirtyPanes.includes(state.selected)) scheduleTranscript();
+						}
+					}
+				}
+				throw new Error("stream closed");
+			} catch (err) {
+				state.connected = false;
+				setConn("reconnecting…", "down");
+				await new Promise((r) => setTimeout(r, backoff));
+				backoff = Math.min(backoff * 2, 30_000);
+			}
+		}
+	};
+	loop();
+}
+
+// ---------------------------------------------------------------------------
+// Rendering — tree (D3), tabs (D1), bell (D1), transcript (D9), composer (D10)
+// ---------------------------------------------------------------------------
+
+function render() {
+	ui.grouped = VM.orderTree(VM.groupSessions(Object.values(state.panes)));
+	renderBell();
+	renderTree();
+	renderTabs();
+	renderComposer();
+	renderSurfaces();
+	if (ui.transcript) renderTranscript();
+}
+
+function renderBell() {
+	const badge = VM.badgeCount(ui.grouped);
+	const bell = $("bell");
+	const count = $("bell-count");
+	count.hidden = badge === 0;
+	count.textContent = String(badge);
+	bell.classList.toggle("urgent", badge > 0);
+	bell.setAttribute("aria-label", badge > 0 ? `${badge} session${badge > 1 ? "s" : ""} waiting for you` : "No sessions waiting");
+	document.title = VM.documentTitle(badge);
+	$("favicon").setAttribute("href", VM.faviconDataUri(badge));
+	renderBellMenu(badge);
+}
+
+function renderBellMenu(badge) {
+	const menu = $("bell-menu");
+	menu.replaceChildren();
+	if (badge === 0) {
+		menu.append(el("div", { class: "bell-item muted", text: "Nothing is waiting for you." }));
+		return;
+	}
+	for (const entry of VM.attentionList(ui.grouped)) {
+		const via = entry.via === "self" ? "a questionnaire is open" : `${entry.pendingChildren} subagent${entry.pendingChildren > 1 ? "s" : ""} waiting`;
+		menu.append(
+			el(
+				"button",
+				{
+					class: "bell-item",
+					role: "menuitem",
+					type: "button",
+					onclick: () => {
+						selectPane(entry.pane.pane);
+						toggleBell(false);
+					},
+				},
+				[el("span", { class: "name", text: VM.paneLabel(entry.pane) }), el("span", { class: "via", text: via })],
+			),
+		);
+	}
+}
+
+function renderTree() {
+	const tree = $("tree");
+	tree.replaceChildren();
+	if (ui.grouped.parents.length === 0 && ui.grouped.orphans.length === 0) {
+		tree.append(el("p", { class: "muted", style: "padding:12px", text: "No sessions yet." }));
+		return;
+	}
+	const showSubagents = VM.parseSubagentsToggle(localStorage.getItem(VM.SUBAGENTS_TOGGLE_KEY));
+	const subagentCount = ui.grouped.parents.reduce((n, node) => n + node.children.length, 0);
+	if (subagentCount > 0) {
+		const toggle = el("input", { type: "checkbox", checked: showSubagents });
+		toggle.addEventListener("change", () => {
+			localStorage.setItem(VM.SUBAGENTS_TOGGLE_KEY, VM.serializeSubagentsToggle(toggle.checked));
+			renderTree();
+		});
+		tree.append(el("label", { class: "tree-subagents-toggle" }, [toggle, el("span", { text: ` Show subagents (${subagentCount})` })]));
+	}
+	for (const node of ui.grouped.parents) {
+		tree.append(rowFor(node.pane, false));
+		if (node.children.length > 0) {
+			if (showSubagents) {
+				for (const child of node.children) tree.append(rowFor(child, true));
+			} else {
+				const pendingCount = node.children.filter((c) => c.pending === true).length;
+				tree.append(
+					el(
+						"button",
+						{
+							type: "button",
+							class: `tree-chip${pendingCount > 0 ? " pending" : ""}`,
+							"aria-label": `Show ${node.children.length} subagent${node.children.length > 1 ? "s" : ""} of ${VM.paneLabel(node.pane)}`,
+							onclick: () => {
+								localStorage.setItem(VM.SUBAGENTS_TOGGLE_KEY, VM.serializeSubagentsToggle(true));
+								renderTree();
+							},
+						},
+						[el("span", { text: `▸ ${node.children.length} subagent${node.children.length > 1 ? "s" : ""}` }), pendingCount > 0 ? el("span", { class: "chip-wait", text: `${pendingCount} waiting for your answer` }) : null],
+					),
+				);
+			}
+		}
+	}
+	if (ui.grouped.orphans.length > 0) {
+		const details = el("details", { class: "tree-orphans" });
+		if (ui.orphansOpen) details.open = true;
+		details.addEventListener("toggle", () => {
+			ui.orphansOpen = details.open;
+		});
+		details.append(el("summary", { class: "tree-group", text: `Orphans (${ui.grouped.orphans.length})` }));
+		for (const pane of ui.grouped.orphans) details.append(rowFor(pane, true));
+		tree.append(details);
+	}
+}
+function rowFor(pane, isChild) {
+	const pending = pane.pending === true;
+	const dot = el("span", { class: `dot ${pending ? "pending" : pane.status || "unknown"}`, "aria-hidden": "true" });
+	const meta = el("span", { class: "meta" }, [
+		el("span", { class: "name", text: VM.paneLabel(pane) }),
+		pending
+			? el("span", { class: "chip-wait", text: "waiting for your answer" })
+			: pane.cwd
+				? el("span", { class: "cwd", title: pane.cwd, text: VM.shortCwd(pane.cwd) })
+				: null,
+	]);
+	const ago = el("span", { class: "ago", text: pending ? "waiting" : VM.formatAgo(pane.lastActivity) });
+	return el(
+		"button",
+		{
+			type: "button",
+			class: `tree-row${isChild ? " child" : ""}${pending ? " pending" : ""}`,
+			"aria-current": state.selected === pane.pane ? "true" : null,
+			"aria-label": `${VM.paneLabel(pane)} — ${pending ? "questionnaire open" : pane.status}`,
+			onclick: () => selectPane(pane.pane),
+		},
+		[dot, meta, ago],
+	);
+}
+
+function renderTabs() {
+	const bar = $("tabbar");
+	bar.replaceChildren();
+	const tpl = $("tab-tpl");
+	// D1: the selected pane's group — the parent and its children — bell-first.
+	const group = [];
+	for (const node of ui.grouped.parents) {
+		if (node.pane.pane === state.selected || node.children.some((c) => c.pane === state.selected)) {
+			group.push(node.pane, ...node.children);
+			break;
+		}
+	}
+	const inOrphans = ui.grouped.orphans.find((p) => p.pane === state.selected);
+	if (group.length === 0 && inOrphans) group.push(...ui.grouped.orphans);
+	bar.hidden = group.length <= 1;
+	const sorted = [...group].sort((a, b) => Number(b.pending === true) - Number(a.pending === true));
+	for (const pane of sorted) {
+		const tab = tpl.content.firstElementChild.cloneNode(true);
+		tab.querySelector("[data-label]").textContent = VM.paneLabel(pane);
+		const dot = tab.querySelector("[data-dot]");
+		dot.className = `dot ${pane.pending === true ? "pending" : pane.status || "unknown"}`;
+		tab.setAttribute("aria-selected", state.selected === pane.pane ? "true" : "false");
+		tab.addEventListener("click", () => selectPane(pane.pane));
+		bar.append(tab);
+	}
+}
+
+function renderTranscript() {
+	const box = $("transcript");
+	box.replaceChildren();
+	if (!state.selected) {
+		box.append(el("p", { class: "muted", text: "Select a session." }));
+		return;
+	}
+	if (ui.transcriptLoading) {
+		box.append(el("p", { class: "muted", text: "Loading…" }));
+		return;
+	}
+	if (ui.transcriptError) {
+		box.append(el("p", { class: "muted", text: ui.transcriptError }));
+		return;
+	}
+	const t = ui.transcript;
+	if (!t) {
+		box.append(el("p", { class: "muted", text: "No transcript for this pane yet." }));
+		return;
+	}
+	const entries = Array.isArray(t.entries) ? t.entries : [];
+	const total = entries.length;
+	if (total === 0) {
+		box.append(el("p", { class: "muted", text: "Empty transcript." }));
+		return;
+	}
+	const { index: cut, beforeWindow } = VM.boundaryFor(entries, t.compaction);
+	let start = Number.isInteger(ui.transcriptStart) && ui.transcriptStart >= 0 && ui.transcriptStart <= total ? ui.transcriptStart : VM.initialWindow(total).start;
+	if (cut >= 0 && cut < start) start = cut; // never hide the boundary behind the window
+	ui.transcriptStart = start;
+
+	if (start > 0) {
+		const more = start;
+		box.append(
+			el("button", {
+				type: "button",
+				class: "btn ghost load-earlier",
+				text: `Load earlier entries (${more} more in this payload)`,
+				onclick: () => {
+					const keep = box.scrollHeight - box.scrollTop;
+					ui.transcriptStart = VM.earlierStart(ui.transcriptStart);
+					ui.keepScroll = keep;
+					renderTranscript();
+				},
+			}),
+		);
+	}
+	if (beforeWindow) {
+		box.append(el("div", { class: "muted", text: "context was compacted earlier in this branch — that boundary is outside the loaded payload." }));
+	}
+	const pre = cut >= 0 ? entries.slice(start, cut) : [];
+	if (pre.length > 0) {
+		box.append(el("details", { class: "collapse" }, [el("summary", { text: `${pre.length} earlier entries — before the last compaction` }), el("div", { class: "body" }, pre.map(entryNode))]));
+	}
+	if (cut >= 0) {
+		const c = entries[cut];
+		box.append(el("div", { class: "boundary", role: "separator", "aria-label": "compaction boundary" }, [el("span", { text: `context compacted${c && c.tokensBefore ? ` · ${c.tokensBefore} tokens before` : ""}` })]));
+	}
+	const tail = cut >= 0 ? entries.slice(cut + 1) : entries.slice(start);
+	for (const entry of tail) box.append(entryNode(entry));
+	if (ui.keepScroll !== undefined) {
+		const keep = ui.keepScroll;
+		ui.keepScroll = undefined;
+		requestAnimationFrame(() => {
+			box.scrollTop = box.scrollHeight - keep;
+		});
+	} else {
+		requestAnimationFrame(() => {
+			box.scrollTop = box.scrollHeight;
+		});
+	}
+}
+
+function entryNode(entry) {
+	const d = VM.describeEntry(entry);
+	switch (d.kind) {
+		case "boundary":
+			return el("div", { class: "boundary" }, [el("span", { text: d.text })]);
+		case "user":
+			return el("div", { class: "entry user" }, [el("div", { class: "who", text: "you" }), el("div", { class: "body", text: d.text })]);
+		case "assistant": {
+			const calls = d.toolCalls || [];
+			const summary = `assistant${d.model ? ` · ${d.model}` : ""}${calls.length ? ` · ${calls.length} tool call${calls.length > 1 ? "s" : ""}` : ""}`;
+			if (d.collapsed) {
+				return el("details", { class: "collapse entry" }, [
+					el("summary", { text: summary }),
+					el(
+						"div",
+						{ class: "body" },
+						calls.map((c) => el("div", { class: "tool-call", text: `${c.name} ${trunc(safeJson(c.arguments), 240)}` })),
+					),
+				]);
+			}
+			return el("div", { class: "entry assistant" }, [el("div", { class: "who", text: summary }), el("div", { class: "body", text: d.text || "(no prose in the payload)" })]);
+		}
+		case "tool-result":
+			return el("details", { class: "collapse entry" }, [el("summary", { text: `tool result${typeof d.durationMs === "number" ? ` · ${d.durationMs} ms` : ""}` }), el("div", { class: "body", text: d.toolCallId || "" })]);
+		case "system":
+			return el("details", { class: "collapse entry" }, [el("summary", { text: "system" }), el("div", { class: "body", text: d.text })]);
+		case "model":
+			return el("div", { class: "entry model" }, [el("div", { class: "body", text: `model → ${d.text}` })]);
+		case "session":
+			return el("div", { class: "entry session" }, [el("div", { class: "body", text: `session${d.cwd ? ` · ${d.cwd}` : ""}` })]);
+		case "custom":
+			return el("details", { class: "collapse entry" }, [el("summary", { text: d.text }), el("div", { class: "body", text: d.detail || "" })]);
+		default:
+			return el("details", { class: "collapse entry" }, [el("summary", { text: d.text }), el("div", { class: "body", text: d.detail || safeJson(entry) })]);
+	}
+}
+
+function renderSurfaces() {
+	const pane = state.panes[state.selected];
+	const chip = VM.busyChip(pane);
+	const busyChip = $("busy-chip");
+	busyChip.hidden = !chip;
+	busyChip.className = `busy-chip${chip && chip.kind === "terminal" ? " terminal" : ""}`;
+	busyChip.replaceChildren();
+	if (chip) {
+		busyChip.append(el("span", { text: chip.text }));
+	}
+	const depth = pane && pane.busy && Number(pane.busy.queueDepth) > 0 ? Number(pane.busy.queueDepth) : 0;
+	const strip = $("queue-strip");
+	strip.hidden = depth === 0;
+	strip.replaceChildren();
+	if (depth > 0) strip.append(el("span", {}, [el("b", { text: String(depth) }), document.createTextNode(depth === 1 ? " prompt queued — it lands when the pane frees." : " prompts queued — they land when the pane frees.")]));
+}
+
+function renderComposer() {
+	const pane = state.panes[state.selected];
+	const v = pane ? VM.controlViews(pane) : null;
+	const prompt = $("prompt");
+	const enabled = !!v && v.composer.enabled;
+	prompt.disabled = !enabled;
+	prompt.placeholder = !pane ? "Select a session" : enabled ? "Message" : v.composer.reason;
+	setBtn("btn-send", enabled, v ? v.composer.reason : "select a session first");
+	// Steer: the matrix carries the control; F1 ships no /api/steer route. The
+	// button renders the honest union of the two verdicts, never a fake 404.
+	setBtn("btn-steer", false, "the F1 API ships no /api/steer route");
+	setBtn("btn-abort", !!v && v.abort.enabled, v ? v.abort.reason : "select a session first");
+	setBtn("btn-model", !!v && v.model.enabled, v ? v.model.reason : "select a session first");
+	setBtn("btn-thinking", !!v && v.thinking.enabled, v ? v.thinking.reason : "select a session first");
+	setBtn("btn-more", !!pane, "select a session first");
+}
+
+function setBtn(id, enabled, reason) {
+	const b = $(id);
+	b.disabled = !enabled;
+	b.title = enabled ? "" : reason;
+}
+
+// ---------------------------------------------------------------------------
+// Selection + tree drawer
+// ---------------------------------------------------------------------------
+
+function selectPane(paneId) {
+	if (state.selected === paneId) return;
+	state.selected = paneId;
+	localStorage.setItem("pi-web.selected", paneId);
+	ui.transcript = null;
+	ui.transcriptError = "";
+	closeTree();
+	render();
+	fetchTranscript();
+}
+
+function openTree() {
+	if (window.matchMedia("(min-width: 768px)").matches) return;
+	$("tree-panel").classList.add("open");
+	$("tree-panel").removeAttribute("inert");
+	$("tree-scrim").hidden = false;
+	$("tree-toggle").setAttribute("aria-expanded", "true");
+}
+function closeTree() {
+	$("tree-panel").classList.remove("open");
+	if (!window.matchMedia("(min-width: 768px)").matches) $("tree-panel").setAttribute("inert", "");
+	$("tree-scrim").hidden = true;
+	$("tree-toggle").setAttribute("aria-expanded", "false");
+}
+
+function toggleBell(force) {
+	const menu = $("bell-menu");
+	const open = force !== undefined ? force : menu.hidden;
+	menu.hidden = !open;
+	$("bell").setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+// ---------------------------------------------------------------------------
+// The questionnaire modal (D6)
+// ---------------------------------------------------------------------------
+
+function pendingFromTranscript() {
+	const t = ui.transcript;
+	if (!t || !Array.isArray(t.entries)) return null;
+	return VM.findPendingQuestionnaire(t.entries);
+}
+
+function maybeOpenQuestionnaire() {
+	const paneId = state.selected;
+	if (!paneId || $("q-modal").open) return;
+	const found = pendingFromTranscript();
+	if (!found) return;
+	const key = `${paneId}::${found.toolCallId}`;
+	if (ui.qOpenFor.has(key)) return;
+	ui.qOpenFor.add(key);
+	if (!found.questions) {
+		toast("a questionnaire is open with unusable arguments — the terminal shows what the web UI cannot render");
+		return;
+	}
+	openQuestionnaire(found);
+}
+
+function openQuestionnaire(found) {
+	const body = $("q-body");
+	body.replaceChildren();
+	const selections = [];
+	const name = `q-${Date.now()}`;
+	found.questions.forEach((q, qi) => {
+		const sel = { option: -1, other: "" };
+		selections.push(sel);
+		const options = el("div", { class: "q-options" });
+		const markSelected = () => {
+			[...options.children].forEach((child, i) => child.classList.toggle("selected", sel.option === i));
+		};
+		q.options.forEach((opt, oi) => {
+			const input = el("input", { type: "radio", name, value: String(oi) });
+			const option = el(
+				"label",
+				{ class: "q-option" },
+				[input, el("span", {}, [el("span", { class: "q-opt-label", text: opt.label }), opt.description ? el("span", { class: "q-opt-desc", text: ` — ${opt.description}` }) : null])],
+			);
+			input.addEventListener("change", () => {
+				sel.option = oi;
+				sel.other = "";
+				otherInput.value = "";
+				markSelected(qi);
+			});
+			options.append(option);
+		});
+		let otherInput = el("input", { type: "text", placeholder: "Other…", "aria-label": `Free-text answer for ${q.label}` });
+		if (q.allowOther) {
+			otherInput.addEventListener("input", () => {
+				sel.other = otherInput.value;
+				if (otherInput.value.trim()) {
+					sel.option = -1;
+					options.querySelectorAll("input").forEach((i) => (i.checked = false));
+				}
+				markSelected(qi);
+			});
+		}
+		const qEl = el("fieldset", { class: "q-question", style: "border:none;padding:0;margin:14px 0" }, [
+			el("legend", { class: "q-label", text: `${q.id}. ${q.label}` }),
+			q.prompt ? el("p", { class: "q-prompt", text: q.prompt }) : null,
+			options,
+			q.allowOther ? el("div", { class: "q-other-row" }, [otherInput]) : null,
+		]);
+		body.append(qEl);
+	});
+
+	$("q-error").hidden = true;
+	$("q-submit").disabled = false;
+	const modal = $("q-modal");
+	modal.dataset.pane = state.selected;
+	modal.showModal();
+	$("q-form").onsubmit = async (ev) => {
+		ev.preventDefault();
+		const answers = VM.answerPayload(found.questions, selections);
+		const problem = VM.validateAnswers(found.questions, answers);
+		const err = $("q-error");
+		if (problem) {
+			err.textContent = problem;
+			err.hidden = false;
+			return;
+		}
+		err.hidden = true;
+		const { status, payload } = await api("/api/answer", { pane: modal.dataset.pane, answers });
+		if (status === 200) {
+			modal.close();
+			toast("answer delivered", "info");
+			scheduleRefresh(200);
+			scheduleTranscript(600);
+		} else {
+			// The server's 422/409 sentence, verbatim, inside the modal.
+			const unproven = payload && (payload.error === "unproven" || payload.error === "modal-disabled");
+			if (unproven) {
+				// D6 fail-loud: an unproven delivery latches the modal DISABLED. Never
+				// blind-retry; the owner must answer at the terminal (or reopen).
+				$("q-submit").disabled = true;
+				err.textContent = `${VM.refusalText(payload)} — the modal is disabled; answer at the terminal.`;
+			} else {
+				err.textContent = VM.refusalText(payload);
+			}
+			err.hidden = false;
+		}
+	};
+}
+
+/** The questionnaire's Cancel: no /api/cancel route ships (verified against
+ *  http.ts's CONTROL_ROUTES). D5's stop pipeline *begins* with Esc — ask-user's
+ *  cancel — so the honest affordance is the stop confirm, explained in one line. */
+$("q-cancel-btn").addEventListener("click", () => {
+	const modal = $("q-modal");
+	modal.close();
+	openConfirm(
+		"Cancel the questionnaire?",
+		"No cancel route ships in this build; the stop pipeline's first step is Esc, which is ask-user's cancel. This stops the session.",
+		"Cancel via stop",
+		async () => {
+			await control("/api/session/stop", { pane: modal.dataset.pane, confirmed: true }, null);
+		},
+	);
+});
+
+// ---------------------------------------------------------------------------
+// Confirm sheet (D5)
+// ---------------------------------------------------------------------------
+
+let confirmHandler = null;
+
+function openConfirm(title, detail, yesLabel, onYes) {
+	$("confirm-title").textContent = title;
+	$("confirm-detail").textContent = detail;
+	$("confirm-yes").textContent = yesLabel;
+	confirmHandler = onYes;
+	$("confirm-sheet").showModal();
+}
+
+$("confirm-form").addEventListener("submit", (ev) => {
+	ev.preventDefault();
+	const h = confirmHandler;
+	confirmHandler = null;
+	$("confirm-sheet").close();
+	if (h) h();
+});
+$("confirm-no").addEventListener("click", () => {
+	confirmHandler = null;
+	$("confirm-sheet").close();
+});
+
+// ---------------------------------------------------------------------------
+// Enrollment gate
+// ---------------------------------------------------------------------------
+
+function openGate() {
+	if (ui.gateOpen) return;
+	ui.gateOpen = true;
+	$("gate-error").hidden = true;
+	$("gate").showModal();
+	$("gate-code").focus();
+}
+
+$("gate-form").addEventListener("submit", async (ev) => {
+	ev.preventDefault();
+	const code = $("gate-code").value.trim();
+	const err = $("gate-error");
+	if (!code) return;
+	const { status, payload } = await api("/api/enroll", { code });
+	if (status === 200) {
+		ui.gateOpen = false;
+		$("gate").close();
+		$("gate-code").value = "";
+		toast("enrolled", "info");
+		await fetchSessions();
+		connectEvents();
+		return;
+	}
+	err.textContent = VM.refusalText(payload);
+	err.hidden = false;
+});
+$("gate-later").addEventListener("click", () => {
+	ui.gateOpen = false;
+	$("gate").close();
+});
+
+// ---------------------------------------------------------------------------
+// Composer + sheet wiring
+// ---------------------------------------------------------------------------
+
+const promptBox = $("prompt");
+
+function promptText() {
+	return promptBox.value.trim();
+}
+
+async function sendPrompt() {
+	const text = promptText();
+	if (!text || !state.selected) return;
+	const ok = await control("/api/prompt", { pane: state.selected, text }, $("btn-send"));
+	if (ok) {
+		promptBox.value = "";
+		autogrow();
+	}
+}
+
+$("btn-send").addEventListener("click", () => sendPrompt());
+
+promptBox.addEventListener("keydown", (ev) => {
+	if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+		ev.preventDefault();
+		sendPrompt();
+	}
+});
+
+promptBox.addEventListener("input", autogrow);
+function autogrow() {
+	promptBox.style.height = "auto";
+	promptBox.style.height = `${Math.min(promptBox.scrollHeight, window.innerHeight * 0.4)}px`;
+}
+
+$("btn-abort").addEventListener("click", () => {
+	if (!state.selected) return;
+	openConfirm("Abort this run?", "Esc lands on the pane once, the server-side way (the run's cancelled flag is not guaranteed — D5).", "Abort", () => control("/api/abort", { pane: state.selected }, $("btn-abort")));
+});
+
+$("btn-steer").addEventListener("click", () => toast("no /api/steer route ships in F1"));
+
+$("btn-model").addEventListener("click", () => openPick("Set model", "provider/modelId (the daemon sends it verbatim to model_set)", "model", async (value) => control("/api/model", { pane: state.selected, model: value }, $("btn-model"))));
+
+$("btn-thinking").addEventListener("click", () => openPick("Set thinking level", "herdr's level string, e.g. off|minimal|low|medium|high|xhigh|max", "level", async (value) => control("/api/thinking", { pane: state.selected, level: value }, $("btn-thinking"))));
+
+function openPick(title, detail, label, onSubmit) {
+	$("pick-title").textContent = title;
+	$("pick-detail").textContent = detail;
+	$("pick-label").textContent = label;
+	$("pick-input").value = "";
+	$("pick-current").textContent = "current: the sessions payload carries no model/thinking field";
+	$("pick-error").hidden = true;
+	$("pick-sheet").showModal();
+	$("pick-input").focus();
+	$("pick-form").onsubmit = async (ev) => {
+		ev.preventDefault();
+		const value = $("pick-input").value.trim();
+		if (!value) return;
+		const ok = await onSubmit(value);
+		if (ok) $("pick-sheet").close();
+		else {
+			$("pick-error").textContent = "the call was refused — see the toast";
+			$("pick-error").hidden = false;
+		}
+	};
+}
+$("pick-cancel").addEventListener("click", () => $("pick-sheet").close());
+
+// ⋯ — start / stop / force-close / diagnostics
+$("btn-more").addEventListener("click", (ev) => {
+	const pane = state.panes[state.selected];
+	if (!pane) return;
+	const v = VM.controlViews(pane);
+	const sheet = el("dialog", { class: "sheet", "aria-labelledby": "more-title" });
+	const form = el("form", { method: "dialog" }, [el("h2", { id: "more-title", text: VM.paneLabel(pane) })]);
+	form.append(
+		el("div", { class: "sheet-actions" }, [
+			btnIn("btn primary", "New session", () => $("start-sheet").showModal()),
+			btnIn("btn danger", "Stop session", () => {
+				const go = () => control("/api/session/stop", { pane: pane.pane, confirmed: true }, null);
+				if (v.stop.needsConfirm) openConfirm("Stop this session?", "D5: a working session opens this confirm first. The drain pipeline begins with Esc.", "Stop", go);
+				else go();
+			}),
+		]),
+	);
+	form.append(
+		el("div", { class: "sheet-actions" }, [
+			btnIn("btn", "Force close", v.forceClose.enabled ? () => openConfirm("Force-close this pane?", "force:true — the session is closed without the drain pipeline (D5: never auto-fires).", "Force close", () => control("/api/session/stop", { pane: pane.pane, confirmed: true, force: true }, null)) : null, v.forceClose.reason),
+			btnIn("btn ghost", "Diagnostics", () => openDiagnostics(pane, v)),
+		]),
+	);
+	form.append(el("div", { class: "sheet-actions" }, [btnIn("btn", "Close", () => sheet.close())]));
+	sheet.append(form);
+	document.body.append(sheet);
+	sheet.showModal();
+	sheet.addEventListener("close", () => sheet.remove());
+});
+
+function btnIn(className, text, onclick, title) {
+	return el("button", { class: className, type: "button", disabled: !onclick, title: title || "", onclick: onclick || undefined, text });
+}
+
+function openDiagnostics(pane, v) {
+	const body = $("debug-body");
+	body.replaceChildren();
+	const rows = [
+		["pane", pane.pane],
+		["status", pane.status],
+		["pending", String(pane.pending === true)],
+		["busy", JSON.stringify(pane.busy)],
+		["cwd", pane.cwd || "—"],
+		["sessionPath", pane.sessionPath || "—"],
+		["last activity", VM.formatAgo(pane.lastActivity) || "—"],
+	];
+	for (const [name, d] of Object.entries(v.raw)) rows.push([`control:${name}`, `${d.enabled ? "allowed" : "refused"} — ${d.reason}`]);
+	const table = el("table", { class: "debug-table" });
+	for (const [k, val] of rows) table.append(el("tr", {}, [el("td", { text: k }), el("td", { text: val })]));
+	body.append(table);
+	$("debug-sheet").showModal();
+}
+$("debug-cancel").addEventListener("click", () => $("debug-sheet").close());
+
+$("start-cancel").addEventListener("click", () => $("start-sheet").close());
+$("start-form").addEventListener("submit", async (ev) => {
+	ev.preventDefault();
+	const project = $("start-project").value.trim();
+	const cwd = $("start-cwd").value.trim();
+	const firstPrompt = $("start-prompt").value.trim();
+	const err = $("start-error");
+	if (!project || !cwd) {
+		err.textContent = "project and cwd are both required";
+		err.hidden = false;
+		return;
+	}
+	const body = { project, cwd, ...(firstPrompt ? { firstPrompt } : {}) };
+	const ok = await control("/api/session/start", body, $("start-submit"));
+	if (ok) {
+		$("start-sheet").close();
+		$("start-project").value = "";
+		$("start-cwd").value = "";
+		$("start-prompt").value = "";
+	} else {
+		err.textContent = "the call was refused — see the toast";
+		err.hidden = false;
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Toasts — one visible line per failure, the server's reason verbatim
+// ---------------------------------------------------------------------------
+
+function toast(text, kind) {
+	const box = $("toasts");
+	const node = el("div", { class: `toast${kind === "info" ? " info" : ""}`, text });
+	box.append(node);
+	setTimeout(() => node.remove(), kind === "info" ? 2500 : 6000);
+	while (box.children.length > 3) box.firstElementChild.remove();
+}
+
+// ---------------------------------------------------------------------------
+// Misc
+// ---------------------------------------------------------------------------
+
+function safeJson(value) {
+	try {
+		return JSON.stringify(value) ?? "";
+	} catch {
+		return "[unserialisable]";
+	}
+}
+
+function trunc(s, n) {
+	return s.length > n ? `${s.slice(0, n)}…` : s;
+}
+
+// Topbar + drawer events
+$("tree-toggle").addEventListener("click", () => ($("tree-panel").classList.contains("open") ? closeTree() : openTree()));
+$("tree-close").addEventListener("click", closeTree);
+$("tree-scrim").addEventListener("click", closeTree);
+$("bell").addEventListener("click", () => toggleBell());
+document.addEventListener("click", (ev) => {
+	if (!ev.target.closest(".bell-wrap")) toggleBell(false);
+});
+document.addEventListener("keydown", (ev) => {
+	if (ev.key === "Escape" && !$("bell-menu").hidden) toggleBell(false);
+});
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+(async function boot() {
+	await fetchSessions();
+	connectEvents();
+	setInterval(fetchSessions, 30_000); // SSE-primary; this only catches a wedged stream
+	if (state.selected) fetchTranscript();
+})();

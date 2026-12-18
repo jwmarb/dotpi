@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#0b1220" />
+		<title>pi-web</title>
+		<link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2032%2032%22%3E%3C/svg%3E" />
+		<link rel="stylesheet" href="/assets/app.css" />
+	</head>
+	<body>
+		<a class="skip-link" href="#transcript">Skip to transcript</a>
+
+		<!-- One live element: the tab bar is a <template>, cloned per tab in app.js.
+		     Everything else the SPA renders is built in code from the payloads. -->
+		<template id="tab-tpl">
+			<button class="tab" type="button" role="tab" aria-selected="false">
+				<span class="dot" data-dot></span>
+				<span class="tab-label" data-label></span>
+			</button>
+		</template>
+
+		<header class="topbar">
+			<button id="tree-toggle" class="icon-btn" type="button" aria-controls="tree-panel" aria-expanded="false" aria-label="Open session tree">☰</button>
+			<h1 class="brand">pi-web</h1>
+			<span id="conn" class="conn" role="status" aria-label="Connection state"></span>
+			<div class="bell-wrap">
+				<button id="bell" class="icon-btn bell" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="bell-menu" aria-label="Sessions waiting for you">
+					<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+						<path d="M12 2.5c-.8 0-1.4.6-1.4 1.4v.9C8.3 5.6 6.2 8.2 6.2 11.3v4l-1.6 2.7c-.3.6.1 1.3.8 1.3h13.2c.7 0 1.1-.7.8-1.3l-1.6-2.7v-4c0-3.1-2.1-5.7-4.4-6.5v-.9c0-.8-.6-1.4-1.4-1.4z" fill="currentColor" />
+						<circle cx="12" cy="21" r="2" fill="currentColor" />
+					</svg>
+					<span id="bell-count" class="bell-count" hidden>0</span>
+				</button>
+				<div id="bell-menu" class="bell-menu" role="menu" aria-label="Sessions waiting for you" hidden></div>
+			</div>
+		</header>
+
+		<!-- D3: the hierarchy tree. A left drawer on mobile, a fixed rail ≥768px. -->
+		<div id="tree-scrim" class="tree-scrim" hidden></div>
+		<aside id="tree-panel" class="tree-panel" aria-label="Session hierarchy" inert>
+			<div class="tree-head">
+				<span>Sessions</span>
+				<button id="tree-close" class="icon-btn" type="button" aria-label="Close session tree">✕</button>
+			</div>
+			<nav id="tree" class="tree" aria-label="Parents, children, and orphans"></nav>
+			<p class="tree-legend"><span class="legend-dot working"></span>working <span class="legend-dot blocked"></span>blocked <span class="legend-dot idle"></span>idle <span class="legend-dot done"></span>done <span class="legend-dot unknown"></span>unknown</p>
+		</aside>
+
+		<!-- D1: one row, one tap. Children of the selected session, bell-first. -->
+		<nav id="tabbar" class="tabbar" role="tablist" aria-label="Sessions of this window" hidden></nav>
+
+		<main id="main" class="main">
+			<section id="transcript" class="transcript" aria-label="Transcript" tabindex="-1">
+				<p class="muted" id="transcript-status">Select a session.</p>
+			</section>
+
+			<!-- D6/D7: surfaces above the composer, not inside it. -->
+			<div id="queue-strip" class="queue-strip" hidden></div>
+			<div id="busy-chip" class="busy-chip" hidden></div>
+
+			<footer id="composer" class="composer">
+				<textarea id="prompt" rows="1" maxlength="16384" placeholder="Message" aria-label="Prompt for the selected session" autocomplete="off"></textarea>
+				<div class="composer-row">
+					<button id="btn-send" class="btn primary" type="button">Send</button>
+					<button id="btn-steer" class="btn" type="button">Steer</button>
+					<button id="btn-abort" class="btn danger" type="button" title="">Abort</button>
+					<span class="grow"></span>
+					<button id="btn-model" class="btn ghost" type="button" title="">model</button>
+					<button id="btn-thinking" class="btn ghost" type="button" title="">thinking</button>
+					<button id="btn-more" class="btn ghost" type="button" aria-haspopup="dialog" aria-expanded="false" title="">⋯</button>
+				</div>
+			</footer>
+		</main>
+
+		<!-- D6: the questionnaire modal. Rendered from arguments.questions[] —
+		     structured data, never a terminal scrape. -->
+		<dialog id="q-modal" class="modal" aria-labelledby="q-title">
+			<form method="dialog" id="q-form">
+				<h2 id="q-title">Questionnaire</h2>
+				<div id="q-body" class="q-body"></div>
+				<p id="q-error" class="q-error" role="alert" hidden></p>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="q-cancel-btn">Cancel</button>
+					<button value="default" class="btn primary" type="submit" id="q-submit">Submit</button>
+				</div>
+			</form>
+		</dialog>
+
+		<!-- D5: stop needs a confirm while the pane works; forceClose always. -->
+		<dialog id="confirm-sheet" class="sheet" aria-labelledby="confirm-title">
+			<form method="dialog" id="confirm-form">
+				<h2 id="confirm-title">Stop this session?</h2>
+				<p id="confirm-detail"></p>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="confirm-no">Keep it running</button>
+					<button value="default" class="btn danger" type="submit" id="confirm-yes">Stop</button>
+				</div>
+			</form>
+		</dialog>
+
+		<!-- The enrollment gate: 401 → one-time code → HttpOnly cookie. -->
+		<dialog id="gate" class="sheet" aria-labelledby="gate-title">
+			<form method="dialog" id="gate-form">
+				<h2 id="gate-title">Enroll this browser</h2>
+				<p>Paste the one-time enrollment code from the pi-web daemon:</p>
+				<input id="gate-code" type="password" autocomplete="one-time-code" inputmode="text" aria-label="One-time enrollment code" />
+				<p id="gate-error" class="q-error" role="alert" hidden></p>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="gate-later">Later</button>
+					<button value="default" class="btn primary" type="submit" id="gate-submit">Enroll</button>
+				</div>
+			</form>
+		</dialog>
+
+		<!-- Start-session sheet, model/thinking pickers, matrix diagnostics. -->
+		<dialog id="start-sheet" class="sheet" aria-labelledby="start-title">
+			<form method="dialog" id="start-form">
+				<h2 id="start-title">New session</h2>
+				<label>Project <input id="start-project" type="text" placeholder="my-app" autocomplete="off" /></label>
+				<label>Working directory <input id="start-cwd" type="text" placeholder="C:\path\to\project" autocomplete="off" /></label>
+				<label>First prompt <textarea id="start-prompt" rows="3" placeholder="optional"></textarea></label>
+				<p id="start-error" class="q-error" role="alert" hidden></p>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="start-cancel">Cancel</button>
+					<button value="default" class="btn primary" type="submit" id="start-submit">Start</button>
+				</div>
+			</form>
+		</dialog>
+
+		<dialog id="pick-sheet" class="sheet" aria-labelledby="pick-title">
+			<form method="dialog" id="pick-form">
+				<h2 id="pick-title"></h2>
+				<p id="pick-detail" class="muted"></p>
+				<label><span id="pick-label"></span> <input id="pick-input" type="text" autocomplete="off" /></label>
+				<p id="pick-current" class="muted"></p>
+				<p id="pick-error" class="q-error" role="alert" hidden></p>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="pick-cancel">Cancel</button>
+					<button value="default" class="btn primary" type="submit" id="pick-submit">Set</button>
+				</div>
+			</form>
+		</dialog>
+
+		<dialog id="debug-sheet" class="sheet" aria-labelledby="debug-title">
+			<form method="dialog" id="debug-form">
+				<h2 id="debug-title">Pane diagnostics</h2>
+				<div id="debug-body" class="q-body"></div>
+				<div class="sheet-actions">
+					<button value="cancel" class="btn" type="button" id="debug-cancel">Close</button>
+				</div>
+			</form>
+		</dialog>
+
+		<!-- One visible toast per failure: the server's 409/422 reason verbatim. -->
+		<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+		<script type="module" src="/assets/app.js"></script>
+	</body>
+</html>
