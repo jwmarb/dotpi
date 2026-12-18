@@ -50,6 +50,7 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 | Add a credential | `agent/.env` (template `agent/.env.example`) |
 | The orchestrator's system prompt | `agent/extensions/dynamic-prompt.ts` (replaces pi's default with discovered inventories) |
 | List/resume previous sessions | `agent/extensions/sessions.ts` (`/sessions`) |
+| Drive herdr-hosted pi sessions from a browser | pi-web — browser frontend for herdr-hosted sessions; the gated launcher is `agent/extensions/pi-web/`, the daemon + web UI + CLI live in `scripts/pi-web/`; operator guide: `docs/pi-web.md` |
 | Pause for a bounded delay, then resume | `agent/extensions/sleep.ts` (`sleep`; required timeout ≤ 3600 s, never ends the run, wakes early on a queued message) |
 | Run a long command and get woken when it finishes | `agent/extensions/on-halt.ts` (`on_halt`; background `bash -c`, watch id, `[on_halt]` wake with output) — publishes pending watch ids for the loop (`lib/on-halt-watches.ts`) |
 | Refuse a `sleep` that would block a whole turn | `agent/extensions/sleep-guard.ts` (`tool_call` guard on `bash`/`powershell`; the decision is the pure `guardShellSleep` in `lib/sleep-guard.ts`, sharing the shell tokenizer in `lib/shell-tokens.ts`) |

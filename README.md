@@ -164,6 +164,7 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | `agent/.env`                      | The only file with live credentials (gitignored; template is `agent/.env.example`)      |
 | `agent/docker/`                   | Tracked reference image for runtime verification                                       |
 | `docs/model-configuration.md`     | User guide to model configuration: `settings.json`, agent frontmatter, pi-blackhole workers          |
+| `docs/pi-web.md`                  | Operator guide: pi-web — the browser frontend for herdr-hosted pi sessions (QR enroll, mesh/LAN-TLS, daemon lifecycle, stop semantics) |
 | `.githooks/`                      | Tracked `pre-commit`, `post-checkout`, `post-merge` hooks                              |
 | `scripts/setup-deps.sh`           | Installs each extension's npm dependencies                                             |
 | `agent/sessions/`, `agent/subagent-runs/`, `agent/npm/`, `agent/git/`, … | Machine state — all gitignored                                   |

@@ -19,6 +19,10 @@ The real control endpoint is a **Windows named pipe**, not the `.sock` path.
 - **Primary:** `\\.\pipe\` + `process.env.HERDR_SOCKET_PATH`. herdr injects
   `HERDR_SOCKET_PATH` into every process it launches, so a daemon spawned from a pi
   session inherits it. Value observed: `herdr-ctl-<…>` (a bare name, no prefix).
+- **Amendment (Phase G, 2026-12-17):** re-measured on this host, `HERDR_SOCKET_PATH`
+  carries the **full lock-file path** (`C:\Users\diept\AppData\Roaming\herdr\herdr.sock`),
+  not the bare name recorded above — `toPipeName` prefixes `\\.\pipe\` idempotently
+  (it checks for the prefix first), so both spellings resolve to the same pipe.
 - **Fallback:** `%APPDATA%\herdr\herdr.sock` is a **lock file** whose contents are
   `pid:timestamp` — a liveness marker, **not** a pipe name and not connectable.
 - **Measured surprise (design D2 said `ENOTSOCK`):** `net.connect()` on the `.sock`

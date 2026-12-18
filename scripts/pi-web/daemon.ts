@@ -44,6 +44,9 @@ import { fileURLToPath } from "node:url";
 
 import { parseTranscript } from "../../agent/extensions/lib/analytics.js";
 import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
+import { agentDir } from "../../agent/extensions/lib/layout.js";
+import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
+import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
 import { activeBranch, capTail, compactionBoundaryIndex } from "./branch.js";
 import { loadConfig, resolveBind } from "./config.js";
@@ -59,19 +62,23 @@ import { abortRun } from "./abort.js";
 import { deliverPrompt } from "./prompt.js";
 import { createQuestionnaireBridge, pendingQuestionnaire } from "./questionnaire.js";
 import { createInjectQueue } from "./queue.js";
+import type { BusyInfo } from "./queue.js";
+import { classify } from "./sessions.js";
 import { startSession } from "./start.js";
 import { stopSession } from "./stop.js";
 import { startServer } from "./server.js";
 import { allowedControls } from "./state.js";
+import type { ControlMatrix } from "./state.js";
 import { createWebhook } from "./webhook.js";
+import type { PaneObservation } from "./webhook.js";
 import { GRACE_MS, acquireLock, createLifetimeWatch, parentCountOf, releaseLock } from "./lifecycle.js";
 import type { LifetimeWatch } from "./lifecycle.js";
-import type { Snapshot, SnapshotPane } from "./snapshot.js";
+import type { AgentStatus, Snapshot, SnapshotPane } from "./snapshot.js";
 import { configFile, enrollCodesFile, heartbeatFile, logFile, pidFile, stateDir, tokenFile } from "./paths.js";
 import { snapshotFromReply } from "./snapshot.js";
 
 /** What this daemon is running: `/healthz` (Phase F) and the log both report it. */
-export const DAEMON_VERSION = "phase-e-0.1";
+export const DAEMON_VERSION = "0.1.0";
 
 /**
  * Step 4's seam. Phase F plugs `server.ts`/`http.ts`/`config.ts`/`auth.ts` in
@@ -318,7 +325,117 @@ function webDistDir(): string {
 	return fileURLToPath(new URL("web", import.meta.url));
 }
 
+// ---------------------------------------------------------------------------
+// The HTTP payloads — the shapes `http.ts` serves and `web/` reads
+// ---------------------------------------------------------------------------
 
+/**
+ * The `metaFor` seam `sessions.ts`'s `classify` expects: the run record for a
+ * run id, read through the run-dir's ONE parser (`subagent-herdr/rundir.ts`) —
+ * never a second meta.json reader. `undefined` (no dir, no record, an id that
+ * fails the grammar) is the orphan arm, not an error.
+ */
+export function runMetaFor(runId: string): RunRecord | undefined {
+	return readRunRecordFromDisk(runsDir(agentDir()), runId);
+}
+
+/** One `/api/sessions` row — the shape `web/assets/view-model.js`'s `groupSessions` reads. */
+export interface SessionRow {
+	pane: string;
+	status: AgentStatus;
+	label: string;
+	name: string;
+	cwd: string;
+	sessionPath: string;
+	pending: boolean;
+	busy: BusyInfo;
+	controls: ControlMatrix;
+	/** D3: the LIVE parent's pane id — present on child rows only. */
+	ownerPane?: string;
+}
+
+/**
+ * The `/api/sessions` payload: one row per snapshot pane, in snapshot order —
+ * the `{panes}` envelope the UI reads, unchanged. What the rows carry is D3's
+ * attribution: a child pane whose run record names a LIVE parent carries
+ * `ownerPane` (the parent's pane id), so the UI nests by the real ownership
+ * hierarchy instead of falling back to a cwd match. The rule is `sessions.ts`'s
+ * `classify`; this only supplies its `metaFor` seam and spreads the verdict
+ * onto the rows. A child whose owner is not a live parent carries no
+ * `ownerPane`: D3's "orphans, never top level" is the server's to enforce, and
+ * a stale pointer would only mislead the UI's attribution order.
+ *
+ * Pure over injected effects — no socket, no queue, no webhook of its own —
+ * so the suite pins the payload shape without a live herdr.
+ */
+export async function buildSessionsPayload(
+	panes: readonly SnapshotPane[],
+	effects: {
+		metaFor(runId: string): RunRecord | undefined;
+		pendingOf(paneId: string): Promise<boolean>;
+		busyInfo(paneId: string): BusyInfo;
+		/** D1's alert observation, fired per pane (the caller makes it fire-and-forget). */
+		observe(observation: PaneObservation): void;
+	},
+): Promise<{ panes: SessionRow[] }> {
+	const owners = new Map<string, string>();
+	for (const [ownerPane, children] of classify(panes, effects.metaFor).childrenByOwnerPane) {
+		for (const child of children) owners.set(child.pane.paneId, ownerPane);
+	}
+	return {
+		panes: await Promise.all(
+			panes.map(async (pane) => {
+				const pending = await effects.pendingOf(pane.paneId);
+				effects.observe({ pane: pane.paneId, session: pane.name ?? pane.label ?? "", label: pane.label ?? "", status: pane.status, pending });
+				const ownerPane = owners.get(pane.paneId);
+				return {
+					pane: pane.paneId,
+					status: pane.status,
+					label: pane.label ?? "",
+					name: pane.name ?? "",
+					cwd: pane.cwd ?? "",
+					sessionPath: pane.sessionPath ?? "",
+					pending,
+					busy: effects.busyInfo(pane.paneId),
+					controls: allowedControls({ status: pane.status, pending }),
+					...(ownerPane === undefined ? {} : { ownerPane }),
+				};
+			}),
+		),
+	};
+}
+
+/**
+ * The `/api/transcript` payload for one pane's active branch (D9).
+ *
+ * `entries` is the capped slice the UI renders and `compaction` is the
+ * boundary `web/assets/view-model.js`'s `boundaryFor` consumes — the two must
+ * address the SAME array, so the boundary is computed on the capped slice
+ * first: when the cap kept the last compaction, `compaction` is its index
+ * within `entries`, and `boundaryFor`'s trust path fires on it directly.
+ *
+ * When the cap cut the marker out of the slice, the uncapped computation is
+ * the only one that can still answer "did this branch compact at all" — and
+ * that answer must be taken BEFORE capping, because `capTail` discards the
+ * head (branch.ts: a capped payload can cut the boundary out of the slice).
+ * The uncapped index (>= 0) then rides along as exactly the signal
+ * `boundaryFor` reads as `beforeWindow` — "compacted earlier, outside the
+ * loaded payload" — where -1 would mean "never compacted" and silently drop
+ * the boundary. It can never be mistaken for a slice index: the uncapped
+ * boundary is the LAST compaction, so the slice position it names holds a
+ * later entry, never a compaction — the trust check fails and the scan
+ * decides. -1 only when the branch never compacted.
+ */
+export function transcriptPayload(
+	sessionPath: string,
+	branch: readonly TranscriptEntry[],
+	maxInitialEntries: number,
+	pending: boolean,
+): { session: string; entries: TranscriptEntry[]; compaction: number; pending: boolean } {
+	const entries = capTail(branch, maxInitialEntries);
+	const inSlice = compactionBoundaryIndex(entries);
+	return { session: sessionPath, entries, compaction: inSlice >= 0 ? inSlice : compactionBoundaryIndex(branch), pending };
+}
 
 /**
  * Build the Phase F server from the modules that own each rule, and bind it.
@@ -504,37 +621,24 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		trust: config.trust,
 		sessions: async () => {
 			await refresh();
-			const panes = await Promise.all(
-				snapshot.panes.map(async (raw: SnapshotPane) => {
-					const pane = raw;
-					const pending = await pendingOf(pane.paneId);
+			// D3's attribution rides the payload: a child pane carries `ownerPane`
+			// (the live parent's pane id) when its run record names one — read
+			// through the run-dir's ONE parser, the seam sessions.ts expects.
+			return buildSessionsPayload(snapshot.panes, {
+				metaFor: runMetaFor,
+				pendingOf,
+				busyInfo: (paneId) => queue.busyInfo(paneId),
+				observe: (observation) => {
 					// D1's alert: the observation the webhook keys on, parent-rolled-up.
-					void webhook.observe({ pane: pane.paneId, session: pane.name ?? pane.label ?? "", label: pane.label ?? "", status: pane.status, pending });
-					return {
-						pane: pane.paneId,
-						status: pane.status,
-						label: pane.label ?? "",
-						name: pane.name ?? "",
-						cwd: pane.cwd ?? "",
-						sessionPath: pane.sessionPath ?? "",
-						pending,
-						busy: queue.busyInfo(pane.paneId),
-						controls: allowedControls({ status: pane.status, pending }),
-					};
-				}),
-			);
-			return { panes };
+					void webhook.observe(observation);
+				},
+			});
 		},
 		transcript: async (session) => {
 			const pane = snapshot.panes.find((p) => p.paneId === session || p.name === session || p.sessionPath === session);
 			if (!pane?.sessionPath) return { error: "not-found", session };
 			const branch = activeBranch(parseTranscript(pane.sessionPath));
-			return {
-				session: pane.sessionPath,
-				entries: capTail(branch, config.maxInitialEntries),
-				compaction: compactionBoundaryIndex(branch),
-				pending: await pendingOf(pane.paneId),
-			};
+			return transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, await pendingOf(pane.paneId));
 		},
 		paneState: async (pane) => {
 			const found = paneById(pane) ?? (await refresh().then(() => paneById(pane)));
