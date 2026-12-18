@@ -8,7 +8,9 @@
  *     to that field's default and yields exactly the warnings for what fell
  *     back. A daemon that refuses to start on a typo is the failure this pins
  *     out.
- *   - **the bind guard** (`resolveBind`): `0.0.0.0` and `::` are refused, and
+ *   - **the bind guard** (`resolveBind`): a wildcard ADDRESS (0.0.0.0, ::, [::])
+ *     listed explicitly is ALLOWED (owner opt-in 2026-12-18, reversing D2's
+ *     refusal); the non-address spellings (`*`, `all`, empty) are refused; and
  *     `lan-tls` without cert+key is refused with the scoped firewall command in
  *     hand. These are the plan's anti-goal proofs, asserted as data.
  *
@@ -133,16 +135,21 @@ describe("loadConfig: reads a real file, never throws", () => {
 	});
 });
 
-describe("resolveBind: the D2 anti-goal guard", () => {
-	test("0.0.0.0 is refused (the token drives pi's bash — no wildcard bind)", () => {
+describe("resolveBind: the bind guard (D2; wildcard-address opt-in 2026-12-18)", () => {
+	test("0.0.0.0 is ALLOWED when listed explicitly — the owner's opt-in (2026-12-18, reversing D2)", () => {
 		const d = resolveBind(cfg({ interfaces: ["0.0.0.0"] }));
-		expect(d.ok).toBe(false);
-		if (d.ok) throw new Error("unreachable");
-		expect(d.code).toBe("wildcard-bind");
+		expect(d.ok).toBe(true);
+		if (!d.ok) throw new Error("unreachable");
+		expect(d.bind.hosts).toEqual(["0.0.0.0"]);
+		expect(d.note).toContain("ALL INTERFACES");
 	});
 
-	test(":: is refused, in every spelling", () => {
-		for (const host of ["::", "[::]", "0.0.0.0", "*", "all", ""]) {
+	test("the address wildcards :: and [::] are allowed; the non-address spellings are refused", () => {
+		for (const host of ["::", "[::]"]) {
+			const d = resolveBind(cfg({ interfaces: [host] }));
+			expect(d.ok).toBe(true);
+		}
+		for (const host of ["*", "all", ""]) {
 			const d = resolveBind(cfg({ interfaces: [host] }));
 			expect(d.ok).toBe(false);
 			if (d.ok) throw new Error(`unreachable for ${host}`);
@@ -150,8 +157,8 @@ describe("resolveBind: the D2 anti-goal guard", () => {
 		}
 	});
 
-	test("a wildcard hidden among valid interfaces still refuses (no partial exposure)", () => {
-		const d = resolveBind(cfg({ interfaces: ["100.64.1.2", "0.0.0.0"] }));
+	test("a non-address wildcard hidden among valid interfaces still refuses", () => {
+		const d = resolveBind(cfg({ interfaces: ["100.64.1.2", "*"] }));
 		expect(d.ok).toBe(false);
 	});
 

@@ -95,8 +95,14 @@ function boot(over: { status?: "idle" | "working" | "blocked"; pending?: boolean
 }
 
 describe("live bind (resolveBind reaches Bun.serve)", () => {
-	test("a wildcard bind is REFUSED before Bun.serve is called (D2 bind guard)", () => {
+	test("a listed wildcard address 0.0.0.0 is ALLOWED (owner opt-in 2026-12-18) — Bun.serve binds it", () => {
 		const r = startServer({ config: baseConfig({ interfaces: ["0.0.0.0"] }), app: makeApp({ status: "idle", pending: false }) });
+		expect(isRefusal(r)).toBe(false);
+		if (!isRefusal(r)) r.close();
+	});
+
+	test("a non-address wildcard spelling is REFUSED before Bun.serve is called", () => {
+		const r = startServer({ config: baseConfig({ interfaces: ["*"] }), app: makeApp({ status: "idle", pending: false }) });
 		expect(isRefusal(r)).toBe(true);
 		if (isRefusal(r)) expect(r.code).toBe("wildcard-bind");
 	});

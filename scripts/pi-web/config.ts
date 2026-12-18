@@ -15,10 +15,13 @@
  *      LAN is an explicit, TLS-gated opt-in, so the bind decision is made here,
  *      as data, and is unit-testable on any host:
  *
- *        - **refuses every wildcard** (`0.0.0.0`, `::`, `[::]`, `*`, empty) —
- *          the token drives pi's bash tool, so a token-guarded service on all
- *          interfaces is a network-exposed root. The mesh default binds the
- *          named mesh interface, or loopback when no interface is configured.
+ *        - **wildcards are an explicit opt-in (owner decision 2026-12-18, which
+ *          reverses D2's refusal).** A wildcard ADDRESS (`0.0.0.0`, `::`,
+ *          `[::]`) listed in `interfaces` is bound as written — every
+ *          interface, so the operator chose it in their own config. The
+ *          non-address spellings (`*`, `all`, empty) are still refused: they
+ *          are not bindable hostnames. The mesh default binds the named mesh
+ *          interface, or loopback when no interface is configured.
  *        - **`lan-tls` refuses to start without a cert and a key** — and its
  *          refusal carries the elevated `New-NetFirewallRule` command, scoped
  *          to the port and the private profile, as a documented operator step
@@ -276,12 +279,22 @@ export function readTlsPem(config: Config, readFile: (path: string) => string = 
 // The bind guard (D2's anti-goal, as data)
 // ---------------------------------------------------------------------------
 
-/** The addresses that mean "every interface" — the bind guard's whole refusal. */
-const WILDCARDS: ReadonlySet<string> = new Set(["0.0.0.0", "::", "[::]", "*", "all", ""]);
+/**
+ * The wildcard ADDRESSES `Bun.serve` accepts — listing one explicitly in
+ * `interfaces` is the owner's opt-in to bind every interface (2026-12-18).
+ */
+const WILDCARD_ADDRESSES: ReadonlySet<string> = new Set(["0.0.0.0", "::", "[::]"]);
+
+/**
+ * The non-address spellings of "bind everything": not bindable hostnames, so
+ * resolveBind refuses them with a named reason.
+ */
+const NON_ADDRESS_WILDCARDS: ReadonlySet<string> = new Set(["*", "all", ""]);
 
 /** A wildcard is any spelling of "bind everything", case-insensitively. */
 export function isWildcardBind(host: string): boolean {
-	return WILDCARDS.has(host.trim().toLowerCase());
+	const h = host.trim().toLowerCase();
+	return WILDCARD_ADDRESSES.has(h) || NON_ADDRESS_WILDCARDS.has(h);
 }
 
 /** The resolved listener: what `Bun.serve` is handed, plus the TLS decision. */
@@ -306,19 +319,21 @@ export function firewallRule(port: number): string {
 }
 
 /**
- * Decide the bind. Refuses `0.0.0.0`/`::`/`*`/empty and refuses `lan-tls`
- * without a cert+key. On `mesh` with no interface configured, binds loopback
- * (the local-development shape); with interfaces configured, binds those.
+ * Decide the bind. A wildcard ADDRESS (0.0.0.0, ::, [::]) listed explicitly is
+ * allowed (owner opt-in, 2026-12-18); the non-address wildcard spellings are
+ * refused, and `lan-tls` without cert+key refuses. On `mesh` with no interface
+ * configured, binds loopback (the local-development shape); with interfaces
+ * configured, binds those.
  */
 export function resolveBind(config: Config): BindDecision {
 	const tls = config.trust === "lan-tls";
 
 	for (const iface of config.interfaces) {
-		if (isWildcardBind(iface)) {
+		if (NON_ADDRESS_WILDCARDS.has(iface.trim().toLowerCase())) {
 			return {
 				ok: false,
 				code: "wildcard-bind",
-				reason: `refusing to bind the wildcard address "${iface}" (D2): the token drives pi's bash tool, so it is root-equivalent and must not be reachable on every interface — name the mesh interface, use loopback, or opt into "lan-tls"`,
+				reason: `"${iface}" is not a bindable hostname — use a concrete IP (or "0.0.0.0" to bind every interface)`,
 			};
 		}
 	}
@@ -333,9 +348,13 @@ export function resolveBind(config: Config): BindDecision {
 	}
 
 	const hosts = config.interfaces.length > 0 ? [...config.interfaces] : ["127.0.0.1"];
+	const wildcard = hosts.some((h) => WILDCARD_ADDRESSES.has(h.trim().toLowerCase()));
 	return {
 		ok: true,
 		bind: { hosts, port: config.port, tls, trust: config.trust },
-		note: config.interfaces.length > 0 ? `binding ${hosts.join(", ")}:${config.port}${tls ? " (TLS)" : ""}` : `no interface configured: binding loopback 127.0.0.1:${config.port}${tls ? " (TLS)" : ""}`,
+		note:
+			config.interfaces.length > 0
+				? `binding ${hosts.join(", ")}:${config.port}${tls ? " (TLS)" : ""}${wildcard ? " — ALL INTERFACES (explicit wildcard; the token is root-equivalent)" : ""}`
+				: `no interface configured: binding loopback 127.0.0.1:${config.port}${tls ? " (TLS)" : ""}`,
 	};
 }

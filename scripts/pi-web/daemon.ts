@@ -347,7 +347,7 @@ export type StartupOutcome = { readonly stay: boolean; readonly exitCode: number
 
 /**
  * What the seam reports: a bound server, or a **fatal** bind refusal. A refusal
- * is not a degraded start — D2's guard refusing `0.0.0.0` / a certless `lan-tls`
+ * is not a degraded start — a bind-guard refusal (a non-address wildcard, a certless `lan-tls`)
  * means the daemon must not run, and `main` exits nonzero with the reason (and
  * the firewall command, for the `lan-tls` case) in the log.
  */

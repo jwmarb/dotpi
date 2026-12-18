@@ -6,11 +6,13 @@
  *
  *   - **Bind guard (D2, enforced by `resolveBind`, not by trust alone).** Mesh
  *     mode (Tailscale's `--tun` mode serves LAN clients from the Tailscale
- *     interface, so mesh is NOT LAN-invisible) and LAN-TLS mode both bind a
- *     *named* interface address only. A wildcard (`0.0.0.0` / `::` / `*`) is
- *     refused in **both** modes: the token is root-equivalent, so binding every
- *     interface silently adds the whole LAN, which is exactly what "named mesh
- *     interface only" exists to prevent.
+ *     interface, so mesh is NOT LAN-invisible) and LAN-TLS mode bind *named*
+ *     interface addresses. A wildcard ADDRESS (`0.0.0.0` / `::` / `[::]`) is
+ *     bound only when listed explicitly in `interfaces` — the owner's opt-in
+ *     (2026-12-18, reversing D2's refusal: the token is root-equivalent, so a
+ *     wildcard exposes every interface). The non-address wildcard spellings
+ *     (`*`, `all`, empty) are still refused. No interface configured →
+ *     loopback only.
  *   - **LAN-TLS requires cert+key.** `tls` is handed to `Bun.serve` verbatim
  *     only in `lan-tls` mode; mesh mode stays plain HTTP on the mesh interface
  *     (Tailscale already encrypts).
@@ -120,8 +122,9 @@ export function startServer(opts: ServeOptions): RunningServer | BindRefusal {
 		tlsOptions = material.tls;
 	}
 
-	// One listener per named address: `Bun.serve` binds a single hostname, and D2
-	// names addresses precisely (a mesh host is `100.x.y.z`, never `0.0.0.0`).
+	// One listener per named address: `Bun.serve` binds a single hostname, and
+	// D2 names addresses precisely (a mesh host is `100.x.y.z`; a listed
+	// `0.0.0.0` is the owner's explicit wildcard opt-in, 2026-12-18).
 	const listeners: BunServedServer[] = [];
 	try {
 		for (const host of hosts) {
