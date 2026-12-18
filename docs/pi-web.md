@@ -97,6 +97,35 @@ abandoned branch never renders), with a visible compaction boundary and a capped
 an "in use at the terminal" chip when the per-pane injection queue (D7) is contended — terminal
 typing and browser taps are serialised, not last-write-wins.
 
+**The transcript is a reading surface, not a log dump.** The `/api/transcript` entries carry the
+assistant turn whole — prose `text`, `thinking`, and each tool result's `content` (capped at
+16 KB per result, flagged `contentTruncated` when clipped), `isError`, and `diff` for edit calls
+— and the UI renders what actually happened. Assistant prose is markdown: headings, lists, pipe
+tables, blockquotes, fenced code blocks with a language tag and an always-visible Copy button,
+and links that survive only `http:`/`https:`/`mailto:` — everything else renders as inert text,
+and no part of the frontend touches `innerHTML`. Tool calls collapse into cards
+(pending/done/error states, formatted arguments, the result, added/removed diff lines) and
+results render
+inside their own card — an orphan result still stands alone; thinking is a collapsed details
+block, never auto-expanded. Prose sits in a reading column (`--chat-content-max-width`, 820px)
+at 14px/1.7.
+
+**Themes.** Fourteen palettes — the 13 token palettes (`light`, `dark`, `mist`, `rose`, `pine`,
+`sand`, `slate`, `dusk`, `lilac`, `ember`, `contrast-light`, `contrast-dark`, `zenburn`; adapted
+from agegr/pi-web under MIT — `THIRD-PARTY-NOTICES.md`) plus `auto`, which follows
+`prefers-color-scheme`. The picker is a native `<select>` in the tree panel head (not the `⋯`
+sheet — that is pane-scoped and unreachable at zero panes); the choice persists under
+`pi-web.theme` (localStorage) and is applied before first paint, so there is no flash.
+`contrast-*` targets WCAG AAA; zenburn keeps its own colours with the dim text lifted to AA;
+`scripts/pi-web/themes-contrast.test.ts` gates the token table (text/muted ≥ 4.5:1, accent ≥ 3:1
+on `--bg`, every palette). Enter-to-send is gated to fine pointers — on touch, Enter inserts a
+newline and the Send button sends.
+
+**Not ported** from the reference's React app: file explorer/viewer, git panel, terminal, Prism
+syntax highlighting (mono + code chrome carries the perceived value), mermaid/PlantUML/KaTeX and
+media rendering, virtualisation (the payload caps at 200 entries anyway), and the
+View-Transitions circular theme wipe.
+
 Questionnaires (D6): pending detection is **JSONL-primary** — a `questionnaire` toolCall with no
 matching toolResult (herdr never reported `blocked` for an open questionnaire: 0/20 measured).
 The modal renders options from the structured tool-call arguments, never a terminal scrape;
@@ -178,6 +207,8 @@ writes).
 
 - Design + decisions: `docs/superpowers/specs/2026-12-16-pi-web-design.md` · plan:
   `docs/superpowers/plans/2026-12-16-pi-web-plan.md`
+- UI overhaul plan (Phase A–F: payload enrichment, themes, markdown, tool cards, chrome,
+  attribution): `docs/superpowers/plans/2026-12-18-pi-web-ui-overhaul.md`
 - Measurements (endpoint, push, keymap, stop pacing, runtime): `docs/pi-web-spikes.md`
 - herdr protocol record (methods, framing, connection model, deviations):
   `docs/pi-web-herdr-protocol.md`

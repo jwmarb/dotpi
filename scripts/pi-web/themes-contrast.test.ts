@@ -1,0 +1,112 @@
+/**
+ * Tests for scripts/pi-web/web/assets/themes.css — the contrast gate.
+ *
+ * Every [data-theme] palette must stay legible: --text and --text-muted on --bg
+ * at WCAG AA (4.5:1), --accent on --bg at 3:1 (the AA bar for UI components and
+ * large text, which is where --accent lives). The palettes are copied verbatim
+ * from agegr/pi-web (MIT — see THIRD-PARTY-NOTICES.md); the upstream's own e2e
+ * holds every text token, accent included, to 4.5:1 on every surface, and the
+ * copied values clear that too (the tightest accent-on-bg here is 6.06:1,
+ * light) — this gate asserts the plan's thresholds, not stricter inventions.
+ * Only a genuinely failing COPIED pair would justify a token fix; a failing
+ * value in a NEW palette is a bug in the new palette.
+ *
+ * The luminance and contrast-ratio math mirrors the upstream's
+ * app/status-color-contrast.test.mjs: sRGB channels linearised at the 0.04045
+ * knee, ITU-R BT.709 weights, (L1 + 0.05) / (L2 + 0.05).
+ *
+ * Run from the repo root: `bun test scripts/pi-web/themes-contrast.test.ts`
+ * (auto-discovered by scripts/check.sh).
+ */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { THEME_IDS } from "./web/assets/view-model.js";
+
+// ---------------------------------------------------------------------------
+// Parsing — read the real stylesheet, no fixture
+// ---------------------------------------------------------------------------
+
+const css = readFileSync(join(import.meta.dir, "web", "assets", "themes.css"), "utf8")
+	.replace(/\/\*[\s\S]*?\*\//g, "");
+
+/**
+ * Every custom property declared inside each `[data-theme="<id>"]` block
+ * (selector lists like `html[data-theme="x"], [data-theme="x"]` included).
+ * Repeated blocks for one id merge with the later declarations winning — the
+ * cascade order the browser applies at equal specificity.
+ */
+function themeVariables(): Map<string, Record<string, string>> {
+	const themes = new Map<string, Record<string, string>>();
+	for (const match of css.matchAll(/\[data-theme="([\w-]+)"\][^{]*\{([^}]*)\}/g)) {
+		const vars = themes.get(match[1]!) ?? {};
+		for (const [, name, value] of match[2]!.matchAll(/--([\w-]+)\s*:\s*([^;]+);/g)) {
+			vars[name!] = value!.trim();
+		}
+		themes.set(match[1]!, vars);
+	}
+	return themes;
+}
+
+const THEMES = themeVariables();
+
+// ---------------------------------------------------------------------------
+// WCAG — relative luminance and contrast ratio (upstream's math)
+// ---------------------------------------------------------------------------
+
+function luminance(rgb: readonly number[]): number {
+	const [r, g, b] = rgb.map((channel) => {
+		const c = channel / 255;
+		return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+	});
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(a: readonly number[], b: readonly number[]): number {
+	const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+	return (high + 0.05) / (low + 0.05);
+}
+
+/** 3- or 6-digit hex to RGB; anything else is a loud failure, never a pass. */
+function parseHex(value: string, theme: string, token: string): number[] {
+	const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
+	if (!hex) throw new Error(`${theme}: --${token} is not a hex color: ${value}`);
+	const digits = hex[1]!.length === 3 ? [...hex[1]!].map((d) => d + d).join("") : hex[1]!;
+	return digits.match(/../g)!.map((part) => parseInt(part, 16));
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+/** fg token → minimum contrast ratio against --bg. 4.5:1 is WCAG AA for body
+ * text; 3:1 is the AA bar for UI components, which is where --accent sits. */
+const PAIRS: ReadonlyArray<{ fg: string; min: number }> = [
+	{ fg: "text", min: 4.5 },
+	{ fg: "text-muted", min: 4.5 },
+	{ fg: "accent", min: 3 },
+];
+
+describe("themes.css contrast gate", () => {
+	test("the file's [data-theme] blocks are exactly the 13 THEME_IDS", () => {
+		expect([...THEMES.keys()].sort()).toEqual([...THEME_IDS].sort());
+	});
+
+	for (const id of THEME_IDS) {
+		test(`${id}: text and muted on --bg meet 4.5:1, accent on --bg meets 3:1`, () => {
+			const vars = THEMES.get(id);
+			expect(vars, `${id}: no [data-theme="${id}"] block in themes.css`).toBeDefined();
+			const bg = parseHex(vars!["bg"]!, id, "bg");
+			for (const { fg, min } of PAIRS) {
+				const value = vars![fg];
+				expect(value, `${id}: --${fg} is not declared`).toBeDefined();
+				const ratio = contrast(parseHex(value, id, fg), bg);
+				expect(
+					ratio,
+					`${id}: --${fg} on --bg is ${ratio.toFixed(2)}:1, below the ${min}:1 threshold`,
+				).toBeGreaterThanOrEqual(min);
+			}
+		});
+	}
+});
