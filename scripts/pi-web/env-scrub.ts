@@ -51,7 +51,13 @@ export interface ScrubResult {
  */
 export const KEEP_ENV = [
 	// The endpoint (design D8): the one HERDR_* var that survives, by KEEP precedence.
+	// The endpoint (design D8): the one HERDR_* var that survives, by KEEP precedence.
 	"HERDR_SOCKET_PATH",
+	// The daemon's own operator knob, not pi's wiring: `log()` mirrors to stderr
+	// when this is "1", and the scrub runs BEFORE that first log line, so a var
+	// left to the `PI_` strip rule would make the documented flag unreachable.
+	// (Measured: a daemon run with PI_WEB_DEBUG=1 logged nothing to stderr.)
+	"PI_WEB_DEBUG",
 	"PATH",
 	"HOME",
 	"USERPROFILE",

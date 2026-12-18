@@ -100,6 +100,18 @@ describe("scrubDaemonEnv — the tables", () => {
 		for (const name of STRIP_EXACT) expect(keptSet.has(name), `KEEP_ENV and STRIP_EXACT both name ${name}`).toBe(false);
 	});
 
+	test("the daemon's debug knob survives the scrub that precedes its first log line", () => {
+		// The `PI_` strip rule exists for pi's wiring. `PI_WEB_DEBUG` is pi-web's
+		// own switch, and `main()` scrubs BEFORE logging, so without a KEEP entry
+		// the daemon's stderr mirror could never be switched on (measured: it
+		// wasn't, with PI_WEB_DEBUG=1 in the parent's env).
+		expect(shouldStrip("PI_WEB_DEBUG")).toBe(false);
+		const scrubbed = scrubDaemonEnv({ PI_WEB_DEBUG: "1", PI_SUBAGENT_RUN_ID: "r1", PI_CODING_AGENT_DIR: "/x" });
+		expect(scrubbed.kept.PI_WEB_DEBUG).toBe("1");
+		expect(scrubbed.kept.PI_SUBAGENT_RUN_ID).toBeUndefined();
+		expect(scrubbed.kept.PI_CODING_AGENT_DIR).toBeUndefined();
+	});
+
 	test("shouldStrip is the single decision: KEEP wins over every prefix rule", () => {
 		expect(shouldStrip("HERDR_SOCKET_PATH")).toBe(false);
 		expect(shouldStrip("HERDR_PANE_ID")).toBe(true);
