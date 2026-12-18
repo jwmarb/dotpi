@@ -5,7 +5,7 @@
  * every session including the 350+ subagent runs. Auto-load in, cost out:
  *
  *   - it registers **no tools, no commands, no UI, no keybindings**;
- *   - its imports are **`node:fs`, `node:path`, `node:child_process`,
+ *   - its imports are **`node:fs`, `node:os`, `node:path`, `node:child_process`,
  *     `../lib/layout.js`, `../lib/runtime.js`** and nothing else — the allowlist
  *     covering exactly that is a test (`launcher.test.ts`), so no daemon
  *     module (which binds a port) can be imported at pi startup. The daemon
@@ -38,21 +38,32 @@
  * daemon and the next parent session start respawns it, since the daemon
  * writes nothing that needs repairing.
  *
- * SPAWN argv (measured, `docs/pi-web-spikes.md` §Step 5b):
- * `[process.execPath, "<repo>\\scripts\\pi-web\\daemon.ts"]`. `process.execPath`
- * is bun.exe (or node.exe) — never a `pi` program: `pi.exe` as a JS runner
- * swallows the script as its own argv and hangs (ETIMEDOUT). The launch shape
- * mirrors `lib/runtime.ts` `piLaunch()` — win32 puts the script on argv
- * (CreateProcess cannot exec a `.ts` by its shebang), POSIX runs the script
- * and the shebang owns it. A compiled Pi-Bolt (where `execPath` IS pi) runs it
- * through its embedded bun with `BE_BUN_ENV`, as kanban's board process does.
+ * SPAWN argv: `[<bun>, "<repo>\\scripts\\pi-web\\daemon.ts"]` — the program is
+ * always BUN, never a `pi` program (`pi.exe` as a JS runner swallows the script
+ * as its own argv and hangs, ETIMEDOUT — measured, `docs/pi-web-spikes.md`
+ * §Step 5b), and never node either: the daemon needs Bun's `serve` API, and
+ * node's type-stripping does not remap its `.js` specifiers to `.ts`, so
+ * `node daemon.ts` dies at once (ERR_MODULE_NOT_FOUND) — silently, under
+ * `stdio: "ignore"`. Where bun comes from: a compiled Pi-Bolt runs it through
+ * its embedded bun with `BE_BUN_ENV` (`execPath` IS pi, as kanban's board
+ * process does); a bun-hosted pi (`process.versions.bun` set) uses
+ * `process.execPath`; a node-hosted pi resolves `bun` from PATH — then
+ * `~/.bun/bin` (kanban's `findBun()` precedent, copied: the allowlist forbids
+ * importing kanban's) — and with no bun found there is NO spawn, one logged
+ * line, startup unaffected. The launch shape mirrors `lib/runtime.ts`
+ * `piLaunch()` — win32 puts the script on argv (CreateProcess cannot exec a
+ * `.ts` by its shebang); on POSIX a bun-hosted pi runs the script and its
+ * `#!/usr/bin/env bun` shebang owns it, a node-hosted pi spawns the resolved
+ * bun explicitly (the shebang's PATH lookup would miss a `~/.bun/bin`-only
+ * install).
  *
  * Every failure is swallowed: this extension must never be the reason pi will
  * not start.
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -108,11 +119,72 @@ function isDaemonLive(pidFile: string, heartbeatFile: string, nowMs: number): bo
 	}
 }
 
-/** The daemon's program and argv (spikes §Step 5b): the runtime executable + the script. */
 /**
- * The daemon's program and argv (spikes §Step 5b): the runtime executable +
- * the script under `repoRoot()`.
+ * Locate an executable on a PATH string. Pure: the filesystem check is
+ * injected, so the search order is testable without a filesystem. kanban's
+ * `lib.ts` `findOnPath` in the same shape — the launcher's import allowlist
+ * forbids importing it, so this is the launcher's own copy.
+ */
+function findOnPath(
+	name: string,
+	pathEnv: string | undefined,
+	isExecutable: (path: string) => boolean,
+	extra: readonly string[] = [],
+	platform: NodeJS.Platform = process.platform,
+	pathExt: string | undefined = process.env.PATHEXT,
+): string | undefined {
+	const win = platform === "win32";
+	// Windows: PATH is ';'-separated (':' would split drive letters), and
+	// executables carry a PATHEXT suffix such as .exe.
+	const dirs = (pathEnv ?? "").split(win ? ";" : ":").filter((d) => d.length > 0);
+	const exts = win
+		? ["", ...(pathExt ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((e) => e.length > 0).map((e) => e.toLowerCase())]
+		: [""];
+	const bases = [
+		...dirs.map((d) => (win ? `${d.replace(/[\\/]+$/, "")}\\${name}` : `${d.replace(/\/+$/, "")}/${name}`)),
+		...extra,
+	];
+	for (const base of bases) {
+		for (const ext of exts) {
+			if (isExecutable(base + ext)) return base + ext;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * `bun` for the daemon, when pi itself runs under node. kanban's `findBun()`
+ * precedent: its compiled and bun-hosted arms are this file's `compiled` /
+ * `bunHosted` effects (handled in `daemonLaunch`), so only the PATH search is
+ * left — with the `~/.bun/bin` fallback, the usual install dir a fresh PATH
+ * can miss.
+ */
+function findBun(): string | undefined {
+	const executable = (p: string): boolean => {
+		try {
+			accessSync(p, constants.X_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	return findOnPath("bun", process.env.PATH, executable, [join(homedir(), ".bun", "bin", "bun")]);
+}
+
+/**
+ * The daemon's program and argv: the resolved BUN executable + the script
+ * under `repoRoot()`. The program is bun in every shape — the daemon needs
+ * Bun's `serve` API and node cannot even load its `.js`-specifier imports, so a
+ * node-hosted pi's `execPath` (node.exe) is never the program.
  *
+ * @param compiled - Pi-Bolt: `execPath` IS pi; its embedded bun runs the
+ *        script, and only under BE_BUN_ENV (kanban's board process needs the
+ *        same pair, for the same reason).
+ * @param bunHosted - `process.versions.bun` is set: `execPath` IS bun.
+ * @param bunPath - the `bun` resolved from PATH for a node-hosted pi. The
+ *        caller resolves it and bails before launch when absent; reaching this
+ *        branch without one is a caller bug — thrown, and the caller's catch
+ *        swallows it (every failure here is one logged line).
  * @param cwd - Where `scripts/pi-web/daemon.ts` is found; the repo root by
  *        default, a parameter so the argv is pinnable from a fixture rather
  *        than only from the checkout this test process happens to live in.
@@ -121,6 +193,8 @@ export function daemonLaunch(
 	compiled: boolean,
 	execPath: string,
 	entry: string | undefined,
+	bunHosted: boolean,
+	bunPath: string | undefined,
 	platform: NodeJS.Platform = process.platform,
 	cwd: string = repoRoot(),
 ): { program: string; args: string[] } {
@@ -129,6 +203,15 @@ export function daemonLaunch(
 	// pi — its embedded bun runs the script, and only with BE_BUN_ENV (kanban's
 	// board process needs the same pair, for the same reason).
 	if (compiled) return { program: piExecutable(entry, execPath), args: [script] };
+	// pi under node: `execPath` is node.exe, which cannot run the daemon at all
+	// (ERR_MODULE_NOT_FOUND — node's type-stripping does not remap `.js`
+	// specifiers to `.ts` — and the daemon needs Bun's `serve` API). Spawn the
+	// resolved bun explicitly on every platform: the POSIX shebang's `env bun`
+	// PATH lookup would miss a `~/.bun/bin`-only install.
+	if (!bunHosted) {
+		if (bunPath === undefined) throw new Error("no bun resolved for a node-hosted pi");
+		return { program: bunPath, args: [script] };
+	}
 	if (platform === "win32") return { program: execPath, args: [script] };
 	// POSIX: the script itself, shebang included (piLaunch's measured split —
 	// herdr's process-name contract keys on the child's name).
@@ -220,13 +303,17 @@ export interface LauncherEffects {
 	isTTY: boolean;
 	nowMs: number;
 	compiled: boolean;
+	/** `process.versions.bun` is set — `execPath` IS bun (a node-hosted pi has node.exe). */
+	bunHosted: boolean;
 	execPath: string;
 	entry: string | undefined;
 	platform: NodeJS.Platform;
 	cwd: string;
 	lockPaths: () => { pid: string; heartbeat: string };
 	isDaemonLive: (pidFile: string, heartbeatFile: string, nowMs: number) => boolean;
-	launch: (compiled: boolean, execPath: string, entry: string | undefined, platform: NodeJS.Platform, cwd: string) => { program: string; args: string[] };
+	/** Locate `bun` for a node-hosted pi (PATH, then `~/.bun/bin`); undefined ⇒ no spawn. */
+	findBun: () => string | undefined;
+	launch: (compiled: boolean, execPath: string, entry: string | undefined, bunHosted: boolean, bunPath: string | undefined, platform: NodeJS.Platform, cwd: string) => { program: string; args: string[] };
 	spawn: typeof defaultSpawn;
 	log?: (message: string) => void;
 }
@@ -237,12 +324,14 @@ function defaultEffects(): LauncherEffects {
 		isTTY: process.stdin?.isTTY === true,
 		nowMs: Date.now(),
 		compiled: runningCompiled(),
+		bunHosted: process.versions.bun !== undefined,
 		execPath: process.execPath,
 		entry: process.argv[1],
 		platform: process.platform,
 		cwd: repoRoot(),
 		lockPaths,
 		isDaemonLive,
+		findBun,
 		launch: daemonLaunch,
 		spawn: defaultSpawn,
 		log: (message) => console.error(`[pi-web] ${message}`),
@@ -250,7 +339,8 @@ function defaultEffects(): LauncherEffects {
 }
 
 /**
- * The three gates, the lock pre-check, then one detached spawn.
+ * The three gates, the lock pre-check, the bun resolution for a node-hosted
+ * pi, then one detached spawn.
  *
  * @returns true when a spawn was attempted. Never throws: a bad lock file, a
  * locked state dir, or an unwritable spawn costs this startup's daemon and
@@ -270,7 +360,21 @@ export function maybeStartDaemon(effects: LauncherEffects): boolean {
 		// is the authority for the race this read cannot arbitrate.
 		if (effects.isDaemonLive(pid, heartbeat, effects.nowMs)) return false;
 
-		const { program, args } = effects.launch(effects.compiled, effects.execPath, effects.entry, effects.platform, effects.cwd);
+		// pi under node: the daemon needs bun, and `execPath` (node.exe) cannot
+		// run it. Resolve bun once here — after the cheap gates, so a live
+		// daemon never pays for a PATH walk — and skip the spawn entirely when
+		// there is none: a silent `node daemon.ts` crash is the failure this
+		// replaces.
+		let bunPath: string | undefined;
+		if (!effects.compiled && !effects.bunHosted) {
+			bunPath = effects.findBun();
+			if (bunPath === undefined) {
+				effects.log?.("daemon launch skipped: no bun found on PATH — pi runs under node and the daemon needs bun");
+				return false;
+			}
+		}
+
+		const { program, args } = effects.launch(effects.compiled, effects.execPath, effects.entry, effects.bunHosted, bunPath, effects.platform, effects.cwd);
 		effects.spawn(program, args, spawnEnv(effects.compiled), effects.cwd);
 		return true;
 	} catch (err) {

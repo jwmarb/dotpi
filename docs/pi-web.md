@@ -153,10 +153,13 @@ writes).
   new code, `cli.ts stop` and let the next parent start respawn (or `cli.ts serve`).
 - **Dependency-free at runtime.** No `package.json`, no `node_modules` under `scripts/pi-web/`:
   bun builtins (`Bun.serve`, `node:net`, `node:fs`) plus vendored pure TypeScript only (the QR
-  encoder, `vendor/qr.ts`, MIT-provenanced). There is no install step; the spawn argv is measured
-  (`docs/pi-web-spikes.md` §Step 5b) — `[process.execPath, scripts/pi-web/daemon.ts]`, never a
-  `pi` program (`pi.exe` hangs as a JS runner). `node --experimental-strip-types` is the viable
-  fallback runtime.
+  encoder, `vendor/qr.ts`, MIT-provenanced). There is no install step. The spawn argv is
+  `[<bun>, scripts/pi-web/daemon.ts]`, never a `pi` program (`pi.exe` hangs as a JS runner;
+  measured shape: `docs/pi-web-spikes.md` §Step 5b). **bun is required — node is not a runtime
+  option**: node's type-stripping does not remap the daemon's `.js` specifiers to `.ts`
+  (ERR_MODULE_NOT_FOUND), and the daemon serves with `Bun.serve`. Under a node-hosted pi the
+  launcher resolves bun from PATH (kanban's `findBun()` precedent); no bun found ⇒ no spawn,
+  logged, startup unaffected.
 - **The mesh was disconnected at build time.** The exchange and the SSE stream are verified over
   loopback; the phone-over-mesh end-to-end pass is deferred to a mesh-up window (set this
   machine's Pangolin address in `interfaces` first).

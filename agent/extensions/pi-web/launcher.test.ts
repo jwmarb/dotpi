@@ -9,8 +9,10 @@
  *       nothing spawns;
  *   (b) a live lock ⇒ no spawn;
  *   (c) no lock ⇒ exactly ONE spawn with the measured argv
- *       (`[process.execPath, "<repo>\\scripts\\pi-web\\daemon.ts"]`, spikes
- *       §Step 5b) — never a `pi` program;
+ *       (`[<bun>, "<repo>\\scripts\\pi-web\\daemon.ts"]` — the resolved bun:
+ *       `process.execPath` when pi is bun-hosted or compiled, the PATH-resolved
+ *       `bun` when pi runs under node; no bun ⇒ no spawn, logged) — never a
+ *       `pi` program, never node.exe;
  *   (d) a spawn that throws is swallowed — startup continues;
  *   (e) the IMPORT ALLOWLIST — the file's import specifiers are `node:*` +
  *   (e) the IMPORT ALLOWLIST — the file's import specifiers are `node:*` +
@@ -42,7 +44,9 @@ interface SpawnRecord {
 	cwd: string;
 }
 
-/** A launcher's worth of fakes: every effect injected, every spawn recorded. */
+/** A launcher's worth of fakes: every effect injected, every spawn recorded. The
+ *  default shape is pi under NODE on win32 (the host pi actually runs on):
+ *  `execPath` node.exe, `bunHosted` false, `findBun()` ⇒ a bun.exe. */
 function fixture(over: Partial<LauncherEffects> & { spawnThrows?: boolean } = {}) {
 	const spawns: SpawnRecord[] = [];
 	const logs: string[] = [];
@@ -51,12 +55,14 @@ function fixture(over: Partial<LauncherEffects> & { spawnThrows?: boolean } = {}
 		isTTY: true,
 		nowMs: 1_000_000,
 		compiled: false,
-		execPath: "C:\\Users\\x\\.bun\\bin\\bun.exe",
+		bunHosted: false,
+		execPath: "C:\\Program Files\\nodejs\\node.exe",
 		entry: "C:\\Program Files\\pi\\cli.js",
 		platform: "win32",
 		cwd: "C:\\repo",
 		lockPaths: () => ({ pid: "C:\\repo\\agent\\pi-web\\daemon.pid", heartbeat: "C:\\repo\\agent\\pi-web\\daemon.heartbeat" }),
 		isDaemonLive: () => false,
+		findBun: () => "C:\\Users\\x\\.bun\\bin\\bun.exe",
 		launch: daemonLaunch,
 		spawn: (program, args, env, cwd) => {
 			if (over.spawnThrows) throw new Error("spawn EACCES");
@@ -190,16 +196,40 @@ describe("gate (b): a live lock is a no-op", () => {
 // ---------------------------------------------------------------------------
 
 describe("gate (c): the pinned spawn argv (spikes §Step 5b)", () => {
-	test("win32: [process.execPath, <repo>\\scripts\\pi-web\\daemon.ts] — one spawn", () => {
-		const f = fixture();
+	test("win32, node-hosted pi: the program is the bun findBun() resolved — NOT node.exe — one spawn", () => {
+		const f = fixture(); // bunHosted false, execPath node.exe, findBun ⇒ bun.exe
 		expect(maybeStartDaemon(f.effects)).toBe(true);
 		expect(f.spawns).toHaveLength(1);
 		const [only] = f.spawns;
 		expect(only!.program).toBe("C:\\Users\\x\\.bun\\bin\\bun.exe");
+		// The measured bug: spawning `execPath` (node.exe) on a node-hosted pi
+		// dies instantly (ERR_MODULE_NOT_FOUND) and, under stdio "ignore", silently.
+		expect(only!.program).not.toBe(f.effects.execPath);
+		expect(only!.program).not.toContain("node.exe");
 		expect(only!.args).toEqual([join("C:\\repo", DAEMON_ENTRY)]);
 		expect(only!.cwd).toBe("C:\\repo");
 		// Never `pi …`: pi.exe as a JS runner swallows the script and hangs.
 		expect(only!.program).not.toContain("pi.exe");
+	});
+
+	test("node-hosted pi with no bun anywhere: NO spawn, and the log names bun", () => {
+		const f = fixture({ findBun: () => undefined });
+		expect(maybeStartDaemon(f.effects)).toBe(false);
+		expect(f.spawns).toEqual([]);
+		expect(f.logs.join("\n")).toContain("bun");
+	});
+
+	test("bun-hosted pi: the program IS execPath — findBun is never consulted", () => {
+		const f = fixture({
+			bunHosted: true,
+			execPath: "C:\\Users\\x\\.bun\\bin\\bun.exe",
+			findBun: () => {
+				throw new Error("findBun must not run for a bun-hosted pi");
+			},
+		});
+		expect(maybeStartDaemon(f.effects)).toBe(true);
+		expect(f.spawns).toHaveLength(1);
+		expect(f.spawns[0]!.program).toBe("C:\\Users\\x\\.bun\\bin\\bun.exe");
 	});
 
 	test("the spawn options are windowless and detached (D11) — a fake spawn cannot observe these", () => {
@@ -220,23 +250,36 @@ describe("gate (c): the pinned spawn argv (spikes §Step 5b)", () => {
 	});
 
 	test("the daemon program is never a pi executable on win32", () => {
-		const launch = daemonLaunch(false, "C:\\bun.exe", "C:\\pi\\cli.js", "win32");
+		const launch = daemonLaunch(false, "C:\\bun.exe", "C:\\pi\\cli.js", true, undefined, "win32");
 		expect(launch.program).toBe("C:\\bun.exe");
 		expect(launch.args[0]).toContain(join("scripts", "pi-web", "daemon.ts"));
 	});
 
-	test("compiled Pi-Bolt runs the script through the executable under BE_BUN_ENV", () => {
-		const launch = daemonLaunch(true, "C:\\pi-bolt.exe", "/$bunfs/root/pi", "win32");
+	test("node-hosted pi: daemonLaunch spawns the resolved bun, never execPath", () => {
+		const launch = daemonLaunch(false, "C:\\node.exe", "C:\\pi\\cli.js", false, "C:\\found\\bun.exe", "win32");
+		expect(launch.program).toBe("C:\\found\\bun.exe");
+		expect(launch.args[0]).toContain(join("scripts", "pi-web", "daemon.ts"));
+	});
+
+	test("compiled Pi-Bolt unchanged: program === execPath, and BUN_BE_BUN=1 in the env", () => {
+		const launch = daemonLaunch(true, "C:\\pi-bolt.exe", "/$bunfs/root/pi", true, undefined, "win32");
 		expect(launch.program).toBe("C:\\pi-bolt.exe");
-		const f = fixture({ compiled: true, execPath: "C:\\pi-bolt.exe", entry: "/$bunfs/root/pi" });
-		maybeStartDaemon(f.effects);
+		const f = fixture({ compiled: true, bunHosted: true, execPath: "C:\\pi-bolt.exe", entry: "/$bunfs/root/pi" });
+		expect(maybeStartDaemon(f.effects)).toBe(true);
+		expect(f.spawns[0]!.program).toBe("C:\\pi-bolt.exe");
 		expect(f.spawns[0]!.env.BUN_BE_BUN).toBe("1");
 	});
 
-	test("POSIX spawns the script itself (the shebang owns it)", () => {
-		const launch = daemonLaunch(false, "/usr/bin/bun", "/repo/cli.js", "linux");
+	test("POSIX, bun-hosted pi spawns the script itself (the shebang owns it)", () => {
+		const launch = daemonLaunch(false, "/usr/bin/bun", "/repo/cli.js", true, undefined, "linux");
 		expect(launch.program).toContain(join("scripts", "pi-web", "daemon.ts"));
 		expect(launch.args).toEqual([]);
+	});
+
+	test("POSIX, node-hosted pi spawns the resolved bun explicitly", () => {
+		const launch = daemonLaunch(false, "/usr/bin/node", "/repo/cli.js", false, "/usr/local/bin/bun", "linux");
+		expect(launch.program).toBe("/usr/local/bin/bun");
+		expect(launch.args[0]).toContain(join("scripts", "pi-web", "daemon.ts"));
 	});
 
 	test("the spawn env carries no provider key and no pane identity", () => {
@@ -329,7 +372,7 @@ describe("gate (e): the import allowlist", () => {
 
 	test("the launcher imports no daemon module", () => {
 		const specifiers = importSpecifiers(source);
-		const allowed = new Set(["node:child_process", "node:fs", "node:path", "../lib/layout.js", "../lib/runtime.js"]);
+		const allowed = new Set(["node:child_process", "node:fs", "node:os", "node:path", "../lib/layout.js", "../lib/runtime.js"]);
 		for (const specifier of specifiers) {
 			if (allowed.has(specifier)) continue;
 			// The pi package is the one non-`node:`/`lib/` specifier, and only

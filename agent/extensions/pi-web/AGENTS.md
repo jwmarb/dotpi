@@ -25,7 +25,7 @@ respawns it (the daemon writes nothing that needs repairing).
 
 ## Never import a daemon module at startup
 
-The import allowlist is `node:child_process`, `node:fs`, `node:path`, `../lib/layout.js`,
+The import allowlist is `node:child_process`, `node:fs`, `node:os`, `node:path`, `../lib/layout.js`,
 `../lib/runtime.js` — and `@earendil-works/pi-coding-agent` as a TYPE-ONLY import (erased by
 bun/jiti, so nothing from it loads). A daemon module binds a port; importing one at pi startup
 would be a startup hazard in every session. The allowlist is a TEST, not a comment:
@@ -35,12 +35,24 @@ spelled here rather than imported from `scripts/pi-web/paths.ts` for the same re
 
 ## The measured spawn argv
 
-`[process.execPath, "<repo>\\scripts\\pi-web\\daemon.ts"]` — `process.execPath` is bun.exe (or
-node.exe), NEVER a `pi` program: `pi.exe` as a JS runner swallows the script as its own argv and
-hangs (`ETIMEDOUT`, measured — `docs/pi-web-spikes.md` §Step 5b). win32 puts the script on argv
-(CreateProcess cannot exec a `.ts` by its shebang); POSIX runs the script and the shebang owns
-it. Compiled Pi-Bolt (where `execPath` IS pi) runs it through its embedded bun with `BE_BUN_ENV`,
-as kanban's board process does. `node --experimental-strip-types` is the viable fallback runtime.
+`[<bun>, "<repo>\\scripts\\pi-web\\daemon.ts"]` — the program is always BUN: the daemon needs
+`Bun.serve`, and node cannot run it at all (node's type-stripping does not remap the daemon's
+`.js` specifiers to `.ts`, so `node scripts/pi-web/daemon.ts` dies with ERR_MODULE_NOT_FOUND —
+`--experimental-strip-types` fails the same way; node is not a fallback runtime). Where bun
+comes from:
+
+- **compiled Pi-Bolt** — `execPath` IS pi; its embedded bun runs the script under `BE_BUN_ENV`,
+  as kanban's board process does;
+- **bun-hosted pi** (`process.versions.bun` set) — `process.execPath`;
+- **node-hosted pi** — `bun` resolved from PATH, then `~/.bun/bin` (kanban's `findBun()`
+  precedent, copied here — the import allowlist forbids importing kanban's lib). No bun found ⇒
+  NO spawn: one logged line via `effects.log`, startup unaffected.
+
+Never a `pi` program: `pi.exe` as a JS runner swallows the script as its own argv and hangs
+(`ETIMEDOUT`, measured — `docs/pi-web-spikes.md` §Step 5b). win32 puts the script on argv
+(CreateProcess cannot exec a `.ts` by its shebang); on POSIX a bun-hosted pi runs the script and
+its `#!/usr/bin/env bun` shebang owns it, a node-hosted pi spawns the resolved bun explicitly
+(the shebang's PATH lookup would miss a `~/.bun/bin`-only install).
 
 The spawn itself is detached, `stdio: "ignore"`, `windowsHide: true`, `unref()` — the five keys
 are a measured contract pinned by `launcher.test.ts` (`spawnOptions`), because `windowsHide` is
