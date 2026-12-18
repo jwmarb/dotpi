@@ -112,7 +112,7 @@ describe("auth middleware (D2: the token is root-equivalent)", () => {
 		expect(calls).toHaveLength(0); // auth gates BEFORE the control
 	});
 
-	test("every /api/* verb enforces auth (prompt, answer, abort, model, start, stop, transcript, events)", async () => {
+	test("every /api/* verb enforces auth (prompt, answer, cancel, abort, model, thinking, start, stop, transcript, events)", async () => {
 		const { deps } = makeDeps();
 		const app = createApp(deps);
 		const paths: [string, RequestInit][] = [
@@ -124,6 +124,7 @@ describe("auth middleware (D2: the token is root-equivalent)", () => {
 			["/api/abort", { method: "POST", body: "{}" }],
 			["/api/cancel", { method: "POST", body: "{}" }],
 			["/api/model", { method: "POST", body: "{}" }],
+			["/api/thinking", { method: "POST", body: "{}" }],
 			["/api/session/start", { method: "POST", body: "{}" }],
 			["/api/session/stop", { method: "POST", body: "{}" }],
 		];

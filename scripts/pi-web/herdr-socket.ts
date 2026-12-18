@@ -438,6 +438,19 @@ export interface HerdrSocket {
 	 * the full set is the measured arm).
 	 */
 	subscribe(specs: readonly SubscriptionSpec[]): { accepted: number; rejected: { spec: SubscriptionSpec; reason: string }[] };
+	/**
+	 * Make the maintained set EXACTLY these specs (W3): a pane-scoped spec whose
+	 * pane left the snapshot is DROPPED here, not kept for the daemon's lifetime.
+	 * A stale spec is re-sent on every re-handshake, and §4.9 measured an
+	 * `invalid_request` subscription as CLOSING the connection — so a spec herdr
+	 * no longer accepts could get the push connection refused over and over. A
+	 * change while connected re-handshakes on a fresh connection with the new
+	 * full set (same arm as {@link subscribe}: the set, never a delta). An
+	 * unchanged set is a no-op — no connection churn, because every observation
+	 * re-syncs and a quiet tree must not cost a handshake. Specs are rejected
+	 * exactly as `subscribe` rejects them (pane-scoped without `pane_id`).
+	 */
+	replace(specs: readonly SubscriptionSpec[]): { accepted: number; removed: number; rejected: { spec: SubscriptionSpec; reason: string }[] };
 	/** Observe pushes (names canonicalised). Returns the unsubscribe. */
 	onEvent(handler: (event: HerdrEvent) => void): () => void;
 	/** Counters for the daemon log. Never throws. */
@@ -690,6 +703,45 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 				openSubscription();
 			}
 			return { accepted, rejected };
+		},
+		replace(specs) {
+			const rejected: { spec: SubscriptionSpec; reason: string }[] = [];
+			const next = new Map<string, SubscriptionSpec>();
+			for (const spec of specs) {
+				const reason = validateSubscription(spec);
+				if (reason) {
+					rejected.push({ spec, reason });
+					continue;
+				}
+				next.set(subscriptionKey(spec), spec);
+			}
+			// Identity is the key (type + pane): same keys means the same specs
+			// (callers rebuild them from the snapshot), so an unchanged set is a
+			// no-op — every observation re-syncs, and a quiet tree must not churn.
+			const changed = subscriptions.size !== next.size || [...subscriptions.keys()].some((key) => !next.has(key));
+			let removed = 0;
+			for (const key of [...subscriptions.keys()]) {
+				if (next.has(key)) continue;
+				subscriptions.delete(key);
+				removed++;
+			}
+			for (const [key, spec] of next) subscriptions.set(key, spec);
+			if (changed && subSocket) {
+				// Re-handshake with the full maintained set on a fresh connection
+				// (the union arm, minus the members that left): the old connection
+				// may still be pushing events for a pane that is no longer tracked.
+				eff.log(`subscription set changed (now ${subscriptions.size}, dropped ${removed}); re-handshaking`);
+				const sock = subSocket;
+				subSocket = null; // suppress the close path's reconnect bookkeeping
+				subscribed = false;
+				try {
+					sock.destroy();
+				} catch {
+					// already gone
+				}
+				openSubscription();
+			}
+			return { accepted: subscriptions.size, removed, rejected };
 		},
 		onEvent(handler) {
 			handlers.add(handler);

@@ -47,7 +47,10 @@ function tempEffects(now = 1_700_000_000_000) {
 		out: (line) => out.push(line),
 		daemonPid: () => pid,
 		kill: (p, signal) => killed.push([p, signal]),
-		spawnDaemon: (args, foreground) => spawned.push({ args, foreground }),
+		spawnDaemon: (args, foreground) => {
+			spawned.push({ args, foreground });
+			return undefined; // the detached arm: nobody waits for the child
+		},
 	};
 	return {
 		effects,
@@ -271,6 +274,29 @@ describe("the other verbs", () => {
 		try {
 			runCli(["serve", "--foreground"], t.effects);
 			expect(t.spawned).toEqual([{ args: [], foreground: true }]);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("serve --foreground propagates the child's exit status — a bind refusal is not 'daemon started' 0", () => {
+		const t = tempEffects();
+		try {
+			let status = 2; // daemon.ts's `main` exits 2 on a fatal bind refusal
+			t.effects.spawnDaemon = (args, foreground) => {
+				t.spawned.push({ args, foreground });
+				return status;
+			};
+			const refused = runCli(["serve", "--foreground"], t.effects);
+			expect(refused.exitCode).toBe(2); // the verdict, not a lie
+			expect(refused.stdout).not.toContain("daemon started");
+			expect(refused.stderr?.join("\n")).toContain("exited with status 2");
+			expect(t.out.join("\n")).not.toContain("daemon started");
+
+			status = 0;
+			const clean = runCli(["serve", "--foreground"], t.effects);
+			expect(clean.exitCode).toBe(0);
+			expect(t.out.join("\n")).not.toContain("daemon started"); // the daemon's own output already rode the inherited stdio
 		} finally {
 			t.cleanup();
 		}

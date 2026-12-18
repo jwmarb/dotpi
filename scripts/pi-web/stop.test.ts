@@ -235,11 +235,28 @@ describe("stopSession: the plan is executed, in order", () => {
 		expect(h.calls.some((c) => c.method === "pane.close")).toBe(false); // a live pane is never closed here
 	});
 
-	test("W1: `unknown` (agent leaving) ends the drain's poll but is not PROOF — nothing closes", async () => {
-		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "unknown" /* poll-exit: leaving */] });
+	test("W1/W4: `unknown` (agent leaving) is not PROOF — the poll runs out its grace and nothing closes", async () => {
+		// W4 updated this test's premise: the poll no longer STOPS at `unknown` —
+		// that ended a normal stop exit-unproven with the pane still open, ~200 ms
+		// before pane_closed. It keeps polling inside its grace; an `unknown` that
+		// never becomes `not_found` is still not proof, and nothing closes.
+		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "unknown" /* poll-exit: leaving, never proven */] });
 		const out = await stopSession("w1:p1", {}, h.effects);
 		expect(out).toMatchObject({ ok: false, stopped: false, paneClosed: false, code: "exit-unproven" });
 		expect(h.calls.some((c) => c.method === "pane.close")).toBe(false);
+		// The grace was actually waited out, not slept past on the first `unknown` tick.
+		expect(h.now()).toBeGreaterThanOrEqual(DEFAULT_STOP_MEASUREMENTS.ctrlDGraceMs - 500);
+	});
+
+	test("W4: `unknown` that becomes `not_found` mid-grace CLOSES — the poll confirms, it does not stop at leaving", async () => {
+		// §5's measured sequence: pane_closed follows `unknown` ~200 ms later; the
+		// cross-checked status turns that into `not_found` on the next poll tick,
+		// and the proven absence closes the pane. The OLD poll stopped AT `unknown`
+		// and left the pane open, exit-unproven.
+		const h = harness({ statuses: ["idle" /* pre */, "idle" /* wait-idle */, "unknown" /* poll-exit#1: leaving */, "not_found" /* poll-exit#2: PROVEN */] });
+		const out = await stopSession("w1:p1", {}, h.effects);
+		expect(out).toMatchObject({ ok: true, stopped: true, paneClosed: true });
+		expect(out.stepsRun).toEqual(["esc", "wait-idle", "ctrl-d", "poll-exit", "pane-close"]);
 	});
 
 	test("W1: `not_found` IS proof — the same drain closes the pane on the first tick it appears", async () => {

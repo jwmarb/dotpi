@@ -998,7 +998,19 @@ async function enrollFromHash() {
 	// Strip FIRST: a credential must not sit in the URL/history, and a failed
 	// exchange must not leave it there either (the code is single-use anyway).
 	history.replaceState(null, "", location.pathname + location.search);
-	const { status, payload } = await api("/api/enroll", { code });
+	let result;
+	try {
+		result = await api("/api/enroll", { code });
+	} catch {
+		// A NETWORK-level failure (fetch rejects — the daemon is down, the link
+		// is not up yet) must not take boot() down with it: the boot IIFE would
+		// reject before connectEvents() ever ran, leaving a dead page with no
+		// gate and no stream. Open the gate and carry on — the owner signs in by
+		// hand, and everything works once the daemon answers.
+		openGate();
+		return;
+	}
+	const { status, payload } = result;
 	if (status === 200) {
 		toast("enrolled", "info");
 		return;

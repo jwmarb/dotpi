@@ -11,7 +11,10 @@
  *
  *   - a tailer per path reports `append` (bytes arrived) and `rewrite` (a
  *     compaction rewrote the file in place — D9), and each one marks the entry
- *     dirty;
+ *     dirty. The tailer is STARTED with its entry (W2), so growth arrives
+ *     push-driven — `fs.watch`, or its 500 ms polling fallback where the
+ *     watcher fails — and an `append` SSE event fans out without a request in
+ *     flight; `prune`/`stop` tear the tailer down with the entry;
  *   - `branch(path)` polls the cheap signal (one `stat`) and re-parses **only**
  *     when the file moved. A quiet transcript costs one stat, not one parse;
  *   - the first observation of a path establishes the tailer's baseline and
@@ -120,6 +123,12 @@ export function createTranscriptCache(effects: TranscriptCacheEffects, onGrowth?
 			effects.tailer,
 		);
 		entries.set(path, entry);
+		// W2: START the tailer with the entry — the append stream is push-driven,
+		// not request-polled: `fs.watch` (or its polling fallback) fires the
+		// derivation as the transcript grows, so `onGrowth` fans an `append` SSE
+		// event out without a request in flight. `prune`/`stop` tear it down with
+		// the entry; `start()` on an already-started tailer is a no-op.
+		entry.tailer.start();
 		return entry;
 	};
 

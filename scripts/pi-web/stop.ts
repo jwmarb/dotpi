@@ -42,9 +42,14 @@
  * end and the agent is STILL ALIVE** (a done pane persists with scrollback),
  * `unknown` is "agent leaving" (the fixture's agent-less Kanban pane reads it
  * too), and absence is proven only by a request's `agent_not_found` error code.
- * So the drain polls until the agent is `not_found` **or** leaving, and only
- * `not_found` may close the pane — reading `done` as an exit closed live panes
- * milliseconds after `ctrl+d`, before pi ever ran `session_shutdown`.
+ * So the drain polls until herdr PROVES the agent `not_found` (or the grace
+ * expires), and only `not_found` may close the pane — reading `done` as an exit
+ * closed live panes milliseconds after `ctrl+d`, before pi ever ran
+ * `session_shutdown`. W4: `unknown` does NOT end that poll either — it is
+ * "leaving", and `pane_closed` follows it ~200 ms later, so the poll keeps
+ * running inside its grace to let the cross-checked `agent.get` confirm
+ * `agent_not_found`; stopping at `unknown` ended a normal stop
+ * exit-unproven with the pane still open.
  * Before declaring stopped, the executor parses the last non-empty JSONL line
  * through the injected read: unparsable → a `truncatedTail` warning, **never
  * a repair** — the executor has no write seam at all, structurally.
@@ -181,10 +186,12 @@ export interface StopOutcome {
 const isGone = (s: AgentStatus | "not_found"): boolean => s === "not_found";
 
 /**
- * GONE or LEAVING — the drain's poll predicate. `unknown` is herdr's "agent is
- * leaving" (§5's exit sequence ends there) and an agent-less pane reads it too,
- * so the poll stops on it — but leaving is not PROOF, and only {@link isGone}
- * closes a pane.
+ * GONE or LEAVING — the `wait-idle` and ctrl-c-pair wait predicate. `unknown`
+ * is herdr's "agent is leaving" (§5's exit sequence ends there) and an
+ * agent-less pane reads it too, so a WAIT ends on it — but leaving is not
+ * PROOF, and only {@link isGone} closes a pane. W4 moved `poll-exit` off this
+ * predicate onto {@link isGone}: a poll that stops at `unknown` abandons the
+ * remaining grace exactly when `agent_not_found` is ~200 ms away.
  */
 const isLeaving = (s: AgentStatus | "not_found"): boolean => s === "not_found" || s === "unknown";
 
@@ -308,8 +315,13 @@ async function drain(
 				stepsRun.push(step.kind);
 				break;
 			case "poll-exit":
+				// W4: the predicate is PROOF, not leaving. `unknown` (agent leaving)
+				// keeps the poll running inside its grace — `pane_closed` follows ~200 ms
+				// later, and the daemon's cross-checked status turns that into
+				// `not_found` mid-grace; stopping at `unknown` ended a normal stop
+				// exit-unproven with the pane still open. Only `not_found` closes.
 				drained = true;
-				await pollUntil(step.ms ?? 20_000, isLeaving);
+				await pollUntil(step.ms ?? 20_000, isGone);
 				stepsRun.push(step.kind);
 				break;
 			case "pane-close":

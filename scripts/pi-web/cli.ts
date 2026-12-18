@@ -69,8 +69,14 @@ export interface CliEffects {
 	 * `serve`); `true` runs it in THIS process's foreground — stdio inherited,
 	 * blocked until it exits (W10: the flag used to be forwarded as an argv the
 	 * daemon ignores, while the child stayed detached).
+	 *
+	 * The return is the child's EXIT STATUS, or `undefined` when nobody waited for
+	 * it (the detached arm — the launcher's re-check is that arm's crash recovery).
+	 * `--foreground` runs the daemon to completion in THIS process, so its status
+	 * is the daemon's own verdict and `serve` propagates it: a bind refusal exits
+	 * the child 2, and printing "daemon started" with exit 0 would hide that.
 	 */
-	spawnDaemon(args: readonly string[], foreground: boolean): void;
+	spawnDaemon(args: readonly string[], foreground: boolean): number | undefined;
 	log?(message: string): void;
 }
 
@@ -107,12 +113,15 @@ export function defaultEffects(): CliEffects {
 			if (foreground) {
 				// Foreground: block this CLI until the daemon exits, stdio inherited —
 				// the operator's "run it here" (Ctrl+C stops both).
-				spawnSync(argv[0]!, argv.slice(1), { stdio: "inherit" });
-				return;
+				const result = spawnSync(argv[0]!, argv.slice(1), { stdio: "inherit" });
+				// The child's verdict, not a guess: a signal-killed or unspawnable
+				// child reports `null` status — surface it as a failure, never as 0.
+				return result.status ?? 1;
 			}
 			// The repo's tsc base types `import.meta` as Node's (no Bun's `.dir`), and
 			// declares no `Bun` global — see the note at the foot of this file.
 			Bun.spawn(argv, { stdout: "ignore", stderr: "ignore", detached: true });
+			return undefined; // detached: the launcher's re-check is this arm's crash recovery
 		},
 	};
 }
@@ -246,8 +255,20 @@ export function runCli(argv: readonly string[], effects: CliEffects = defaultEff
 			}
 			// W10: `--foreground` is a real mode now (it used to be forwarded as an
 			// argv the daemon ignores, while the child stayed detached anyway).
-			effects.spawnDaemon([], flags.has("--foreground"));
-			effects.out("daemon started");
+			const foreground = flags.has("--foreground");
+			const status = effects.spawnDaemon([], foreground);
+			if (!foreground || status === undefined) {
+				effects.out("daemon started");
+				return { exitCode: 0, stdout: [] };
+			}
+			// Foreground: spawnSync ran the daemon to completion in THIS process, so
+			// its exit status IS the daemon's verdict — a bind refusal exits 2
+			// (daemon.ts's `main`), and the child's own stderr already rode the
+			// inherited stdio. Printing "daemon started" and returning 0 anyway
+			// would report a refusal as a success.
+			if (status !== 0) {
+				return { exitCode: status, stdout: [], stderr: [`daemon exited with status ${status} — it did not start cleanly; the reason is in the daemon's log`] };
+			}
 			return { exitCode: 0, stdout: [] };
 		}
 

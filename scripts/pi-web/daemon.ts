@@ -73,7 +73,7 @@ import { createTranscriptCache } from "./transcript-cache.js";
 import { allowedControls } from "./state.js";
 import type { ControlMatrix } from "./state.js";
 import { createWebhook } from "./webhook.js";
-import type { PaneObservation } from "./webhook.js";
+import type { PaneObservation, Webhook } from "./webhook.js";
 import { GRACE_MS, acquireLock, createLifetimeWatch, parentCountOf, releaseLock } from "./lifecycle.js";
 import type { LifetimeWatch } from "./lifecycle.js";
 import type { AgentStatus, Snapshot, SnapshotPane } from "./snapshot.js";
@@ -92,6 +92,33 @@ export const DAEMON_VERSION = "0.1.0";
 export const SWITCH_PROOF_MS = 20_000;
 /** Proof-poll cadence inside that window (the same cadence the questionnaire proof uses). */
 export const SWITCH_PROOF_POLL_MS = 500;
+
+/**
+ * W5 (§4.4): the readiness-poll cadence of the start effect — the socket
+ * `agent.start` answers in ~150 ms with `agent_status:"unknown"` and the CLI
+ * arm blocks ~4 s until the TUI is interactive-ready; the daemon polls
+ * `agent.get` at the same cadence the proof loops use until the status is a
+ * real one, so the first prompt never lands in an unready TUI.
+ */
+export const READY_POLL_MS = 500;
+
+/**
+ * W13 follow-up: the level a `thinking_level_change` entry actually carries.
+ * `lib/analytics.ts` types only `model_change`; the thinking switch is recorded
+ * as `unknown` + the raw line, so the proof reads the line's own `level` field
+ * instead of accepting ANY thinking switch as proof of THIS one (a switch to
+ * another level is not this switch's proof). Unparsable → undefined, never a
+ * proof.
+ */
+function thinkingLevelOf(entry: TranscriptEntry): string | undefined {
+	if (entry.kind !== "unknown" || !entry.line.includes("thinking_level_change")) return undefined;
+	try {
+		const record = JSON.parse(entry.line) as Record<string, unknown>;
+		return typeof record.level === "string" ? record.level : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /**
  * Step 4's seam. Phase F plugs `server.ts`/`http.ts`/`config.ts`/`auth.ts` in
@@ -374,6 +401,62 @@ export interface SessionRow {
 }
 
 /**
+ * The D3 owner map: child pane id → the LIVE parent's pane id its run record
+ * names. `sessions.ts`'s `classify` is the ONE classifier — an owner that is
+ * not a live parent never lands here (the child is an orphan) — and the map is
+ * shared by the sessions payload and the daemon's push-driven alert pass, so
+ * both roll up under the same attribution (W5/ALERT: they cannot drift apart).
+ */
+export function ownerMapFor(panes: readonly SnapshotPane[], metaFor: (runId: string) => RunRecord | undefined): Map<string, string> {
+	const owners = new Map<string, string>();
+	for (const [ownerPane, children] of classify(panes, metaFor).childrenByOwnerPane) {
+		for (const child of children) owners.set(child.pane.paneId, ownerPane);
+	}
+	return owners;
+}
+
+/**
+ * W5 (D1): the alert observations, PARENT-ROLLED-UP. Observing a child pane
+ * under the CHILD's id meant N children with an open question fired N alerts
+ * for one parent — the alert storm D1 exists to prevent — and the payload named
+ * a child the owner never sees in the bell. So: a child whose `ownerPane` is a
+ * LIVE pane contributes its `pending` to the PARENT's observation and fires
+ * nothing of its own; an orphan (no live parent) alerts for itself, or a
+ * pending child question would be invisible. Pure over (panes, owners,
+ * pending), in snapshot order — the sessions payload and the daemon's
+ * refresh()-driven alert pass (ALERT/W6: the push path, not only GET
+ * /api/sessions) both run this ONE roll-up.
+ */
+export function rolledUpObservations(
+	panes: readonly SnapshotPane[],
+	owners: ReadonlyMap<string, string>,
+	pendingOf: (paneId: string) => boolean,
+): PaneObservation[] {
+	const live = new Set(panes.map((pane) => pane.paneId));
+	const rolled = new Map<string, PaneObservation>();
+	const merge = (key: string, meta: { session: string; label: string; status: string }, pending: boolean, authoritative: boolean): void => {
+		const existing = rolled.get(key);
+		if (existing) {
+			existing.pending = existing.pending || pending; // the parent's own question OR any child's
+			// A child never rewrites the parent's metadata; the owner's own row does.
+			if (authoritative) Object.assign(existing, meta);
+			return;
+		}
+		rolled.set(key, { pane: key, ...meta, pending });
+	};
+	for (const pane of panes) {
+		const meta = { session: pane.name || pane.label || "", label: pane.label ?? "", status: pane.status };
+		const ownerPane = owners.get(pane.paneId);
+		// A child whose owner is a LIVE pane rolls up: it fires nothing of its own,
+		// and its `pending` lands on the parent's observation.
+		const rollup = ownerPane !== undefined && live.has(ownerPane) && ownerPane !== pane.paneId;
+		merge(rollup ? ownerPane : pane.paneId, meta, pendingOf(pane.paneId), !rollup);
+	}
+	return [...rolled.values()];
+}
+
+
+/**
  * The `/api/sessions` payload: one row per snapshot pane, in snapshot order —
  * the `{panes}` envelope the UI reads, unchanged. What the rows carry is D3's
  * attribution: a child pane whose run record names a LIVE parent carries
@@ -403,10 +486,7 @@ export async function buildSessionsPayload(
 		observe(observation: PaneObservation): void;
 	},
 ): Promise<{ panes: SessionRow[] }> {
-	const owners = new Map<string, string>();
-	for (const [ownerPane, children] of classify(panes, effects.metaFor).childrenByOwnerPane) {
-		for (const child of children) owners.set(child.pane.paneId, ownerPane);
-	}
+	const owners = ownerMapFor(panes, effects.metaFor);
 	const rows: SessionRow[] = [];
 	for (const pane of panes) {
 		const q = await effects.questionnaireOf(pane.paneId);
@@ -426,36 +506,12 @@ export async function buildSessionsPayload(
 		});
 	}
 
-	/**
-	 * W5 (D1): the alert observation is PARENT-ROLLED-UP. Observing a child pane
-	 * under the CHILD's id meant N children with an open question fired N alerts for
-	 * one parent — the alert storm D1 exists to prevent — and the payload named a
-	 * child the owner never sees in the bell. So: a child whose `ownerPane` is a row
-	 * in this payload contributes its `pending` to the PARENT's observation and
-	 * fires nothing of its own; an orphan (no live parent) alerts for itself, or a
-	 * pending child question would be invisible.
-	 */
-	const byPane = new Map(rows.map((row) => [row.pane, row]));
-	const rolled = new Map<string, PaneObservation>();
-	const merge = (key: string, meta: { session: string; label: string; status: string }, pending: boolean, authoritative: boolean): void => {
-		const existing = rolled.get(key);
-		if (existing) {
-			existing.pending = existing.pending || pending; // the parent's own question OR any child's
-			// A child never rewrites the parent's metadata; the owner's own row does.
-			if (authoritative) Object.assign(existing, meta);
-			return;
-		}
-		rolled.set(key, { pane: key, ...meta, pending });
-	};
-	for (const row of rows) {
-		const meta = { session: row.name || row.label, label: row.label, status: row.status };
-		const parent = row.ownerPane === undefined ? undefined : byPane.get(row.ownerPane);
-		// A child whose owner is a row in THIS payload rolls up: it fires nothing of
-		// its own, and its `pending` lands on the parent's observation.
-		const rollup = parent !== undefined && row.pane !== parent.pane;
-		merge(rollup ? parent!.pane : row.pane, meta, row.pending, !rollup);
-	}
-	for (const observation of rolled.values()) effects.observe(observation);
+	// W5/ALERT: the SAME roll-up the daemon's refresh()-driven observe pass runs
+	// (W6: the alert fires on herdr pushes too, not only on this route), so the
+	// payload's observations and the push-driven ones cannot drift apart — one
+	// alert per parent, metadata only, orphan children included.
+	const pendingByPane = new Map(rows.map((row) => [row.pane, row.pending]));
+	for (const observation of rolledUpObservations(panes, owners, (paneId) => pendingByPane.get(paneId) ?? false)) effects.observe(observation);
 
 	return { panes: rows };
 }
@@ -517,6 +573,13 @@ export interface ServeSeams {
 	 * `defaultCliCall`, the repo's herdr seam.
 	 */
 	cliCall?: typeof defaultCliCall;
+	/**
+	 * The D1 alert (webhook.ts). Default: the real webhook over `config.webhook`.
+	 * A seam because the alert is push-driven now (W6): a herdr push that reveals
+	 * a pending questionnaire must reach `observe` with no browser polling
+	 * /api/sessions, and the edge is what the contract test pins.
+	 */
+	webhook?: Webhook;
 }
 
 /**
@@ -578,7 +641,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		return id;
 	};
 
-	const webhook = createWebhook(config.webhook, {
+	const webhook = seams.webhook ?? createWebhook(config.webhook, {
 		fetch: (url, init) => fetch(url, init),
 		now: Date.now,
 		sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
@@ -614,12 +677,29 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	);
 
 	/**
-	 * #3 (D3/D5): keep the subscription set in step with the snapshot. There is
-	 * no global status firehose — status subscriptions are PANE-SCOPED and
+	 * #6 (D6 fail-loud): ONE bridge per pane, keyed by the pending
+	 * questionnaire's toolCallId. A fresh bridge per POST reset the
+	 * modal-disabled latch every time, so a reload/re-render re-opened the
+	 * modal and the second POST re-sent the key program — the blind retry
+	 * C6/C7/C1b measured as corruption. Evict when the toolCallId changes (a
+	 * NEW questionnaire earns a fresh latch) or pending clears (the spent
+	 * questionnaire's latch is gone). The DECLARATION sits up here because
+	 * fetchSnapshot evicts the whole map when a bridge's pane leaves the
+	 * snapshot — the bridges follow the tree, they do not outlive it.
+	 */
+	const bridges = new Map<string, { bridge: QuestionnaireBridge; toolCallId: string | null }>();
+
+	/**
+	 * #3 + W3 (D3/D5): keep the subscription set in step with the snapshot. There
+	 * is no global status firehose — status subscriptions are PANE-SCOPED and
 	 * REQUIRE `pane_id` (§3/§4.9) — so the daemon holds one
 	 * `pane.agent_status_changed` per tracked pane, plus the global lifecycle
-	 * types for discovery. `herdr-socket.subscribe` dedupes and re-handshakes
-	 * only when the set grows, so calling this on every observation is cheap.
+	 * types for discovery. W3: `replace`, not merge — a pane that left the
+	 * snapshot must LOSE its spec: a stale pane-scoped spec re-sent on every
+	 * re-handshake is an `invalid_request` waiting to close the push connection
+	 * (§4.9), and the maintained set would grow with every pane the daemon ever
+	 * saw. An unchanged set is a no-op, so calling this on every observation is
+	 * cheap.
 	 */
 	const syncSubscriptions = (): void => {
 		const specs: SubscriptionSpec[] = [
@@ -629,7 +709,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			{ type: "pane.agent_detected" },
 			...snapshot.panes.map((pane) => ({ type: "pane.agent_status_changed", pane_id: pane.paneId })),
 		];
-		const { rejected } = socket.subscribe(specs);
+		const { rejected } = socket.replace(specs);
 		for (const r of rejected) log(`subscription rejected: ${r.spec.type} — ${r.reason}`);
 	};
 
@@ -654,42 +734,59 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		transcripts.prune(
 			snapshot.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== ""),
 		);
-		return true;
-	};
-
-	/** fetchSnapshot + fan the tree's status out to SSE (the push-driven tree, D3). */
-	const refresh = async (): Promise<void> => {
-		if (!(await fetchSnapshot())) return;
-		// W7: the cheap signal over every watched transcript. One `stat` per pane —
-		// growth fires the `append` event even when no request is in flight.
-		transcripts.poll();
-		for (const pane of snapshot.panes) {
-			publish("status", JSON.stringify({ pane: pane.paneId, status: pane.status, label: pane.label ?? "" }));
+		// ALERT follow-up: the bridges follow the snapshot too — a pane that left
+		// the tree is never consulted again (registerBridge is keyed by live panes
+		// only), so keeping its bridge was unbounded per-pane memory for the
+		// daemon's lifetime.
+		const livePaneIds = new Set(snapshot.panes.map((pane) => pane.paneId));
+		for (const paneId of bridges.keys()) {
+			if (!livePaneIds.has(paneId)) bridges.delete(paneId);
 		}
+		return true;
 	};
 
 	const paneById = (paneId: string): SnapshotPane | undefined => snapshot.panes.find((p) => p.paneId === paneId);
 
 	/**
-	 * #4: a status read that consults herdr, never a cache that only changed on
-	 * the last /api/sessions. The D10 gate calls `paneState` (which refreshes)
-	 * before every control, and these reads keep the control loops (prompt's
-	 * transition proof, stop's poll-exit) on herdr's live state.
+	 * #4 + W1: a status read that consults herdr, never a cache that only
+	 * changed on the last /api/sessions. The D10 gate calls `paneState` (which
+	 * refreshes) before every control, and these reads keep the control loops
+	 * (prompt's transition proof, stop's poll-exit) on herdr's live state.
+	 *
+	 * W1: this NEVER synthesises `not_found`. A failed observation (cold/empty
+	 * cache) or a pane the snapshot does not list reads `unknown` — "no
+	 * evidence" — because §5 is explicit that absence is proven only by a
+	 * request's `agent_not_found` ERROR CODE, and a pane missing from a snapshot
+	 * that failed is not evidence of anything. The old `?? "not_found"` let a
+	 * cold cache answer "gone" on the drain's FIRST tick and close a LIVE pane
+	 * with no Esc, no ctrl+d, no grace. {@link provenStatusOf} below is the only
+	 * path to `not_found`, and only herdr's own error may produce it.
 	 */
-	const statusOf = async (paneId: string): Promise<AgentStatus | "not_found"> => {
-		await fetchSnapshot();
-		return paneById(paneId)?.status ?? "not_found";
+	const statusOf = async (paneId: string): Promise<AgentStatus> => {
+		const observed = await fetchSnapshot();
+		const pane = paneById(paneId);
+		if (!observed || !pane) return "unknown";
+		return pane.status;
 	};
 
-	// #3: subscribe BEFORE start — `herdr-socket` opens the push connection only
-	// when the maintained set is non-empty (§3: `start()` with zero specs opens
-	// nothing, and `subscribe()` on a null connection never opens one). The
-	// global lifecycle specs give discovery from t=0; the per-pane status specs
-	// ride every observation. The initial fetch populates the cache so the
-	// daemon is push-driven before the first client arrives.
-	syncSubscriptions();
-	socket.start();
-	void refresh();
+	/**
+	 * W1/W4: the status reading that MAY say `not_found` — and only herdr's own
+	 * `agent_not_found` error may say so (§5). Every reading that could mean
+	 * "exited" (`done`, `unknown` — which also covers a pane the snapshot does
+	 * not list) is cross-checked with `agent.get {target: pane_id}` (§4.5): the
+	 * snapshot's `agent_status` is a turn state and can never answer "is the
+	 * process gone". `done` is a turn end with the agent ALIVE; `unknown` is
+	 * "agent leaving", and `pane_closed` follows it ~200 ms later — so an
+	 * `unknown` that still answers `ok` stays `unknown` for the caller to re-ask
+	 * (W4: the drain's poll uses its remaining grace to confirm, it does not stop
+	 * at leaving), and is never promoted and never treated as proof.
+	 */
+	const provenStatusOf = async (paneId: string): Promise<AgentStatus | "not_found"> => {
+		const s = await statusOf(paneId);
+		if (s !== "done" && s !== "unknown") return s;
+		const reply = await socket.call("agent.get", { target: paneId });
+		return !reply.ok && reply.code === "agent_not_found" ? "not_found" : s;
+	};
 
 	/** The pane's session JSONL, as its active branch (the branch the UI renders). */
 	const branchOf = async (paneId: string): Promise<readonly TranscriptEntry[]> => {
@@ -702,16 +799,6 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const pendingQuestionnaireOf = async (paneId: string): Promise<PendingQuestionnaire | null> => pendingQuestionnaire(await branchOf(paneId));
 	const pendingOf = async (paneId: string): Promise<boolean> => (await pendingQuestionnaireOf(paneId)) !== null;
 
-	/**
-	 * #6 (D6 fail-loud): ONE bridge per pane, keyed by the pending
-	 * questionnaire's toolCallId. A fresh bridge per POST reset the
-	 * modal-disabled latch every time, so a reload/re-render re-opened the
-	 * modal and the second POST re-sent the key program — the blind retry
-	 * C6/C7/C1b measured as corruption. Evict when the toolCallId changes (a
-	 * NEW questionnaire earns a fresh latch) or pending clears (the spent
-	 * questionnaire's latch is gone).
-	 */
-	const bridges = new Map<string, { bridge: QuestionnaireBridge; toolCallId: string | null }>();
 	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null): QuestionnaireBridge | null => {
 		const existing = bridges.get(paneId);
 		if (existing && (pending === null || existing.toolCallId !== pending.toolCallId)) bridges.delete(paneId);
@@ -732,6 +819,49 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const bridgeFor = async (paneId: string): Promise<QuestionnaireBridge | null> => registerBridge(paneId, await pendingQuestionnaireOf(paneId));
 
 	/**
+	 * ALERT (D1/W6): the webhook's roll-up pass, run on EVERY observation —
+	 * including the herdr pushes that arrive with no browser in the picture. The
+	 * old wiring observed only inside GET /api/sessions' payload build, so a
+	 * pending questionnaire never reached webhook.observe while the owner's phone
+	 * was away — the exact case the alert exists for. The webhook is
+	 * edge-triggered (webhook.ts rule 1), so the repeated observations are no-ops
+	 * after the first; the pass is metadata-only (pane ids, labels, statuses, a
+	 * pending flag — never transcript text).
+	 */
+	const observePass = async (): Promise<void> => {
+		const owners = ownerMapFor(snapshot.panes, runMetaFor);
+		const pending = new Map<string, boolean>();
+		for (const pane of snapshot.panes) pending.set(pane.paneId, (await pendingQuestionnaireOf(pane.paneId)) !== null);
+		for (const observation of rolledUpObservations(snapshot.panes, owners, (paneId) => pending.get(paneId) ?? false)) {
+			void webhook.observe(observation); // D1's alert: fire-and-forget, edge-triggered, never thrown
+		}
+	};
+
+	/** fetchSnapshot + fan the tree's status out to SSE (the push-driven tree, D3) + the D1 alert pass (W6). */
+	const refresh = async (): Promise<void> => {
+		if (!(await fetchSnapshot())) return;
+		// W7: the cheap signal over every watched transcript. One `stat` per pane —
+		// growth fires the `append` event even when no request is in flight.
+		transcripts.poll();
+		for (const pane of snapshot.panes) {
+			publish("status", JSON.stringify({ pane: pane.paneId, status: pane.status, label: pane.label ?? "" }));
+		}
+		await observePass();
+	};
+
+	// #3: subscribe BEFORE start — `herdr-socket` opens the push connection only
+	// when the maintained set is non-empty (§3: `start()` with zero specs opens
+	// nothing, and `subscribe()` on a null connection never opens one). The
+	// global lifecycle specs give discovery from t=0; the per-pane status specs
+	// ride every observation. The initial fetch populates the cache so the
+	// daemon is push-driven before the first client arrives. Boot sits HERE —
+	// after every dependency it touches (the observe pass, the branch reads) —
+	// so nothing can read a seam that is not declared yet.
+	syncSubscriptions();
+	socket.start();
+	void refresh();
+
+	/**
 	 * W13 (D10): a model/thinking switch is PROVEN from the transcript, not assumed
 	 * from a delivered slash command. The design names the entries —
 	 * `model_change` / `thinking_level_change` — and `lib/analytics.ts` types the
@@ -743,13 +873,29 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 * retried — a second `/model` is a second switch, and the pane may have moved on.
 	 */
 	const verifiedSwitch = async (pane: string, command: string, what: string, matches: (entry: TranscriptEntry) => boolean): Promise<ControlResult> => {
-		const known = new Set((await branchOf(pane)).map((entry) => entry.id ?? ""));
+		// W13 follow-up: STRICT newness. An entry is new only when its id was not
+		// on the pre-delivery branch; an id-less entry (the parser's shape for a
+		// line it could not fully type) is matched by CONTENT, so an old entry
+		// that was already there can never false-confirm the switch — the old code
+		// mapped id-less entries to "" and skipped only id-bearing ones, and the
+		// matchers accepted ANY model_change without checking it was THIS model.
+		const before = await branchOf(pane);
+		const knownIds = new Set<string>();
+		const knownBodies = new Set<string>();
+		for (const entry of before) {
+			if (entry.id !== undefined) knownIds.add(entry.id);
+			knownBodies.add(JSON.stringify(entry));
+		}
 		const delivered = await controls.prompt(pane, command);
 		if (!delivered.ok) return delivered;
 		const deadline = (seams.now ?? Date.now)() + SWITCH_PROOF_MS;
 		for (;;) {
 			for (const entry of await branchOf(pane)) {
-				if (entry.id !== undefined && known.has(entry.id)) continue; // an entry that was already there
+				if (entry.id !== undefined) {
+					if (knownIds.has(entry.id)) continue; // an entry that was already there
+				} else if (knownBodies.has(JSON.stringify(entry))) {
+					continue; // id-less AND identical to a pre-delivery entry: not new
+				}
 				if (!matches(entry)) continue;
 				return { ...delivered, proof: "transcript" };
 			}
@@ -765,7 +911,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			const outcome = await deliverPrompt(pane, text, {
 				call: (m, p) => socket.call(m, p),
 				cliCall: seams.cliCall ?? defaultCliCall,
-				status: statusOf, // #4: refreshed — a stale `idle` could pass the 409 gate mid-run
+				status: provenStatusOf, // #4 + W1: refreshed; `not_found` is herdr's own agent_not_found only — a cold cache reads `unknown`
 				branch: branchOf,
 				sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
 				now: seams.now ?? Date.now,
@@ -808,8 +954,12 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// A model/thinking switch is a slash command through the SAME verified
 		// delivery loop as a prompt — and D10 requires the SWITCH itself to be
 		// proven from the transcript afterwards (W13), not merely delivered.
-		setModel: async (pane, model) => verifiedSwitch(pane, `/model ${model}`, "model", (entry) => entry.kind === "model_change"),
-		setThinking: async (pane, level) => verifiedSwitch(pane, `/thinking ${level}`, "thinking", (entry) => entry.kind === "unknown" && entry.line.includes("thinking_level_change")),
+		// W13 follow-up: the proof is THIS switch's — a `model_change` to another
+		// model, or a `thinking_level_change` to another level, is not evidence the
+		// requested switch took (analytics types only `model_change`; the thinking
+		// switch rides the raw line, so `thinkingLevelOf` reads its own `level`).
+		setModel: async (pane, model) => verifiedSwitch(pane, `/model ${model}`, "model", (entry) => entry.kind === "model_change" && entry.modelId === model),
+		setThinking: async (pane, level) => verifiedSwitch(pane, `/thinking ${level}`, "thinking", (entry) => thinkingLevelOf(entry) === level),
 		startSession: async (project, cwd, firstPrompt) => {
 			const outcome = await startSession(
 				{ project, cwd, firstPrompt },
@@ -824,7 +974,28 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 						// failed start report SUCCESS: name-collision retries never
 						// fired and cleanup never ran.
 						const reply = await socket.call("agent.start", { name, kind: "pi", pane_id: paneId, args: argv, timeout_ms: timeoutMs });
-						return reply.ok ? { ok: true, error: null } : { ok: false, error: reply.code };
+						if (!reply.ok) return { ok: false, error: reply.code };
+						// W5 (§4.4): the socket arm is ASYNCHRONOUS — it answers in
+						// ~150 ms with `agent_status:"unknown"` and the TUI is not
+						// interactive-ready; the CLI arm blocks ~4 s until it is. A
+						// first prompt typed into an unready TUI is the
+						// prompt-undelivered race, so poll `agent.get {target}` until
+						// the status is a real one (≠ `unknown`), bounded by the same
+						// `timeout_ms` the CLI arm resolves against. At the bound the
+						// start is reported UNRESOLVED under herdr's own `timeout`
+						// code: start.ts's failure arm then runs the cleanup probe,
+						// which keeps the pane open if an agent was ever detected.
+						const deadline = (seams.now ?? Date.now)() + timeoutMs;
+						for (;;) {
+							const probe = await socket.call("agent.get", { target: paneId });
+							if (probe.ok) {
+								const agent = typeof probe.result.agent === "object" && probe.result.agent !== null ? (probe.result.agent as Record<string, unknown>) : undefined;
+								const status = agent !== undefined && typeof agent.agent_status === "string" ? agent.agent_status : undefined;
+								if (status !== undefined && status !== "unknown") return { ok: true, error: null };
+							}
+							if ((seams.now ?? Date.now)() >= deadline) return { ok: false, error: "timeout" };
+							await (seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(READY_POLL_MS);
+						}
 					},
 					agentSeen: async (paneId) => {
 						// #2b: the stale snapshot cannot contain the pane this call
@@ -869,21 +1040,16 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				{ confirmed: opts.confirmed, force: opts.force },
 				{
 					call: (m, p) => socket.call(m, p),
-					/**
-					 * W1: the drain's absence PROOF. The snapshot's `agent_status` is a
-					 * turn state — a `done` pane hosts a live agent — so it can never
-					 * answer "is the process gone". §5: "absence is proven by a request's
-					 * `agent_not_found` error code, not by a push", and §4.5: `agent.get`
-					 * takes the pane id as `target`. So the two readings that could mean
-					 * "exited" are cross-checked, and only herdr's own error promotes them
-					 * to `not_found` — the one reading `stop.ts` closes on.
-					 */
-					status: async (id) => {
-						const s = await statusOf(id);
-						if (s !== "done" && s !== "unknown") return s;
-						const reply = await socket.call("agent.get", { target: id });
-						return !reply.ok && reply.code === "agent_not_found" ? "not_found" : s;
-					},
+					// W1 + W4: the drain's absence PROOF is `provenStatusOf` —
+					// `statusOf`'s snapshot reading (a cold cache or a missing pane is
+					// `unknown`, never a synthesized `not_found`), cross-checked with
+					// `agent.get` so ONLY herdr's own `agent_not_found` error promotes
+					// a reading to `not_found` (§5). The snapshot's `agent_status` is a
+					// turn state — a `done` pane hosts a live agent — so it can never
+					// answer "is the process gone" by itself; and an `unknown` that
+					// still answers `ok` stays `unknown` for the poll to re-ask inside
+					// its grace (W4), because `pane_closed` follows ~200 ms later.
+					status: provenStatusOf,
 					pending: pendingOf,
 					readLastLine: async (id) => {
 						const path = paneById(id)?.sessionPath;

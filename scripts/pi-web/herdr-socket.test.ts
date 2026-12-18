@@ -542,6 +542,62 @@ describe("subscriptions — the persistent push connection", () => {
 		expect(h.sockets.length).toBe(socketsBefore);
 	});
 
+	test("W3: replace() prunes the specs of panes that left the snapshot and re-handshakes with the shrunk set", () => {
+		const h = harness();
+		h.hs.subscribe([
+			{ type: "pane.closed" },
+			{ type: "pane.agent_status_changed", pane_id: "w5:p1" },
+			{ type: "pane.agent_status_changed", pane_id: "w5:p2" },
+		]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		const first = h.sockets[0]!.lastRequest();
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.hs.status().subscriptionCount).toBe(3);
+
+		// p2 closed: the daemon rebuilds the set from the snapshot — the stale
+		// pane-scoped spec must be DROPPED, not kept for the daemon's lifetime
+		// (a stale spec re-sent on every re-handshake is an invalid_request
+		// waiting to close the push connection, §4.9).
+		const r = h.hs.replace([
+			{ type: "pane.closed" },
+			{ type: "pane.agent_status_changed", pane_id: "w5:p1" },
+		]);
+		expect(r.removed).toBe(1);
+		expect(h.sockets[0]!.destroyed).toBe(true); // the stale set is not kept on a live connection
+		expect(h.sockets.length).toBe(2);
+		expect(h.hs.status().subscriptionCount).toBe(2);
+		h.sockets[1]!.emit("connect");
+		const re = h.sockets[1]!.lastRequest();
+		expect(re.method).toBe("events.subscribe");
+		const keys = (re.params.subscriptions as SubscriptionSpec[]).map((s) => subscriptionKey(s)).sort();
+		expect(keys).toEqual(["pane.agent_status_changed\u0000w5:p1", "pane.closed"]); // the shrunk set, not the union-with-stale
+		h.sockets[1]!.emitData(`${JSON.stringify({ id: re.id, result: { type: "subscription_started" } })}\n`);
+		expect(h.hs.status().subscribed).toBe(true);
+	});
+
+	test("W3: replace() with an unchanged set is a no-op — every observation re-syncs; a quiet tree must not churn", () => {
+		const h = harness();
+		h.hs.subscribe([{ type: "pane.closed" }]);
+		h.hs.start();
+		h.sockets[0]!.emit("connect");
+		const first = h.sockets[0]!.lastRequest();
+		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
+		const r = h.hs.replace([{ type: "pane.closed" }]);
+		expect(r.removed).toBe(0);
+		expect(h.sockets.length).toBe(1); // no fresh connection, no churn
+		expect(h.sockets[0]!.destroyed).toBe(false);
+	});
+
+	test("W3: replace() rejects a pane-scoped spec without pane_id the same way subscribe() does", () => {
+		const h = harness();
+		const r = h.hs.replace([{ type: "pane.agent_status_changed" }]);
+		expect(r.accepted).toBe(0);
+		expect(r.rejected.length).toBe(1);
+		expect(r.rejected[0]!.reason).toContain("pane_id");
+		expect(h.hs.status().subscriptionCount).toBe(0);
+	});
+
 	test("close() stops the reconnect loop and clears the pending timer", () => {
 		const h = harness();
 		h.hs.subscribe([{ type: "pane.closed" }]);

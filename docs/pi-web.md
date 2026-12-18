@@ -164,7 +164,12 @@ writes).
   a "if cheap" follow-on, not a commitment.
 - SSE streams survive idle >10 s by construction: the `/api/events` route lifts Bun's default
   request timeout and replays a bounded ring on reconnect (`Last-Event-ID`); many clients
-  (phone + laptop) share one stream fan-out.
+  (phone + laptop) share one stream fan-out. The event names on the stream are: **`ready`** (the
+  stream opened — a comment frame that starts the browser reading), **`status`** (a pane's herdr
+  status/label changed), **`append`** (a watched transcript grew — the UI refetches that pane's
+  row and, when it is the selected pane, its transcript; the payload is pane id + growth kind,
+  metadata only, never transcript text), and **`herdr`** (a raw herdr push, name canonicalised to
+  its dotted form — both wire spellings route).
 
 ## References
 

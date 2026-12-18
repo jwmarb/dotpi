@@ -36,13 +36,13 @@ import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { buildSessionsPayload, runMetaFor, serve, transcriptPayload } from "./daemon.js";
 import { writeTokenFile } from "./auth.js";
-import { defaultCliCall } from "./herdr-socket.js";
+import { defaultCliCall, subscriptionKey } from "./herdr-socket.js";
 import type { HerdrEvent, HerdrSocket, SocketReply, SubscriptionSpec } from "./herdr-socket.js";
 import { createApp } from "./http.js";
 import type { AppDeps } from "./http.js";
 import type { SnapshotPane } from "./snapshot.js";
 import { snapshotFromReply } from "./snapshot.js";
-import type { PaneObservation } from "./webhook.js";
+import type { PaneObservation, Webhook } from "./webhook.js";
 import { boundaryFor, groupSessions } from "./web/assets/view-model.js";
 
 const fixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "snapshot.json"), "utf8"));
@@ -283,6 +283,8 @@ function fakeSocket(script: FakeSocketScript = {}) {
 		subs: [] as SubscriptionSpec[][],
 		/** The subscribe/start/call interleaving, so "subscribe BEFORE start" is pinnable. */
 		ops: [] as string[],
+		/** The maintained subscription keys (W3): what a re-handshake would re-send. */
+		subKeys: new Set<string>(),
 		starts: 0,
 	};
 	const handlers = new Set<(event: HerdrEvent) => void>();
@@ -331,6 +333,24 @@ function fakeSocket(script: FakeSocketScript = {}) {
 				rejected: rejected.map((s) => ({ spec: s, reason: `${s.type} requires pane_id` })),
 			};
 		},
+		replace(specs) {
+			rec.ops.push("replace");
+			rec.subs.push([...specs]);
+			// Mirror herdr-socket's own rule (§4.9) AND the W3 pruning: the maintained
+			// set becomes EXACTLY these specs — a pane that left the snapshot loses
+			// its status spec instead of keeping it for the daemon's lifetime.
+			const rejected = specs.filter((s) => s.type === "pane.agent_status_changed" && typeof s.pane_id !== "string");
+			const valid = specs.filter((s) => !rejected.includes(s));
+			const desired = new Set(valid.map((s) => subscriptionKey(s)));
+			let removed = 0;
+			for (const key of [...rec.subKeys]) {
+				if (desired.has(key)) continue;
+				rec.subKeys.delete(key);
+				removed++;
+			}
+			for (const s of valid) rec.subKeys.add(subscriptionKey(s));
+			return { accepted: rec.subKeys.size, removed, rejected: rejected.map((s) => ({ spec: s, reason: `${s.type} requires pane_id` })) };
+		},
 		onEvent(handler) {
 			handlers.add(handler);
 			return () => handlers.delete(handler);
@@ -375,7 +395,7 @@ function makeClocks(): { now(): number; sleep(ms: number): Promise<void> } {
 }
 
 interface DaemonCtx {
-	rec: { calls: RecordedCall[]; subs: SubscriptionSpec[][]; ops: string[]; starts: number };
+	rec: { calls: RecordedCall[]; subs: SubscriptionSpec[][]; ops: string[]; starts: number; subKeys: Set<string> };
 	fire: (event: HerdrEvent) => void;
 	setSnapshots: (replies: SocketReply[]) => void;
 	log: string[];
@@ -388,7 +408,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -473,6 +493,9 @@ describe("daemon × herdr wire contract (protocol §4) — the REAL calls, no li
 						{ ok: false, code: "agent_name_taken", message: "taken" },
 						{ ok: true, result: { type: "agent_started", agent: { terminal_id: "term_x", name: "pi-0001" } } },
 					],
+					// W5: the readiness poll — the socket arm answers `unknown`, so the
+					// daemon polls agent.get until the status is a real one (§4.4).
+					"agent.get": { ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "idle" } } },
 				},
 			},
 			async (app, { rec }) => {
@@ -544,6 +567,7 @@ describe("daemon × herdr wire contract (protocol §4) — the REAL calls, no li
 				replies: {
 					"tab.create": { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9" }, root_pane: { pane_id: "w5:p9" } } },
 					"agent.start": { ok: true, result: { type: "agent_started", agent: {} } },
+					"agent.get": { ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "idle" } } }, // W5: readiness resolves
 				},
 			},
 			async (app, { rec }) => {
@@ -569,9 +593,11 @@ describe("daemon × herdr wire contract (protocol §4) — the REAL calls, no li
 			},
 			async (app, { rec, fire }) => {
 				// herdr-socket opens NOTHING on start() with an empty set (§3), and
-				// subscribe() on a null connection never opens one — so the wiring
-				// order subscribe→start is the contract, not a detail.
-				expect(rec.ops[0]).toBe("subscribe");
+				// subscribe()/replace() on a null connection never opens one — so the
+				// wiring order sync→start is the contract, not a detail. W3: the daemon
+				// MAINTAINS the set with `replace` (a pane that left the snapshot must
+				// lose its spec), so the first op is a replace.
+				expect(rec.ops[0]).toBe("replace");
 				expect(rec.ops).toContain("start");
 				expect(rec.starts).toBe(1);
 				await app.sessions(); // the first client observation re-syncs the set with the snapshot
@@ -854,10 +880,10 @@ describe("W13: a model/thinking switch is proven from the transcript (D10)", () 
 		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId: null, type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 	// The switch entry hangs off the user entry: `activeBranch` walks leaf→root, so
 	// two independent roots would leave the user entry off the served branch.
-	const modelChangeLine = (id: string, parentId: string): string =>
-		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "model_change", provider: "eagle", modelId: "gpt-x" });
-	const thinkingLine = (id: string, parentId: string): string =>
-		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "thinking_level_change", level: "high" });
+	const modelChangeLine = (id: string, parentId: string, modelId = "gpt-x"): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "model_change", provider: "eagle", modelId });
+	const thinkingLine = (id: string, parentId: string, level = "high"): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "thinking_level_change", level });
 
 	test("setModel returns proof \"transcript\" when the model_change entry lands", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
@@ -918,6 +944,46 @@ describe("W13: a model/thinking switch is proven from the transcript (D10)", () 
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	test("a model_change for a DIFFERENT model is not proof of THIS switch (W13 follow-up)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])], replies: { "pane.send_text": { ok: true, result: { type: "ok" } } } },
+				async (app) => {
+					// The slash command was delivered and the transcript shows a switch —
+					// but to ANOTHER model. The old matcher accepted ANY model_change,
+					// so this reported proof "transcript" for a switch that is not this one.
+					const outcome = (await app.controls.setModel("w5:p1", "gpt-x")) as { ok: boolean; proof?: string };
+					expect(outcome.ok).toBe(true); // the COMMAND was delivered…
+					expect(outcome.proof).toBe("unverified"); // …but THIS switch is not proven
+				},
+				{ ...makeClocks(), cliCall: cliWriting(jsonl, [userLine("u1", "/model gpt-x"), modelChangeLine("m1", "u1", "other-model")]) },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a thinking_level_change to a DIFFERENT level is not proof of THIS switch (W13 follow-up)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-w13-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, "", "utf8");
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])], replies: { "pane.send_text": { ok: true, result: { type: "ok" } } } },
+				async (app) => {
+					const outcome = (await app.controls.setThinking("w5:p1", "high")) as { ok: boolean; proof?: string };
+					expect(outcome.proof).toBe("unverified"); // a switch to "low" is not the switch to "high"
+				},
+				{ ...makeClocks(), cliCall: cliWriting(jsonl, [userLine("u1", "/thinking high"), thinkingLine("t1", "u1", "low")]) },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("W1 at the daemon seam: `not_found` is herdr's own answer, not a snapshot reading", () => {
@@ -945,4 +1011,206 @@ describe("W1 at the daemon seam: `not_found` is herdr's own answer, not a snapsh
 		);
 		return outcome;
 	}
+});
+
+// ---------------------------------------------------------------------------
+// The re-review's new Warnings — W1/W3/W4/W5/ALERT, pinned at the daemon seam
+// ---------------------------------------------------------------------------
+
+describe("W1: a cold cache or a missing pane is `unknown` — never a synthesized absence that closes a LIVE pane", () => {
+	test("a snapshot failure does NOT close the pane: the drain holds, it never panic-closes (§5)", async () => {
+		// The OLD statusOf synthesized `not_found` from a pane the (failed) snapshot
+		// did not list: stop.ts's isGone fired on the drain's FIRST tick and
+		// pane.close went to a pane that may be alive — with no Esc, no ctrl+d, no
+		// grace. §5: absence is proven ONLY by a request's agent_not_found error.
+		await withDaemon(
+			{
+				snapshots: [{ ok: false, code: "timeout", message: "cold cache" }], // every observation fails
+				replies: {
+					"pane.send_keys": { ok: true, result: { type: "ok" } },
+					"pane.close": { ok: true, result: { type: "ok" } },
+				},
+			},
+			async (app, { rec }) => {
+				const res = (await app.controls.stopSession("w5:pX", { confirmed: true })) as { ok?: boolean; paneClosed?: boolean; code?: string };
+				expect(res.ok).toBe(false);
+				expect(res.paneClosed ?? false).toBe(false); // the failure arm carries no close: nothing closed
+				expect(res.code).toBe("exit-unproven"); // held, not closed
+				expect(rec.calls.map((c) => c.method)).not.toContain("pane.close");
+				// Nothing was typed either: the unknown arm's plan is poll-then-close,
+				// and the poll never proved absence — only observation calls were made.
+				expect(rec.calls.every((c) => c.method === "session.snapshot" || c.method === "agent.get")).toBe(true);
+			},
+			makeClocks(),
+		);
+	});
+
+	test("a pane a SUCCESSFUL snapshot does not list is also held — `unknown`, not `not_found`", async () => {
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([])], // herdr answered; the pane is not in the tree
+				replies: {
+					"pane.close": { ok: true, result: { type: "ok" } },
+				},
+			},
+			async (app, { rec }) => {
+				const res = (await app.controls.stopSession("w5:pX", { confirmed: true })) as { ok?: boolean; paneClosed?: boolean };
+				expect(res.ok).toBe(false);
+				expect(res.paneClosed ?? false).toBe(false); // held: the pane was never proven gone
+				expect(rec.calls.map((c) => c.method)).not.toContain("pane.close");
+			},
+			makeClocks(),
+		);
+	});
+});
+
+describe("W3: a shrinking snapshot prunes the closed pane's subscription spec", () => {
+	test("the maintained set shrinks — the stale pane-scoped spec is gone, not re-sent forever", async () => {
+		await withDaemon(
+			{
+				snapshots: [
+					snapshotReply([{ pane_id: "w5:p1", agent_status: "idle" }, { pane_id: "w5:p2", agent_status: "idle" }, { pane_id: "w5:p3", agent_status: "idle" }]),
+					snapshotReply([{ pane_id: "w5:p1", agent_status: "idle" }, { pane_id: "w5:p2", agent_status: "idle" }]), // p3 closed
+				],
+			},
+			async (app, { rec }) => {
+				await app.sessions(); // the second observation: p3 left the tree
+				const last = rec.subs[rec.subs.length - 1]!;
+				const statusPanes = last.filter((s) => s.type === "pane.agent_status_changed").map((s) => s.pane_id);
+				expect(statusPanes).toEqual(["w5:p1", "w5:p2"]); // the stale spec is NOT re-sent
+				// The maintained set shrank: a stale spec re-sent on every re-handshake
+				// is an invalid_request waiting to close the push connection (§4.9).
+				expect(rec.subKeys.has(subscriptionKey({ type: "pane.agent_status_changed", pane_id: "w5:p3" }))).toBe(false);
+				expect(rec.subKeys.size).toBe(6); // 4 global + 2 pane-scoped
+			},
+		);
+	});
+});
+
+describe("W4: the drain's poll confirms `unknown` inside its grace — it does not stop at leaving", () => {
+	test("agent.get answers unknown then agent_not_found ~200ms later: the pane IS closed (proven)", async () => {
+		// §5's measured sequence: `unknown` marks the agent leaving, pane_closed
+		// follows ~200 ms later. The OLD wiring stopped poll-exit AT `unknown`
+		// (isLeaving) and reported exit-unproven with the pane still open — the
+		// remaining grace is exactly where the cross-check confirms agent_not_found.
+		await withDaemon(
+			{
+				// The snapshot keeps listing the pane as `unknown` (the cache may not
+				// have caught the pane_closed yet); agent.get answers `ok` on the
+				// first reading and `agent_not_found` after — the measured sequence.
+				snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "unknown" }])],
+				replies: {
+					"agent.get": [
+						{ ok: true, result: { type: "agent", agent: { pane_id: "w5:p1", agent_status: "unknown" } } },
+						{ ok: false, code: "agent_not_found", message: "gone" },
+					],
+					"pane.close": { ok: true, result: { type: "ok" } },
+				},
+			},
+			async (app, { rec }) => {
+				const res = (await app.controls.stopSession("w5:p1", { confirmed: true })) as { ok?: boolean; paneClosed?: boolean; stepsRun?: string[]; code?: string };
+				expect(res.paneClosed).toBe(true); // PROVEN absence: the pane closes
+				expect(res.code).toBeUndefined();
+				expect(res.stepsRun).toEqual(["poll-exit", "pane-close"]); // the unknown arm: poll, then close
+				const closes = rec.calls.filter((c) => c.method === "pane.close");
+				expect(closes).toHaveLength(1);
+				expect(closes[0]!.params).toEqual({ pane_id: "w5:p1" }); // §4.8's params
+			},
+			makeClocks(),
+		);
+	});
+});
+
+describe("W5: start polls readiness before the first prompt (§4.4)", () => {
+	const startReplies = (agentGets: SocketReply | SocketReply[]): Record<string, SocketReply | SocketReply[]> => ({
+		"tab.create": { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9" }, root_pane: { pane_id: "w5:p9" } } },
+		"agent.start": { ok: true, result: { type: "agent_started", agent: { pane_id: "w5:p9", agent_status: "unknown" } } },
+		"agent.get": agentGets,
+		"pane.send_text": { ok: true, result: { type: "ok" } },
+	});
+	const okCli: typeof defaultCliCall = async () => ({ ok: true, result: { type: "ok" } });
+
+	test("the socket arm answers `unknown`; the first prompt waits for a real status", async () => {
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([])],
+				replies: startReplies([
+					{ ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "unknown" } } },
+					{ ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "idle" } } },
+				]),
+			},
+			async (app, { rec }) => {
+				const outcome = await app.controls.startSession("proj", "C:\\somewhere", "hello");
+				expect(outcome.ok).toBe(true);
+				// The readiness poll ran BEFORE the prompt was staged: the first
+				// pane.send_text comes only after the agent.get readings (unknown,
+				// then idle). A first prompt typed into an unready TUI is the
+				// prompt-undelivered race — §4.4: poll until status ≠ unknown.
+				const ops = rec.ops;
+				const firstSend = ops.indexOf("call:pane.send_text");
+				expect(firstSend).toBeGreaterThan(-1);
+				const getsBefore = ops.slice(0, firstSend).filter((op) => op === "call:agent.get");
+				expect(getsBefore.length).toBeGreaterThanOrEqual(2);
+			},
+			{ ...makeClocks(), cliCall: okCli },
+		);
+	});
+
+	test("a start that never leaves `unknown` reports the timeout at the bound — and never prompts", async () => {
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([])],
+				replies: startReplies({ ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "unknown" } } }),
+			},
+			async (app, { rec }) => {
+				const outcome = await app.controls.startSession("proj", "C:\\somewhere", "hello");
+				expect(outcome.ok).toBe(false);
+				expect(outcome.code).toBe("timeout"); // herdr's own code, at the bound
+				expect(rec.calls.filter((c) => c.method === "pane.send_text")).toHaveLength(0); // never typed into the unready TUI
+			},
+			makeClocks(),
+		);
+	});
+});
+
+describe("ALERT (W6): the D1 webhook fires on herdr pushes — not only on GET /api/sessions", () => {
+	test("a push that reveals a pending questionnaire fires webhook.observe with no /api/sessions request", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-alert-"));
+		const jsonl = join(dir, "session.jsonl");
+		const observations: PaneObservation[] = [];
+		const fakeWebhook: Webhook = {
+			observe: async (observation) => {
+				observations.push(observation);
+			},
+			fired: () => observations.length,
+			failures: () => 0,
+			activeKeys: () => observations.map((o) => o.pane),
+		};
+		try {
+			writeFileSync(jsonl, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+			await withDaemon(
+				{
+					// The daemon's initial observation sees an empty tree; the PUSH
+					// re-observes and the second snapshot lists the pane with the
+					// questionnaire-bearing transcript.
+					snapshots: [snapshotReply([]), snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: jsonl } }])],
+				},
+				async (_app, { fire }) => {
+					// Settle the daemon's INITIAL refresh first: it and the push's refresh
+					// share the snapshot cache, and overlapping refreshes would both observe
+					// the post-push tree (the real webhook is edge-triggered, so the real
+					// daemon dedupes — this fake counts raw calls, so serialize).
+					await new Promise((r) => setTimeout(r, 0));
+					expect(observations).toHaveLength(0); // nothing observed yet: no push, no /api/sessions
+					fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w5:p1" } });
+					await new Promise((r) => setTimeout(r, 0)); // the push handler's refresh is async
+					// The alert fired from the PUSH path — metadata only, pending included.
+					expect(observations).toEqual([{ pane: "w5:p1", session: "", label: "", status: "working", pending: true }]);
+				},
+				{ webhook: fakeWebhook },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

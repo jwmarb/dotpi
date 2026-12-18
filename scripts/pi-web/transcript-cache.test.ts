@@ -127,6 +127,41 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 		});
 	});
 
+	test("W2: the tailer is STARTED with the entry — growth is push-driven, not request-polled", () => {
+		withTempFile((file) => {
+			writeFileSync(file, line(0), "utf8");
+			const growth: TranscriptGrowth[] = [];
+			const watchers: (() => void)[] = [];
+			let teardowns = 0;
+			const cache = createTranscriptCache(
+				{
+					parse: (path): readonly TranscriptEntry[] => activeBranch(parseTranscript(path)),
+					// The fake watcher captures the derivation callback: `start()` arms it
+					// at entry creation, and the test fires it by hand (the tailer suite's
+					// technique — no fs.watch timing).
+					tailer: {
+						watch: (_path, onChange) => {
+							watchers.push(onChange);
+							return () => {
+								teardowns++;
+							};
+						},
+					},
+				},
+				(g) => growth.push(g),
+			);
+			cache.branch(file); // entry creation: the tailer is started, the watcher armed
+			expect(watchers.length).toBe(1);
+			expect(growth).toHaveLength(0); // the first sight is the silent baseline (the tailer's own rule)
+			appendFileSync(file, line(1), "utf8");
+			watchers[0]!(); // fs.watch fired — the derivation runs with NO poll()/branch() call
+			expect(growth.map((g) => g.kind)).toEqual(["append"]); // push-driven: the daemon fans the SSE event out
+			expect(growth[0]!.path).toBe(file);
+			cache.prune([]); // the entry leaves the snapshot: the tailer is torn down with it
+			expect(teardowns).toBe(1);
+		});
+	});
+
 	test("prune follows the snapshot; stop drops the tailers", () => {
 		withTempFile((file) => {
 			writeFileSync(file, line(0), "utf8");
