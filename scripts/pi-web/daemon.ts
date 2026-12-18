@@ -39,14 +39,35 @@
  */
 
 import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { parseTranscript } from "../../agent/extensions/lib/analytics.js";
+import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
+import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
+import { activeBranch, capTail, compactionBoundaryIndex } from "./branch.js";
+import { loadConfig, resolveBind } from "./config.js";
 
 import { lockFilePath, resolveHerdrEndpoint } from "./endpoint.js";
 import type { HerdrEndpoint } from "./endpoint.js";
 import { scrubDaemonEnv } from "./env-scrub.js";
-import { createHerdrSocket } from "./herdr-socket.js";
+import { createHerdrSocket, defaultCliCall } from "./herdr-socket.js";
+import { ReplayRing } from "./http.js";
+import type { AppDeps, Controls } from "./http.js";
+import type { AnswerTarget } from "./keys.js";
+import { abortRun } from "./abort.js";
+import { deliverPrompt } from "./prompt.js";
+import { createQuestionnaireBridge, pendingQuestionnaire } from "./questionnaire.js";
+import { createInjectQueue } from "./queue.js";
+import { startSession } from "./start.js";
+import { stopSession } from "./stop.js";
+import { startServer } from "./server.js";
+import { allowedControls } from "./state.js";
+import { createWebhook } from "./webhook.js";
 import { GRACE_MS, acquireLock, createLifetimeWatch, parentCountOf, releaseLock } from "./lifecycle.js";
 import type { LifetimeWatch } from "./lifecycle.js";
-import { configFile, heartbeatFile, logFile, pidFile, stateDir } from "./paths.js";
+import type { Snapshot, SnapshotPane } from "./snapshot.js";
+import { configFile, enrollCodesFile, heartbeatFile, logFile, pidFile, stateDir, tokenFile } from "./paths.js";
 import { snapshotFromReply } from "./snapshot.js";
 
 /** What this daemon is running: `/healthz` (Phase F) and the log both report it. */
@@ -231,26 +252,30 @@ function shutdown(reason: string, server: DaemonServer | undefined, watch: Lifet
 function selftest(): number {
 	const scrub = scrubProcessEnv();
 	const endpoint = resolveEndpoint(process.env);
-	const config = (() => {
-		try {
-			JSON.parse(readFileSync(configFile(), "utf8"));
-			return "parsed";
-		} catch (err) {
-			const code = (err as NodeJS.ErrnoException).code;
-			// Malformed config is a warning with defaults, never a refusal
-			// (`config.ts`'s load-safe contract, Phase F).
-			return code === "ENOENT" ? "absent — defaults apply" : "unreadable/unparsable — defaults apply + one warning";
-		}
-	})();
+	const parsed = loadConfig(configFile());
+	// Load-safe: a missing or malformed file is defaults + warnings, never a
+	// refusal (`config.ts`'s contract), so the report names the fallback.
+	const configReport = parsed.warnings.length === 0 ? "parsed" : parsed.warnings.join("; ");
+
+	// The bind decision, computed and printed — never applied. This is the line
+	// that answers "would the daemon refuse to start, and why" (D2).
+	const bind = resolveBind(parsed.config);
+	const bindReport = bind.ok
+		? `would bind ${bind.bind.tls ? "https" : "http"}://${bind.bind.hosts.join(", ")}:${bind.bind.port} (trust=${bind.bind.trust})`
+		: `REFUSED [${bind.code}] ${bind.reason}${bind.firewallHint ? ` | elevated firewall step: ${bind.firewallHint}` : ""}`;
+
+	// Token state, by existence only: the value is root-equivalent, so it is
+	// never read into this report.
+	const tokenReport = readTokenFile(tokenFile()) === null ? "not minted yet (the first serve mints one)" : "present (mode 0600)";
 	const lines = [
 		`pi-web ${DAEMON_VERSION} selftest`,
 		`  runtime   ${process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`}`,
 		`  scrub     kept ${scrub.kept} vars; stripped ${scrub.stripped.length} (${scrub.stripped.join(", ") || "none"})`,
 		`  endpoint  ${endpoint.kind === "pipe" ? `pipe ${endpoint.pipeName} (source: ${endpoint.source})` : "CLI verbs (no pipe evidence)"}`,
-		`  config    ${config}`,
-		`  auth      Phase F — auth.ts owns the token and enrollment files`,
+		`  config    ${configReport}`,
+		`  auth      token ${tokenReport}; enrollment codes at ${enrollCodesFile()}`,
 		`  lock      NOT touched: a selftest must be safe beside a live daemon`,
-		`  bind      NOT bound: --selftest never opens a port`,
+		`  bind      ${bindReport} — NOT bound: --selftest never opens a port`,
 		`  lifetime  grace ${GRACE_MS / 1000}s at zero parents; state dir ${stateDir()}`,
 	];
 	for (const line of lines) process.stdout.write(`${line}\n`);
@@ -269,6 +294,279 @@ function selftest(): number {
  */
 export type StartupOutcome = { readonly stay: boolean; readonly exitCode: number };
 
+// ---------------------------------------------------------------------------
+// Step 4: the server seam (Phase F) — `server.ts` binds here, after the lock
+// ---------------------------------------------------------------------------
+
+/**
+ * What the seam reports: a bound server, or a **fatal** bind refusal. A refusal
+ * is not a degraded start — D2's guard refusing `0.0.0.0` / a certless `lan-tls`
+ * means the daemon must not run, and `main` exits nonzero with the reason (and
+ * the firewall command, for the `lan-tls` case) in the log.
+ */
+export interface ServeResult {
+	server?: DaemonServer;
+	fatal?: { reason: string; firewallHint?: string };
+}
+/**
+ * The SPA's source dir. The plan is explicit that the UI has **no build step**,
+ * so `web/` is served as it is checked in (there is no `web/dist`).
+ */
+function webDistDir(): string {
+	// `import.meta.url`, not Bun's `import.meta.dir`: the repo's tsc base types
+	// `import.meta` as Node's, which has no `dir`.
+	return fileURLToPath(new URL("web", import.meta.url));
+}
+
+
+
+/**
+ * Build the Phase F server from the modules that own each rule, and bind it.
+ * This is wiring only: config from `config.ts`, the token and enrollment codes
+ * from `auth.ts`, the control×state gate from `state.ts` (through `http.ts`),
+ * the queue from `queue.ts`, the alert from `webhook.ts`, the transport from
+ * `herdr-socket.ts`.
+ *
+ * Every effect below is the seam a control module already defines; none of them
+ * invents a verb. Transcript reads are the repo's own `parseTranscript` +
+ * `activeBranch`, and the questionnaire signal is JSONL-primary (D6) — never the
+ * `blocked` status, which is dead in the field (0/20).
+ */
+export function serve(context: { endpoint: HerdrEndpoint; log: (message: string) => void }): ServeResult {
+	const { endpoint, log } = context;
+
+	const parsed = loadConfig(configFile());
+	for (const warning of parsed.warnings) log(warning);
+	const config = parsed.config;
+
+	// The token is root-equivalent: mint once at 0600, and never print it.
+	let token = readTokenFile(tokenFile());
+	if (!token) {
+		token = generateToken();
+		try {
+			writeTokenFile(tokenFile(), token);
+			log("auth: minted a new token (mode 0600)");
+		} catch (err) {
+			return { fatal: { reason: `cannot write the token file (${err instanceof Error ? err.name : "error"})` } };
+		}
+	}
+
+	const enroll = enrollStoreForFiles({ tokenFile: tokenFile(), enrollCodesFile: enrollCodesFile() });
+	const socket = createHerdrSocket(endpoint, { log });
+	socket.start();
+
+	// D7: one queue per daemon; every mutating keystroke runs under its lease.
+	const queue = createInjectQueue({
+		now: Date.now,
+		// The payload is the caller's thunk: the queue arbitrates ORDER, the
+		// control module owns the delivery.
+		send: (cmd) => (cmd.payload as (() => void) | undefined)?.(),
+		log,
+	});
+
+	// The SSE bus. One id per event, assigned here at the publisher (fan-out
+	// must not re-push the ring per client, or one event gets N ids).
+	const ring = new ReplayRing(200);
+	const clients = new Set<(event: string, data: string, id: number) => void>();
+	const publish = (event: string, data: string): number => {
+		const id = ring.push(event, data);
+		for (const client of clients) client(event, data, id);
+		return id;
+	};
+
+	const webhook = createWebhook(config.webhook, {
+		fetch: (url, init) => fetch(url, init),
+		now: Date.now,
+		sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+		log,
+	});
+
+	// The snapshot cache: the source for `paneState`, the session list, and the
+	// session-path lookup the transcript route needs.
+	let snapshot: Snapshot = { panes: [] };
+	const refresh = async (): Promise<void> => {
+		const next = snapshotFromReply(await socket.call("snapshot", {}));
+		if (!next) return; // a failed observation is not an empty world (D3)
+		snapshot = next;
+		for (const pane of next.panes) {
+			publish("status", JSON.stringify({ pane: pane.paneId, status: pane.status, label: pane.label ?? "" }));
+		}
+	};
+	const paneById = (paneId: string): SnapshotPane | undefined => snapshot.panes.find((p) => p.paneId === paneId);
+
+	/** The pane's session JSONL, as its active branch (the branch the UI renders). */
+	const branchOf = async (paneId: string): Promise<readonly TranscriptEntry[]> => {
+		const path = paneById(paneId)?.sessionPath;
+		if (!path) return [];
+		try {
+			return activeBranch(parseTranscript(path));
+		} catch {
+			return []; // unreadable transcript: no evidence, not an error to the caller
+		}
+	};
+
+	/** D6: pending is the JSONL signal, and it rolls up to the parent (D1/D3). */
+	const pendingOf = async (paneId: string): Promise<boolean> => (await pendingQuestionnaire(await branchOf(paneId))) !== null;
+
+	const controls: Controls = {
+		prompt: async (pane, text) => {
+			const outcome = await deliverPrompt(pane, text, {
+				call: (m, p) => socket.call(m, p),
+				cliCall: defaultCliCall,
+				status: async (id) => paneById(id)?.status ?? "not_found",
+				branch: branchOf,
+				sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
+				now: Date.now,
+				queue,
+				log,
+			});
+			return outcome.ok ? { ok: true, proof: outcome.proof } : { ok: false, code: outcome.code, reason: outcome.reason };
+		},
+		answer: async (pane, answers) => {
+			const bridge = createQuestionnaireBridge(pane, {
+				call: (m, p) => socket.call(m, p),
+				branch: () => branchOf(pane),
+				sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
+				now: Date.now,
+				queue,
+				log,
+			});
+			const outcome = await bridge.answer(answers as readonly AnswerTarget[]);
+			return outcome.ok ? { ok: true, delivered: outcome.result } : { ok: false, code: outcome.code, reason: outcome.reason };
+		},
+		abort: async (pane) => {
+			const outcome = await abortRun(pane, { call: (m, p) => socket.call(m, p), branch: branchOf, log });
+			return outcome.ok ? { ok: true } : { ok: false, code: outcome.code, reason: outcome.reason };
+		},
+		// A model/thinking switch is a slash command through the SAME verified
+		// delivery loop as a prompt (D10: verified from the transcript afterwards).
+		setModel: async (pane, model) => controls.prompt(pane, `/model ${model}`),
+		setThinking: async (pane, level) => controls.prompt(pane, `/thinking ${level}`),
+		startSession: async (project, cwd, firstPrompt) => {
+			const outcome = await startSession(
+				{ project, cwd, firstPrompt },
+				{
+					call: (m, p) => socket.call(m, p),
+					start: async (name, paneId, argv, timeoutMs) => {
+						const reply = await socket.call("agent.start", { name, pane_id: paneId, argv, timeout_ms: timeoutMs });
+						return { ok: !("error" in reply), error: "error" in reply ? String(reply.error) : null };
+					},
+					agentSeen: async (paneId) => (await paneById(paneId)?.agentKind) !== undefined,
+					prompt: async (paneId, text) => {
+						const delivered = await controls.prompt(paneId, text);
+						return delivered.ok ? { ok: true } : { ok: false, code: delivered.code };
+					},
+					close: async (paneId) => (await socket.call("pane.close", { pane_id: paneId })) !== undefined,
+					workspaceId: async () => paneById(snapshot.panes[0]?.paneId ?? "")?.workspaceId,
+					random: Math.random,
+					log,
+				},
+			);
+			return outcome.ok ? { ok: true, pane: outcome.paneId, name: outcome.name } : { ok: false, code: outcome.code, reason: outcome.detail };
+		},
+		stopSession: async (pane, opts) => {
+			const outcome = await stopSession(
+				pane,
+				{ confirmed: opts.confirmed, force: opts.force },
+				{
+					call: (m, p) => socket.call(m, p),
+					status: async (id) => paneById(id)?.status ?? "not_found",
+					pending: pendingOf,
+					readLastLine: async (id) => {
+						const path = paneById(id)?.sessionPath;
+						if (!path) return null;
+						try {
+							const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
+							return lines.at(-1) ?? null;
+						} catch {
+							return null;
+						}
+					},
+					sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
+					now: Date.now,
+					log,
+				},
+			);
+			return outcome.ok
+				? { ok: true, stopped: outcome.stopped, paneClosed: outcome.paneClosed, stepsRun: outcome.stepsRun }
+				: { ok: false, code: outcome.code ?? "stop-failed", reason: outcome.detail };
+		},
+	};
+
+	// herdr's own events drive the SSE bus and the webhook's edge detection.
+	socket.onEvent((event) => {
+		publish("herdr", JSON.stringify({ event: event.name, pane: typeof event.data.pane_id === "string" ? event.data.pane_id : "" }));
+		void refresh();
+	});
+
+	const app: AppDeps = {
+		token: () => token,
+		trust: config.trust,
+		sessions: async () => {
+			await refresh();
+			const panes = await Promise.all(
+				snapshot.panes.map(async (raw: SnapshotPane) => {
+					const pane = raw;
+					const pending = await pendingOf(pane.paneId);
+					// D1's alert: the observation the webhook keys on, parent-rolled-up.
+					void webhook.observe({ pane: pane.paneId, session: pane.name ?? pane.label ?? "", label: pane.label ?? "", status: pane.status, pending });
+					return {
+						pane: pane.paneId,
+						status: pane.status,
+						label: pane.label ?? "",
+						name: pane.name ?? "",
+						cwd: pane.cwd ?? "",
+						sessionPath: pane.sessionPath ?? "",
+						pending,
+						busy: queue.busyInfo(pane.paneId),
+						controls: allowedControls({ status: pane.status, pending }),
+					};
+				}),
+			);
+			return { panes };
+		},
+		transcript: async (session) => {
+			const pane = snapshot.panes.find((p) => p.paneId === session || p.name === session || p.sessionPath === session);
+			if (!pane?.sessionPath) return { error: "not-found", session };
+			const branch = activeBranch(parseTranscript(pane.sessionPath));
+			return {
+				session: pane.sessionPath,
+				entries: capTail(branch, config.maxInitialEntries),
+				compaction: compactionBoundaryIndex(branch),
+				pending: await pendingOf(pane.paneId),
+			};
+		},
+		paneState: async (pane) => {
+			const found = paneById(pane) ?? (await refresh().then(() => paneById(pane)));
+			return { status: found?.status ?? "unknown", pending: await pendingOf(pane) };
+		},
+		controls,
+		events: { subscribe: (cb) => (clients.add(cb), () => clients.delete(cb)), ring },
+		exchangeCode: (code) => {
+			const result = enroll.consume(code);
+			return result.ok ? { ok: true } : { ok: false, reason: "reason" in result ? String(result.reason) : "invalid code" };
+		},
+		health: () => ({ daemonVersion: DAEMON_VERSION, webhookFailures: webhook.failures() }),
+		log,
+	};
+
+	const running = startServer({ config, app, webRoot: webDistDir(), log });
+	// `RunningServer` has no `ok` member, so the presence of one IS the refusal.
+	if ("ok" in running) {
+		socket.close();
+		return { fatal: { reason: running.reason, firewallHint: running.firewallHint } };
+	}
+	log(`web: ${running.url}`);
+	return {
+		server: {
+			close: () => {
+				running.close();
+				socket.close();
+			},
+		},
+	};
+}
+
 /** The startup order. Returns what the entrypoint must do, never a promise. */
 export function main(argv: readonly string[]): StartupOutcome {
 	if (argv.includes("--selftest")) return { stay: false, exitCode: selftest() };
@@ -285,9 +583,17 @@ export function main(argv: readonly string[]): StartupOutcome {
 	const lock = acquireLock({ probe: lockProbe(), now: Date.now, claim: claimLock, log });
 	if (lock.status === "already-running") return { stay: false, exitCode: 0 };
 
-	// 4. PHASE-F SEAM — `server.ts` binds here, after the lock is owned:
-	//      const server = serve({ endpoint, log });
-	let server: DaemonServer | undefined;
+	// 4. PHASE-F SEAM — the server binds here, after the lock is owned.
+	const served = serve({ endpoint, log });
+	if (served.fatal) {
+		// D2: a bind refusal is not a degraded start. Refuse, say why, and leave
+		// the lock honest for the next launcher check.
+		log(`web: refusing to start — ${served.fatal.reason}`);
+		if (served.fatal.firewallHint) log(`web: to serve on a LAN, run elevated: ${served.fatal.firewallHint}`);
+		dropLock();
+		return { stay: false, exitCode: 2 };
+	}
+	let server: DaemonServer | undefined = served.server;
 
 	// 5. The parent-count watchdog: exit after the grace at zero parents.
 	const watch = createLifetimeWatch({
