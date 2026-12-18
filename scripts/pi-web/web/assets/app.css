@@ -121,7 +121,9 @@ body {
 	padding: 0 4px;
 	border-radius: 9px;
 	background: var(--danger);
-	color: #fff;
+	/* Ink on --danger: #fff is low-contrast when a dark theme tints --danger
+	   light (#ff8a8a) — --bg is white on light themes, dark ink on dark ones. */
+	color: var(--bg);
 	font-size: 11px;
 	font-weight: 700;
 	display: flex;
@@ -208,6 +210,12 @@ body {
 	font-weight: 400;
 	padding: 4px 8px;
 	cursor: pointer;
+}
+
+/* iOS Safari zooms the page when a focused form control is under 16px — on a
+   coarse pointer the select gets the full size; desktop keeps the compact look. */
+@media (pointer: coarse) {
+	.theme-select { font-size: 16px; }
 }
 
 /* Phase E: rows are rounded boxes inset from the panel's edges (the reference's
@@ -601,21 +609,6 @@ dialog.modal {
 	text-align: left;
 	cursor: pointer;
 	transition: background-color var(--motion-hover-out) ease-out;
-}
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	width: 100%;
-	min-height: 36px;
-	padding: 4px 12px 4px 30px;
-	background: transparent;
-	border: none;
-	border-left: 3px solid transparent;
-	color: var(--text-muted);
-	font: inherit;
-	font-size: 12.5px;
-	text-align: left;
-	cursor: pointer;
 }
 .tree-chip:hover, .tree-chip:focus-visible { background: var(--bg-hover); }
 .tree-chip.pending { color: var(--warning); }

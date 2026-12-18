@@ -54,6 +54,7 @@ const ui = {
 	keepScroll: undefined, // scroll preservation across a reveal
 	transcriptNodes: new Map(), // Phase C: entry key → rendered node, reused across rebuilds
 	transcriptNodesScope: "", // the `${session}|${start}` the node cache belongs to
+	transcriptEntryNodes: new Map(), // payload index → the node drawn for it; the append path's in-place repaints key off this
 	transcriptShown: null, // Phase C: what the DOM currently shows (the append guard)
 	orphansOpen: false, // the one collapsible orphans group (D3)
 	sseAbort: undefined, // AbortController for the SSE reader loop
@@ -476,6 +477,7 @@ function renderTranscript() {
 	const scope = `${typeof t.session === "string" ? t.session : ""}|${start}`;
 	if (ui.transcriptNodesScope !== scope) {
 		ui.transcriptNodes.clear();
+		ui.transcriptEntryNodes.clear(); // the index → node map dies with the cache
 		ui.transcriptNodesScope = scope;
 	}
 
@@ -488,7 +490,13 @@ function renderTranscript() {
 	if (shown && shown.pane === state.selected && shown.session === t.session && shown.start === start && shown.cut === cut && shown.beforeWindow === beforeWindow && ui.keepScroll === undefined) {
 		const verdict = VM.transcriptAppend(shown.entries, entries, start);
 		if (verdict.mode === "append") {
-			for (let i = verdict.from; i < entries.length; i++) appendEntryNode(box, entries, i, ctx);
+			for (let i = verdict.from; i < entries.length; i++) {
+				appendEntryNode(box, entries, i, ctx);
+				// A tool_result appended for a call this window already painted
+				// repaints that card in place — pending → done. The result itself
+				// draws nothing: the card IS its row.
+				repaintPairedCard(entries, i, ctx, start);
+			}
 			ui.transcriptShown = { pane: state.selected, session: t.session, entries, start, cut, beforeWindow };
 			if (atBottom) requestAnimationFrame(() => {
 				box.scrollTop = box.scrollHeight;
@@ -497,6 +505,7 @@ function renderTranscript() {
 		}
 	}
 
+	ui.transcriptEntryNodes.clear(); // the full paint redraws every window index — resync the map
 	box.replaceChildren();
 	if (start > 0) {
 		const more = start;
@@ -681,11 +690,10 @@ function proseBlockNodes(text) {
 
 /**
  * Render markdown text into nodes: fences first (as code blocks), then the
- * block grammar over each prose run. `keepLineBreaks` makes paragraphs keep
- * their source line breaks — for payloads that ARE prose but must not reflow.
+ * block grammar over each prose run.
  * Images render as link labels (see inlineTokens): this never emits an <img>.
  */
-function markdownNode(text, { keepLineBreaks = false } = {}) {
+function markdownNode(text) {
 	const frag = document.createDocumentFragment();
 	for (const part of VM.splitFences(typeof text === "string" ? text : "")) {
 		if (part.kind === "code") {
@@ -693,7 +701,6 @@ function markdownNode(text, { keepLineBreaks = false } = {}) {
 			continue;
 		}
 		for (const node of proseBlockNodes(part.text)) {
-			if (keepLineBreaks && node.nodeName === "P") node.style.whiteSpace = "pre-wrap";
 			frag.append(node);
 		}
 	}
@@ -726,6 +733,18 @@ function codeBlockNode(lang, source) {
 }
 
 /**
+ * A payload ts to a short local time ("HH:MM"): the meta line is a glance, not
+ * a log. Anything Date cannot parse stays the raw string — an odd ts still
+ * shows something honest.
+ */
+function shortTime(ts) {
+	const date = new Date(ts);
+	if (Number.isNaN(date.getTime())) return ts;
+	const pad = (n) => String(n).padStart(2, "0");
+	return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
  * The 11px dim meta line under a message: model · duration · tool-call count
  * · timestamp. Every piece is optional; the line is omitted entirely when
  * there is nothing to say.
@@ -737,7 +756,7 @@ function metaLine(d) {
 	if (dur) bits.push(dur);
 	const calls = Array.isArray(d.toolCalls) ? d.toolCalls.length : 0;
 	if (calls > 0) bits.push(`${calls} tool call${calls > 1 ? "s" : ""}`);
-	if (d.ts) bits.push(d.ts);
+	if (d.ts) bits.push(shortTime(d.ts));
 	if (bits.length === 0) return null;
 	return el("div", { class: "entry-meta", text: bits.join(" · ") });
 }
@@ -851,6 +870,9 @@ function transcriptNodeKey(entry, i, ctx) {
  * entry that renders nothing (an assistant turn with no prose, thinking, and
  * no tool calls; a tool_result consumed by a card) is skipped and not cached:
  * a null node is not a node.
+ * Every drawn node is also recorded in
+ * ui.transcriptEntryNodes by payload index, so the append path can replace a
+ * paired tool card's node in place when its result lands.
  */
 function appendEntryNode(box, entries, i, ctx) {
 	const key = transcriptNodeKey(entries[i], i, ctx);
@@ -861,6 +883,52 @@ function appendEntryNode(box, entries, i, ctx) {
 		ui.transcriptNodes.set(key, node);
 	}
 	box.append(node);
+	ui.transcriptEntryNodes.set(i, node); // index → node: repaintPairedCard replaces a card in place
+}
+
+/**
+ * The append path's pairing half: a newly appended tool_result whose call
+ * already drew a card repaints that card IN PLACE — pending → done. Without
+ * this the card would stay "pending" forever: appendEntryNode only paints the
+ * new indices, and the result itself is consumed by the card (entryNode
+ * returns null for it), so nothing on screen would change when it lands.
+ *
+ * The card's node key folds the pairing (transcriptNodeKey), so the stale key
+ * — the one the pending node is cached under — is deleted and the rebuilt node
+ * cached under the new one; the old DOM node is replaced via replaceWith and
+ * the index → node map follows it. Several results in one batch each repaint
+ * their own card; a second result for an already-repaired call simply repaints
+ * it again with the fuller pairing.
+ */
+function repaintPairedCard(entries, resultIndex, ctx, start) {
+	const entry = entries[resultIndex];
+	if (!entry || entry.kind !== "tool_result") return;
+	const id = typeof entry.toolCallId === "string" ? entry.toolCallId : "";
+	if (!id || !ctx.carded.has(id)) return; // an orphan result renders its own row instead
+	// The call's assistant entry sits inside the rendered window — carded is
+	// built from exactly [start, entries.length) — so the scan always finds it.
+	let j = -1;
+	for (let k = start; k < resultIndex; k++) {
+		const cand = entries[k];
+		if (cand && cand.kind === "message" && Array.isArray(cand.toolCalls) && cand.toolCalls.some((c) => c && c.id === id)) {
+			j = k;
+			break;
+		}
+	}
+	if (j < 0) return;
+	const oldNode = ui.transcriptEntryNodes.get(j);
+	if (!oldNode) return; // the call drew no node in this window — nothing to repaint
+	const newNode = entryNode(entries[j], ctx);
+	if (!newNode) return; // defensive: an entry with tool calls always draws a node
+	// Retire the stale key — the pairing as it was when the node was cached,
+	// this call's slot still "0" — so the old node is never reused, then cache
+	// the rebuilt node under its new key and swap it into the DOM.
+	const staleResults = new Map(ctx.results);
+	staleResults.delete(id);
+	ui.transcriptNodes.delete(transcriptNodeKey(entries[j], j, { results: staleResults, carded: ctx.carded }));
+	ui.transcriptNodes.set(transcriptNodeKey(entries[j], j, ctx), newNode);
+	ui.transcriptEntryNodes.set(j, newNode);
+	oldNode.replaceWith(newNode);
 }
 
 function entryNode(entry, ctx) {
@@ -887,13 +955,19 @@ function entryNode(entry, ctx) {
 			if (!prose && !thinking && cards.length === 0) return meta;
 			return el("div", { class: "entry assistant" }, [meta, thinking, prose, ...cards].filter(Boolean));
 		}
-		case "tool-result":
+		case "tool-result": {
 			// A result whose call drew a card in this paint is consumed by it —
 			// the card IS the row now. Orphans (no matching call in the payload,
 			// or the matching call sits before the rendered window) still render
-			// their own row.
+			// their own row — named, with the result text and an error flag, so
+			// the row is never an empty shell.
 			if (ctx && typeof d.toolCallId === "string" && ctx.results.has(d.toolCallId) && ctx.carded.has(d.toolCallId)) return null;
-			return el("details", { class: "collapse entry" }, [el("summary", { text: `tool result${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}` }), el("div", { class: "body", text: d.toolCallId || "" })]);
+			const label = [d.toolName, d.resultText].filter((s) => typeof s === "string" && s.length > 0).join(" — ");
+			return el("details", { class: "collapse entry" }, [
+				el("summary", { text: `tool result${d.toolName ? ` · ${d.toolName}` : ""}${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}${d.isError === true ? " · error" : ""}` }),
+				el("div", { class: "body", dir: "auto", text: label || d.toolCallId || "" }),
+			]);
+		}
 		case "system":
 			return el("details", { class: "collapse entry" }, [el("summary", { text: "system" }), el("div", { class: "body", text: d.text })]);
 		case "model":
@@ -959,6 +1033,7 @@ function selectPane(paneId) {
 	ui.transcriptError = "";
 	ui.transcriptShown = null; // the DOM no longer shows the previous pane's entries
 	ui.transcriptNodes.clear(); // node keys are per session — never reuse across panes
+	ui.transcriptEntryNodes.clear(); // the index → node map dies with the cache
 	ui.transcriptNodesScope = "";
 	closeTree();
 	render();

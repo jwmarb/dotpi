@@ -782,12 +782,15 @@ export function safeUrl(raw) {
 	return proto === "http:" || proto === "https:" || proto === "mailto:" ? url.href : null;
 }
 
-const INLINE_CODE_RE = /^(`+)([^`]+)\1(?!`)/;
-const INLINE_IMAGE_RE = /^!\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/;
-const INLINE_LINK_RE = /^\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/;
-const INLINE_BOLD_RE = /^(\*\*|__)(?=\S)([\s\S]*?\S)\1/;
-const INLINE_EM_STAR_RE = /^\*(?=\S)([^*]*?\S)\*/;
-const INLINE_EM_UNDER_RE = /^_(?=\S)([^_]*?\S)_(?!\w)/;
+// The inline-token regexes, all STICKY (`y`): inlineTokens matches them at an
+// explicit `lastIndex` (the `at` helper below) instead of re-slicing the source
+// per character — identical matches, one pass instead of O(n²) slices.
+const INLINE_CODE_RE = /(`+)([^`]+)\1(?!`)/y;
+const INLINE_IMAGE_RE = /!\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/y;
+const INLINE_LINK_RE = /\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)(?:\s+"[^"]*")?\s*\)/y;
+const INLINE_BOLD_RE = /(\*\*|__)(?=\S)([\s\S]*?\S)\1/y;
+const INLINE_EM_STAR_RE = /\*(?=\S)([^*]*?\S)\*/y;
+const INLINE_EM_UNDER_RE = /_(?=\S)([^_]*?\S)_(?!\w)/y;
 
 /**
  * Tokenize one line of inline markdown: code spans, images, links, bold,
@@ -818,31 +821,37 @@ export function inlineTokens(line) {
 			buf = "";
 		}
 	};
+	// Sticky-flag matching at position i — the exact equivalent of the old
+	// `RE.exec(src.slice(i))` per character, without the per-character slice.
+	const at = (re) => {
+		re.lastIndex = i;
+		return re.exec(src);
+	};
+
 	while (i < src.length) {
-		const rest = src.slice(i);
 		const c = src[i];
 		let m;
-		if (c === "`" && (m = INLINE_CODE_RE.exec(rest))) {
+		if (c === "`" && (m = at(INLINE_CODE_RE))) {
 			flush();
 			push("code", m[2]);
 			i += m[0].length;
-		} else if (c === "!" && (m = INLINE_IMAGE_RE.exec(rest))) {
+		} else if (c === "!" && (m = at(INLINE_IMAGE_RE))) {
 			flush();
 			push("link", m[1] || m[2], safeUrl(m[2]) ?? undefined);
 			i += m[0].length;
-		} else if (c === "[" && (m = INLINE_LINK_RE.exec(rest))) {
+		} else if (c === "[" && (m = at(INLINE_LINK_RE))) {
 			flush();
 			push("link", m[1], safeUrl(m[2]) ?? undefined);
 			i += m[0].length;
-		} else if ((c === "*" || c === "_") && (m = INLINE_BOLD_RE.exec(rest))) {
+		} else if ((c === "*" || c === "_") && (m = at(INLINE_BOLD_RE))) {
 			flush();
 			push("bold", m[2]);
 			i += m[0].length;
-		} else if (c === "*" && (m = INLINE_EM_STAR_RE.exec(rest))) {
+		} else if (c === "*" && (m = at(INLINE_EM_STAR_RE))) {
 			flush();
 			push("em", m[1]);
 			i += m[0].length;
-		} else if (c === "_" && (i === 0 || !/\w/.test(src[i - 1])) && (m = INLINE_EM_UNDER_RE.exec(rest))) {
+		} else if (c === "_" && (i === 0 || !/\w/.test(src[i - 1])) && (m = at(INLINE_EM_UNDER_RE))) {
 			flush();
 			push("em", m[1]);
 			i += m[0].length;

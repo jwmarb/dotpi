@@ -56,7 +56,6 @@ import {
 	safeUrl,
 	shortCwd,
 	serializeSubagentsToggle,
-	shortCwd,
 	splitDiffLines,
 	splitFences,
 	splitRow,

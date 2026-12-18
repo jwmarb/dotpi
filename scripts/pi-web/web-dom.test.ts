@@ -1,0 +1,531 @@
+/**
+ * Tests for scripts/pi-web/web/assets/app.js — the F2 SPA's shell — driven
+ * through a minimal DOM shim: boot → fetchSessions → connectEvents (SSE) →
+ * fetchTranscript → renderTranscript, including the INCREMENTAL append path a
+ * live session rides.
+ *
+ * Adopted from a throwaway DOM-shim smoke (its markdown/XSS/copy/meta checks
+ * are kept, adapted to the shipped markup) and extended to pin the reviewer's
+ * critical finding: a tool card painted "pending" must repaint "done" IN PLACE
+ * when its tool_result arrives on a later append — the result folded into the
+ * card, never a separate row, no duplicate nodes, nothing else rebuilt, scroll
+ * stable. Two results in one batch paint two cards flipping in one pass.
+ *
+ * Determinism notes (this runs inside the grouped `bun test scripts/pi-web/`):
+ *   - boot()'s 30 s poll is a stubbed setInterval: no interval handle survives.
+ *   - The SSE stream enqueues its one `append` frame synchronously and then
+ *     stays open on a pending read — a promise, not a handle, so nothing keeps
+ *     the runner alive. The refetch it schedules rides the app's own 600 ms
+ *     setTimeout, which the bounded `until` polls below observe; no fixed sleeps.
+ *   - Globals are installed in beforeAll and restored descriptor-exact in
+ *     afterAll, so no shim leaks into the other suites of the grouped run.
+ *
+ * Run from the repo root: `bun test scripts/pi-web/web-dom.test.ts`
+ * (auto-discovered by scripts/check.sh).
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+
+// ---------------------------------------------------------------- DOM shim
+class DomNode {}
+
+class TextNode extends DomNode {
+	_text: string;
+	parentNode: El | TextNode | null = null;
+	constructor(text: string) {
+		super();
+		this.nodeName = "#text";
+		this.nodeType = 3;
+		this._text = String(text);
+	}
+	get textContent() {
+		return this._text;
+	}
+	set textContent(v: string) {
+		this._text = String(v);
+	}
+}
+
+class El extends DomNode {
+	tagName: string;
+	nodeName: string;
+	nodeType = 1;
+	children: (El | TextNode)[] = [];
+	attributes: Record<string, string> = {};
+	style: Record<string, string> = {};
+	dataset: Record<string, string> = {};
+	listeners: Record<string, ((ev: unknown) => void)[]> = {};
+	_text = "";
+	_classes = new Set<string>();
+	parentNode: El | TextNode | null = null;
+	hidden = false;
+	value = "";
+	disabled = false;
+	title = "";
+	placeholder = "";
+	open = false;
+	scrollTop = 0;
+	scrollHeight = 0;
+	clientHeight = 0;
+	content: unknown = null; // <template> only
+
+	constructor(tag: string) {
+		super();
+		this.tagName = tag;
+		this.nodeName = tag.startsWith("#") ? tag : tag.toUpperCase();
+	}
+	get className() {
+		return [...this._classes].join(" ");
+	}
+	set className(v: string) {
+		this._classes = new Set(String(v).split(/\s+/).filter(Boolean));
+	}
+	get classList() {
+		const self = this;
+		return {
+			add: (...c: string[]) => c.forEach((x) => self._classes.add(x)),
+			remove: (...c: string[]) => c.forEach((x) => self._classes.delete(x)),
+			contains: (c: string) => self._classes.has(c),
+			toggle: (c: string, force?: boolean) => {
+				const want = force === undefined ? !self._classes.has(c) : !!force;
+				if (want) self._classes.add(c);
+				else self._classes.delete(c);
+				return want;
+			},
+		};
+	}
+	get textContent() {
+		return this._text + this.children.map((c) => c.textContent).join("");
+	}
+	set textContent(v: string) {
+		this._text = String(v);
+	}
+	get firstElementChild() {
+		return this.children[0] ?? null;
+	}
+	append(...kids: (El | TextNode)[]) {
+		for (const kid of kids) {
+			if (kid instanceof El && kid.nodeName === "#fragment") {
+				for (const child of [...kid.children]) this.append(child);
+				kid.children = [];
+				continue;
+			}
+			this.children.push(kid);
+			kid.parentNode = this;
+		}
+	}
+	replaceChildren() {
+		for (const c of this.children) c.parentNode = null;
+		this.children = [];
+	}
+	setAttribute(k: string, v: string) {
+		this.attributes[k] = String(v);
+	}
+	getAttribute(k: string) {
+		return this.attributes[k] ?? null;
+	}
+	removeAttribute(k: string) {
+		delete this.attributes[k];
+	}
+	addEventListener(type: string, fn: (ev: unknown) => void) {
+		(this.listeners[type] ??= []).push(fn);
+	}
+	dispatch(type: string, ev: unknown = {}) {
+		for (const fn of this.listeners[type] ?? []) fn(ev);
+	}
+	focus() {}
+	showModal() {
+		this.open = true;
+	}
+	close() {
+		this.open = false;
+	}
+	/** Real detachment — a no-op would hang the toasts' trim loop. */
+	remove() {
+		const p = this.parentNode;
+		if (!p) return;
+		const ix = p.children.indexOf(this);
+		if (ix >= 0) p.children.splice(ix, 1);
+		this.parentNode = null;
+	}
+	/** The DOM swap the append path's card repaint rides on. */
+	replaceWith(...nodes: (El | TextNode)[]) {
+		const p = this.parentNode;
+		if (!p) return;
+		const ix = p.children.indexOf(this);
+		if (ix < 0) return;
+		p.children.splice(ix, 1, ...nodes);
+		this.parentNode = null;
+		for (const n of nodes) n.parentNode = p;
+	}
+	cloneNode() {
+		return new El(this.tagName);
+	}
+	querySelector() {
+		return new El("div");
+	}
+	// test helper: every descendant (and self's children) matching pred
+	queryAll(pred: (n: El) => boolean, out: El[] = []) {
+		for (const child of this.children) {
+			if (child instanceof El) {
+				if (pred(child)) out.push(child);
+				child.queryAll(pred, out);
+			}
+		}
+		return out;
+	}
+}
+
+// ---------------------------------------------------------------- fixtures
+const ASSISTANT_TEXT = [
+	"# Title",
+	"",
+	"some **bold** and `code` and [bad](javascript:alert(1)) and [good](https://ok.example/x)",
+	"",
+	"- [ ] todo",
+	"- [x] done",
+	"",
+	"> quoted line",
+	"",
+	"| a | b |",
+	"| --- | --- |",
+	"| 1 | 2 |",
+	"",
+	"---",
+	"",
+	"```ts",
+	"const x = 1;",
+	"```",
+	"",
+	"1. one",
+	"2. two",
+].join("\n");
+
+/** A real ISO ts — exercises metaLine's short local time (HH:MM). */
+const ISO_TS = "2026-12-18T10:30:00.000Z";
+
+// Paint 1: the assistant turns' calls are UNANSWERED — both cards pending —
+// plus one orphan tool_result (no matching call in the payload) and one empty
+// assistant turn (meta-only row). The tail is the last entry, so paint 2's
+// appended results extend the window purely at the tail (the append path).
+const ENTRIES = [
+	{ kind: "compaction", ts: "t0", id: "e0", tokensBefore: 99 },
+	{ kind: "message", role: "user", ts: "t1", id: "e1", text: "# not a heading\n<img src=x onerror=alert(1)>" },
+	{ kind: "message", role: "assistant", ts: "t2", id: "e2", model: "qwen/qwen4", durationMs: 4200, text: ASSISTANT_TEXT, toolCalls: [{ id: "c1", name: "bash", arguments: { command: "ls -la" } }] },
+	{ kind: "message", role: "assistant", ts: "t3", id: "e6", toolCalls: [{ id: "c2", name: "read", arguments: { file: "C:\\x\\notes.txt" } }] },
+	{ kind: "message", role: "assistant", ts: ISO_TS, id: "e4" },
+	{ kind: "tool_result", ts: "t8", id: "e8", toolCallId: "cX", toolName: "bash", content: "ORPHAN_OUT", durationMs: 5, isError: true },
+];
+const PAYLOAD = { session: "sess-1", entries: ENTRIES, compaction: 0, pending: false };
+// Paint 2: ONE batch with TWO results (c1 and c2 — several repaints in one
+// pass) plus a new user turn. Pure tail-extension of PAYLOAD, index by index.
+const PAYLOAD2 = {
+	session: "sess-1",
+	entries: [
+		...ENTRIES,
+		{ kind: "tool_result", ts: "t5", id: "e3", toolCallId: "c1", toolName: "bash", content: "RESULT_C1", durationMs: 12 },
+		{ kind: "tool_result", ts: "t6", id: "e7", toolCallId: "c2", toolName: "read", content: "RESULT_C2", durationMs: 34 },
+		{ kind: "message", role: "user", ts: "t7", id: "e5", text: "second wave" },
+	],
+	compaction: 0,
+	pending: false,
+};
+
+const PANE = {
+	pane: "w1:p1",
+	status: "idle",
+	label: "pi",
+	name: "pi-a1b2",
+	cwd: "C:\\x",
+	sessionPath: "C:\\x\\s.jsonl",
+	pending: false,
+	busy: { busy: false, reason: "idle", queueDepth: 0 },
+	controls: {},
+};
+
+// ------------------------------------------------------------------- shim
+const byId = new Map<string, El>();
+let metaColorEl: El;
+const copied: string[] = [];
+let transcriptCalls = 0;
+
+const json = (payload: unknown, status = 200) => ({ status, ok: status === 200, json: async () => payload });
+
+/**
+ * The SSE stream: ONE `append` frame for the selected pane, enqueued
+ * synchronously — the daemon's growth signal with no timer behind it. The
+ * stream then stays open on a pending read: the app's reader loop suspends on
+ * a promise (no handle), so the runner can exit. The frame drives
+ * scheduleRefresh/scheduleTranscript, which refetch; the second fetch returns
+ * the EXTENDED payload, so renderTranscript must take the incremental path.
+ */
+const sseBody = new ReadableStream({
+	start(controller) {
+		controller.enqueue(new TextEncoder().encode("event: append\ndata: {\"pane\":\"w1:p1\",\"kind\":\"append\"}\n\n"));
+	},
+});
+
+const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+function overrideGlobal(name: string, value: unknown) {
+	savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+	Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: true });
+}
+function restoreShim() {
+	for (const [name, desc] of savedGlobals) {
+		if (desc === undefined) delete (globalThis as Record<string, unknown>)[name];
+		else Object.defineProperty(globalThis, name, desc);
+	}
+	savedGlobals.clear();
+}
+
+function installShim() {
+	metaColorEl = new El("meta");
+	const store = new Map([["pi-web.selected", "w1:p1"]]);
+
+	const documentShim = {
+		createElement: (tag: string) => new El(tag),
+		createTextNode: (s: string) => new TextNode(s),
+		createDocumentFragment: () => new El("#fragment"),
+		getElementById: (id: string) => {
+			if (!byId.has(id)) byId.set(id, new El("div"));
+			return byId.get(id)!;
+		},
+		// The stable theme-color meta lets the test pin app.js's meta sync;
+		// every other selector is a throwaway (only .tree-head is queried).
+		querySelector: (sel: string) => (sel === 'meta[name="theme-color"]' ? metaColorEl : new El("div")),
+		addEventListener: () => {},
+		documentElement: new El("html"),
+		body: new El("body"),
+		title: "",
+	};
+	const tabTpl = new El("template");
+	tabTpl.content = { firstElementChild: new El("div") };
+	byId.set("tab-tpl", tabTpl);
+
+	overrideGlobal("Node", DomNode);
+	overrideGlobal("document", documentShim);
+	overrideGlobal("window", { matchMedia: () => ({ matches: true, addEventListener: () => {} }), innerHeight: 800 });
+	overrideGlobal("localStorage", {
+		getItem: (k: string) => store.get(k) ?? null,
+		setItem: (k: string, v: string) => void store.set(k, String(v)),
+		removeItem: (k: string) => void store.delete(k),
+	});
+	overrideGlobal("navigator", { clipboard: { writeText: (s: string) => (copied.push(s), Promise.resolve()) } });
+	overrideGlobal("location", { hash: "", pathname: "/", search: "" });
+	overrideGlobal("history", { replaceState: () => {} });
+	overrideGlobal("requestAnimationFrame", (fn: () => void) => (fn(), 0));
+	overrideGlobal("fetch", async (url: unknown) => {
+		const u = String(url);
+		if (u === "/api/sessions") return json({ panes: [PANE] });
+		if (u.startsWith("/api/transcript")) {
+			transcriptCalls++;
+			return json(transcriptCalls === 1 ? PAYLOAD : PAYLOAD2);
+		}
+		if (u === "/api/events") return { status: 200, ok: true, body: sseBody };
+		return json(null, 404);
+	});
+	// boot()'s 30 s poll is the one timer that must never run in a test: the
+	// stub leaves no interval handle behind (setTimeout stays real — the
+	// app's own refresh debounce is what the `until` polls below observe).
+	overrideGlobal("setInterval", () => 0);
+}
+
+// ------------------------------------------------------------ drive + wait
+const box = () => byId.get("transcript")!;
+const allNodes = (pred: (n: El) => boolean) => box().queryAll(pred);
+const byClass = (c: string) => allNodes((n) => n._classes.has(c));
+const byTag = (t: string) => allNodes((n) => n.nodeName === t);
+const cards = () => byClass("toolcard");
+
+/** Bounded poll: no fixed sleeps, no unref'd timers — a deadline or a throw. */
+async function until(pred: () => boolean, what: string, timeoutMs = 4000) {
+	const deadline = Date.now() + timeoutMs;
+	while (!pred()) {
+		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+		await new Promise((r) => setTimeout(r, 10));
+	}
+}
+
+interface Paint {
+	childCount: number;
+	scrollTop: number;
+	kids: El[];
+	cards: El[];
+	text: string;
+}
+function snapshot(): Paint {
+	return {
+		childCount: box().children.length,
+		scrollTop: box().scrollTop,
+		kids: [...box().children],
+		cards: cards(),
+		text: box().textContent,
+	};
+}
+/** Standalone tool-result rows: a top-level <details> summarised "tool result…". */
+const resultRows = (paint: Paint) =>
+	paint.kids.filter((k) => k instanceof El && k.nodeName === "DETAILS" && (k.firstElementChild?.textContent ?? "").startsWith("tool result"));
+
+const cardText = (card: El, cls: string) => card.queryAll((n) => n._classes.has(cls))[0]?.textContent ?? "";
+
+let firstPaint!: Paint;
+let secondPaint!: Paint;
+
+beforeAll(async () => {
+	installShim();
+	await import("./web/assets/app.js");
+	await until(() => byClass("boundary").length === 1, "the first paint");
+	firstPaint = snapshot();
+	// The SSE `append` frame drove the app's own 600 ms refetch: PAYLOAD2 —
+	// both results + the new user turn — must ride the incremental path and
+	// repaint the two pending cards in place.
+	await until(() => cards()[0]?.getAttribute("data-state") === "done", "the first card to repaint done");
+	secondPaint = snapshot();
+});
+
+afterAll(() => restoreShim());
+
+// ------------------------------------------------- paint 1: the first render
+describe("first paint — pending cards and the shipped markup", () => {
+	test("draws the entry tree: boundary + five entry rows", () => {
+		expect(firstPaint.childCount).toBe(6);
+		expect(firstPaint.kids[0]?._classes.has("boundary")).toBe(true);
+		expect(firstPaint.kids[1]?._classes.has("user")).toBe(true);
+		expect(firstPaint.kids[2]?._classes.has("assistant")).toBe(true);
+		expect(firstPaint.kids[3]?._classes.has("assistant")).toBe(true);
+		expect(firstPaint.kids[4]?._classes.has("entry-meta")).toBe(true);
+		expect(firstPaint.kids[5]?._classes.has("collapse")).toBe(true);
+	});
+
+	test("both tool cards exist and are PENDING (no result in the payload yet)", () => {
+		expect(firstPaint.cards.length).toBe(2);
+		expect(firstPaint.cards[0]?.getAttribute("data-state")).toBe("pending");
+		expect(firstPaint.cards[1]?.getAttribute("data-state")).toBe("pending");
+		expect(cardText(firstPaint.cards[0]!, "toolcard-name")).toBe("bash");
+		expect(cardText(firstPaint.cards[1]!, "toolcard-name")).toBe("read");
+	});
+
+	test("the two card-bearing turns are .entry.assistant; the empty turn is meta-only", () => {
+		expect(byClass("assistant").length).toBe(2);
+	});
+
+	test("markdown: headings, bold, inline code, task list, quote, table, hr, lists", () => {
+		expect(byTag("H1").length).toBe(1);
+		expect(byTag("H1")[0]!.textContent).toContain("Title");
+		expect(byTag("STRONG").length).toBe(1);
+		expect(byTag("STRONG")[0]!.textContent).toBe("bold");
+		expect(byClass("md-inline-code").length).toBe(1);
+		expect(byClass("md-task-list").length).toBe(1);
+		expect(byClass("task-check").length).toBe(2);
+		expect(byClass("task-check").some((s) => s._classes.has("done") && s.textContent === "✓")).toBe(true);
+		expect(byTag("BLOCKQUOTE").length).toBe(1);
+		expect(byClass("md-table-wrap").length).toBe(1);
+		expect(byTag("TH").length).toBe(2);
+		expect(byTag("TD").length).toBe(2);
+		expect(byTag("HR").length).toBe(1);
+		expect(byTag("OL").length).toBe(1);
+		expect(byTag("UL").length).toBe(1);
+	});
+
+	test("XSS is inert: no <img>, no <input> in prose, the payload string stays text", () => {
+		expect(byTag("IMG").length).toBe(0);
+		expect(byClass("md").every((md) => md.queryAll((n) => n.nodeName === "INPUT").length === 0)).toBe(true);
+		expect(allNodes((n) => (n._text ?? "").includes("<img src=x onerror=alert(1)>")).length).toBe(1);
+		expect(firstPaint.text.includes("(no prose in the payload)")).toBe(false);
+	});
+
+	test("exactly one anchor, and it is the safe URL; no unsafe href anywhere", () => {
+		const anchors = byTag("A");
+		expect(anchors.length).toBe(1);
+		expect(anchors[0]!.getAttribute("href")).toBe("https://ok.example/x");
+		expect(anchors[0]!.getAttribute("target")).toBe("_blank");
+		expect(anchors[0]!.getAttribute("rel")).toBe("noopener noreferrer");
+		expect(anchors.every((a) => !/^(javascript|data|vbscript):/i.test(a.getAttribute("href") ?? "") && !a.getAttribute("href")?.startsWith("//"))).toBe(true);
+	});
+
+	test("code block: lang label, body, and a working Copy button", () => {
+		const blocks = byClass("codeblock");
+		expect(blocks.length).toBe(1);
+		expect(cardText(blocks[0]!, "codeblock-lang")).toBe("ts");
+		expect(blocks[0]!.queryAll((n) => n.nodeName === "CODE")[0]!.textContent).toBe("const x = 1;");
+		const copyBtns = byClass("codeblock-copy");
+		expect(copyBtns.length).toBe(1);
+		expect(copyBtns[0]!.nodeName).toBe("BUTTON");
+		copyBtns[0]!.dispatch("click"); // the shim's clipboard records synchronously
+		expect(copied.length).toBe(1);
+		expect(copied[0]).toBe("const x = 1;");
+	});
+
+	test("meta lines: model · duration · calls, raw ts fallback, and HH:MM for a parseable ts", () => {
+		const metas = byClass("entry-meta");
+		expect(metas.length).toBeGreaterThanOrEqual(2);
+		expect(metas.some((m) => m.textContent.includes("qwen/qwen4") && m.textContent.includes("4.2 s") && m.textContent.includes("1 tool call") && m.textContent.includes("t2"))).toBe(true);
+		// "t2" is not a Date — the raw string survives. The ISO ts becomes a
+		// short LOCAL time; compute the expectation the same way the app does.
+		const d = new Date(ISO_TS);
+		const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+		expect(firstPaint.kids[4]!.textContent).toBe(hhmm);
+		expect(firstPaint.kids[4]!.textContent.includes("2026-12-18")).toBe(false);
+	});
+
+	test("user body keeps raw text (no markdown pass)", () => {
+		expect(allNodes((n) => n._classes.has("body") && n.textContent.startsWith("# not a heading")).length).toBe(1);
+	});
+
+	test("the orphan tool result renders a named row — text, duration, error flag", () => {
+		const rows = resultRows(firstPaint);
+		expect(rows.length).toBe(1); // the orphan; the paired results are not rows
+		expect(rows[0]!.firstElementChild?.textContent).toBe("tool result · bash · 5 ms · error");
+		expect(rows[0]!.children[1]?.textContent).toBe("bash — ORPHAN_OUT");
+	});
+
+	test("app.js syncs the theme-color meta to the resolved theme", () => {
+		// The shim prefers dark, the preference is "auto" → theme "dark" →
+		// view-model's THEME_META_COLORS value for dark.
+		expect(metaColorEl.getAttribute("content")).toBe("#1a1a1a");
+	});
+});
+
+// --------------------------------------------- paint 2: the append + repaint
+describe("append path — cards repaint in place when results land", () => {
+	test("the append path fired (a second transcript fetch happened)", () => {
+		expect(transcriptCalls).toBeGreaterThanOrEqual(2);
+	});
+
+	test("both cards flipped pending → done, as NEW nodes carrying their result", () => {
+		expect(secondPaint.cards.length).toBe(2); // no duplicate cards
+		expect(secondPaint.cards[0]).not.toBe(firstPaint.cards[0]);
+		expect(secondPaint.cards[1]).not.toBe(firstPaint.cards[1]);
+		expect(secondPaint.cards[0]!.getAttribute("data-state")).toBe("done");
+		expect(secondPaint.cards[1]!.getAttribute("data-state")).toBe("done");
+		expect(cardText(secondPaint.cards[0]!, "toolcard-result")).toBe("RESULT_C1");
+		expect(cardText(secondPaint.cards[0]!, "toolcard-dur")).toBe("12 ms");
+		expect(cardText(secondPaint.cards[1]!, "toolcard-result")).toBe("RESULT_C2");
+		expect(cardText(secondPaint.cards[1]!, "toolcard-dur")).toBe("34 ms");
+	});
+
+	test("the results are NOT separate rows — the cards ARE their rows", () => {
+		expect(resultRows(secondPaint).length).toBe(1); // still only the orphan
+		expect(secondPaint.text.includes("RESULT_C1")).toBe(true);
+		expect(secondPaint.text.includes("RESULT_C2")).toBe(true);
+	});
+
+	test("the repaint replaced the assistant nodes in place; everything else kept identity", () => {
+		expect(secondPaint.childCount).toBe(firstPaint.childCount + 1); // exactly the new user turn
+		expect(secondPaint.kids[0]).toBe(firstPaint.kids[0]); // boundary untouched
+		expect(secondPaint.kids[1]).toBe(firstPaint.kids[1]); // user turn untouched
+		expect(secondPaint.kids[2]).not.toBe(firstPaint.kids[2]); // c1's entry: replaced…
+		expect(secondPaint.kids[3]).not.toBe(firstPaint.kids[3]); // c2's entry: replaced…
+		expect(secondPaint.kids[2]?._classes.has("assistant")).toBe(true); // …in place, same slot
+		expect(secondPaint.kids[3]?._classes.has("assistant")).toBe(true);
+		expect(secondPaint.kids[4]).toBe(firstPaint.kids[4]); // empty turn untouched
+		expect(secondPaint.kids[5]).toBe(firstPaint.kids[5]); // orphan row untouched
+	});
+
+	test("the appended tail entry rendered; scroll stable; no window drift", () => {
+		expect(secondPaint.kids[6]?._classes.has("user")).toBe(true);
+		expect(secondPaint.text.includes("second wave")).toBe(true);
+		expect(secondPaint.scrollTop).toBe(firstPaint.scrollTop); // the swap adds no scroll drift
+		expect(byClass("boundary").length).toBe(1);
+		expect(byClass("load-earlier").length).toBe(0);
+	});
+});

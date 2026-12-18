@@ -21,6 +21,12 @@
 				var r = document.documentElement;
 				r.dataset.theme = t;
 				r.classList.toggle("dark", ["dark", "pine", "slate", "dusk", "ember", "contrast-dark", "zenburn"].includes(t));
+				// The browser chrome follows the palette, not the old navy default:
+				// mirror view-model.js's THEME_META_COLORS (each theme's --bg), so a
+				// reload on light isn't dark-framed before app.js even loads.
+				var mc = { light: "#ffffff", dark: "#1a1a1a", mist: "#f4f8f7", rose: "#fcf7f8", pine: "#19201f", sand: "#faf6ee", slate: "#161b26", dusk: "#1e1a24", lilac: "#f8f6fc", ember: "#1f1a16", "contrast-light": "#ffffff", "contrast-dark": "#000000", zenburn: "#3f3f3f" };
+				var meta = document.querySelector('meta[name="theme-color"]');
+				if (meta) meta.setAttribute("content", mc[t] || "#1a1a1a");
 			})();
 		</script>
 		<link rel="stylesheet" href="/assets/themes.css" />

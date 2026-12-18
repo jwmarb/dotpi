@@ -22,7 +22,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { THEME_IDS } from "./web/assets/view-model.js";
+import { THEME_DARK_IDS, THEME_IDS, themeMetaColor } from "./web/assets/view-model.js";
 
 // ---------------------------------------------------------------------------
 // Parsing — read the real stylesheet, no fixture
@@ -109,4 +109,50 @@ describe("themes.css contrast gate", () => {
 			}
 		});
 	}
+});
+
+// ---------------------------------------------------------------------------
+// The pre-paint script in index.html — pinned to the theme lists
+// ---------------------------------------------------------------------------
+
+/**
+ * The inline script in index.html cannot import view-model.js; it restates the
+ * 13 ids and the dark subset verbatim (its own comment says so). Nothing else
+ * pins that restatement: a theme added to THEME_IDS would silently skip the
+ * pre-paint validation and flash the wrong palette on reload. Read the real
+ * file and hold the restatement to the source of truth.
+ */
+describe("index.html pre-paint theme script", () => {
+	const html = readFileSync(join(import.meta.dir, "web", "index.html"), "utf8");
+	// The one bare-<script> block in the head (the module script at the end of
+	// body carries attributes and never matches).
+	const inline = /<script>\s*([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
+
+	test("the inline script exists", () => {
+		expect(inline).not.toHaveLength(0);
+	});
+
+	test("every THEME_IDS id is validated by the inline script", () => {
+		for (const id of THEME_IDS) {
+			expect(inline, `index.html's pre-paint script never mentions the theme id "${id}"`).toContain(`"${id}"`);
+		}
+	});
+
+	test("every THEME_DARK_IDS id is in the inline script's dark list", () => {
+		for (const id of THEME_DARK_IDS) {
+			expect(inline, `index.html's pre-paint script never mentions the dark theme id "${id}"`).toContain(`"${id}"`);
+		}
+	});
+
+	test("the theme-color map mirrors themeMetaColor for every id", () => {
+		// The inline script cannot import view-model.js, so it restates the 13
+		// --bg values; this pins the restatement to the source of truth.
+		const mc = /var mc = \{([^}]*)\}/.exec(inline)?.[1] ?? "";
+		for (const id of THEME_IDS) {
+			const m = new RegExp(`(?<![\\w-])"?${id}"?\\s*:\\s*"([^"]+)"`).exec(mc);
+			expect(m, `index.html's pre-paint theme-color map has no entry for "${id}"`).not.toBeNull();
+			expect(m![1], `index.html's theme-color for "${id}" drifted from themeMetaColor`).toBe(themeMetaColor(id));
+		}
+	});
+
 });
