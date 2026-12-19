@@ -438,6 +438,9 @@ body {
 .composer-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 0 8px 8px; }
 .composer-secondary, .composer-primary { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .composer-primary { gap: 4px; margin-left: auto; }
+/* Abort is an action, not a permanent toolbar item: when the matrix refuses
+   it, hide it rather than leaving a disabled red button beside Send. */
+.composer-primary #btn-abort:disabled { display: none; }
 .composer-row .btn { min-width: 0; padding: 4px 10px; font-size: 13px; }
 @media (pointer: fine) {
 	.composer-row .btn { height: 36px; min-height: 36px; }
