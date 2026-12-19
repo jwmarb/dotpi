@@ -404,15 +404,20 @@ body {
 }
 /* Phase E: one shell container — the textarea and the button row share a
    single panel card with a 12px radius. The textarea carries no border of
-   its own; the shell's hairline is the boundary. */
+   its own; the shell's hairline is the boundary. The shell tracks the
+   reading column's width, and focus inside it lights the hairline. */
 .composer-shell {
 	display: flex;
 	flex-direction: column;
+	width: 100%;
+	max-width: var(--chat-content-max-width);
+	margin-inline: auto;
 	background: var(--bg-panel);
 	border: 1px solid var(--border);
 	border-radius: 12px;
 	overflow: hidden;
 }
+.composer-shell:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .composer textarea {
 	width: 100%;
 	resize: none;
@@ -427,12 +432,28 @@ body {
 	   gains focus. Every text field in the app carries this now. */
 	font-size: 16px;
 }
-/* The compact bottom row: smaller buttons, tight spacing — the shell is the
-   card, the row is its toolbar. Touch keeps the 44px targets. */
-.composer-row { display: flex; gap: 6px; padding: 0 6px 6px; flex-wrap: wrap; align-items: center; }
-.composer-row .btn { min-height: 36px; min-width: 0; padding: 4px 10px; font-size: 13px; }
+/* The compact bottom row: a wrapping toolbar — the secondary controls
+   (model, thinking, ⋯) on the left, the primary actions (Abort, Send)
+   pushed right. Touch keeps the 44px targets. */
+.composer-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 0 8px 8px; }
+.composer-secondary, .composer-primary { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.composer-primary { gap: 4px; margin-left: auto; }
+.composer-row .btn { min-width: 0; padding: 4px 10px; font-size: 13px; }
+@media (pointer: fine) {
+	.composer-row .btn { height: 36px; min-height: 36px; }
+}
 @media (pointer: coarse) {
 	.composer-row .btn { min-height: var(--tap); }
+}
+.composer-secondary .btn { padding: 4px 8px; }
+.composer-secondary .btn:hover:not(:disabled) { background: var(--bg-hover); }
+@media (max-width: 767px) {
+	/* Phones: the primary actions take their own full-width row on top —
+	   thumb-reachable — and the secondary controls wrap beneath them;
+	   nothing overflows horizontally at 375px. */
+	.composer-primary { order: -1; flex-basis: 100%; margin-left: 0; }
+	.composer-primary .btn { flex: 1; }
+	.composer-secondary { flex-basis: 100%; flex-wrap: wrap; }
 }
 
 .btn {

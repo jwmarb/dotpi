@@ -86,18 +86,23 @@
 
 			<footer id="composer" class="composer">
 				<!-- Phase E: one shell container — panel background, hairline border,
-				     12px radius; the textarea and the button row live inside it. Every id,
-				     the setBtn disabled+title reasons, and the D10 gating are untouched. -->
+				     12px radius; the textarea and the button row live inside it. Every
+				     id keeps its setBtn disabled+title reason and the D10 gating; the
+				     row is two groups — the secondary controls (model, thinking, ⋯)
+				     and the primary actions (Abort, Send). Steer lives in the ⋯ sheet:
+				     F1 ships no /api/steer route. -->
 				<div class="composer-shell">
 					<textarea id="prompt" rows="1" maxlength="16384" placeholder="Message" aria-label="Prompt for the selected session" autocomplete="off"></textarea>
 					<div class="composer-row">
-						<button id="btn-send" class="btn primary" type="button">Send</button>
-						<button id="btn-steer" class="btn" type="button">Steer</button>
-						<button id="btn-abort" class="btn danger" type="button" title="">Abort</button>
-						<span class="grow"></span>
-						<button id="btn-model" class="btn ghost" type="button" title="">model</button>
-						<button id="btn-thinking" class="btn ghost" type="button" title="">thinking</button>
-						<button id="btn-more" class="btn ghost" type="button" aria-haspopup="dialog" aria-expanded="false" title="">⋯</button>
+						<div class="composer-secondary">
+							<button id="btn-model" class="btn ghost" type="button" title="">model</button>
+							<button id="btn-thinking" class="btn ghost" type="button" title="">thinking</button>
+							<button id="btn-more" class="btn ghost" type="button" aria-haspopup="dialog" aria-expanded="false" title="">⋯</button>
+						</div>
+						<div class="composer-primary">
+							<button id="btn-abort" class="btn danger" type="button" title="">Abort</button>
+							<button id="btn-send" class="btn primary" type="button">Send</button>
+						</div>
 					</div>
 				</div>
 			</footer>

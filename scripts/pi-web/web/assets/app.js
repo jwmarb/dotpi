@@ -1052,11 +1052,9 @@ function renderComposer() {
 	const prompt = $("prompt");
 	const enabled = !!v && v.composer.enabled;
 	prompt.disabled = !enabled;
-	prompt.placeholder = !pane ? "Select a session" : enabled ? "Message" : v.composer.reason;
+	prompt.placeholder = !pane ? "Select a session" : enabled ? "Message" : "Composer unavailable";
+	prompt.title = !pane ? "select a session first" : (enabled ? "" : v.composer.reason);
 	setBtn("btn-send", enabled, v ? v.composer.reason : "select a session first");
-	// Steer: the matrix carries the control; F1 ships no /api/steer route. The
-	// button renders the honest union of the two verdicts, never a fake 404.
-	setBtn("btn-steer", false, "the F1 API ships no /api/steer route");
 	setBtn("btn-abort", !!v && v.abort.enabled, v ? v.abort.reason : "select a session first");
 	setBtn("btn-model", !!v && v.model.enabled, v ? v.model.reason : "select a session first");
 	setBtn("btn-thinking", !!v && v.thinking.enabled, v ? v.thinking.reason : "select a session first");
@@ -1370,8 +1368,6 @@ $("btn-abort").addEventListener("click", () => {
 	openConfirm("Abort this run?", "Esc lands on the pane once, the server-side way (the run's cancelled flag is not guaranteed — D5).", "Abort", () => control("/api/abort", { pane: state.selected }, $("btn-abort")));
 });
 
-$("btn-steer").addEventListener("click", () => toast("no /api/steer route ships in F1"));
-
 $("btn-model").addEventListener("click", () => openPick("Set model", "provider/modelId (the daemon sends it verbatim to model_set)", "model", async (value) => control("/api/model", { pane: state.selected, model: value }, $("btn-model"))));
 
 $("btn-thinking").addEventListener("click", () => openPick("Set thinking level", "herdr's level string, e.g. off|minimal|low|medium|high|xhigh|max", "level", async (value) => control("/api/thinking", { pane: state.selected, level: value }, $("btn-thinking"))));
@@ -1420,6 +1416,7 @@ $("btn-more").addEventListener("click", (ev) => {
 		el("div", { class: "sheet-actions" }, [
 			btnIn("btn", "Force close", v.forceClose.enabled ? () => openConfirm("Force-close this pane?", "force:true — the session is closed without the drain pipeline (D5: never auto-fires).", "Force close", () => control("/api/session/stop", { pane: pane.pane, confirmed: true, force: true }, null)) : null, v.forceClose.reason),
 			btnIn("btn ghost", "Diagnostics", () => openDiagnostics(pane, v)),
+			btnIn("btn", "Steer", null, "no /api/steer route ships in F1"),
 		]),
 	);
 	form.append(el("div", { class: "sheet-actions" }, [btnIn("btn", "Close", () => sheet.close())]));

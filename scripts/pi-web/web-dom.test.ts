@@ -494,6 +494,21 @@ describe("first paint — pending cards and the shipped markup", () => {
 		// view-model's THEME_META_COLORS value for dark.
 		expect(metaColorEl.getAttribute("content")).toBe("#1a1a1a");
 	});
+
+	test("composer: a refused matrix disables the prompt with the unavailable copy — no steer node", () => {
+		// The fixture pane ships `controls: {}`: the D10 matrix refuses every
+		// control, so the composer is disabled and carries the view-model's
+		// fallback refusal ("not offered for this pane") as its title. Steer
+		// moved to the ⋯ sheet — no btn-steer node is ever looked up.
+		const prompt = byId.get("prompt")!;
+		expect(prompt.disabled).toBe(true);
+		expect(prompt.placeholder).toBe("Composer unavailable");
+		expect(prompt.title).toBe("not offered for this pane");
+		const send = byId.get("btn-send")!;
+		expect(send.disabled).toBe(true);
+		expect(send.title).toBe("not offered for this pane"); // setBtn's reason — unchanged
+		expect(byId.has("btn-steer")).toBe(false);
+	});
 });
 
 // --------------------------------------------- paint 2: the append + repaint
