@@ -32,14 +32,15 @@
  */
 import * as VM from "./view-model.js";
 
-// The injected document / frame scheduler / label timer. One view per page in
-// practice; the factory binds them at construction.
-let doc = typeof document !== "undefined" ? document : null;
-let scheduleFrame = (fn) => requestAnimationFrame(fn);
-let scheduleLater = (fn, ms) => setTimeout(fn, ms);
+// The document / frame scheduler / label timer are INSTANCE-SCOPED: each view
+// binds its own inside the factory, with defaults that resolve against
+// globalThis at use time — so a second view's effects never reach the first
+// view's paint (or the exported el()), and a module imported before a DOM shim
+// installs `document` still works once it is there.
 
 /** Tiny DOM builder. Text always via textContent — payload strings are untrusted. */
 export function el(tag, props = {}, kids = []) {
+	const doc = globalThis.document; // the standalone helper reads the global directly — never a view's injected document
 	const n = doc.createElement(tag);
 	for (const [k, v] of Object.entries(props)) {
 		if (v === undefined || v === null || v === false) continue;
@@ -56,7 +57,7 @@ export function el(tag, props = {}, kids = []) {
 }
 
 /** JSON for a card's argument preview; an unserialisable value says so. */
-export function safeJson(value, indent) {
+function safeJson(value, indent) {
 	try {
 		return JSON.stringify(value, null, indent) ?? "";
 	} catch {
@@ -78,26 +79,26 @@ const MD_QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
 const MD_TASK_RE = /^\[([ xX])\]\s+(.*)$/;
 
 /** view-model inline tokens → DOM nodes. An href comes only from safeUrl. */
-function inlineSpans(line) {
+function inlineSpans(line, ctx) {
 	const nodes = [];
 	for (const tok of VM.inlineTokens(line)) {
 		if (tok.type === "code") nodes.push(el("code", { class: "md-inline-code", text: tok.text }));
 		else if (tok.type === "bold") nodes.push(el("strong", { text: tok.text }));
 		else if (tok.type === "em") nodes.push(el("em", { text: tok.text }));
 		else if (tok.type === "link" && tok.href) nodes.push(el("a", { href: tok.href, target: "_blank", rel: "noopener noreferrer", text: tok.text }));
-		else nodes.push(doc.createTextNode(tok.text)); // plain text — and unsafe links: inert label, no anchor
+		else nodes.push(ctx.doc.createTextNode(tok.text)); // plain text — and unsafe links: inert label, no anchor
 	}
 	return nodes;
 }
 
 /** One pipe table inside its scrollable frame. */
-function tableNode(headerLine, bodyLines) {
-	const headRow = el("tr", {}, VM.splitRow(headerLine).map((cell) => el("th", { dir: "auto" }, inlineSpans(cell))));
+function tableNode(headerLine, bodyLines, ctx) {
+	const headRow = el("tr", {}, VM.splitRow(headerLine).map((cell) => el("th", { dir: "auto" }, inlineSpans(cell, ctx))));
 	const table = el("table", {}, [el("thead", {}, [headRow])]);
 	if (bodyLines.length > 0) {
 		const tbody = el("tbody");
 		for (const line of bodyLines) {
-			tbody.append(el("tr", {}, VM.splitRow(line).map((cell) => el("td", { dir: "auto" }, inlineSpans(cell)))));
+			tbody.append(el("tr", {}, VM.splitRow(line).map((cell) => el("td", { dir: "auto" }, inlineSpans(cell, ctx)))));
 		}
 		table.append(tbody);
 	}
@@ -110,13 +111,13 @@ function tableNode(headerLine, bodyLines) {
  * Every text-carrying block gets dir="auto", so RTL prose reads correctly
  * without the renderer guessing.
  */
-function proseBlockNodes(text) {
+function proseBlockNodes(text, ctx) {
 	const lines = text.split("\n");
 	const nodes = [];
 	let para = [];
 	const flushPara = () => {
 		if (para.length === 0) return;
-		nodes.push(el("p", { dir: "auto" }, inlineSpans(para.join("\n"))));
+		nodes.push(el("p", { dir: "auto" }, inlineSpans(para.join("\n"), ctx)));
 		para = [];
 	};
 	let i = 0;
@@ -130,7 +131,7 @@ function proseBlockNodes(text) {
 		const heading = MD_HEADING_RE.exec(line);
 		if (heading) {
 			flushPara();
-			nodes.push(el(`h${heading[1].length}`, { dir: "auto" }, inlineSpans(heading[2])));
+			nodes.push(el(`h${heading[1].length}`, { dir: "auto" }, inlineSpans(heading[2], ctx)));
 			i++;
 			continue;
 		}
@@ -150,7 +151,7 @@ function proseBlockNodes(text) {
 				body.push(lines[i]);
 				i++;
 			}
-			nodes.push(tableNode(headerLine, body));
+				nodes.push(tableNode(headerLine, body, ctx));
 			continue;
 		}
 		const quote = MD_QUOTE_RE.exec(line);
@@ -164,7 +165,7 @@ function proseBlockNodes(text) {
 				inner.push(next[1]);
 				i++;
 			}
-			nodes.push(el("blockquote", {}, [el("p", { dir: "auto" }, inlineSpans(inner.join("\n")))]));
+			nodes.push(el("blockquote", {}, [el("p", { dir: "auto" }, inlineSpans(inner.join("\n"), ctx))]));
 			continue;
 		}
 		const bullet = MD_BULLET_RE.exec(line);
@@ -172,7 +173,7 @@ function proseBlockNodes(text) {
 		if (bullet || ordered) {
 			flushPara();
 			const items = [];
-			let anyTask = false;
+		let anyTask = false;
 			while (i < lines.length) {
 				const m = bullet ? MD_BULLET_RE.exec(lines[i]) : MD_ORDERED_RE.exec(lines[i]);
 				if (!m) break; // a different marker type ends the list
@@ -182,9 +183,9 @@ function proseBlockNodes(text) {
 					anyTask = true;
 					const done = task[1] !== " ";
 					kids.push(el("span", { class: `task-check${done ? " done" : ""}`, text: done ? "✓" : "" }));
-					kids.push(...inlineSpans(task[2]));
+					kids.push(...inlineSpans(task[2], ctx));
 				} else {
-					kids.push(...inlineSpans(m[1]));
+					kids.push(...inlineSpans(m[1], ctx));
 				}
 				items.push(el("li", { dir: "auto" }, kids));
 				i++;
@@ -204,14 +205,14 @@ function proseBlockNodes(text) {
  * block grammar over each prose run.
  * Images render as link labels (see inlineTokens): this never emits an <img>.
  */
-function markdownNode(text) {
-	const frag = doc.createDocumentFragment();
+function markdownNode(text, ctx) {
+	const frag = ctx.doc.createDocumentFragment();
 	for (const part of VM.splitFences(typeof text === "string" ? text : "")) {
 		if (part.kind === "code") {
-			frag.append(codeBlockNode(part.lang, part.text));
+			frag.append(codeBlockNode(part.lang, part.text, ctx));
 			continue;
 		}
-		for (const node of proseBlockNodes(part.text)) {
+		for (const node of proseBlockNodes(part.text, ctx)) {
 			frag.append(node);
 		}
 	}
@@ -224,14 +225,14 @@ function markdownNode(text) {
  * button that cannot work is worse than none — and is a real <button>, so it
  * is Tab-reachable and never hover-gated.
  */
-function codeBlockNode(lang, source) {
+function codeBlockNode(lang, source, ctx) {
 	const head = el("div", { class: "codeblock-head" });
 	head.append(el("span", { class: "codeblock-lang", text: lang || "text" }));
 	if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
 		const btn = el("button", { class: "codeblock-copy", type: "button", text: "Copy", "aria-label": "Copy code to clipboard" });
 		const flash = (label) => {
 			btn.textContent = label;
-			scheduleLater(() => {
+			ctx.later(() => {
 				btn.textContent = "Copy";
 			}, 1500);
 		};
@@ -290,7 +291,7 @@ function thinkingPreview(text) {
  * one-liner — `thinking · <first ~80 chars>` plus the turn's duration when
  * there is one — and its body the thinking text rendered as markdown.
  */
-function thinkingNode(d) {
+function thinkingNode(d, ctx) {
 	const preview = thinkingPreview(d.thinking);
 	const dur = VM.formatDuration(d.durationMs);
 	const summary = el("summary", {
@@ -302,7 +303,7 @@ function thinkingNode(d) {
 		dur ? el("span", { class: "thinking-dur", text: `· ${dur}` }) : null,
 		el("span", { class: "thinking-chev", "aria-hidden": "true", text: "▾" }),
 	]);
-	const node = el("details", { class: "thinking" }, [summary, el("div", { class: "md" }, [markdownNode(d.thinking)])]);
+	const node = el("details", { class: "thinking" }, [summary, el("div", { class: "md" }, [markdownNode(d.thinking, ctx)])]);
 	node.addEventListener("toggle", () => summary.setAttribute("aria-expanded", node.open ? "true" : "false"));
 	return node;
 }
@@ -381,8 +382,8 @@ function restoreOpenCards(oldNode, newNode) {
 	}
 }
 
-/** Was focus inside this node? (real DOM only — the shim has no activeElement) */
-function containsActive(node) {
+/** Was focus inside this node? `doc` is the view's own document (the shim exposes activeElement). */
+function containsActive(node, doc) {
 	const active = doc ? doc.activeElement : null;
 	return !!active && active !== doc.body && typeof node.contains === "function" && node.contains(active);
 }
@@ -406,12 +407,12 @@ function entryNode(entry, ctx) {
 		case "assistant": {
 			const calls = d.toolCalls || [];
 			const meta = metaLine(d);
-			const prose = d.text ? el("div", { class: "md" }, [markdownNode(d.text)]) : null;
+			const prose = d.text ? el("div", { class: "md" }, [markdownNode(d.text, ctx)]) : null;
 			// Thinking collapses into its own block, and every tool call becomes
 			// a card paired with its tool_result from the payload
 			// (VM.pairToolResults) — a call whose result has not arrived yet
 			// draws pending, the reference's neutral pre-result state.
-			const thinking = d.thinking ? thinkingNode(d) : null;
+			const thinking = d.thinking ? thinkingNode(d, ctx) : null;
 			const cards = calls.map((c) => toolCardNode(c, ctx && ctx.results ? ctx.results.get(c.id) : undefined));
 			// An assistant turn with neither prose, thinking, nor calls renders
 			// nothing (or the meta line alone when there is a timestamp to show).
@@ -467,16 +468,19 @@ function transcriptNodeKey(entry, i, ctx) {
 
 /**
  * @param {object} [effects]
- * @param {Document} [effects.document] — the document to build in (default: the global).
- * @param {(fn: () => void) => unknown} [effects.requestAnimationFrame] — the frame the scroll restore rides.
- * @param {(fn: () => void, ms: number) => unknown} [effects.setTimeout] — the Copy button's label revert.
+ * @param {Document} [effects.document] — the document to build in (default: globalThis.document, resolved at use time).
+ * @param {(fn: () => void) => unknown} [effects.requestAnimationFrame] — the frame the scroll restore rides (default: globalThis.requestAnimationFrame).
+ * @param {(fn: () => void, ms: number) => unknown} [effects.setTimeout] — the Copy button's label revert (default: globalThis.setTimeout).
  * @returns {{paint: (box: Element, transcript: object, options: object) => {mode: "append"|"rebuild"}, reset: () => void, clearShown: () => void}}
  */
 export function createTranscriptView(effects = {}) {
 	const fx = effects && typeof effects === "object" ? effects : {};
-	if (fx.document) doc = fx.document;
-	if (typeof fx.requestAnimationFrame === "function") scheduleFrame = fx.requestAnimationFrame;
-	if (typeof fx.setTimeout === "function") scheduleLater = fx.setTimeout;
+	// Instance-scoped seams: per view, never module state. The defaults resolve
+	// against globalThis AT USE TIME, so a view created before a DOM shim
+	// installs `document` still works once it is there.
+	const doc = () => (fx.document ? fx.document : globalThis.document);
+	const scheduleFrame = (fn) => (typeof fx.requestAnimationFrame === "function" ? fx.requestAnimationFrame(fn) : globalThis.requestAnimationFrame(fn));
+	const scheduleLater = (fn, ms) => (typeof fx.setTimeout === "function" ? fx.setTimeout(fn, ms) : globalThis.setTimeout(fn, ms));
 
 	// --- private state: none of this leaves the factory -----------------------
 	const nodes = new Map(); // entry key → rendered node, reused across appends
@@ -498,9 +502,10 @@ export function createTranscriptView(effects = {}) {
 		keepScroll = undefined;
 	}
 
-	/** The DOM was replaced under us (a state line): the append guard forgets it. */
+	/** The DOM was replaced under us (a state line): the append guard AND the pending scroll restore forget it. */
 	function clearShown() {
 		shown = null;
+		keepScroll = undefined;
 	}
 
 	/** Render one payload entry — or reuse its cached node — and append it. */
@@ -562,7 +567,7 @@ export function createTranscriptView(effects = {}) {
 		// A repaint must not throw away what the reader was looking at: an open
 		// tool card stays open, and focus inside the entry is put back.
 		restoreOpenCards(oldNode, newNode);
-		const hadFocus = containsActive(oldNode);
+		const hadFocus = containsActive(oldNode, doc());
 		if (oldKey !== undefined) nodes.delete(oldKey);
 		nodes.set(newKey, newNode);
 		byKey.set(j, newKey);
@@ -613,7 +618,7 @@ export function createTranscriptView(effects = {}) {
 				for (const c of e.toolCalls) if (c && typeof c.id === "string" && c.id) carded.add(c.id);
 			}
 		}
-		const ctx = { results, carded };
+		const ctx = { results, carded, doc: doc(), later: scheduleLater };
 
 		// The incremental path. When the previous paint drew this same
 		// pane/session over the same window and the same boundary, and the new

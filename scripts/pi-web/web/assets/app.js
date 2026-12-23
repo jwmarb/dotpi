@@ -29,7 +29,7 @@
  * @module scripts/pi-web/web/assets/app
  */
 import * as VM from "./view-model.js";
-import { createTranscriptView, el, safeJson } from "./transcript-view.js";
+import { createTranscriptView, el } from "./transcript-view.js";
 
 // ---------------------------------------------------------------------------
 // State

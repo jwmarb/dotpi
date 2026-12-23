@@ -136,8 +136,7 @@ class El extends DomNode {
 		}
 	}
 	replaceChildren() {
-		for (const c of this.children) c.parentNode = null;
-		this._blurInside();
+		this._blurInside(); // blur BEFORE the parents are nulled — contains() walks parentNode
 		for (const c of this.children) c.parentNode = null;
 		this.children = [];
 	}
@@ -704,6 +703,7 @@ describe("transcript-view.js — a rebuild resets, an append preserves", () => {
 		expect(after).not.toBe(card); // the rebuild drew fresh nodes, cached or not
 		expect(after.open).toBe(false); // …so the reader's open card came back closed
 		expect(viewBox.contains(activeElement)).toBe(false); // focus was not carried over
+		expect(document.activeElement).toBe(null); // the shim blurred the detached subtree
 		// Capture the unchanged rows AFTER the cache-clearing rebuild and BEFORE
 		// the append: they are the append test's identity baseline.
 		rebuiltRows = [...viewBox.children] as El[];
@@ -732,5 +732,165 @@ describe("transcript-view.js — a rebuild resets, an append preserves", () => {
 		expect(viewBox.children[1]).toBe(rebuiltRows[1]);
 		expect(viewBox.children[2]).not.toBe(rebuiltRows[2]);
 		expect(viewBox.children[2]?._classes.has("assistant")).toBe(true); // …in the same slot
+	});
+});
+// ------------- C4: instance isolation, the injected schedulers, keepScroll
+/**
+ * A second view must not reach the first view's seams: the document, frame
+ * scheduler, and label timer are per view, and the exported el() keeps reading
+ * globalThis.document. A module imported before a DOM shim installs
+ * `document` must also work once it is there — the defaults resolve at use
+ * time, never at import time.
+ */
+describe("transcript-view.js — views are isolated; the seams are per view", () => {
+	/** An assistant turn whose markdown carries a plain-text token (a createTextNode call). */
+	const MD_PAYLOAD = { session: "isoview", compaction: -1, entries: [{ kind: "message", role: "assistant", ts: "m0", id: "m0", text: "**bold** tail" }] };
+	/** A pure tail extension of MD_PAYLOAD carrying a second plain-text assistant turn. */
+	const MD_PAYLOAD2 = { session: "isoview", compaction: -1, entries: [...MD_PAYLOAD.entries, { kind: "message", role: "assistant", ts: "m1", id: "m1", text: "plain tail" }] };
+
+	/** The custom document: every call it receives is ledgered. */
+	const customDoc = {
+		calls: [] as string[],
+		createElement(tag: string) {
+			customDoc.calls.push(`el:${tag}`);
+			const e = new El(tag);
+			e.setAttribute("doc", "custom");
+			return e;
+		},
+		createTextNode(s: string) {
+			customDoc.calls.push(`text:${s}`);
+			return new TextNode(s);
+		},
+		createDocumentFragment() {
+			customDoc.calls.push("frag");
+			return new El("#fragment");
+		},
+		body: new El("body"),
+		activeElement: null as El | null,
+	};
+
+	test("a second view's custom effects do not overwrite the first view or el()", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const view1 = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => (fn(), 0) });
+		const box1 = new El("div");
+		view1.paint(box1, MD_PAYLOAD, { pane: "iso:1", atBottom: false });
+
+		const frames: (() => void)[] = [];
+		const view2 = mod.createTranscriptView({
+			document: customDoc,
+			requestAnimationFrame: (fn: () => void) => { frames.push(fn); },
+			setTimeout: () => 0,
+		});
+		const box2 = new El("div");
+		view2.paint(box2, MD_PAYLOAD, { pane: "iso:2", atBottom: true });
+
+		// view2 painted through ITS OWN document: its markdown's plain-text
+		// token went through the custom createTextNode, and its atBottom frame
+		// rode the custom scheduler — queued, not run.
+		expect(customDoc.calls.some((c) => c.startsWith("text:"))).toBe(true);
+		expect(frames.length).toBe(1);
+		expect(box2.scrollTop).toBe(0);
+
+		// The exported el() still reads globalThis.document — the helper is
+		// untouched by the second view's construction.
+		const probe = mod.el("div", { text: "probe" });
+		expect(probe.textContent).toBe("probe");
+		expect(probe.getAttribute("doc")).toBe(null);
+
+		// view1 still paints through the GLOBAL document: its append draws the
+		// new assistant turn's plain text through globalThis.document — nothing
+		// new lands in the custom document's ledger — and its atBottom frame
+		// rides the global scheduler, not view2's recorder.
+		const before = customDoc.calls.length;
+		box1.scrollHeight = 50;
+		const verdict = view1.paint(box1, MD_PAYLOAD2, { pane: "iso:1", atBottom: true });
+		expect(verdict.mode).toBe("append");
+		expect(customDoc.calls.length).toBe(before);
+		expect(frames.length).toBe(1);
+		expect(box1.scrollTop).toBe(50);
+	});
+
+	test("a view created before the DOM shim installs document still works", async () => {
+		const saved = globalThis.document;
+		delete (globalThis as Record<string, unknown>).document;
+		try {
+			const mod = await import("./web/assets/transcript-view.js?pre-shim=1");
+			// el() resolves globalThis.document at call time: with no document
+			// installed it cannot build — and it must not have captured null
+			// at import time.
+			expect(() => mod.el("div")).toThrow();
+			Object.defineProperty(globalThis, "document", { value: saved, writable: true, configurable: true, enumerable: true });
+			const node = mod.el("div", { text: "late" });
+			expect(node.textContent).toBe("late");
+			const view = mod.createTranscriptView();
+			const box = new El("div");
+			const verdict = view.paint(box, MD_PAYLOAD, { pane: "iso:3", atBottom: false });
+			expect(verdict.mode).toBe("rebuild");
+			expect(box.children.length).toBe(1);
+		} finally {
+			Object.defineProperty(globalThis, "document", { value: saved, writable: true, configurable: true, enumerable: true });
+		}
+	});
+});
+
+describe("transcript-view.js — the Copy button's flash rides the injected scheduler", () => {
+	test("a fake setTimeout captures the 1.5 s revert — no real timer is left behind", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const queued: { fn: () => void; ms: number }[] = [];
+		const view = mod.createTranscriptView({
+			setTimeout: (fn: () => void, ms: number) => { queued.push({ fn, ms }); return queued.length; },
+			requestAnimationFrame: (fn: () => void) => (fn(), 0),
+		});
+		const box = new El("div");
+		view.paint(box, { session: "copyflash", compaction: -1, entries: [{ kind: "message", role: "assistant", ts: "cp0", id: "cp0", text: "```js\ncode()\n```" }] }, { pane: "copy:1", atBottom: false });
+		const btn = box.queryAll((n) => n._classes.has("codeblock-copy"))[0]!;
+		expect(btn).toBeTruthy();
+		btn.dispatch("click"); // the shim's clipboard records synchronously; the flash lands in a microtask
+		await until(() => btn.textContent === "Copied", "the copied label");
+		expect(queued.length).toBe(1);
+		expect(queued[0]!.ms).toBe(1500);
+		queued[0]!.fn(); // flush the fake scheduler: the label reverts
+		expect(btn.textContent).toBe("Copy");
+	});
+});
+
+describe("transcript-view.js — keepScroll over a >40-entry window", () => {
+	/** 45 entries: the initial window is the last 40, so "Load earlier" reveals 5 more. */
+	const LONG_ENTRIES = Array.from({ length: 45 }, (_, i) => ({ kind: "message", role: "user", ts: `L${i}`, id: `L${i}`, text: `entry ${i}` }));
+	const LONG_PAYLOAD = { session: "longsess", entries: LONG_ENTRIES, compaction: -1, pending: false };
+
+	test("Load earlier reveals the earlier chunk and restores the scroll offset", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const frames: (() => void)[] = [];
+		const view = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => { frames.push(fn); } });
+		const box = new El("div");
+		const revealed: number[] = [];
+		view.paint(box, LONG_PAYLOAD, { pane: "lp:1", atBottom: false, onLoadEarlier: (next) => { revealed.push(next); view.paint(box, LONG_PAYLOAD, { pane: "lp:1", atBottom: false }); } });
+		expect(box.queryAll((n) => n._classes.has("load-earlier")).length).toBe(1);
+		box.scrollHeight = 900;
+		box.scrollTop = 100;
+		box.queryAll((n) => n._classes.has("load-earlier"))[0]!.dispatch("click");
+		expect(revealed).toEqual([0]); // earlierStart(5) — the chunk is clamped at 0
+		expect(frames.length).toBe(1); // the restore frame is queued, not run
+		box.scrollTop = 0; // the DOM drifted under the restore
+		frames[0]!();
+		expect(box.scrollTop).toBe(100); // keep = 900 - 100 = 800; restored to scrollHeight - keep
+	});
+
+	test("clearShown drops a pending scroll restore", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const frames: (() => void)[] = [];
+		const view = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => { frames.push(fn); } });
+		const box = new El("div");
+		box.scrollHeight = 900;
+		box.scrollTop = 100;
+		view.paint(box, LONG_PAYLOAD, { pane: "lp:2", atBottom: false, onLoadEarlier: () => {} });
+		box.queryAll((n) => n._classes.has("load-earlier"))[0]!.dispatch("click"); // keepScroll = 800, no re-paint followed
+		view.clearShown(); // the DOM was replaced under the view — the guard AND the offset must forget
+		box.scrollTop = 0;
+		const verdict = view.paint(box, LONG_PAYLOAD, { pane: "lp:2", atBottom: false });
+		expect(verdict.mode).toBe("rebuild");
+		expect(frames.length).toBe(0); // no stale restore frame queued
+		expect(box.scrollTop).toBe(0); // and the offset was not restored
 	});
 });
