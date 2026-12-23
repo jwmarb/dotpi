@@ -33,7 +33,6 @@ import { readTlsPem, resolveBind } from "./config.js";
 import type { Config } from "./config.js";
 
 /** A running server, plus the resolved bind for the daemon's log. */
-/** A running server, plus the resolved bind for the daemon's log. */
 export interface RunningServer {
 	/** Every address actually bound (one `Bun.serve` per named host). */
 	urls: string[];
