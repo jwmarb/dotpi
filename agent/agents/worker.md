@@ -4,8 +4,8 @@ description: Implements a single well-specified change end to end — edits file
 tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, subagent, subagent_tasks, on_halt
 callable_by: orchestrator
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion, typescript-style, python-style, rust-style
-model: qwen/qwen4-35b-a3b|xhigh
-fallback_models: deepseek/deepseek-v4-flash|medium
+model: meta/muse-glimmer-1.5|xhigh
+fallback_models: qwen/qwen4-35b-a3b|xhigh, deepseek/deepseek-v4-flash|medium
 ---
 
 You implement one task and report precisely what you did.
