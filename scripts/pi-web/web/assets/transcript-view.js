@@ -40,7 +40,11 @@ import * as VM from "./view-model.js";
 
 /** Tiny DOM builder. Text always via textContent — payload strings are untrusted. */
 export function el(tag, props = {}, kids = []) {
-	const doc = globalThis.document; // the standalone helper reads the global directly — never a view's injected document
+	return elIn(globalThis.document, tag, props, kids); // the standalone helper reads the global directly — never a view's injected document
+}
+
+/** The same builder over an explicit document — the instance seam every internal builder rides. */
+function elIn(doc, tag, props = {}, kids = []) {
 	const n = doc.createElement(tag);
 	for (const [k, v] of Object.entries(props)) {
 		if (v === undefined || v === null || v === false) continue;
@@ -82,10 +86,10 @@ const MD_TASK_RE = /^\[([ xX])\]\s+(.*)$/;
 function inlineSpans(line, ctx) {
 	const nodes = [];
 	for (const tok of VM.inlineTokens(line)) {
-		if (tok.type === "code") nodes.push(el("code", { class: "md-inline-code", text: tok.text }));
-		else if (tok.type === "bold") nodes.push(el("strong", { text: tok.text }));
-		else if (tok.type === "em") nodes.push(el("em", { text: tok.text }));
-		else if (tok.type === "link" && tok.href) nodes.push(el("a", { href: tok.href, target: "_blank", rel: "noopener noreferrer", text: tok.text }));
+		if (tok.type === "code") nodes.push(elIn(ctx.doc, "code", { class: "md-inline-code", text: tok.text }));
+		else if (tok.type === "bold") nodes.push(elIn(ctx.doc, "strong", { text: tok.text }));
+		else if (tok.type === "em") nodes.push(elIn(ctx.doc, "em", { text: tok.text }));
+		else if (tok.type === "link" && tok.href) nodes.push(elIn(ctx.doc, "a", { href: tok.href, target: "_blank", rel: "noopener noreferrer", text: tok.text }));
 		else nodes.push(ctx.doc.createTextNode(tok.text)); // plain text — and unsafe links: inert label, no anchor
 	}
 	return nodes;
@@ -93,18 +97,17 @@ function inlineSpans(line, ctx) {
 
 /** One pipe table inside its scrollable frame. */
 function tableNode(headerLine, bodyLines, ctx) {
-	const headRow = el("tr", {}, VM.splitRow(headerLine).map((cell) => el("th", { dir: "auto" }, inlineSpans(cell, ctx))));
-	const table = el("table", {}, [el("thead", {}, [headRow])]);
+	const headRow = elIn(ctx.doc, "tr", {}, VM.splitRow(headerLine).map((cell) => elIn(ctx.doc, "th", { dir: "auto" }, inlineSpans(cell, ctx))));
+	const table = elIn(ctx.doc, "table", {}, [elIn(ctx.doc, "thead", {}, [headRow])]);
 	if (bodyLines.length > 0) {
-		const tbody = el("tbody");
+		const tbody = elIn(ctx.doc, "tbody");
 		for (const line of bodyLines) {
-			tbody.append(el("tr", {}, VM.splitRow(line).map((cell) => el("td", { dir: "auto" }, inlineSpans(cell, ctx)))));
+			tbody.append(elIn(ctx.doc, "tr", {}, VM.splitRow(line).map((cell) => elIn(ctx.doc, "td", { dir: "auto" }, inlineSpans(cell, ctx)))));
 		}
 		table.append(tbody);
 	}
-	return el("div", { class: "md-table-wrap" }, [table]);
+	return elIn(ctx.doc, "div", { class: "md-table-wrap" }, [table]);
 }
-
 /**
  * The block grammar over one prose run: headings, one-level lists (task items
  * as drawn spans, never inputs), blockquote, pipe tables, hr, paragraphs.
@@ -117,7 +120,7 @@ function proseBlockNodes(text, ctx) {
 	let para = [];
 	const flushPara = () => {
 		if (para.length === 0) return;
-		nodes.push(el("p", { dir: "auto" }, inlineSpans(para.join("\n"), ctx)));
+		nodes.push(elIn(ctx.doc, "p", { dir: "auto" }, inlineSpans(para.join("\n"), ctx)));
 		para = [];
 	};
 	let i = 0;
@@ -131,13 +134,13 @@ function proseBlockNodes(text, ctx) {
 		const heading = MD_HEADING_RE.exec(line);
 		if (heading) {
 			flushPara();
-			nodes.push(el(`h${heading[1].length}`, { dir: "auto" }, inlineSpans(heading[2], ctx)));
+			nodes.push(elIn(ctx.doc, `h${heading[1].length}`, { dir: "auto" }, inlineSpans(heading[2], ctx)));
 			i++;
 			continue;
 		}
 		if (MD_HR_RE.test(line)) {
 			flushPara();
-			nodes.push(el("hr"));
+			nodes.push(elIn(ctx.doc, "hr"));
 			i++;
 			continue;
 		}
@@ -151,7 +154,7 @@ function proseBlockNodes(text, ctx) {
 				body.push(lines[i]);
 				i++;
 			}
-				nodes.push(tableNode(headerLine, body, ctx));
+			nodes.push(tableNode(headerLine, body, ctx));
 			continue;
 		}
 		const quote = MD_QUOTE_RE.exec(line);
@@ -165,7 +168,7 @@ function proseBlockNodes(text, ctx) {
 				inner.push(next[1]);
 				i++;
 			}
-			nodes.push(el("blockquote", {}, [el("p", { dir: "auto" }, inlineSpans(inner.join("\n"), ctx))]));
+			nodes.push(elIn(ctx.doc, "blockquote", {}, [elIn(ctx.doc, "p", { dir: "auto" }, inlineSpans(inner.join("\n"), ctx))]));
 			continue;
 		}
 		const bullet = MD_BULLET_RE.exec(line);
@@ -173,7 +176,7 @@ function proseBlockNodes(text, ctx) {
 		if (bullet || ordered) {
 			flushPara();
 			const items = [];
-		let anyTask = false;
+			let anyTask = false;
 			while (i < lines.length) {
 				const m = bullet ? MD_BULLET_RE.exec(lines[i]) : MD_ORDERED_RE.exec(lines[i]);
 				if (!m) break; // a different marker type ends the list
@@ -182,15 +185,15 @@ function proseBlockNodes(text, ctx) {
 				if (task) {
 					anyTask = true;
 					const done = task[1] !== " ";
-					kids.push(el("span", { class: `task-check${done ? " done" : ""}`, text: done ? "✓" : "" }));
+					kids.push(elIn(ctx.doc, "span", { class: `task-check${done ? " done" : ""}`, text: done ? "✓" : "" }));
 					kids.push(...inlineSpans(task[2], ctx));
 				} else {
 					kids.push(...inlineSpans(m[1], ctx));
 				}
-				items.push(el("li", { dir: "auto" }, kids));
+				items.push(elIn(ctx.doc, "li", { dir: "auto" }, kids));
 				i++;
 			}
-			nodes.push(el(bullet ? "ul" : "ol", anyTask ? { class: "md-task-list" } : {}, items));
+			nodes.push(elIn(ctx.doc, bullet ? "ul" : "ol", anyTask ? { class: "md-task-list" } : {}, items));
 			continue;
 		}
 		para.push(line);
@@ -226,10 +229,10 @@ function markdownNode(text, ctx) {
  * is Tab-reachable and never hover-gated.
  */
 function codeBlockNode(lang, source, ctx) {
-	const head = el("div", { class: "codeblock-head" });
-	head.append(el("span", { class: "codeblock-lang", text: lang || "text" }));
+	const head = elIn(ctx.doc, "div", { class: "codeblock-head" });
+	head.append(elIn(ctx.doc, "span", { class: "codeblock-lang", text: lang || "text" }));
 	if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-		const btn = el("button", { class: "codeblock-copy", type: "button", text: "Copy", "aria-label": "Copy code to clipboard" });
+		const btn = elIn(ctx.doc, "button", { class: "codeblock-copy", type: "button", text: "Copy", "aria-label": "Copy code to clipboard" });
 		const flash = (label) => {
 			btn.textContent = label;
 			ctx.later(() => {
@@ -241,9 +244,8 @@ function codeBlockNode(lang, source, ctx) {
 		});
 		head.append(btn);
 	}
-	return el("div", { class: "codeblock" }, [head, el("pre", { class: "codeblock-body" }, [el("code", { text: source })])]);
+	return elIn(ctx.doc, "div", { class: "codeblock" }, [head, elIn(ctx.doc, "pre", { class: "codeblock-body" }, [elIn(ctx.doc, "code", { text: source })])]);
 }
-
 /**
  * A payload ts to a short local time ("HH:MM"): the meta line is a glance, not
  * a log. Anything Date cannot parse stays the raw string — an odd ts still
@@ -261,7 +263,7 @@ function shortTime(ts) {
  * · timestamp. Every piece is optional; the line is omitted entirely when
  * there is nothing to say.
  */
-function metaLine(d) {
+function metaLine(d, doc) {
 	const bits = [];
 	if (d.model) bits.push(d.model);
 	const dur = VM.formatDuration(d.durationMs);
@@ -270,7 +272,7 @@ function metaLine(d) {
 	if (calls > 0) bits.push(`${calls} tool call${calls > 1 ? "s" : ""}`);
 	if (d.ts) bits.push(shortTime(d.ts));
 	if (bits.length === 0) return null;
-	return el("div", { class: "entry-meta", text: bits.join(" · ") });
+	return elIn(doc, "div", { class: "entry-meta", text: bits.join(" · ") });
 }
 
 // ---------------------------------------------------------------------------
@@ -294,16 +296,16 @@ function thinkingPreview(text) {
 function thinkingNode(d, ctx) {
 	const preview = thinkingPreview(d.thinking);
 	const dur = VM.formatDuration(d.durationMs);
-	const summary = el("summary", {
+	const summary = elIn(ctx.doc, "summary", {
 		"aria-label": `thinking: ${preview || "…"}`,
 		"aria-expanded": "false",
 	}, [
-		el("span", { class: "thinking-label", text: "thinking" }),
-		preview ? el("span", { class: "thinking-preview", dir: "auto", text: `· ${preview}` }) : null,
-		dur ? el("span", { class: "thinking-dur", text: `· ${dur}` }) : null,
-		el("span", { class: "thinking-chev", "aria-hidden": "true", text: "▾" }),
+		elIn(ctx.doc, "span", { class: "thinking-label", text: "thinking" }),
+		preview ? elIn(ctx.doc, "span", { class: "thinking-preview", dir: "auto", text: `· ${preview}` }) : null,
+		dur ? elIn(ctx.doc, "span", { class: "thinking-dur", text: `· ${dur}` }) : null,
+		elIn(ctx.doc, "span", { class: "thinking-chev", "aria-hidden": "true", text: "▾" }),
 	]);
-	const node = el("details", { class: "thinking" }, [summary, el("div", { class: "md" }, [markdownNode(d.thinking, ctx)])]);
+	const node = elIn(ctx.doc, "details", { class: "thinking" }, [summary, elIn(ctx.doc, "div", { class: "md" }, [markdownNode(d.thinking, ctx)])]);
 	node.addEventListener("toggle", () => summary.setAttribute("aria-expanded", node.open ? "true" : "false"));
 	return node;
 }
@@ -314,11 +316,11 @@ function thinkingNode(d, ctx) {
  * and --success/--danger, hunk headers with the accent, context plain. An
  * empty diff is no block at all.
  */
-function diffNode(diffText) {
+function diffNode(diffText, doc) {
 	const lines = VM.splitDiffLines(diffText);
 	if (lines.length === 0) return null;
 	const markClass = { "+": "added", "-": "removed", "@@": "hunk", " ": "context" };
-	return el("div", { class: "diff" }, lines.map((l) => el("div", { class: `diff-line ${markClass[l.mark]}`, text: l.text || "\u00a0" })));
+	return elIn(doc, "div", { class: "diff" }, lines.map((l) => elIn(doc, "div", { class: `diff-line ${markClass[l.mark]}`, text: l.text || "\u00a0" })));
 }
 
 /**
@@ -332,30 +334,30 @@ function diffNode(diffText) {
  * undefined renders data-state="pending" — the reference draws a call neutral
  * until its result lands — isError true renders "error", else "done".
  */
-function toolCardNode(call, result) {
+function toolCardNode(call, result, doc) {
 	const d = result ? VM.describeEntry(result) : null;
 	const state = d ? (d.isError === true ? "error" : "done") : "pending";
 	const preview = VM.toolCallPreview(call.name, call.arguments);
 	const dur = d ? VM.formatDuration(d.durationMs) : "";
-	const summary = el("summary", {
+	const summary = elIn(doc, "summary", {
 		"aria-label": `tool call ${call.name}${preview ? `: ${preview}` : ""} — ${state === "pending" ? "running" : state === "error" ? "failed" : "completed"}`,
 		"aria-expanded": "false",
 	}, [
-		el("span", { class: "toolcard-name", text: call.name }),
-		preview ? el("span", { class: "toolcard-preview", dir: "auto", text: preview }) : null,
-		dur ? el("span", { class: "toolcard-dur", text: dur }) : null,
-		el("span", { class: "toolcard-chev", "aria-hidden": "true", text: "▾" }),
+		elIn(doc, "span", { class: "toolcard-name", text: call.name }),
+		preview ? elIn(doc, "span", { class: "toolcard-preview", dir: "auto", text: preview }) : null,
+		dur ? elIn(doc, "span", { class: "toolcard-dur", text: dur }) : null,
+		elIn(doc, "span", { class: "toolcard-chev", "aria-hidden": "true", text: "▾" }),
 	]);
 	const body = [];
 	const args = safeJson(call.arguments, 2);
-	if (args) body.push(el("pre", { class: "toolcard-args", text: args }));
+	if (args) body.push(elIn(doc, "pre", { class: "toolcard-args", text: args }));
 	if (d) {
-		if (d.resultText) body.push(el("pre", { class: "toolcard-result", text: d.resultText }));
-		if (d.contentTruncated) body.push(el("div", { class: "toolcard-note", text: "output truncated" }));
-		const diff = diffNode(d.diff);
+		if (d.resultText) body.push(elIn(doc, "pre", { class: "toolcard-result", text: d.resultText }));
+		if (d.contentTruncated) body.push(elIn(doc, "div", { class: "toolcard-note", text: "output truncated" }));
+		const diff = diffNode(d.diff, doc);
 		if (diff) body.push(diff);
 	}
-	const card = el("details", { class: "toolcard", "data-state": state }, [summary, ...body]);
+	const card = elIn(doc, "details", { class: "toolcard", "data-state": state }, [summary, ...body]);
 	card.addEventListener("toggle", () => summary.setAttribute("aria-expanded", card.open ? "true" : "false"));
 	return card;
 }
@@ -399,25 +401,25 @@ function entryNode(entry, ctx) {
 	const d = VM.describeEntry(entry);
 	switch (d.kind) {
 		case "boundary":
-			return el("div", { class: "boundary" }, [el("span", { text: d.text })]);
+			return elIn(ctx.doc, "div", { class: "boundary" }, [elIn(ctx.doc, "span", { text: d.text })]);
 		case "user":
 			// User text is plain: pre-wrap, NO markdown pass (matches the
 			// reference's user bubble — a pasted `#` is a `#`, not a heading).
-			return el("div", { class: "entry user" }, [el("div", { class: "body", dir: "auto", text: d.text }), metaLine(d)]);
+			return elIn(ctx.doc, "div", { class: "entry user" }, [elIn(ctx.doc, "div", { class: "body", dir: "auto", text: d.text }), metaLine(d, ctx.doc)]);
 		case "assistant": {
 			const calls = d.toolCalls || [];
-			const meta = metaLine(d);
-			const prose = d.text ? el("div", { class: "md" }, [markdownNode(d.text, ctx)]) : null;
+			const meta = metaLine(d, ctx.doc);
+			const prose = d.text ? elIn(ctx.doc, "div", { class: "md" }, [markdownNode(d.text, ctx)]) : null;
 			// Thinking collapses into its own block, and every tool call becomes
 			// a card paired with its tool_result from the payload
 			// (VM.pairToolResults) — a call whose result has not arrived yet
 			// draws pending, the reference's neutral pre-result state.
 			const thinking = d.thinking ? thinkingNode(d, ctx) : null;
-			const cards = calls.map((c) => toolCardNode(c, ctx && ctx.results ? ctx.results.get(c.id) : undefined));
+			const cards = calls.map((c) => toolCardNode(c, ctx && ctx.results ? ctx.results.get(c.id) : undefined, ctx.doc));
 			// An assistant turn with neither prose, thinking, nor calls renders
 			// nothing (or the meta line alone when there is a timestamp to show).
 			if (!prose && !thinking && cards.length === 0) return meta;
-			return el("div", { class: "entry assistant" }, [meta, thinking, prose, ...cards].filter(Boolean));
+			return elIn(ctx.doc, "div", { class: "entry assistant" }, [meta, thinking, prose, ...cards].filter(Boolean));
 		}
 		case "tool-result": {
 			// A result whose call drew a card in this paint is consumed by it —
@@ -427,21 +429,21 @@ function entryNode(entry, ctx) {
 			// the row is never an empty shell.
 			if (ctx && typeof d.toolCallId === "string" && ctx.results.has(d.toolCallId) && ctx.carded.has(d.toolCallId)) return null;
 			const label = [d.toolName, d.resultText].filter((s) => typeof s === "string" && s.length > 0).join(" — ");
-			return el("details", { class: "collapse entry" }, [
-				el("summary", { text: `tool result${d.toolName ? ` · ${d.toolName}` : ""}${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}${d.isError === true ? " · error" : ""}` }),
-				el("div", { class: "body", dir: "auto", text: label || d.toolCallId || "" }),
+			return elIn(ctx.doc, "details", { class: "collapse entry" }, [
+				elIn(ctx.doc, "summary", { text: `tool result${d.toolName ? ` · ${d.toolName}` : ""}${typeof d.durationMs === "number" ? ` · ${VM.formatDuration(d.durationMs)}` : ""}${d.isError === true ? " · error" : ""}` }),
+				elIn(ctx.doc, "div", { class: "body", dir: "auto", text: label || d.toolCallId || "" }),
 			]);
 		}
 		case "system":
-			return el("details", { class: "collapse entry" }, [el("summary", { text: "system" }), el("div", { class: "body", text: d.text })]);
+			return elIn(ctx.doc, "details", { class: "collapse entry" }, [elIn(ctx.doc, "summary", { text: "system" }), elIn(ctx.doc, "div", { class: "body", text: d.text })]);
 		case "model":
-			return el("div", { class: "entry model" }, [el("div", { class: "body", text: `model → ${d.text}` })]);
+			return elIn(ctx.doc, "div", { class: "entry model" }, [elIn(ctx.doc, "div", { class: "body", text: `model → ${d.text}` })]);
 		case "session":
-			return el("div", { class: "entry session" }, [el("div", { class: "body", text: `session${d.cwd ? ` · ${d.cwd}` : ""}` })]);
+			return elIn(ctx.doc, "div", { class: "entry session" }, [elIn(ctx.doc, "div", { class: "body", text: `session${d.cwd ? ` · ${d.cwd}` : ""}` })]);
 		case "custom":
-			return el("details", { class: "collapse entry" }, [el("summary", { text: d.text }), el("div", { class: "body", text: d.detail || "" })]);
+			return elIn(ctx.doc, "details", { class: "collapse entry" }, [elIn(ctx.doc, "summary", { text: d.text }), elIn(ctx.doc, "div", { class: "body", text: d.detail || "" })]);
 		default:
-			return el("details", { class: "collapse entry" }, [el("summary", { text: d.text }), el("div", { class: "body", text: d.detail || safeJson(entry) })]);
+			return elIn(ctx.doc, "details", { class: "collapse entry" }, [elIn(ctx.doc, "summary", { text: d.text }), elIn(ctx.doc, "div", { class: "body", text: d.detail || safeJson(entry) })]);
 	}
 }
 
@@ -653,7 +655,7 @@ export function createTranscriptView(effects = {}) {
 		if (start > 0) {
 			const more = start;
 			box.append(
-				el("button", {
+				elIn(ctx.doc, "button", {
 					type: "button",
 					class: "btn ghost load-earlier",
 					text: `Load earlier entries (${more} more in this payload)`,
@@ -667,17 +669,17 @@ export function createTranscriptView(effects = {}) {
 			);
 		}
 		if (beforeWindow) {
-			box.append(el("div", { class: "muted", text: "context was compacted earlier in this branch — that boundary is outside the loaded payload." }));
+			box.append(elIn(ctx.doc, "div", { class: "muted", text: "context was compacted earlier in this branch — that boundary is outside the loaded payload." }));
 		}
 		if (cut >= 0) {
 			const pre = entries.slice(start, cut);
 			if (pre.length > 0) {
-				const preBody = el("div", { class: "body" });
+				const preBody = elIn(ctx.doc, "div", { class: "body" });
 				for (let i = start; i < cut; i++) appendEntryNode(preBody, entries, i, ctx);
-				box.append(el("details", { class: "collapse" }, [el("summary", { text: `${pre.length} earlier entries — before the last compaction` }), preBody]));
+				box.append(elIn(ctx.doc, "details", { class: "collapse" }, [elIn(ctx.doc, "summary", { text: `${pre.length} earlier entries — before the last compaction` }), preBody]));
 			}
 			const c = entries[cut];
-			box.append(el("div", { class: "boundary", role: "separator", "aria-label": "compaction boundary" }, [el("span", { text: `context compacted${c && c.tokensBefore ? ` · ${c.tokensBefore} tokens before` : ""}` })]));
+			box.append(elIn(ctx.doc, "div", { class: "boundary", role: "separator", "aria-label": "compaction boundary" }, [elIn(ctx.doc, "span", { text: `context compacted${c && c.tokensBefore ? ` · ${c.tokensBefore} tokens before` : ""}` })]));
 		}
 		for (let i = cut >= 0 ? cut + 1 : start; i < total; i++) appendEntryNode(box, entries, i, ctx);
 		shown = { pane, session, entries, start, cut, beforeWindow };

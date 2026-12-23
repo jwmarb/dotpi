@@ -2,7 +2,6 @@
  * Tests for scripts/pi-web/web/assets/view-model.js — the F2 SPA's pure reducers.
  *
  * The plan's F2 verification lines that live in the view-model (no browser
- * The plan's F2 verification lines that live in the view-model (no browser
  * needed): the tree grouping (D3 — the server's `role`/`ownerPane` verdicts on
  * each row, never a client-side classifier), the bell count with children rolled
  * up (D1),

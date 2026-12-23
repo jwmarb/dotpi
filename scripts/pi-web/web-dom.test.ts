@@ -788,6 +788,9 @@ describe("transcript-view.js — views are isolated; the seams are per view", ()
 		// token went through the custom createTextNode, and its atBottom frame
 		// rode the custom scheduler — queued, not run.
 		expect(customDoc.calls.some((c) => c.startsWith("text:"))).toBe(true);
+		// …and every ELEMENT went through the custom createElement too — the
+		// document seam is threaded through the builders, not just text nodes.
+		expect(customDoc.calls.some((c) => c.startsWith("el:"))).toBe(true);
 		expect(frames.length).toBe(1);
 		expect(box2.scrollTop).toBe(0);
 

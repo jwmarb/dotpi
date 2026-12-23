@@ -181,7 +181,7 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 			expect(h.teardowns()).toBe(1); // the pruned entry's tailer was torn down with it
 			h.cache.stop();
 			expect(h.teardowns()).toBe(2); // stop tore down the remaining entry's tailer
-			expect(h.cache.prune([file])).toBe(0); // stop dropped the tracked entry: nothing left to prune
+			expect(h.cache.prune([])).toBe(0); // stop cleared the entry map: nothing left to evict
 			h.cache.stop(); // idempotent
 			expect(h.teardowns()).toBe(2); // the second stop tears nothing down again
 		});
