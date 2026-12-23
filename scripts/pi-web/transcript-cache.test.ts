@@ -59,6 +59,13 @@ function harness(file: string) {
 }
 
 describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
+	test("surface contract: the cache exposes exactly branch, poll, prune, stop", () => {
+		withTempFile((file) => {
+			const h = harness(file);
+			expect(Object.keys(h.cache).sort()).toEqual(["branch", "poll", "prune", "stop"]);
+		});
+	});
+
 	test("a quiet transcript parses ONCE — the second read is served from the cache", () => {
 		withTempFile((file) => {
 			writeFileSync(file, line(0) + line(1), "utf8");
@@ -69,7 +76,6 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 			// Five more reads of an unchanged file: no parse each time.
 			for (let i = 0; i < 5; i++) expect(h.cache.branch(file).length).toBe(first.length);
 			expect(h.parses()).toBe(1);
-			expect(h.cache.status().servedFromCache).toBe(5);
 		});
 	});
 
@@ -106,10 +112,8 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 		withTempFile((file) => {
 			const h = harness(file);
 			expect(h.cache.branch(file)).toEqual([]); // pi creates the file lazily (protocol §4.5)
-			expect(h.cache.status().reparseFailures).toBe(1);
 			writeFileSync(file, line(0), "utf8");
 			expect(h.cache.branch(file).length).toBe(1); // the appearance is a growth: re-derive
-			expect(h.cache.status().reparseFailures).toBe(1);
 		});
 	});
 
@@ -167,14 +171,11 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 			writeFileSync(file, line(0), "utf8");
 			const h = harness(file);
 			h.cache.branch(file);
-			expect(h.cache.status().watched).toBe(1);
 			expect(h.cache.prune([file])).toBe(0); // still tracked
 			expect(h.cache.prune([])).toBe(1); // gone from the snapshot: dropped
-			expect(h.cache.status().watched).toBe(0);
 			// A pruned path is re-watched from scratch on the next read (baseline, no replay).
 			expect(h.cache.branch(file).length).toBe(1);
 			h.cache.stop();
-			expect(h.cache.status().watched).toBe(0);
 			h.cache.stop(); // idempotent
 		});
 	});
