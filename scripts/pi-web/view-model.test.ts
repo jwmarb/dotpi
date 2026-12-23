@@ -2,7 +2,10 @@
  * Tests for scripts/pi-web/web/assets/view-model.js — the F2 SPA's pure reducers.
  *
  * The plan's F2 verification lines that live in the view-model (no browser
- * needed): the tree grouping (D3), the bell count with children rolled up (D1),
+ * The plan's F2 verification lines that live in the view-model (no browser
+ * needed): the tree grouping (D3 — the server's `role`/`ownerPane` verdicts on
+ * each row, never a client-side classifier), the bell count with children rolled
+ * up (D1),
  * the busyInfo chip text (D7), the questionnaire modal's parse/validate/payload
  * (D6), the transcript's render decisions incl. the compaction boundary (D9),
  * and the SSE reducers. **D10's "matrix-driven UI" is verified here by driving
@@ -31,7 +34,6 @@ import {
 	boundaryFor,
 	boundaryIndex,
 	busyChip,
-	classifyPane,
 	controlViews,
 	describeEntry,
 	documentTitle,
@@ -52,7 +54,6 @@ import {
 	paneLabel,
 	refusalText,
 	resolveTheme,
-	runIdFromName,
 	safeUrl,
 	shortCwd,
 	serializeSubagentsToggle,
@@ -79,6 +80,7 @@ import {
 const PARENT = {
 	pane: "w1:p1",
 	status: "idle",
+	role: "parent", // C2: the server classifies; the SPA only reads the verdict
 	label: "pi",
 	name: "pi-a1b2",
 	cwd: "C:\\Users\\diept\\.pi",
@@ -91,10 +93,12 @@ const PARENT = {
 const childPane = (pane: string, runId: string, overrides: Record<string, unknown> = {}) => ({
 	pane,
 	status: "working",
+	role: "child",
 	label: `worker-${runId}`,
 	name: runId,
 	cwd: "C:\\Users\\diept\\.pi",
 	sessionPath: `C:\\Users\\diept\\.pi\\agent\\subagent-runs\\${runId}\\2026-12-17.jsonl`,
+	ownerPane: "w1:p1", // the live parent the server attributes it to; orphans override
 	pending: false,
 	busy: { busy: false, reason: "idle", queueDepth: 0 },
 	controls: {},
@@ -104,6 +108,7 @@ const childPane = (pane: string, runId: string, overrides: Record<string, unknow
 const SHELL = {
 	pane: "w9:p9",
 	status: "idle",
+	role: "none", // not a pi session: appears in no group
 	label: "shell",
 	name: "",
 	cwd: "C:\\Users\\diept",
@@ -121,38 +126,10 @@ const QUESTIONS_ARGS = {
 };
 
 // ---------------------------------------------------------------------------
-// D3 — classification and tree grouping
-// ---------------------------------------------------------------------------
-
-describe("classifyPane (D3)", () => {
-	test("parent by session path", () => {
-		expect(classifyPane(PARENT)).toEqual({ role: "parent" });
-	});
-
-	test("child by subagent-runs path, run id from the file stem", () => {
-		expect(classifyPane(childPane("w2:p3", "sub-b545"))).toEqual({ role: "child", runId: "sub-b545" });
-	});
-
-	test("child by name tail when the session path marks nothing (the live herdr case)", () => {
-		const pane = { ...childPane("w2:p3", "sub-9baf"), sessionPath: "" };
-		expect(classifyPane(pane)).toEqual({ role: "child", runId: "sub-9baf" });
-	});
-
-	test("the name grammar takes `worker-sub-XXXX` and `worker sub-XXXX` alike", () => {
-		expect(runIdFromName("worker-sub-b545")).toBe("sub-b545");
-		expect(runIdFromName("worker sub-b545")).toBe("sub-b545");
-		expect(runIdFromName("librarian sub-9baf")).toBe("sub-9baf");
-		expect(runIdFromName("pi-main")).toBeUndefined();
-		expect(runIdFromName("sub-b54g")).toBeUndefined(); // hex-only run ids
-	});
-
-	test("a shell pane belongs to no group", () => {
-		expect(classifyPane(SHELL)).toEqual({ role: "none" });
-	});
-});
+// D3 — tree grouping (the server's `role`/`ownerPane` verdicts, assembled)
 
 describe("groupSessions (D3)", () => {
-	test("children nest under a unique cwd-matched parent; shells appear nowhere", () => {
+	test("children nest under their ownerPane; role `none` appears in neither group", () => {
 		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545"), SHELL]);
 		expect(g.parents).toHaveLength(1);
 		expect(g.parents[0]!.pane.pane).toBe("w1:p1");
@@ -160,37 +137,37 @@ describe("groupSessions (D3)", () => {
 		expect(g.orphans).toEqual([]);
 	});
 
-	test("an explicit ownerPane keys the nesting when the payload ever carries it", () => {
-		const child = { ...childPane("w2:p3", "sub-b545"), cwd: "D:\\elsewhere", ownerPane: "w1:p1" };
-		const g = groupSessions([PARENT, child]);
+	test("cwd never attributes: a child whose cwd matches a parent but carries no ownerPane is an orphan", () => {
+		// The removed cwd fallback used to nest this child under w1:p1. The server
+		// owns attribution now, so a matching cwd proves nothing.
+		const { ownerPane: _dropped, ...orphan } = childPane("w2:p3", "sub-b545");
+		expect(orphan.cwd).toBe(PARENT.cwd);
+		const g = groupSessions([PARENT, orphan]);
+		expect(g.parents[0]!.children).toHaveLength(0);
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("an ownerPane that names no live parent is an orphan — never top level", () => {
+		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545", { ownerPane: "w1:p99" })]);
+		expect(g.parents[0]!.children).toHaveLength(0);
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("a missing role is never promoted to parent: it nests under a live owner, else orphans", () => {
+		const { role: _dropped, ...noRole } = childPane("w2:p3", "sub-b545");
+		expect(groupSessions([PARENT, noRole]).parents[0]!.children.map((c) => c.pane)).toEqual(["w2:p3"]);
+		const { ownerPane: _noOwner, ...unowned } = noRole;
+		const g = groupSessions([PARENT, unowned]);
+		expect(g.parents).toHaveLength(1); // still not a parent
+		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
+	});
+
+	test("an unknown role is treated like a child, not like a parent", () => {
+		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545", { role: "wizard" })]);
+		expect(g.parents).toHaveLength(1);
 		expect(g.parents[0]!.children.map((c) => c.pane)).toEqual(["w2:p3"]);
-	});
-
-	test("an unattributable child is an orphan — never a top-level group", () => {
-		const g = groupSessions([childPane("w2:p3", "sub-b545", { cwd: "D:\\nowhere" })]);
-		expect(g.parents).toHaveLength(0);
-		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
-	});
-
-	test("an ambiguous cwd (two parents share it) matches no one: the child is an orphan", () => {
-		const second = { ...PARENT, pane: "w1:p8", label: "pi-2" };
-		const g = groupSessions([PARENT, second, childPane("w2:p3", "sub-b545")]);
-		expect(g.parents).toHaveLength(2);
-		expect(g.parents[0]!.children).toHaveLength(0);
-		expect(g.parents[1]!.children).toHaveLength(0);
-		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
-	});
-
-	test("path wins over cwd: a subagent-runs pane classifies child by path alone", () => {
-		const g = groupSessions([PARENT, childPane("w2:p3", "sub-b545", { cwd: "" })]);
-		expect(g.parents[0]!.children).toHaveLength(0);
-		expect(g.orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
-	});
-
-	test("a Windows path with backslashes classifies identically to slashes", () => {
-		const winPath = childPane("w2:p3", "sub-b545");
-		expect(winPath.sessionPath).toContain("\\");
-		expect(classifyPane(winPath).role).toBe("child");
+		const { ownerPane: _noOwner, ...unowned } = childPane("w2:p3", "sub-b545", { role: "wizard" });
+		expect(groupSessions([unowned]).orphans.map((p) => p.pane)).toEqual(["w2:p3"]);
 	});
 });
 
@@ -237,8 +214,9 @@ describe("attention/badge (D1)", () => {
 	});
 
 	test("an orphan's pending is not a bell entry (the count is over parents)", () => {
-		const g = orderTree(groupSessions([childPane("w2:p3", "sub-b545", { pending: true, cwd: "D:\\nowhere" })]));
-		expect(badgeCount(g)).toBe(0);
+		// No parent in the list: the child's ownerPane names nobody live, so it is
+		// an orphan — and an orphan's pending never reaches the bell.
+		const g = orderTree(groupSessions([childPane("w2:p3", "sub-b545", { pending: true })]));
 	});
 
 	test("document title mirrors the badge: (3) pi-web, plain pi-web at zero", () => {

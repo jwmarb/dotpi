@@ -239,6 +239,7 @@ const PAYLOAD2 = {
 const PANE = {
 	pane: "w1:p1",
 	status: "idle",
+	role: "parent", // C2: the server's verdict rides the row; the SPA only reads it
 	label: "pi",
 	name: "pi-a1b2",
 	cwd: "C:\\x",

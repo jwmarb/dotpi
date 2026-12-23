@@ -8,8 +8,9 @@
  *      record names a LIVE parent carries `ownerPane` (the parent's pane id),
  *      the key `web/assets/view-model.js`'s `groupSessions` nests on; a child
  *      whose owner is not a live parent carries none (D3: orphans, never top
- *      level). The `{panes}` envelope and the nine existing row fields are
- *      pinned unchanged. The `metaFor` seam is proven end-to-end through
+ *      level). Every row also carries C2's `role` (`parent`/`child`/`none`), and
+ *      the `{panes}` envelope plus the other row fields are pinned unchanged.
+ *      The `metaFor` seam is proven end-to-end through
  *      `runMetaFor` + the real `readRunRecordFromDisk` over a temp agent dir —
  *      the run-dir's ONE parser, never a second meta.json reader.
  *   2. `transcriptPayload` — the `compaction` boundary addresses the SERVED
@@ -48,8 +49,8 @@ import { boundaryFor, groupSessions } from "./web/assets/view-model.js";
 const fixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "snapshot.json"), "utf8"));
 const snapshot = snapshotFromReply({ ok: true, result: fixture.reply.result })!;
 
-/** The ten row fields the payload carries — the contract (modalDisabled added by fix #6). */
-const CONTRACT_FIELDS = ["pane", "status", "label", "name", "cwd", "sessionPath", "pending", "modalDisabled", "busy", "controls"];
+/** The eleven row fields the payload carries — the contract (modalDisabled by fix #6, role by C2). */
+const CONTRACT_FIELDS = ["pane", "status", "role", "label", "name", "cwd", "sessionPath", "pending", "modalDisabled", "busy", "controls"];
 
 const IDLE_BUSY = { busy: false, reason: "idle", queueDepth: 0 } as const;
 
@@ -114,17 +115,24 @@ describe("buildSessionsPayload — the D3 attribution rides the payload", () => 
 		// One row per snapshot pane, in snapshot order — the `{panes}` envelope
 		// the UI reads, including the role-none Kanban pane (the UI filters).
 		expect(payload.panes.map((r) => r.pane)).toEqual(["w5:p1", "w5:p61", "w5:p65"]);
-		const parent = payload.panes.find((r) => r.pane === "w5:p1")!;
-		const kanban = payload.panes.find((r) => r.pane === "w5:p61")!;
-		const child = payload.panes.find((r) => r.pane === "w5:p65")!;
-		expect(Object.keys(parent).sort()).toEqual([...CONTRACT_FIELDS].sort());
-		expect(Object.keys(kanban).sort()).toEqual([...CONTRACT_FIELDS].sort());
-		expect(Object.keys(child).sort()).toEqual([...CONTRACT_FIELDS, "ownerPane"].sort());
-		expect(child.ownerPane).toBe("w5:p1");
-		// The row's own fields still describe the snapshot pane.
-		expect(child.status).toBe("working");
-		expect(child.label).toBe("worker sub-b545");
-		expect(child.controls.prompt.allowed).toBe(false); // working: abort+steer only (D10)
+	const parent = payload.panes.find((r) => r.pane === "w5:p1")!;
+	const kanban = payload.panes.find((r) => r.pane === "w5:p61")!;
+	const child = payload.panes.find((r) => r.pane === "w5:p65")!;
+	expect(Object.keys(parent).sort()).toEqual([...CONTRACT_FIELDS].sort());
+	expect(Object.keys(kanban).sort()).toEqual([...CONTRACT_FIELDS].sort());
+	expect(Object.keys(child).sort()).toEqual([...CONTRACT_FIELDS, "ownerPane"].sort());
+	// C2: the role rides every row, and `ownerPane` stays child-only — the exact
+	// key set, so no silent schema drift in either direction.
+	expect(parent.role).toBe("parent");
+	expect(kanban.role).toBe("none");
+	expect(child.role).toBe("child");
+	expect(child.ownerPane).toBe("w5:p1");
+	// The run id is classify's internal key, never a row field.
+	for (const row of payload.panes) expect("runId" in row).toBe(false);
+	// The row's own fields still describe the snapshot pane.
+	expect(child.status).toBe("working");
+	expect(child.label).toBe("worker sub-b545");
+	expect(child.controls.prompt.allowed).toBe(false); // working: abort+steer only (D10)
 	});
 
 	test("a child whose owner is NOT a live parent carries no ownerPane — it stays an orphan", async () => {
@@ -134,8 +142,9 @@ describe("buildSessionsPayload — the D3 attribution rides the payload", () => 
 			busyInfo: () => ({ ...IDLE_BUSY }),
 			observe: () => {},
 		});
-		const child = payload.panes.find((r) => r.pane === "w5:p65")!;
-		expect("ownerPane" in child).toBe(false);
+	const child = payload.panes.find((r) => r.pane === "w5:p65")!;
+	expect(child.role).toBe("child"); // still a child by path/name — just unattributed
+	expect("ownerPane" in child).toBe(false);
 	});
 
 	test("a child with no run record stays classified by path — and carries no ownerPane", async () => {
@@ -146,7 +155,8 @@ describe("buildSessionsPayload — the D3 attribution rides the payload", () => 
 			observe: () => {},
 		});
 		const child = payload.panes.find((r) => r.pane === "w5:p65")!;
-		expect("ownerPane" in child).toBe(false);
+	expect(child.role).toBe("child"); // classified by path alone, owner unknown
+	expect("ownerPane" in child).toBe(false);
 	});
 
 	test("the payload's ownerPane nests the child in the UI's grouping — even when cwd cannot", async () => {

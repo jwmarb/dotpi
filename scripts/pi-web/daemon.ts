@@ -66,6 +66,7 @@ import type { PendingQuestionnaire, QuestionnaireBridge } from "./questionnaire.
 import { createInjectQueue } from "./queue.js";
 import type { BusyInfo } from "./queue.js";
 import { classify } from "./sessions.js";
+import type { SessionRole } from "./sessions.js";
 import { startSession } from "./start.js";
 import { stopSession } from "./stop.js";
 import { startServer } from "./server.js";
@@ -383,6 +384,13 @@ export function runMetaFor(runId: string): RunRecord | undefined {
 export interface SessionRow {
 	pane: string;
 	status: AgentStatus;
+	/**
+	 * C2 (D3): the server's verdict on this pane, computed by the ONE classifier
+	 * (`sessions.ts`'s `classify`) and carried on EVERY row — `parent`, `child`,
+	 * or `none` for a pane that is not a pi session at all. The SPA groups on it
+	 * instead of re-deriving it, so the two cannot disagree about who is who.
+	 */
+	role: SessionRole;
 	label: string;
 	name: string;
 	cwd: string;
@@ -396,23 +404,34 @@ export interface SessionRow {
 	modalDisabled: boolean;
 	busy: BusyInfo;
 	controls: ControlMatrix;
-	/** D3: the LIVE parent's pane id — present on child rows only. */
+	/** D3: the LIVE parent's pane id — present on live-parented child rows only. */
 	ownerPane?: string;
 }
 
 /**
- * The D3 owner map: child pane id → the LIVE parent's pane id its run record
+ * The D3 attribution, ONE `classify` call's worth of verdicts: `roles` is
+ * pane id → the pane's role (every pane gets one; unclassified panes are
+ * `none`), `owners` is child pane id → the LIVE parent's pane id its run record
  * names. `sessions.ts`'s `classify` is the ONE classifier — an owner that is
- * not a live parent never lands here (the child is an orphan) — and the map is
- * shared by the sessions payload and the daemon's push-driven alert pass, so
- * both roll up under the same attribution (W5/ALERT: they cannot drift apart).
+ * not a live parent never lands in `owners` (the child is an orphan) — and both
+ * maps are shared by the sessions payload and the daemon's push-driven alert
+ * pass, so both roll up under the same attribution (W5/ALERT: they cannot drift
+ * apart) and the payload's rows carry the same roles the roll-up keyed on.
  */
-export function ownerMapFor(panes: readonly SnapshotPane[], metaFor: (runId: string) => RunRecord | undefined): Map<string, string> {
+function attributionFor(panes: readonly SnapshotPane[], metaFor: (runId: string) => RunRecord | undefined): { roles: Map<string, SessionRole>; owners: Map<string, string> } {
+	const tree = classify(panes, metaFor);
+	const roles = new Map<string, SessionRole>();
+	for (const pane of panes) roles.set(pane.paneId, "none"); // shells, side panes, Kanban widgets
+	for (const parent of tree.parents) roles.set(parent.pane.paneId, "parent");
 	const owners = new Map<string, string>();
-	for (const [ownerPane, children] of classify(panes, metaFor).childrenByOwnerPane) {
-		for (const child of children) owners.set(child.pane.paneId, ownerPane);
+	for (const [ownerPane, children] of tree.childrenByOwnerPane) {
+		for (const child of children) {
+			roles.set(child.pane.paneId, "child");
+			owners.set(child.pane.paneId, ownerPane);
+		}
 	}
-	return owners;
+	for (const orphan of tree.orphans) roles.set(orphan.pane.paneId, "child");
+	return { roles, owners };
 }
 
 /**
@@ -459,12 +478,14 @@ export function rolledUpObservations(
 /**
  * The `/api/sessions` payload: one row per snapshot pane, in snapshot order —
  * the `{panes}` envelope the UI reads, unchanged. What the rows carry is D3's
- * attribution: a child pane whose run record names a LIVE parent carries
- * `ownerPane` (the parent's pane id), so the UI nests by the real ownership
- * hierarchy instead of falling back to a cwd match. The rule is `sessions.ts`'s
- * `classify`; this only supplies its `metaFor` seam and spreads the verdict
- * onto the rows. A child whose owner is not a live parent carries no
- * `ownerPane`: D3's "orphans, never top level" is the server's to enforce, and
+ * attribution: EVERY row carries its `role` (`parent`/`child`/`none`), and a
+ * child pane whose run record names a LIVE parent also carries `ownerPane` (the
+ * parent's pane id), so the UI nests by the real ownership hierarchy instead of
+ * re-deriving roles or falling back to a cwd match. The rule is `sessions.ts`'s
+ * `classify`, called ONCE per payload through `attributionFor`; this only
+ * supplies its `metaFor` seam and spreads the verdict onto the rows. A child
+ * whose owner is not a live parent carries no `ownerPane`: D3's "orphans, never
+ * top level" is the server's to enforce, and
  * a stale pointer would only mislead the UI's attribution order.
  *
  * Pure over injected effects — no socket, no queue, no webhook of its own —
@@ -486,7 +507,7 @@ export async function buildSessionsPayload(
 		observe(observation: PaneObservation): void;
 	},
 ): Promise<{ panes: SessionRow[] }> {
-	const owners = ownerMapFor(panes, effects.metaFor);
+	const { roles, owners } = attributionFor(panes, effects.metaFor);
 	const rows: SessionRow[] = [];
 	for (const pane of panes) {
 		const q = await effects.questionnaireOf(pane.paneId);
@@ -494,6 +515,7 @@ export async function buildSessionsPayload(
 		rows.push({
 			pane: pane.paneId,
 			status: pane.status,
+			role: roles.get(pane.paneId) ?? "none",
 			label: pane.label ?? "",
 			name: pane.name ?? "",
 			cwd: pane.cwd ?? "",
@@ -829,7 +851,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 * pending flag — never transcript text).
 	 */
 	const observePass = async (): Promise<void> => {
-		const owners = ownerMapFor(snapshot.panes, runMetaFor);
+		const { owners } = attributionFor(snapshot.panes, runMetaFor);
 		const pending = new Map<string, boolean>();
 		for (const pane of snapshot.panes) pending.set(pane.paneId, (await pendingQuestionnaireOf(pane.paneId)) !== null);
 		for (const observation of rolledUpObservations(snapshot.panes, owners, (paneId) => pending.get(paneId) ?? false)) {
