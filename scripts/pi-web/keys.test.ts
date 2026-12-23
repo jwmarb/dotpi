@@ -231,6 +231,36 @@ describe("shared fixtures: keyProgramFor against fixtures/keys.json", () => {
 		}
 	});
 
+	test("the fixture's options carry the required explicit string value (KeymapQuestion)", () => {
+		for (const c of kFixture.cases) {
+			for (const q of c.questions) {
+				for (const o of q.options) {
+					expect(typeof o.value, `${c.name}/${q.id}`).toBe("string");
+					expect(o.value.length, `${c.name}/${q.id}`).toBeGreaterThan(0);
+				}
+			}
+		}
+	});
+
+	test("every case: the model records the answered option's value/label/index — not just the program", () => {
+		for (const c of kFixture.cases) {
+			const state = runProgram(c.questions, keyProgramFor(c.questions, c.answers));
+			expect(state.submitted, c.name).toBe(true);
+			for (let i = 0; i < c.questions.length; i++) {
+				const q = c.questions[i]!;
+				const a = c.answers[i]!;
+				const recorded = state.answers.get(q.id);
+				expect(recorded, `${c.name}/${q.id}`).toBeDefined();
+				if ("other" in a) {
+					expect(recorded, `${c.name}/${q.id}`).toMatchObject({ value: a.other, wasCustom: true });
+				} else {
+					const opt = q.options[a.option]!;
+					expect(recorded, `${c.name}/${q.id}`).toMatchObject({ value: opt.value, label: opt.label, index: a.option + 1, wasCustom: false });
+				}
+			}
+		}
+	});
+
 	test("single-option: ONE keys segment — the C8 fast path", () => {
 		const c = kFixture.cases.find((x) => x.name === "single-option")!;
 		const program = keyProgramFor(c.questions, c.answers);

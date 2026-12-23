@@ -7,7 +7,7 @@
         {
           "id": "q1",
           "label": "Colour",
-          "options": [{ "label": "Red opt" }, { "label": "Green opt" }, { "label": "Blue opt" }]
+          "options": [{ "value": "red-opt", "label": "Red opt" }, { "value": "green-opt", "label": "Green opt" }, { "value": "blue-opt", "label": "Blue opt" }]
         }
       ],
       "answers": [{ "option": 2 }],
@@ -19,13 +19,13 @@
         {
           "id": "q1",
           "label": "First",
-          "options": [{ "label": "A1" }, { "label": "A2" }, { "label": "A3" }]
+          "options": [{ "value": "a1", "label": "A1" }, { "value": "a2", "label": "A2" }, { "value": "a3", "label": "A3" }]
         },
         {
           "id": "q2",
           "label": "Second",
           "allowOther": false,
-          "options": [{ "label": "B1" }, { "label": "B2" }]
+          "options": [{ "value": "b1", "label": "B1" }, { "value": "b2", "label": "B2" }]
         }
       ],
       "answers": [{ "option": 1 }, { "option": 0 }],
@@ -37,7 +37,7 @@
         {
           "id": "q1",
           "label": "Free",
-          "options": [{ "label": "Yes" }, { "label": "No" }, { "label": "Maybe" }]
+          "options": [{ "value": "yes", "label": "Yes" }, { "value": "no", "label": "No" }, { "value": "maybe", "label": "Maybe" }]
         }
       ],
       "answers": [{ "other": "purple-ish web answer" }],

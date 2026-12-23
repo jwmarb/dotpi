@@ -26,14 +26,13 @@ import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 import { abortRun } from "./abort.js";
 import { deliverPrompt } from "./prompt.js";
 import type { AnswerTarget } from "./keys.js";
-import type { HerdrSocket, SocketReply } from "./herdr-socket.js";
+import type { HerdrSocket, SocketReply, defaultCliCall } from "./herdr-socket.js";
 import type { ControlResult, Controls } from "./http.js";
 import type { QuestionnaireBridge } from "./questionnaire.js";
 import type { PaneInjectQueue } from "./queue.js";
 import { startSession } from "./start.js";
 import { stopSession } from "./stop.js";
 import type { AgentStatus, SnapshotPane } from "./snapshot.js";
-import { defaultCliCall } from "./herdr-socket.js";
 
 /**
  * W13 (D10): the window in which a model/thinking switch must appear on the

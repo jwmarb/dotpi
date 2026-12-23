@@ -45,17 +45,20 @@ function withTempFile<T>(fn: (file: string) => T): T {
 function harness(file: string) {
 	const growth: TranscriptGrowth[] = [];
 	let parses = 0;
+	let teardowns = 0;
 	const cache = createTranscriptCache(
 		{
 			parse: (path): readonly TranscriptEntry[] => {
 				parses++;
 				return activeBranch(parseTranscript(path)); // throws on a missing file, like the real reader
 			},
-			tailer: { watch: () => () => {} },
+			tailer: { watch: () => () => {
+				teardowns++;
+			} },
 		},
 		(g) => growth.push(g),
 	);
-	return { cache, growth, parses: () => parses };
+	return { cache, growth, parses: () => parses, teardowns: () => teardowns };
 }
 
 describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
@@ -175,8 +178,12 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 			expect(h.cache.prune([])).toBe(1); // gone from the snapshot: dropped
 			// A pruned path is re-watched from scratch on the next read (baseline, no replay).
 			expect(h.cache.branch(file).length).toBe(1);
+			expect(h.teardowns()).toBe(1); // the pruned entry's tailer was torn down with it
 			h.cache.stop();
+			expect(h.teardowns()).toBe(2); // stop tore down the remaining entry's tailer
+			expect(h.cache.prune([file])).toBe(0); // stop dropped the tracked entry: nothing left to prune
 			h.cache.stop(); // idempotent
+			expect(h.teardowns()).toBe(2); // the second stop tears nothing down again
 		});
 	});
 

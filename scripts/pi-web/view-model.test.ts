@@ -219,6 +219,9 @@ describe("attention/badge (D1)", () => {
 		// No parent in the list: the child's ownerPane names nobody live, so it is
 		// an orphan — and an orphan's pending never reaches the bell.
 		const g = orderTree(groupSessions([childPane("w2:p3", "sub-b545", { pending: true })]));
+		expect(g.orphans).toHaveLength(1);
+		expect(attentionList(g)).toHaveLength(0);
+		expect(badgeCount(g)).toBe(0);
 	});
 
 	test("document title mirrors the badge: (3) pi-web, plain pi-web at zero", () => {
