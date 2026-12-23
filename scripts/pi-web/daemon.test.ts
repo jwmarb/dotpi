@@ -43,6 +43,7 @@ import { createApp } from "./http.js";
 import type { AppDeps } from "./http.js";
 import type { SnapshotPane } from "./snapshot.js";
 import { snapshotFromReply } from "./snapshot.js";
+import { LEASE_TTL_MS } from "./queue.js";
 import type { PaneObservation, Webhook } from "./webhook.js";
 import { boundaryFor, groupSessions } from "./web/assets/view-model.js";
 
@@ -839,6 +840,40 @@ describe("W6: the D7 queue arbitrates the daemon's mutating controls", () => {
 				expect(after.ok).toBe(true);
 			},
 			{ ...makeClocks(), cliCall: async () => ({ ok: true, result: { type: "ok" } }) },
+		);
+	});
+
+	test("the queue's lease expires on the INJECTED clock — `seams.now`, not a wall clock", async () => {
+		// A controllable clock: `sleep` advances it, so the lease's 45 s TTL can be
+		// crossed without waiting for it. The queue must read ITS time from the same
+		// seam the control loops use (C1: `createInjectQueue({ now })`), or a lease
+		// outlives the seam's world and every later control on that pane is refused.
+		let clock = 0;
+		const clockSeams = { now: () => clock, sleep: async (ms: number) => {
+			clock += ms;
+		} };
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle" }])],
+				replies: { "pane.send_text": { ok: true, result: { type: "ok" } }, "pane.send_keys": { ok: true, result: { type: "ok" } } },
+			},
+			async (app, { rec }) => {
+				const inFlight = app.controls.prompt("w5:p1", "hello"); // takes the lease at clock 0
+				const held = await app.controls.abort("w5:p1");
+				expect(held.ok).toBe(false);
+				expect(held.code).toBe("lease-held");
+				expect(rec.calls.filter((c) => c.method === "pane.send_keys")).toHaveLength(0);
+
+				// Past LEASE_TTL_MS on the seam's own clock: the lease is expired.
+				clock += LEASE_TTL_MS + 1;
+				const expired = await app.controls.abort("w5:p1");
+				expect(expired.ok).toBe(true);
+				expect(rec.calls.filter((c) => c.method === "pane.send_keys" && JSON.stringify(c.params.keys) === JSON.stringify(["esc"]))).toHaveLength(1);
+				await inFlight;
+			},
+			// The mocked CLI arm keeps delivery off the real herdr binary, exactly as
+			// the lease-held case above does.
+			{ ...clockSeams, cliCall: async () => ({ ok: true, result: { type: "ok" } }) },
 		);
 	});
 });
