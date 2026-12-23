@@ -28,6 +28,28 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 // ---------------------------------------------------------------- DOM shim
 class DomNode {}
 
+/**
+ * The shim's focus: `document.activeElement`. Real enough for the paint seam's
+ * focus reset (a detached focused subtree blurs) and restore (a repaint puts
+ * focus back on the entry's first control).
+ */
+let activeElement: El | null = null;
+
+/** One comma-separated selector part: `tag`, `tag[attr]`, or `[attr="v"]`. */
+function matchesSelector(node: El, part: string) {
+	const m = /^([a-zA-Z][\w-]*)?((?:\[[^\]]+\])*)$/.exec(part.trim());
+	if (!m) return false;
+	if (m[1] && node.nodeName !== m[1].toUpperCase()) return false;
+	for (const attr of m[2] ? m[2].match(/\[[^\]]+\]/g) ?? [] : []) {
+		const inner = attr.slice(1, -1);
+		const eq = inner.indexOf("=");
+		const key = eq >= 0 ? inner.slice(0, eq) : inner;
+		const want = eq >= 0 ? inner.slice(eq + 1).replace(/^["']|["']$/g, "") : null;
+		const have = node.getAttribute(key);
+		if (want === null ? have === null : have !== want) return false;
+	}
+	return true;
+}
 class TextNode extends DomNode {
 	_text: string;
 	parentNode: El | TextNode | null = null;
@@ -114,6 +136,7 @@ class El extends DomNode {
 		}
 	}
 	replaceChildren() {
+		this._blurInside(); // blur BEFORE the parents are nulled — contains() walks parentNode
 		for (const c of this.children) c.parentNode = null;
 		this.children = [];
 	}
@@ -132,7 +155,22 @@ class El extends DomNode {
 	dispatch(type: string, ev: unknown = {}) {
 		for (const fn of this.listeners[type] ?? []) fn(ev);
 	}
-	focus() {}
+	focus() {
+		activeElement = this;
+	}
+	/** Real DOM containment: is `node` this node or one of its descendants? */
+	contains(node: El | TextNode | null) {
+		let n = node;
+		while (n) {
+			if (n === this) return true;
+			n = n.parentNode;
+		}
+		return false;
+	}
+	/** Detaching the focused subtree blurs it — the rebuild path's focus reset. */
+	_blurInside() {
+		if (activeElement && (activeElement === this || this.contains(activeElement))) activeElement = null;
+	}
 	showModal() {
 		this.open = true;
 	}
@@ -143,6 +181,7 @@ class El extends DomNode {
 	remove() {
 		const p = this.parentNode;
 		if (!p) return;
+		this._blurInside();
 		const ix = p.children.indexOf(this);
 		if (ix >= 0) p.children.splice(ix, 1);
 		this.parentNode = null;
@@ -151,17 +190,40 @@ class El extends DomNode {
 	replaceWith(...nodes: (El | TextNode)[]) {
 		const p = this.parentNode;
 		if (!p) return;
+		this._blurInside();
 		const ix = p.children.indexOf(this);
 		if (ix < 0) return;
 		p.children.splice(ix, 1, ...nodes);
 		this.parentNode = null;
 		for (const n of nodes) n.parentNode = p;
 	}
-	cloneNode() {
-		return new El(this.tagName);
+	/** A real clone: classes, attributes, text, and (deep) the subtree. */
+	cloneNode(deep = false) {
+		const copy = new El(this.tagName);
+		copy._classes = new Set(this._classes);
+		copy.attributes = { ...this.attributes };
+		copy._text = this._text;
+		copy.open = this.open;
+		if (deep) for (const child of this.children) copy.append(child.cloneNode(true));
+		return copy;
 	}
-	querySelector() {
-		return new El("div");
+	/**
+		 * The first descendant matching any comma-separated part of `sel` — the
+		 * subset app.js's focus restore needs: a tag name, optionally with
+		 * `[attr]` / `[attr="value"]` presence-or-value tests.
+		 */
+	querySelector(sel: string) {
+		const parts = String(sel).split(",");
+		const out: El[] = [];
+		const walk = (n: El) => {
+			for (const child of n.children) {
+				if (!(child instanceof El)) continue;
+				if (parts.some((p) => matchesSelector(child, p))) out.push(child);
+				walk(child);
+			}
+		};
+		walk(this);
+		return out[0] ?? null;
 	}
 	// test helper: every descendant (and self's children) matching pred
 	queryAll(pred: (n: El) => boolean, out: El[] = []) {
@@ -239,6 +301,7 @@ const PAYLOAD2 = {
 const PANE = {
 	pane: "w1:p1",
 	status: "idle",
+	role: "parent", // C2: the server's verdict rides the row; the SPA only reads it
 	label: "pi",
 	name: "pi-a1b2",
 	cwd: "C:\\x",
@@ -301,10 +364,24 @@ function installShim() {
 		addEventListener: () => {},
 		documentElement: new El("html"),
 		body: new El("body"),
+		get activeElement() {
+			return activeElement;
+		},
 		title: "",
 	};
 	const tabTpl = new El("template");
-	tabTpl.content = { firstElementChild: new El("div") };
+	// The real #tab-tpl row (index.html): a button carrying a [data-dot] span and
+	// a [data-label] span, so the clone's querySelector finds real descendants.
+	const tabBtn = new El("button");
+	tabBtn.className = "tab";
+	const tabDot = new El("span");
+	tabDot.className = "dot";
+	tabDot.setAttribute("data-dot", "");
+	const tabLabel = new El("span");
+	tabLabel.className = "tab-label";
+	tabLabel.setAttribute("data-label", "");
+	tabBtn.append(tabDot, tabLabel);
+	tabTpl.content = { firstElementChild: tabBtn };
 	byId.set("tab-tpl", tabTpl);
 
 	overrideGlobal("Node", DomNode);
@@ -566,5 +643,257 @@ describe("append path — cards repaint in place when results land", () => {
 		expect(secondPaint.scrollTop).toBe(firstPaint.scrollTop); // the swap adds no scroll drift
 		expect(byClass("boundary").length).toBe(1);
 		expect(byClass("load-earlier").length).toBe(0);
+	});
+});
+
+// ------------------------- C4: transcript-view.js — the paint/node-cache seam
+/**
+ * Three entries: a compaction boundary, a user row, and one assistant turn
+ * carrying a single unanswered tool call. Painted through the factory directly
+ * (not through app.js) so the rebuild/append contract is pinned at the seam.
+ */
+const VIEW_BASE = {
+	session: "vsess",
+	compaction: 0,
+	pending: false,
+	entries: [
+		{ kind: "compaction", ts: "v0", id: "w0", tokensBefore: 5 },
+		{ kind: "message", role: "user", ts: "v1", id: "w1", text: "go" },
+		{ kind: "message", role: "assistant", ts: "v2", id: "w2", text: "working on it", toolCalls: [{ id: "vc1", name: "bash", arguments: { command: "ls" } }] },
+	],
+};
+/** NOT a tail extension: the user row's id changed, so index 1 mismatches. */
+const VIEW_REBUILD = { ...VIEW_BASE, entries: [VIEW_BASE.entries[0], { ...VIEW_BASE.entries[1], id: "w1b" }, VIEW_BASE.entries[2]] };
+/** A pure tail extension of VIEW_REBUILD carrying the paired result for vc1. */
+const VIEW_APPEND = { ...VIEW_BASE, entries: [...VIEW_REBUILD.entries, { kind: "tool_result", ts: "v3", id: "w3", toolCallId: "vc1", toolName: "bash", content: "VIEW_OUT", durationMs: 9 }] };
+
+interface ViewVerdict {
+	mode: "append" | "rebuild";
+}
+interface TranscriptView {
+	paint(box: El, transcript: unknown, options: { pane: string; atBottom: boolean; onLoadEarlier?: (nextStart: number) => void }): ViewVerdict;
+	reset(): void;
+	clearShown(): void;
+}
+
+describe("transcript-view.js — a rebuild resets, an append preserves", () => {
+	const viewBox = new El("div");
+	let view: TranscriptView | null = null;
+	/** The rows as the REBUILD left them — the append test's identity baseline. */
+	let rebuiltRows: El[] = [];
+
+	beforeAll(async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		view = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => (fn(), 0) });
+		activeElement = null;
+		view.paint(viewBox, VIEW_BASE, { pane: "vp:1", atBottom: false });
+	});
+
+	test("a full rebuild closes the open card and drops focus out of the box", () => {
+		const card = viewBox.queryAll((n) => n._classes.has("toolcard"))[0]!;
+		expect(card.getAttribute("data-state")).toBe("pending");
+		card.open = true;
+		card.querySelector("summary")!.focus();
+		expect(viewBox.contains(activeElement)).toBe(true);
+
+		const verdict = view!.paint(viewBox, VIEW_REBUILD, { pane: "vp:1", atBottom: false });
+		expect(verdict.mode).toBe("rebuild");
+
+		const after = viewBox.queryAll((n) => n._classes.has("toolcard"))[0]!;
+		expect(after).not.toBe(card); // the rebuild drew fresh nodes, cached or not
+		expect(after.open).toBe(false); // …so the reader's open card came back closed
+		expect(viewBox.contains(activeElement)).toBe(false); // focus was not carried over
+		expect(document.activeElement).toBe(null); // the shim blurred the detached subtree
+		// Capture the unchanged rows AFTER the cache-clearing rebuild and BEFORE
+		// the append: they are the append test's identity baseline.
+		rebuiltRows = [...viewBox.children] as El[];
+		expect(rebuiltRows.length).toBe(3);
+	});
+
+	test("an append repaints the paired card in place, keeping focus, open state, and rows", () => {
+		const card = viewBox.queryAll((n) => n._classes.has("toolcard"))[0]!;
+		const entry = rebuiltRows[2]!; // the assistant row holding the card
+		card.open = true;
+		card.querySelector("summary")!.focus();
+		expect(entry.contains(activeElement)).toBe(true);
+
+		const verdict = view!.paint(viewBox, VIEW_APPEND, { pane: "vp:1", atBottom: false });
+		expect(verdict.mode).toBe("append");
+
+		const after = viewBox.queryAll((n) => n._classes.has("toolcard"))[0]!;
+		expect(after).not.toBe(card); // the paired card is a NEW node…
+		expect(after.getAttribute("data-state")).toBe("done"); // …carrying its result
+		expect(after.open).toBe(true); // the reader's open card survived the repaint
+		expect(viewBox.children.length).toBe(3); // the result is the card's row, not a new one
+		expect(viewBox.contains(activeElement)).toBe(true); // focus came back inside the box
+		expect((viewBox.children[2] as El).querySelector("summary")).toBe(activeElement); // on the repainted entry's first control
+		// Unchanged rows kept their identity; only the paired entry was replaced.
+		expect(viewBox.children[0]).toBe(rebuiltRows[0]);
+		expect(viewBox.children[1]).toBe(rebuiltRows[1]);
+		expect(viewBox.children[2]).not.toBe(rebuiltRows[2]);
+		expect(viewBox.children[2]?._classes.has("assistant")).toBe(true); // …in the same slot
+	});
+});
+// ------------- C4: instance isolation, the injected schedulers, keepScroll
+/**
+ * A second view must not reach the first view's seams: the document, frame
+ * scheduler, and label timer are per view, and the exported el() keeps reading
+ * globalThis.document. A module imported before a DOM shim installs
+ * `document` must also work once it is there — the defaults resolve at use
+ * time, never at import time.
+ */
+describe("transcript-view.js — views are isolated; the seams are per view", () => {
+	/** An assistant turn whose markdown carries a plain-text token (a createTextNode call). */
+	const MD_PAYLOAD = { session: "isoview", compaction: -1, entries: [{ kind: "message", role: "assistant", ts: "m0", id: "m0", text: "**bold** tail" }] };
+	/** A pure tail extension of MD_PAYLOAD carrying a second plain-text assistant turn. */
+	const MD_PAYLOAD2 = { session: "isoview", compaction: -1, entries: [...MD_PAYLOAD.entries, { kind: "message", role: "assistant", ts: "m1", id: "m1", text: "plain tail" }] };
+
+	/** The custom document: every call it receives is ledgered. */
+	const customDoc = {
+		calls: [] as string[],
+		createElement(tag: string) {
+			customDoc.calls.push(`el:${tag}`);
+			const e = new El(tag);
+			e.setAttribute("doc", "custom");
+			return e;
+		},
+		createTextNode(s: string) {
+			customDoc.calls.push(`text:${s}`);
+			return new TextNode(s);
+		},
+		createDocumentFragment() {
+			customDoc.calls.push("frag");
+			return new El("#fragment");
+		},
+		body: new El("body"),
+		activeElement: null as El | null,
+	};
+
+	test("a second view's custom effects do not overwrite the first view or el()", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const view1 = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => (fn(), 0) });
+		const box1 = new El("div");
+		view1.paint(box1, MD_PAYLOAD, { pane: "iso:1", atBottom: false });
+
+		const frames: (() => void)[] = [];
+		const view2 = mod.createTranscriptView({
+			document: customDoc,
+			requestAnimationFrame: (fn: () => void) => { frames.push(fn); },
+			setTimeout: () => 0,
+		});
+		const box2 = new El("div");
+		view2.paint(box2, MD_PAYLOAD, { pane: "iso:2", atBottom: true });
+
+		// view2 painted through ITS OWN document: its markdown's plain-text
+		// token went through the custom createTextNode, and its atBottom frame
+		// rode the custom scheduler — queued, not run.
+		expect(customDoc.calls.some((c) => c.startsWith("text:"))).toBe(true);
+		// …and every ELEMENT went through the custom createElement too — the
+		// document seam is threaded through the builders, not just text nodes.
+		expect(customDoc.calls.some((c) => c.startsWith("el:"))).toBe(true);
+		expect(frames.length).toBe(1);
+		expect(box2.scrollTop).toBe(0);
+
+		// The exported el() still reads globalThis.document — the helper is
+		// untouched by the second view's construction.
+		const probe = mod.el("div", { text: "probe" });
+		expect(probe.textContent).toBe("probe");
+		expect(probe.getAttribute("doc")).toBe(null);
+
+		// view1 still paints through the GLOBAL document: its append draws the
+		// new assistant turn's plain text through globalThis.document — nothing
+		// new lands in the custom document's ledger — and its atBottom frame
+		// rides the global scheduler, not view2's recorder.
+		const before = customDoc.calls.length;
+		box1.scrollHeight = 50;
+		const verdict = view1.paint(box1, MD_PAYLOAD2, { pane: "iso:1", atBottom: true });
+		expect(verdict.mode).toBe("append");
+		expect(customDoc.calls.length).toBe(before);
+		expect(frames.length).toBe(1);
+		expect(box1.scrollTop).toBe(50);
+	});
+
+	test("a view created before the DOM shim installs document still works", async () => {
+		const saved = globalThis.document;
+		delete (globalThis as Record<string, unknown>).document;
+		try {
+			const mod = await import("./web/assets/transcript-view.js?pre-shim=1");
+			// el() resolves globalThis.document at call time: with no document
+			// installed it cannot build — and it must not have captured null
+			// at import time.
+			expect(() => mod.el("div")).toThrow();
+			Object.defineProperty(globalThis, "document", { value: saved, writable: true, configurable: true, enumerable: true });
+			const node = mod.el("div", { text: "late" });
+			expect(node.textContent).toBe("late");
+			const view = mod.createTranscriptView();
+			const box = new El("div");
+			const verdict = view.paint(box, MD_PAYLOAD, { pane: "iso:3", atBottom: false });
+			expect(verdict.mode).toBe("rebuild");
+			expect(box.children.length).toBe(1);
+		} finally {
+			Object.defineProperty(globalThis, "document", { value: saved, writable: true, configurable: true, enumerable: true });
+		}
+	});
+});
+
+describe("transcript-view.js — the Copy button's flash rides the injected scheduler", () => {
+	test("a fake setTimeout captures the 1.5 s revert — no real timer is left behind", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const queued: { fn: () => void; ms: number }[] = [];
+		const view = mod.createTranscriptView({
+			setTimeout: (fn: () => void, ms: number) => { queued.push({ fn, ms }); return queued.length; },
+			requestAnimationFrame: (fn: () => void) => (fn(), 0),
+		});
+		const box = new El("div");
+		view.paint(box, { session: "copyflash", compaction: -1, entries: [{ kind: "message", role: "assistant", ts: "cp0", id: "cp0", text: "```js\ncode()\n```" }] }, { pane: "copy:1", atBottom: false });
+		const btn = box.queryAll((n) => n._classes.has("codeblock-copy"))[0]!;
+		expect(btn).toBeTruthy();
+		btn.dispatch("click"); // the shim's clipboard records synchronously; the flash lands in a microtask
+		await until(() => btn.textContent === "Copied", "the copied label");
+		expect(queued.length).toBe(1);
+		expect(queued[0]!.ms).toBe(1500);
+		queued[0]!.fn(); // flush the fake scheduler: the label reverts
+		expect(btn.textContent).toBe("Copy");
+	});
+});
+
+describe("transcript-view.js — keepScroll over a >40-entry window", () => {
+	/** 45 entries: the initial window is the last 40, so "Load earlier" reveals 5 more. */
+	const LONG_ENTRIES = Array.from({ length: 45 }, (_, i) => ({ kind: "message", role: "user", ts: `L${i}`, id: `L${i}`, text: `entry ${i}` }));
+	const LONG_PAYLOAD = { session: "longsess", entries: LONG_ENTRIES, compaction: -1, pending: false };
+
+	test("Load earlier reveals the earlier chunk and restores the scroll offset", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const frames: (() => void)[] = [];
+		const view = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => { frames.push(fn); } });
+		const box = new El("div");
+		const revealed: number[] = [];
+		view.paint(box, LONG_PAYLOAD, { pane: "lp:1", atBottom: false, onLoadEarlier: (next) => { revealed.push(next); view.paint(box, LONG_PAYLOAD, { pane: "lp:1", atBottom: false }); } });
+		expect(box.queryAll((n) => n._classes.has("load-earlier")).length).toBe(1);
+		box.scrollHeight = 900;
+		box.scrollTop = 100;
+		box.queryAll((n) => n._classes.has("load-earlier"))[0]!.dispatch("click");
+		expect(revealed).toEqual([0]); // earlierStart(5) — the chunk is clamped at 0
+		expect(frames.length).toBe(1); // the restore frame is queued, not run
+		box.scrollTop = 0; // the DOM drifted under the restore
+		frames[0]!();
+		expect(box.scrollTop).toBe(100); // keep = 900 - 100 = 800; restored to scrollHeight - keep
+	});
+
+	test("clearShown drops a pending scroll restore", async () => {
+		const mod = await import("./web/assets/transcript-view.js");
+		const frames: (() => void)[] = [];
+		const view = mod.createTranscriptView({ requestAnimationFrame: (fn: () => void) => { frames.push(fn); } });
+		const box = new El("div");
+		box.scrollHeight = 900;
+		box.scrollTop = 100;
+		view.paint(box, LONG_PAYLOAD, { pane: "lp:2", atBottom: false, onLoadEarlier: () => {} });
+		box.queryAll((n) => n._classes.has("load-earlier"))[0]!.dispatch("click"); // keepScroll = 800, no re-paint followed
+		view.clearShown(); // the DOM was replaced under the view — the guard AND the offset must forget
+		box.scrollTop = 0;
+		const verdict = view.paint(box, LONG_PAYLOAD, { pane: "lp:2", atBottom: false });
+		expect(verdict.mode).toBe("rebuild");
+		expect(frames.length).toBe(0); // no stale restore frame queued
+		expect(box.scrollTop).toBe(0); // and the offset was not restored
 	});
 });

@@ -39,6 +39,8 @@ import {
 	validateAnswers,
 } from "./keys.js";
 import type { AnswerTarget, KeymapQuestion, KeySegment, TuiState } from "./keys.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const opt = (label: string) => ({ value: label.toLowerCase().replace(/\s+/g, "-"), label });
 const q = (id: string, labels: string[], allowOther?: boolean): KeymapQuestion => ({
@@ -207,6 +209,83 @@ describe("tabTo (exported for completeness; questionnaire.ts never calls it)", (
 		expect(tabTo(0, 3, 4)).toEqual(["tab", "tab", "tab"]); // Q1 → Submit
 		expect(tabTo(3, 0, 4)).toEqual(["tab"]); // Submit → Q1 wraps
 		expect(tabTo(2, 2, 4)).toEqual([]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Shared fixtures (fixtures/keys.json) — the same checked-in JSON the SPA suite
+// (view-model.test.ts) reads; test-only, never fetched or built.
+// ---------------------------------------------------------------------------
+
+const kFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "keys.json"), "utf8")) as {
+	_source: string;
+	cases: { name: string; questions: KeymapQuestion[]; answers: AnswerTarget[]; expectedKeys: string[] }[];
+};
+
+describe("shared fixtures: keyProgramFor against fixtures/keys.json", () => {
+	test("every case: the answers validate, and the program spells expectedKeys through the model", () => {
+		for (const c of kFixture.cases) {
+			expect(validateAnswers(c.questions, c.answers), c.name).toBeNull();
+			expect(flatKeys(keyProgramFor(c.questions, c.answers)), c.name).toEqual(c.expectedKeys);
+			expect(runProgram(c.questions, keyProgramFor(c.questions, c.answers)).submitted, c.name).toBe(true);
+		}
+	});
+
+	test("the fixture's options carry the required explicit string value (KeymapQuestion)", () => {
+		for (const c of kFixture.cases) {
+			for (const q of c.questions) {
+				for (const o of q.options) {
+					expect(typeof o.value, `${c.name}/${q.id}`).toBe("string");
+					expect(o.value.length, `${c.name}/${q.id}`).toBeGreaterThan(0);
+				}
+			}
+		}
+	});
+
+	test("every case: the model records the answered option's value/label/index — not just the program", () => {
+		for (const c of kFixture.cases) {
+			const state = runProgram(c.questions, keyProgramFor(c.questions, c.answers));
+			expect(state.submitted, c.name).toBe(true);
+			for (let i = 0; i < c.questions.length; i++) {
+				const q = c.questions[i]!;
+				const a = c.answers[i]!;
+				const recorded = state.answers.get(q.id);
+				expect(recorded, `${c.name}/${q.id}`).toBeDefined();
+				if ("other" in a) {
+					expect(recorded, `${c.name}/${q.id}`).toMatchObject({ value: a.other, wasCustom: true });
+				} else {
+					const opt = q.options[a.option]!;
+					expect(recorded, `${c.name}/${q.id}`).toMatchObject({ value: opt.value, label: opt.label, index: a.option + 1, wasCustom: false });
+				}
+			}
+		}
+	});
+
+	test("single-option: ONE keys segment — the C8 fast path", () => {
+		const c = kFixture.cases.find((x) => x.name === "single-option")!;
+		const program = keyProgramFor(c.questions, c.answers);
+		expect(program).toHaveLength(1);
+		expect(program[0]).toEqual({ kind: "keys", keys: c.expectedKeys });
+	});
+
+	test("multi: the trailing Submit enter is a SEPARATE segment — without it the widget sits unanswered (C2)", () => {
+		const c = kFixture.cases.find((x) => x.name === "multi")!;
+		const program = keyProgramFor(c.questions, c.answers);
+		expect(program[program.length - 1]).toEqual({ kind: "keys", keys: [KEY.enter] });
+		const noSubmit = runProgram(c.questions, program.slice(0, -1));
+		expect(noSubmit.submitted).toBe(false);
+		expect(allAnswered(c.questions, noSubmit)).toBe(true);
+	});
+
+	test("allow-other: keys → text → keys, and the model lands a wasCustom answer", () => {
+		const c = kFixture.cases.find((x) => x.name === "allow-other")!;
+		const program = keyProgramFor(c.questions, c.answers);
+		expect(program.map((s) => s.kind)).toEqual(["keys", "text", "keys"]);
+		const other = (c.answers[0] as { other: string }).other;
+		expect(program[1]).toEqual({ kind: "text", text: other });
+		const state = runProgram(c.questions, program);
+		expect(state.submitted).toBe(true);
+		expect(state.answers.get(c.questions[0]!.id)).toMatchObject({ value: other, wasCustom: true });
 	});
 });
 

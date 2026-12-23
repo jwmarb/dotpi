@@ -65,8 +65,6 @@ export interface TranscriptCache {
 	prune(paths: readonly string[]): number;
 	/** Stop every tailer. Idempotent. */
 	stop(): void;
-	/** Counters for the daemon's log. Never throws. */
-	status(): { watched: number; parsed: number; servedFromCache: number; reparseFailures: number };
 }
 
 interface Entry {
@@ -83,9 +81,6 @@ interface Entry {
  */
 export function createTranscriptCache(effects: TranscriptCacheEffects, onGrowth?: (growth: TranscriptGrowth) => void): TranscriptCache {
 	const entries = new Map<string, Entry>();
-	let parsed = 0;
-	let servedFromCache = 0;
-	let reparseFailures = 0;
 
 	const entryFor = (path: string): Entry => {
 		const existing = entries.get(path);
@@ -137,18 +132,15 @@ export function createTranscriptCache(effects: TranscriptCacheEffects, onGrowth?
 			const entry = entryFor(path);
 			entry.tailer.poll(); // the cheap signal: one stat, and a growth marks the entry dirty
 			if (entry.branch !== null && !entry.dirty) {
-				servedFromCache++;
 				return entry.branch;
 			}
 			try {
 				entry.branch = effects.parse(path);
-				parsed++;
 			} catch {
 				// Unreadable / not created yet / rewritten under us: "no transcript yet".
 				// NOT cached — the tailer reports no event for a file that merely appears
 				// (its first sight is a silent baseline), so the next read must retry. A
 				// failed parse is one ENOENT, not a multi-MB walk.
-				reparseFailures++;
 				entry.branch = null;
 				entry.dirty = false;
 				return [];
@@ -173,9 +165,6 @@ export function createTranscriptCache(effects: TranscriptCacheEffects, onGrowth?
 		stop(): void {
 			for (const entry of entries.values()) entry.tailer.stop();
 			entries.clear();
-		},
-		status(): { watched: number; parsed: number; servedFromCache: number; reparseFailures: number } {
-			return { watched: entries.size, parsed, servedFromCache, reparseFailures };
 		},
 	};
 }

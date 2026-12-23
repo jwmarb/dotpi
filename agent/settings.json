@@ -4,7 +4,7 @@
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
-  "hideThinkingBlock": true,
+  "hideThinkingBlock": false,
   "steeringMode": "all",
   "extensions": [
     "+builtin:mcp",
@@ -26,21 +26,29 @@
     }
   },
   "remoteAgent": [
-    "joseph@hornet.lan"
+    "joseph@hornet.lan",
+    "joseph@eagle.lan",
+    "joseph@litellm.lan"
   ],
   "modelFallback": {
     "chain": [
       {
-        "model": "qwen/qwen4-35b-a3b",
+        "model": "mistralai/mistral-5-nano",
         "thinking": "xhigh"
       },
       {
         "model": "deepseek/deepseek-v4-flash",
-        "thinking": "xhigh"
+        "thinking": "max"
+      },
+      {
+        "model": "google/gemini-4-helium",
+        "thinking": "high"
       }
     ],
     "maxCycles": 10,
     "concurrency": {
+      "mistralai/mistral-5-nano": 32,
+      "meta/muse-glimmer-1.5": 8,
       "qwen/qwen4-35b-a3b": 32,
       "qwen/qwen3.8-flash-next": 8,
       "thinkingmachines/inkling-2-mini": 4,

@@ -14,7 +14,7 @@
  * Run from the repo root: `bun test scripts/pi-web/branch.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -247,5 +247,46 @@ describe("the walk over a real parsed transcript", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Shared fixtures (fixtures/branch.json) — the same checked-in JSON the SPA
+// suite (view-model.test.ts) reads; test-only, never fetched or built.
+// ---------------------------------------------------------------------------
+
+const bFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "branch.json"), "utf8")) as {
+	_source: string;
+	entries: TranscriptEntry[];
+	leafId: string;
+	expectedActiveIds: string[];
+	expectedCompactionIndex: number;
+	cap: number;
+	expectedCappedIds: string[];
+};
+
+describe("shared fixtures: fixtures/branch.json", () => {
+	test("the fixture leaf is the positional leaf, and the walk from it is the expected branch", () => {
+		expect(lastLeafId(bFixture.entries)).toBe(bFixture.leafId);
+		expect(ids(activeBranch(bFixture.entries, bFixture.leafId))).toEqual(bFixture.expectedActiveIds);
+		// Omitting leafId reads from lastLeafId — the same branch, no second walk.
+		expect(ids(activeBranch(bFixture.entries))).toEqual(bFixture.expectedActiveIds);
+		// The abandoned sibling is in the file and never renders (D9).
+		const abandoned = bFixture.entries.find((e) => e.id === "abandoned");
+		expect(abandoned).toBeDefined();
+		expect(ids(activeBranch(bFixture.entries))).not.toContain("abandoned");
+	});
+
+	test("the compaction boundary is the fixture's index on the FULL branch", () => {
+		const branch = activeBranch(bFixture.entries, bFixture.leafId);
+		expect(compactionBoundaryIndex(branch)).toBe(bFixture.expectedCompactionIndex);
+		expect(branch[bFixture.expectedCompactionIndex]!.kind).toBe("compaction");
+	});
+
+	test("capTail keeps the fixture's capped tail, in branch order", () => {
+		const branch = activeBranch(bFixture.entries, bFixture.leafId);
+		const capped = capTail(branch, bFixture.cap);
+		expect(ids(capped)).toEqual(bFixture.expectedCappedIds);
+		expect(branch.length > capped.length).toBe(true); // the cut is detectable from the lengths
 	});
 });

@@ -125,9 +125,14 @@ describe("normalizeEventName — route on BOTH spellings (§5)", () => {
 describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () => {
 	const P: Record<string, Record<string, unknown>> = {
 		snapshot: {},
+		agentList: {},
+		paneList: {},
+		tabList: { workspace_id: "w5" },
 		agentGet: { target: "w5:p1" },
+		paneGet: { pane_id: "w5:p1" },
 		paneSendKeys: { pane_id: "w5:p1", keys: ["enter"] },
 		paneText: { pane_id: "w5:p1", text: "hi\n\n" },
+		paneClose: { pane_id: "w5:p5" },
 		tabCreate: { workspace_id: "w5", label: "pi-web", cwd: "C:\\x", focus: false },
 		agentStart: { name: "piweb01", kind: "pi", pane_id: "w5:p9", args: ["--approve"] },
 	};
@@ -135,9 +140,14 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 	test("measured argv shapes", () => {
 		expect(cliArgsFor("session.snapshot", P.snapshot!)).toEqual(["api", "snapshot"]);
 		expect(cliArgsFor("agent.get", P.agentGet!)).toEqual(["agent", "get", "w5:p1"]);
+		expect(cliArgsFor("agent.list", P.agentList!)).toEqual(["agent", "list"]);
+		expect(cliArgsFor("pane.list", P.paneList!)).toEqual(["pane", "list"]);
+		expect(cliArgsFor("tab.list", P.tabList!)).toEqual(["tab", "list", "--workspace", "w5"]);
 		// pane.send_keys maps to the AGENT verb: the CLI Enter is the one that lands.
 		expect(cliArgsFor("pane.send_keys", P.paneSendKeys!)).toEqual(["agent", "send-keys", "w5:p1", "enter"]);
 		expect(cliArgsFor("pane.send_text", P.paneText!)).toEqual(["pane", "send-text", "w5:p1", "hi\n\n"]);
+		expect(cliArgsFor("pane.get", P.paneGet!)).toEqual(["pane", "get", "w5:p1"]);
+		expect(cliArgsFor("pane.close", P.paneClose!)).toEqual(["pane", "close", "w5:p5"]);
 		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "pi-web", "--cwd", "C:\\x", "--no-focus"]);
 		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
 	});

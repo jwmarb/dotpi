@@ -12,69 +12,28 @@
  *     controls}]}` where `controls` is F1's `allowedControls({status,pending})`
  *     table verbatim (D10). The UI renders those verdicts; it never recomputes
  *     them, and it renders every 409/422 `reason` the server returns.
- *   - **the tree is grouped client-side** because the shipped sessions payload
- *     is a flat pane list — no `ownerPane` rides on it. `groupSessions` applies
- *     the D3 classification (path markers, then the run-id name grammar) and
- *     nests children under parents by the best attribution the payload carries:
- *     an explicit `ownerPane` when one is ever added, else a *unique* cwd match
- *     (ambiguous or missing → the D3 rule: orphans, never top level).
+ *   - **the tree is grouped client-side, but classified server-side.** `GET
+ *     /api/sessions` answers `{panes:[{pane,status,role,label,name,cwd,
+ *     sessionPath,pending,busy,controls,ownerPane?}]}`. Every row carries the
+ *     server's D3 `role` (`parent`/`child`/`none`) and a live-parented child
+ *     also carries `ownerPane`; `groupSessions` reads those two keys and nothing
+ *     else — no local classifier, no cwd matching. Missing or unknown role, or a
+ *     child whose `ownerPane` names no live parent, is an **orphan** (D3: never
+ *     top level); `none` rows appear in neither group.
  *   - **pending is JSONL-primary, never `blocked`** (Phase A: 0/20 detections —
  *     every open questionnaire read `working`). The payload's `pending` flag is
  *     that JSONL signal; `blocked` is rendered as a status, nothing else.
  *   - **the bell counts PARENTS** with children rolled up (D1: no alert storm) —
  *     and mirrors the count into `document.title` and the favicon.
  *
- * Two grammars are restated here because the no-build SPA cannot import the
- * repo's TS modules; each points at its one source of truth:
+ * One grammar is still restated here because the no-build SPA cannot import the
+ * repo's TS modules; it points at its one source of truth:
  *
- *   - the run-id grammar mirrors `RUN_ID_PATTERN` in
- *     `agent/extensions/lib/run-identity.ts` (the one mint);
  *   - the questionnaire tool name mirrors `QUESTIONNAIRE_TOOL` in
  *     `agent/extensions/lib/prompt-inputs.ts` (the module that owns it).
  *
  * @module scripts/pi-web/web/assets/view-model
  */
-
-// ---------------------------------------------------------------------------
-// Classification (D3) — mirrors scripts/pi-web/sessions.ts's rules
-// ---------------------------------------------------------------------------
-
-/** Session-directory markers, slash-normalised (the snapshot uses `\` on win32). */
-const PARENT_MARKER = "/agent/sessions/";
-const CHILD_MARKER = "/agent/subagent-runs/";
-
-/**
- * The run-id grammar, applied to the trailing segment of a herdr agent name/
- * label (`worker-sub-b545` and `worker sub-b545` both tail as `sub-b545`).
- * Mirrors `RUN_ID_PATTERN` (`agent/extensions/lib/run-identity.ts`) — the one
- * mint; restated only because the no-build SPA cannot import TS.
- */
-const RUN_ID_TAIL = /sub-[0-9a-f]{4}$/;
-
-const norm = (p) => (typeof p === "string" ? p.replaceAll("\\", "/").toLowerCase() : "");
-
-/** The trailing run id of a name/label, or undefined. Same tail rule as sessions.ts. */
-export function runIdFromName(name) {
-	if (!name) return undefined;
-	const tail = name.split(/[\-\s]+/).slice(-2).join("-");
-	return RUN_ID_TAIL.test(tail) ? tail : undefined;
-}
-
-/**
- * One pane's role: parent by session path, child by path or name tail, else
- * `none` (a shell pane, herdr's side pane — appears in no group). Mirrors
- * `classifyPane` in scripts/pi-web/sessions.ts.
- */
-export function classifyPane(pane) {
-	const path = norm(pane && pane.sessionPath);
-	if (path.includes(CHILD_MARKER)) {
-		return { role: "child", runId: runIdFromName(pane.sessionPath && pane.sessionPath.split(/[\\/]/).pop()?.replace(/\.jsonl$/, "")) ?? runIdFromName(pane.name) ?? runIdFromName(pane.label) };
-	}
-	if (path.includes(PARENT_MARKER)) return { role: "parent" };
-	const nameRunId = runIdFromName(pane.name) ?? runIdFromName(pane.label);
-	if (nameRunId) return { role: "child", runId: nameRunId };
-	return { role: "none" };
-}
 
 // ---------------------------------------------------------------------------
 // Tree grouping (D3) — parents top level, children nested, orphans collapsible
@@ -83,47 +42,38 @@ export function classifyPane(pane) {
 /**
  * Group the flat `/api/sessions` pane list into the hierarchy tree.
  *
- * Attribution order for a child (the shipped payload carries no `ownerPane`,
- * so the grouping key degrades gracefully):
+ * The server owns classification (C2): every row carries `role`, and a
+ * live-parented child also carries `ownerPane` — the parent's pane id. This
+ * only assembles:
  *
- *   1. an explicit `ownerPane` on the pane (forward-compat: the day the daemon
- *      adds the D3 key to the payload, nesting keys on it with no client change);
- *   2. a **unique** cwd match against live parents (normalised, case-insensitive
- *      — win32 paths). Ambiguous (two parents share the cwd) or missing → the
- *      D3 rule: **orphans, never top level**.
+ *   - `role: "parent"` rows become parent nodes;
+ *   - `role: "none"` rows (shells, side panes) appear in neither group;
+ *   - every other row — `child`, or a missing/unknown role — nests under its
+ *     `ownerPane` when that names a parent already seen, and is an **orphan**
+ *     otherwise. There is no cwd fallback: a matching cwd proves nothing.
  *
  * @param panes - the payload's `panes` array (one entry per snapshot pane).
- * @returns `{parents, orphans}` where each parent is `{pane, children}`; panes
- *   classified `none` (shells, side panes) appear in neither group.
+ * @returns `{parents, orphans}` where each parent is `{pane, children}`.
  */
 export function groupSessions(panes) {
 	const list = Array.isArray(panes) ? panes : [];
 	const parents = [];
 	const children = [];
 	const byPaneId = new Map();
-	const parentsByCwd = new Map();
-	const AMBIGUOUS = Symbol("ambiguous-cwd");
 
 	for (const pane of list) {
-		const { role } = classifyPane(pane);
-		if (role === "parent") {
+		if (pane.role === "parent") {
 			const node = { pane, children: [] };
 			parents.push(node);
 			byPaneId.set(pane.pane, node);
-			const cwd = norm(pane.cwd).replace(/\/+$/, "");
-			if (cwd) parentsByCwd.set(cwd, parentsByCwd.has(cwd) ? AMBIGUOUS : node);
-		} else if (role === "child") {
+		} else if (pane.role !== "none") {
 			children.push(pane);
 		}
 	}
 
 	const orphans = [];
 	for (const pane of children) {
-		const explicit = typeof pane.ownerPane === "string" && byPaneId.has(pane.ownerPane) ? byPaneId.get(pane.ownerPane) : undefined;
-		const cwd = norm(pane.cwd).replace(/\/+$/, "");
-		const cwdEntry = cwd ? parentsByCwd.get(cwd) : undefined;
-		const cwdMatch = cwdEntry && cwdEntry !== AMBIGUOUS ? cwdEntry : undefined;
-		const host = explicit ?? cwdMatch;
+		const host = typeof pane.ownerPane === "string" ? byPaneId.get(pane.ownerPane) : undefined;
 		if (host) host.children.push(pane);
 		else orphans.push(pane);
 	}

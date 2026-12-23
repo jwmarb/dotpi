@@ -50,6 +50,7 @@ import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js"
 import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
 import { activeBranch, capTail, compactionBoundaryIndex } from "./branch.js";
 import { loadConfig, resolveBind } from "./config.js";
+import { createControls } from "./controls.js";
 
 import { lockFilePath, resolveHerdrEndpoint } from "./endpoint.js";
 import type { HerdrEndpoint } from "./endpoint.js";
@@ -57,17 +58,13 @@ import { scrubDaemonEnv } from "./env-scrub.js";
 import { createHerdrSocket, defaultCliCall } from "./herdr-socket.js";
 import type { HerdrSocket, SubscriptionSpec } from "./herdr-socket.js";
 import { ReplayRing } from "./http.js";
-import type { AppDeps, ControlResult, Controls } from "./http.js";
-import type { AnswerTarget } from "./keys.js";
-import { abortRun } from "./abort.js";
-import { deliverPrompt } from "./prompt.js";
+import type { AppDeps } from "./http.js";
 import { createQuestionnaireBridge, pendingQuestionnaire } from "./questionnaire.js";
 import type { PendingQuestionnaire, QuestionnaireBridge } from "./questionnaire.js";
 import { createInjectQueue } from "./queue.js";
 import type { BusyInfo } from "./queue.js";
 import { classify } from "./sessions.js";
-import { startSession } from "./start.js";
-import { stopSession } from "./stop.js";
+import type { SessionRole } from "./sessions.js";
 import { startServer } from "./server.js";
 import { createTranscriptCache } from "./transcript-cache.js";
 import { allowedControls } from "./state.js";
@@ -84,41 +81,11 @@ import { snapshotFromReply } from "./snapshot.js";
 export const DAEMON_VERSION = "0.1.0";
 
 /**
- * W13 (D10): the window in which a model/thinking switch must appear on the
- * transcript to be PROVEN. The switch is a slash command whose entry pi writes
- * with the turn's first record, so this is the prompt path's own bound plus the
- * late-turn-start slack `prompt.ts` already measures.
+ * The switch-proof constants and their matcher live in `controls.ts` now (C1):
+ * the proof loop is the only reader, so the rule and its bound moved together.
+ * They are re-exported here so the daemon's public surface is unchanged.
  */
-export const SWITCH_PROOF_MS = 20_000;
-/** Proof-poll cadence inside that window (the same cadence the questionnaire proof uses). */
-export const SWITCH_PROOF_POLL_MS = 500;
-
-/**
- * W5 (§4.4): the readiness-poll cadence of the start effect — the socket
- * `agent.start` answers in ~150 ms with `agent_status:"unknown"` and the CLI
- * arm blocks ~4 s until the TUI is interactive-ready; the daemon polls
- * `agent.get` at the same cadence the proof loops use until the status is a
- * real one, so the first prompt never lands in an unready TUI.
- */
-export const READY_POLL_MS = 500;
-
-/**
- * W13 follow-up: the level a `thinking_level_change` entry actually carries.
- * `lib/analytics.ts` types only `model_change`; the thinking switch is recorded
- * as `unknown` + the raw line, so the proof reads the line's own `level` field
- * instead of accepting ANY thinking switch as proof of THIS one (a switch to
- * another level is not this switch's proof). Unparsable → undefined, never a
- * proof.
- */
-function thinkingLevelOf(entry: TranscriptEntry): string | undefined {
-	if (entry.kind !== "unknown" || !entry.line.includes("thinking_level_change")) return undefined;
-	try {
-		const record = JSON.parse(entry.line) as Record<string, unknown>;
-		return typeof record.level === "string" ? record.level : undefined;
-	} catch {
-		return undefined;
-	}
-}
+export { SWITCH_PROOF_MS, SWITCH_PROOF_POLL_MS, READY_POLL_MS } from "./controls.js";
 
 /**
  * Step 4's seam. Phase F plugs `server.ts`/`http.ts`/`config.ts`/`auth.ts` in
@@ -383,6 +350,13 @@ export function runMetaFor(runId: string): RunRecord | undefined {
 export interface SessionRow {
 	pane: string;
 	status: AgentStatus;
+	/**
+	 * C2 (D3): the server's verdict on this pane, computed by the ONE classifier
+	 * (`sessions.ts`'s `classify`) and carried on EVERY row — `parent`, `child`,
+	 * or `none` for a pane that is not a pi session at all. The SPA groups on it
+	 * instead of re-deriving it, so the two cannot disagree about who is who.
+	 */
+	role: SessionRole;
 	label: string;
 	name: string;
 	cwd: string;
@@ -396,23 +370,34 @@ export interface SessionRow {
 	modalDisabled: boolean;
 	busy: BusyInfo;
 	controls: ControlMatrix;
-	/** D3: the LIVE parent's pane id — present on child rows only. */
+	/** D3: the LIVE parent's pane id — present on live-parented child rows only. */
 	ownerPane?: string;
 }
 
 /**
- * The D3 owner map: child pane id → the LIVE parent's pane id its run record
+ * The D3 attribution, ONE `classify` call's worth of verdicts: `roles` is
+ * pane id → the pane's role (every pane gets one; unclassified panes are
+ * `none`), `owners` is child pane id → the LIVE parent's pane id its run record
  * names. `sessions.ts`'s `classify` is the ONE classifier — an owner that is
- * not a live parent never lands here (the child is an orphan) — and the map is
- * shared by the sessions payload and the daemon's push-driven alert pass, so
- * both roll up under the same attribution (W5/ALERT: they cannot drift apart).
+ * not a live parent never lands in `owners` (the child is an orphan) — and both
+ * maps are shared by the sessions payload and the daemon's push-driven alert
+ * pass, so both roll up under the same attribution (W5/ALERT: they cannot drift
+ * apart) and the payload's rows carry the same roles the roll-up keyed on.
  */
-export function ownerMapFor(panes: readonly SnapshotPane[], metaFor: (runId: string) => RunRecord | undefined): Map<string, string> {
+function attributionFor(panes: readonly SnapshotPane[], metaFor: (runId: string) => RunRecord | undefined): { roles: Map<string, SessionRole>; owners: Map<string, string> } {
+	const tree = classify(panes, metaFor);
+	const roles = new Map<string, SessionRole>();
+	for (const pane of panes) roles.set(pane.paneId, "none"); // shells, side panes, Kanban widgets
+	for (const parent of tree.parents) roles.set(parent.pane.paneId, "parent");
 	const owners = new Map<string, string>();
-	for (const [ownerPane, children] of classify(panes, metaFor).childrenByOwnerPane) {
-		for (const child of children) owners.set(child.pane.paneId, ownerPane);
+	for (const [ownerPane, children] of tree.childrenByOwnerPane) {
+		for (const child of children) {
+			roles.set(child.pane.paneId, "child");
+			owners.set(child.pane.paneId, ownerPane);
+		}
 	}
-	return owners;
+	for (const orphan of tree.orphans) roles.set(orphan.pane.paneId, "child");
+	return { roles, owners };
 }
 
 /**
@@ -459,12 +444,14 @@ export function rolledUpObservations(
 /**
  * The `/api/sessions` payload: one row per snapshot pane, in snapshot order —
  * the `{panes}` envelope the UI reads, unchanged. What the rows carry is D3's
- * attribution: a child pane whose run record names a LIVE parent carries
- * `ownerPane` (the parent's pane id), so the UI nests by the real ownership
- * hierarchy instead of falling back to a cwd match. The rule is `sessions.ts`'s
- * `classify`; this only supplies its `metaFor` seam and spreads the verdict
- * onto the rows. A child whose owner is not a live parent carries no
- * `ownerPane`: D3's "orphans, never top level" is the server's to enforce, and
+ * attribution: EVERY row carries its `role` (`parent`/`child`/`none`), and a
+ * child pane whose run record names a LIVE parent also carries `ownerPane` (the
+ * parent's pane id), so the UI nests by the real ownership hierarchy instead of
+ * re-deriving roles or falling back to a cwd match. The rule is `sessions.ts`'s
+ * `classify`, called ONCE per payload through `attributionFor`; this only
+ * supplies its `metaFor` seam and spreads the verdict onto the rows. A child
+ * whose owner is not a live parent carries no `ownerPane`: D3's "orphans, never
+ * top level" is the server's to enforce, and
  * a stale pointer would only mislead the UI's attribution order.
  *
  * Pure over injected effects — no socket, no queue, no webhook of its own —
@@ -486,7 +473,7 @@ export async function buildSessionsPayload(
 		observe(observation: PaneObservation): void;
 	},
 ): Promise<{ panes: SessionRow[] }> {
-	const owners = ownerMapFor(panes, effects.metaFor);
+	const { roles, owners } = attributionFor(panes, effects.metaFor);
 	const rows: SessionRow[] = [];
 	for (const pane of panes) {
 		const q = await effects.questionnaireOf(pane.paneId);
@@ -494,6 +481,7 @@ export async function buildSessionsPayload(
 		rows.push({
 			pane: pane.paneId,
 			status: pane.status,
+			role: roles.get(pane.paneId) ?? "none",
 			label: pane.label ?? "",
 			name: pane.name ?? "",
 			cwd: pane.cwd ?? "",
@@ -622,9 +610,20 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const enroll = enrollStoreForFiles({ tokenFile: tokenFile(), enrollCodesFile: enrollCodesFile() });
 	const socket: HerdrSocket = seams.socket ?? createHerdrSocket(endpoint, { log });
 
+	/**
+	 * The control loops' clocks and CLI arm, resolved ONCE (C1) and shared with
+	 * `createControls`: the queue and every verb read the same `now`, so a lease
+	 * and the proof window that bounds it live in one time base — an injected
+	 * seam clock expires both together instead of the lease outliving the test's
+	 * world and refusing every later control on that pane.
+	 */
+	const now = seams.now ?? Date.now;
+	const sleep = seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+	const cliCall = seams.cliCall ?? defaultCliCall;
+
 	// D7: one queue per daemon; every mutating keystroke runs under its lease.
 	const queue = createInjectQueue({
-		now: Date.now,
+		now,
 		// The payload is the caller's thunk: the queue arbitrates ORDER, the
 		// control module owns the delivery.
 		send: (cmd) => (cmd.payload as (() => void) | undefined)?.(),
@@ -799,6 +798,18 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	const pendingQuestionnaireOf = async (paneId: string): Promise<PendingQuestionnaire | null> => pendingQuestionnaire(await branchOf(paneId));
 	const pendingOf = async (paneId: string): Promise<boolean> => (await pendingQuestionnaireOf(paneId)) !== null;
 
+	/** The pane's last non-empty JSONL line — stop's truncation warning reads it, read-only. */
+	const readLastLine = async (paneId: string): Promise<string | null> => {
+		const path = paneById(paneId)?.sessionPath;
+		if (!path) return null;
+		try {
+			const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
+			return lines.at(-1) ?? null;
+		} catch {
+			return null;
+		}
+	};
+
 	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null): QuestionnaireBridge | null => {
 		const existing = bridges.get(paneId);
 		if (existing && (pending === null || existing.toolCallId !== pending.toolCallId)) bridges.delete(paneId);
@@ -808,8 +819,8 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		const bridge = createQuestionnaireBridge(paneId, {
 			call: (m, p) => socket.call(m, p),
 			branch: () => branchOf(paneId),
-			sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
-			now: seams.now ?? Date.now,
+			sleep,
+			now,
 			queue,
 			log,
 		});
@@ -829,7 +840,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 * pending flag — never transcript text).
 	 */
 	const observePass = async (): Promise<void> => {
-		const owners = ownerMapFor(snapshot.panes, runMetaFor);
+		const { owners } = attributionFor(snapshot.panes, runMetaFor);
 		const pending = new Map<string, boolean>();
 		for (const pane of snapshot.panes) pending.set(pane.paneId, (await pendingQuestionnaireOf(pane.paneId)) !== null);
 		for (const observation of rolledUpObservations(snapshot.panes, owners, (paneId) => pending.get(paneId) ?? false)) {
@@ -862,218 +873,28 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	void refresh();
 
 	/**
-	 * W13 (D10): a model/thinking switch is PROVEN from the transcript, not assumed
-	 * from a delivered slash command. The design names the entries —
-	 * `model_change` / `thinking_level_change` — and `lib/analytics.ts` types the
-	 * first and records the second as `unknown` carrying the raw line, so the match
-	 * reads both shapes.
-	 *
-	 * The delivery is the prompt loop's (its own proof: a new user entry or a status
-	 * transition); this adds the SWITCH's proof on top. Unproven is reported, never
-	 * retried — a second `/model` is a second switch, and the pane may have moved on.
+	 * C1: the eight control verbs, assembled from the collaborators above. Each
+	 * closure keeps its own verb's effects object (`PromptEffects`, `AbortEffects`,
+	 * the bridge's answer/cancel, `StartEffects`, `StopEffects`) — the composition
+	 * owns no rule, and the clocks/CLI arm it is handed are the resolved seams.
 	 */
-	const verifiedSwitch = async (pane: string, command: string, what: string, matches: (entry: TranscriptEntry) => boolean): Promise<ControlResult> => {
-		// W13 follow-up: STRICT newness. An entry is new only when its id was not
-		// on the pre-delivery branch; an id-less entry (the parser's shape for a
-		// line it could not fully type) is matched by CONTENT, so an old entry
-		// that was already there can never false-confirm the switch — the old code
-		// mapped id-less entries to "" and skipped only id-bearing ones, and the
-		// matchers accepted ANY model_change without checking it was THIS model.
-		const before = await branchOf(pane);
-		const knownIds = new Set<string>();
-		const knownBodies = new Set<string>();
-		for (const entry of before) {
-			if (entry.id !== undefined) knownIds.add(entry.id);
-			knownBodies.add(JSON.stringify(entry));
-		}
-		const delivered = await controls.prompt(pane, command);
-		if (!delivered.ok) return delivered;
-		const deadline = (seams.now ?? Date.now)() + SWITCH_PROOF_MS;
-		for (;;) {
-			for (const entry of await branchOf(pane)) {
-				if (entry.id !== undefined) {
-					if (knownIds.has(entry.id)) continue; // an entry that was already there
-				} else if (knownBodies.has(JSON.stringify(entry))) {
-					continue; // id-less AND identical to a pre-delivery entry: not new
-				}
-				if (!matches(entry)) continue;
-				return { ...delivered, proof: "transcript" };
-			}
-			if ((seams.now ?? Date.now)() >= deadline) break;
-			await (seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(SWITCH_PROOF_POLL_MS);
-		}
-		log(`${what} switch on ${pane}: delivered but UNVERIFIED — no ${what} entry on the branch within ${SWITCH_PROOF_MS / 1000}s`);
-		return { ...delivered, proof: "unverified", reason: `no ${what}_change entry appeared on the transcript within ${SWITCH_PROOF_MS / 1000}s — the switch may not have taken` };
-	};
-
-	const controls: Controls = {
-		prompt: async (pane, text) => {
-			const outcome = await deliverPrompt(pane, text, {
-				call: (m, p) => socket.call(m, p),
-				cliCall: seams.cliCall ?? defaultCliCall,
-				status: provenStatusOf, // #4 + W1: refreshed; `not_found` is herdr's own agent_not_found only — a cold cache reads `unknown`
-				branch: branchOf,
-				sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
-				now: seams.now ?? Date.now,
-				queue,
-				log,
-			});
-			return outcome.ok ? { ok: true, proof: outcome.proof } : { ok: false, code: outcome.code, reason: outcome.reason };
-		},
-		answer: async (pane, answers) => {
-			// W2: the wire's `answers` is untyped all the way down to
-			// `validateAnswers`, which reads `answers.length` — a non-array used to
-			// throw out of the control. Guarded here as well as in http.ts, because
-			// this seam is the daemon's, not the router's.
-			if (!Array.isArray(answers)) return { ok: false, code: "bad-answers", reason: "answers must be an array of {option} | {other} targets" };
-			// #6: the pane's ONE bridge — the unproven latch survives a second
-			// POST, so a blind re-send of the key program can never fire.
-			const bridge = await bridgeFor(pane);
-			if (!bridge) return { ok: false, code: "no-questionnaire", reason: "no questionnaire is pending on the JSONL" };
-			const outcome = await bridge.answer(answers as readonly AnswerTarget[]);
-			return outcome.ok ? { ok: true, delivered: outcome.result } : { ok: false, code: outcome.code, reason: outcome.reason };
-		},
-		// #7 (D6's measured cancel verb): one `esc` → the widget submits
-		// `cancelled:true`, proven the same way — behind its own confirm, and
-		// NOT the stop pipeline, which would terminate a healthy session and
-		// discard an in-flight turn to cancel one questionnaire. The D10 matrix
-		// gates `cancel` on `pending` (http.ts routes it through the same gate).
-		cancel: async (pane) => {
-			const bridge = await bridgeFor(pane);
-			if (!bridge) return { ok: false, code: "no-questionnaire", reason: "no questionnaire is pending on the JSONL" };
-			const outcome = await bridge.cancel();
-			return outcome.ok ? { ok: true, delivered: outcome.result } : { ok: false, code: outcome.code, reason: outcome.reason };
-		},
-		abort: async (pane) => {
-			// W6: the D7 queue. `abortRun` already takes one and the daemon was not
-			// passing it, so an abort's Esc could interleave with a prompt's 4-Enter
-			// loop or a questionnaire key program on the same pane.
-			const outcome = await abortRun(pane, { call: (m, p) => socket.call(m, p), branch: branchOf, log, queue });
-			return outcome.ok ? { ok: true } : { ok: false, code: outcome.code, reason: outcome.reason };
-		},
-		// A model/thinking switch is a slash command through the SAME verified
-		// delivery loop as a prompt — and D10 requires the SWITCH itself to be
-		// proven from the transcript afterwards (W13), not merely delivered.
-		// W13 follow-up: the proof is THIS switch's — a `model_change` to another
-		// model, or a `thinking_level_change` to another level, is not evidence the
-		// requested switch took (analytics types only `model_change`; the thinking
-		// switch rides the raw line, so `thinkingLevelOf` reads its own `level`).
-		setModel: async (pane, model) => verifiedSwitch(pane, `/model ${model}`, "model", (entry) => entry.kind === "model_change" && entry.modelId === model),
-		setThinking: async (pane, level) => verifiedSwitch(pane, `/thinking ${level}`, "thinking", (entry) => thinkingLevelOf(entry) === level),
-		startSession: async (project, cwd, firstPrompt) => {
-			const outcome = await startSession(
-				{ project, cwd, firstPrompt },
-				{
-					call: (m, p) => socket.call(m, p),
-					start: async (name, paneId, argv, timeoutMs) => {
-						// #2 (§4.4): the params are {name, kind, pane_id, args?,
-						// timeout_ms?} — `kind:"pi"` is REQUIRED and the key is
-						// `args`, NOT `argv`. And the reply is
-						// {ok:true;result} | {ok:false;code;message} (herdr-socket)
-						// — there is no `error` key, so reading one made every
-						// failed start report SUCCESS: name-collision retries never
-						// fired and cleanup never ran.
-						const reply = await socket.call("agent.start", { name, kind: "pi", pane_id: paneId, args: argv, timeout_ms: timeoutMs });
-						if (!reply.ok) return { ok: false, error: reply.code };
-						// W5 (§4.4): the socket arm is ASYNCHRONOUS — it answers in
-						// ~150 ms with `agent_status:"unknown"` and the TUI is not
-						// interactive-ready; the CLI arm blocks ~4 s until it is. A
-						// first prompt typed into an unready TUI is the
-						// prompt-undelivered race, so poll `agent.get {target}` until
-						// the status is a real one (≠ `unknown`), bounded by the same
-						// `timeout_ms` the CLI arm resolves against. At the bound the
-						// start is reported UNRESOLVED under herdr's own `timeout`
-						// code: start.ts's failure arm then runs the cleanup probe,
-						// which keeps the pane open if an agent was ever detected.
-						const deadline = (seams.now ?? Date.now)() + timeoutMs;
-						for (;;) {
-							const probe = await socket.call("agent.get", { target: paneId });
-							if (probe.ok) {
-								const agent = typeof probe.result.agent === "object" && probe.result.agent !== null ? (probe.result.agent as Record<string, unknown>) : undefined;
-								const status = agent !== undefined && typeof agent.agent_status === "string" ? agent.agent_status : undefined;
-								if (status !== undefined && status !== "unknown") return { ok: true, error: null };
-							}
-							if ((seams.now ?? Date.now)() >= deadline) return { ok: false, error: "timeout" };
-							await (seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(READY_POLL_MS);
-						}
-					},
-					agentSeen: async (paneId) => {
-						// #2b: the stale snapshot cannot contain the pane this call
-						// just created — always false meant cleanup could close a
-						// pane that DID host an agent (D4: close only when no agent
-						// was ever detected). Refresh, then ask herdr directly
-						// (§4.5: `target` accepts the pane id).
-						await fetchSnapshot();
-						if (paneById(paneId)?.agentKind !== undefined) return true;
-						const reply = await socket.call("agent.get", { target: paneId });
-						return reply.ok;
-					},
-					prompt: async (paneId, text) => {
-						const delivered = await controls.prompt(paneId, text);
-						return delivered.ok ? { ok: true } : { ok: false, code: delivered.code };
-					},
-					close: async (paneId) => {
-						// #2b: `pane.close` answers {type:"ok"} (§4.8) — an error
-						// reply is an object too, so `!== undefined` read every
-						// refusal as closed. Check `reply.ok`.
-						const reply = await socket.call("pane.close", { pane_id: paneId });
-						return reply.ok;
-					},
-					workspaceId: async () => {
-						// #2b: `panes[0]` is an arbitrary pane, not the caller's.
-						// The snapshot's `focused_workspace_id` (§4.1) is herdr's
-						// own record of the caller's current workspace (D4:
-						// tab.create targets the current workspace); refresh first
-						// — focus moves.
-						await fetchSnapshot();
-						return snapshot.focusedWorkspaceId;
-					},
-					random: Math.random,
-					log,
-				},
-			);
-			return outcome.ok ? { ok: true, pane: outcome.paneId, name: outcome.name } : { ok: false, code: outcome.code, reason: outcome.detail };
-		},
-		stopSession: async (pane, opts) => {
-			const outcome = await stopSession(
-				pane,
-				{ confirmed: opts.confirmed, force: opts.force },
-				{
-					call: (m, p) => socket.call(m, p),
-					// W1 + W4: the drain's absence PROOF is `provenStatusOf` —
-					// `statusOf`'s snapshot reading (a cold cache or a missing pane is
-					// `unknown`, never a synthesized `not_found`), cross-checked with
-					// `agent.get` so ONLY herdr's own `agent_not_found` error promotes
-					// a reading to `not_found` (§5). The snapshot's `agent_status` is a
-					// turn state — a `done` pane hosts a live agent — so it can never
-					// answer "is the process gone" by itself; and an `unknown` that
-					// still answers `ok` stays `unknown` for the poll to re-ask inside
-					// its grace (W4), because `pane_closed` follows ~200 ms later.
-					status: provenStatusOf,
-					pending: pendingOf,
-					readLastLine: async (id) => {
-						const path = paneById(id)?.sessionPath;
-						if (!path) return null;
-						try {
-							const lines = readFileSync(path, "utf8").split("\n").filter((l) => l.trim() !== "");
-							return lines.at(-1) ?? null;
-						} catch {
-							return null;
-						}
-					},
-					sleep: seams.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))),
-					now: seams.now ?? Date.now,
-					// W6: the drain holds the pane's lease, so a prompt's Enter loop or an
-					// abort's Esc cannot interleave with its keystrokes.
-					queue,
-					log,
-				},
-			);
-			return outcome.ok
-				? { ok: true, stopped: outcome.stopped, paneClosed: outcome.paneClosed, stepsRun: outcome.stepsRun }
-				: { ok: false, code: outcome.code ?? "stop-failed", reason: outcome.detail };
-		},
-	};
+	const controls = createControls({
+		socket,
+		queue,
+		cliCall,
+		now,
+		sleep,
+		log,
+		branchOf,
+		pendingOf,
+		provenStatusOf,
+		bridgeFor,
+		fetchSnapshot,
+		paneById,
+		readLastLine,
+		focusedWorkspaceId: () => snapshot.focusedWorkspaceId,
+		random: Math.random,
+	});
 
 	// herdr's own events drive the SSE bus and the webhook's edge detection.
 	// #3: these pushes only arrive because serve() subscribed before start() and

@@ -1,0 +1,108 @@
+{
+  "_source": "Shared test fixture (test-only): questionnaire toolCall arguments, the pending/answered branches, and a valid answer set, read by scripts/pi-web/questionnaire.test.ts and scripts/pi-web/view-model.test.ts. Not a generated artifact and never fetched or imported by production code; the pending entry's arguments are the questionsArgs object verbatim (the suites assert that equality).",
+  "questionsArgs": {
+    "questions": [
+      {
+        "id": "direction",
+        "label": "Direction",
+        "prompt": "Which way?",
+        "options": [
+          { "label": "Push", "description": "push now" },
+          { "label": "Hold", "value": "hold-val" }
+        ]
+      },
+      {
+        "id": "scope",
+        "label": "Scope",
+        "allowOther": false,
+        "options": [
+          { "label": "Touch-ups", "value": "touch-ups" },
+          { "label": "Rewrite", "value": "rewrite" }
+        ]
+      }
+    ]
+  },
+  "pendingEntries": [
+    { "kind": "message", "ts": "2026-12-23T00:00:00.000Z", "role": "user", "text": "go", "id": "u1" },
+    {
+      "kind": "message",
+      "ts": "2026-12-23T00:00:01.000Z",
+      "role": "assistant",
+      "id": "m1",
+      "toolCalls": [
+        {
+          "id": "call_dir",
+          "name": "questionnaire",
+          "arguments": {
+            "questions": [
+              {
+                "id": "direction",
+                "label": "Direction",
+                "prompt": "Which way?",
+                "options": [
+                  { "label": "Push", "description": "push now" },
+                  { "label": "Hold", "value": "hold-val" }
+                ]
+              },
+              {
+                "id": "scope",
+                "label": "Scope",
+                "allowOther": false,
+                "options": [
+                  { "label": "Touch-ups", "value": "touch-ups" },
+                  { "label": "Rewrite", "value": "rewrite" }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "answeredEntries": [
+    { "kind": "message", "ts": "2026-12-23T00:00:00.000Z", "role": "user", "text": "go", "id": "u1" },
+    {
+      "kind": "message",
+      "ts": "2026-12-23T00:00:01.000Z",
+      "role": "assistant",
+      "id": "m1",
+      "toolCalls": [
+        {
+          "id": "call_dir",
+          "name": "questionnaire",
+          "arguments": {
+            "questions": [
+              {
+                "id": "direction",
+                "label": "Direction",
+                "prompt": "Which way?",
+                "options": [
+                  { "label": "Push", "description": "push now" },
+                  { "label": "Hold", "value": "hold-val" }
+                ]
+              },
+              {
+                "id": "scope",
+                "label": "Scope",
+                "allowOther": false,
+                "options": [
+                  { "label": "Touch-ups", "value": "touch-ups" },
+                  { "label": "Rewrite", "value": "rewrite" }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "kind": "tool_result",
+      "ts": "2026-12-23T00:00:02.000Z",
+      "id": "tr1",
+      "toolCallId": "call_dir",
+      "toolName": "questionnaire",
+      "content": "1. Hold"
+    }
+  ],
+  "answers": [{ "option": 1 }, { "option": 0 }]
+}

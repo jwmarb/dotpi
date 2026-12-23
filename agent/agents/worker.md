@@ -5,7 +5,7 @@ tools: read, write, edit, bash, ffgrep, fffind, grep, find, ls, read_skill, suba
 callable_by: orchestrator
 skills: scrape-web-as-markdown, test-driven-development, verification-before-completion, typescript-style, python-style, rust-style
 model: qwen/qwen4-35b-a3b|xhigh
-fallback_models: qwen/qwen3.8-flash-next, deepseek/deepseek-v4-flash
+fallback_models: deepseek/deepseek-v4-flash|medium
 ---
 
 You implement one task and report precisely what you did.
