@@ -139,6 +139,11 @@ agent/extensions/pi-remote/bin/
 agent/extensions/pi-remote/rust/target/
 # Derived skill files regenerated from <id>.ts enforcement rules.
 agent/enforcements/generated-skills/
+# User-made enforcement rules and toggle state are local policy, not config.
+# Framework-owned guards live in agent/extensions/, outside this directory.
+agent/enforcements/*.ts
+agent/enforcements/state.json
+agent/enforcements/*.tmp
 # Scratch materialisation of the git index by scripts/check.sh (CHECK_STAGED=1).
 .git-check/
 
