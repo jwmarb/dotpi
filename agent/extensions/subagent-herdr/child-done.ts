@@ -92,6 +92,7 @@ import {
   ANCESTRY_ENV,
   ancestorLabel,
   exitPath,
+  type EnforcementPausedEntry,
   formatExitSidecar,
   formatNotice,
   formatReportLine,
@@ -102,6 +103,7 @@ import {
   printableAgent,
   parseAncestry,
   qualifiesAsAnswer,
+  readEnforcementPaused,
   reportsPath,
   requiresResultBlock,
   runDirBasesOf,
@@ -111,6 +113,7 @@ import {
 } from "./rundir.js";
 import { agentDir } from "../lib/layout.js";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { registerEnforcementReportHook } from "../lib/enforcements.js";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -197,6 +200,15 @@ export interface ChildDoneEffects {
    * cannot run: this must never be the reason a child cannot finish.
    */
   pendingSpawns(): readonly { runId: string; agent: string }[];
+
+  /**
+   * Broken enforcement rules currently pausing this run, read at the moment of
+   * the call. Non-empty defers every completion path (no sidecar, no notice, no
+   * pane close, no shutdown) and refuses `subagent_done` without spending the
+   * answer gate's refundable budget. Optional so callers/tests that do not know
+   * about enforcement rules behave exactly as before.
+   */
+  pausedRules?: () => readonly EnforcementPausedEntry[];
 }
 
 /** Outcome of the `complete` operation. */
@@ -276,6 +288,42 @@ export function noticeRoute(
         }))
       : [];
   return { pane: parentPane, notice, fallbacks };
+}
+
+/**
+ * The delivery route for a notice that must reach the root orchestrator rather
+ * than the immediate parent (a broken enforcement rule alert).
+ *
+ * Same anti-spoofing rule as {@link noticeRoute}: the stamped ancestry chain is
+ * trusted only when its head is the parent pane with a real run id. When that
+ * holds and the chain carries a root entry (`runId === ""` and `agent === ""`),
+ * the notice goes straight to the root pane with no fallbacks. Otherwise — a
+ * direct child, a missing/empty ancestry, or a chain whose head disagrees with
+ * `PI_SUBAGENT_PARENT_PANE` — it falls back to the parent pane.
+ */
+export function rootNoticeRoute(
+  env: NodeJS.ProcessEnv,
+  kind: NoticeKind,
+  message: string,
+): NoticeRoute | undefined {
+  const parentPane = env.PI_SUBAGENT_PARENT_PANE;
+  if (!parentPane) return undefined;
+  const runId = env.PI_SUBAGENT_RUN_ID ?? "unknown";
+  const agent = env.PI_SUBAGENT_AGENT ?? "subagent";
+  const notice = formatNotice(runId, agent, kind, message);
+  const chain = parseAncestry(env[ANCESTRY_ENV]);
+  const head = chain[0];
+  if (head && head.pane === parentPane && head.runId !== "") {
+    const above = chain.slice(1);
+    // The root orchestrator is the outermost entry; walk from the far end.
+    for (let i = above.length - 1; i >= 0; i--) {
+      const entry = above[i];
+      if (entry.runId === "" && entry.agent === "") {
+        return { pane: entry.pane, notice, fallbacks: [] };
+      }
+    }
+  }
+  return { pane: parentPane, notice, fallbacks: [] };
 }
 
 /**
@@ -597,6 +645,28 @@ export function answerGuidance(requiresResult: boolean, attemptsLeft: number): s
  * is unbounded — it never spends the answer gate's budget, so the guidance never
  * promises that the N-th call will get through.
  */
+/**
+ * The refusal for a child paused on broken enforcement rules.
+ *
+ * Like the pending-spawn refusal it is a waiting state, not a misbehaviour:
+ * unbounded, no refusal count, and it never asks the child to re-emit an
+ * answer. It names each broken rule id and tells the child to stop acting,
+ * write a brief status note, and end its turn so the orchestrator can fix the
+ * rule(s) and wake it.
+ */
+export function pausedRulesGuidance(
+  paused: readonly EnforcementPausedEntry[],
+): string {
+  const ids = [...new Set(paused.map((p) => p.ruleId))];
+  return [
+    `Enforcement rule(s) are broken and have paused your run: ${ids.join(", ")}.`,
+    "",
+    "Do not retry the blocked command and do not call any more tools. Do not call `subagent_done`: your run is paused, not finished.",
+    "Write a brief status note as a normal assistant message explaining that you are paused waiting for the orchestrator to fix the broken rule(s), then END YOUR TURN.",
+    "The orchestrator will fix, disable, or remove the broken rule(s) and wake you when it is safe to continue.",
+  ].join("\n");
+}
+
 export function pendingSpawnsGuidance(
   pending: readonly { runId: string; agent: string }[],
 ): string {
@@ -699,6 +769,7 @@ export function createChildDoneHandshake(
   report(
     message: string,
     runDir: string | undefined,
+    opts?: { directToRoot?: boolean },
   ): ChildReportOutcome;
   onAgentEnd(
     messages: readonly MessageLike[],
@@ -743,6 +814,13 @@ export function createChildDoneHandshake(
     // qualifying answer. So the pending refusal is unbounded: while a launch of
     // this run is unfinished, the pane simply does not close.
     if (!signalled) {
+      // Broken enforcement rules pause the child before anything else: like
+      // pending spawns this is a waiting state, not a misbehaviour, so the
+      // refusal is unbounded and never spends the answer gate's budget.
+      const paused = effects.pausedRules?.() ?? [];
+      if (paused.length > 0) {
+        return { kind: "no-answer", guidance: pausedRulesGuidance(paused) };
+      }
       // Only when the scan can change the outcome: once the sidecar is on disk
       // a redundant call is not re-judged — it falls through to the finish path
       // (notice, pane close, shutdown), so its pending list would be discarded.
@@ -809,6 +887,7 @@ export function createChildDoneHandshake(
   function report(
     message: string,
     runDir: string | undefined,
+    opts?: { directToRoot?: boolean },
   ): ChildReportOutcome {
     if (!runDir) return { kind: "no-run-dir" };
 
@@ -818,7 +897,9 @@ export function createChildDoneHandshake(
       // fall through: delivery still happens
     }
 
-    const route = noticeRoute(env, "report", message);
+    const route = opts?.directToRoot
+      ? rootNoticeRoute(env, "report", message)
+      : noticeRoute(env, "report", message);
     if (!route) return { kind: "recorded-no-parent" };
     effects.sendNotice(route);
     return { kind: "delivered" };
@@ -833,6 +914,11 @@ export function createChildDoneHandshake(
   ): void {
     if (signalled) return;
     if (!sessionFile) return;
+
+    // A child paused on broken enforcement rules is WAITING for the
+    // orchestrator to fix/disable/remove them: no sidecar, no notice, no
+    // nudge, no close, no shutdown — the same deferral as pending spawns.
+    if ((effects.pausedRules?.() ?? []).length > 0) return;
 
     // A child that ends a turn while its own launches are out is WAITING, not
     // finished — and this is precisely the moment its own agent file tells it to
@@ -1353,6 +1439,11 @@ function createNodeEffects(
     pendingSpawns() {
       return pendingSpawnsOfEnv(env, Date.now());
     },
+
+    pausedRules() {
+      const runDir = env.PI_SUBAGENT_RUN_DIR;
+      return runDir ? readEnforcementPaused(runDir).paused : [];
+    },
   };
 }
 
@@ -1389,6 +1480,13 @@ export default function (pi: ExtensionAPI) {
 
   const effects = createNodeEffects(sendNudge, process.env);
   const handshake = createChildDoneHandshake(effects, process.env);
+
+  // Broken-rule alerts from the enforcements extension reuse the handshake's
+  // report path (including its directToRoot routing for grandchildren).
+  registerEnforcementReportHook(
+    (message, opts) =>
+      handshake.report(message, process.env.PI_SUBAGENT_RUN_DIR, opts).kind === "delivered",
+  );
 
   /**
    * The prompt this child was launched with, read once.

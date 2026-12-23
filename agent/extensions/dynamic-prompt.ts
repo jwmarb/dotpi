@@ -17,6 +17,7 @@ import {
   type DelegationRoster,
 } from './lib/agents.js';
 import { agentDir, skillsDir } from './lib/layout.js';
+import { enforcementRoots, renderEnforcementsSection, syncAllSkills } from './lib/enforcements.js';
 import { promptMcpServersSection } from './lib/mcp-config.js';
 import { projectRoots, TrustRequiringSnapshot, type ResourceRoots } from './lib/project-layer.js';
 import { KANBAN_TOOL, QUESTIONNAIRE_TOOL, derivePromptInputs } from './lib/prompt-inputs.js';
@@ -214,12 +215,29 @@ export default function (pi: ExtensionAPI) {
     // SUPPRESSES the sections pi-remote writes (and the extension load order
     // is unmeasured). No remoteAgent ⇒ "" ⇒ byte-identical.
     const remoteCfg = remoteConfig();
+    // Enforcement rules are discovered live each turn so a fix, toggle, or
+    // removal is reflected on the next prompt. Discovery/render errors never
+    // fail a turn — the section is simply omitted.
+    let enforcementsSection = "";
+    try {
+      const eRoots = enforcementRoots({
+        profileDir: agentDir(),
+        cwd: ctx.cwd,
+        projectTrusted: ctx.isProjectTrusted() && trustSnapshot.get(ctx.cwd),
+      });
+      const rules = await syncAllSkills(eRoots);
+      enforcementsSection = renderEnforcementsSection(rules, { forChild: false });
+    } catch {
+      // Never fail a turn over enforcement skill discovery/rendering.
+    }
+
     const orchestratorPrompt = buildOrchestratorPrompt({
       ...inputs.buildOptions,
       // pi loaded `mcp.json` from this process's own profile, which is exactly
       // what `agentDir()` resolves.
       mcpServersSection: promptMcpServersSection(agentDir()),
       environmentSection: remoteCfg ? envPromptSection(remoteCfg, currentEnv(), remoteCwds(), {}) : "",
+      enforcementsSection,
     });
 
     // Replace the default prompt entirely with the orchestrator prompt
@@ -492,6 +510,12 @@ export function buildOrchestratorPrompt(opts: {
    * renders nothing: the prompt is byte-identical.
    */
   environmentSection?: string;
+  /**
+   * The `## Active Enforcements` section body, rendered from the active rules
+   * across global + trusted project roots. Absent or blank renders nothing, so
+   * the prompt is byte-identical when no rule is active.
+   */
+  enforcementsSection?: string;
   /**
    * The clock, for the `Current date:` footer. Injected rather than read so a
    * test can pin the footer without freezing time globally; production omits it
@@ -1003,6 +1027,14 @@ ${opts.mcpServersSection.trim()}
 `
       : '';
 
+  // --- Active enforcements section ---
+  // Rendered right before Project Context by the handler from the live rule
+  // discovery; absent or blank renders nothing (byte-identical prompt).
+  const enforcementsSection =
+    opts.enforcementsSection && opts.enforcementsSection.trim().length > 0
+      ? `\n${opts.enforcementsSection.trim()}\n`
+      : '';
+
   // --- Context files section ---
   const contextSection =
     opts.contextInventory.length > 0
@@ -1099,5 +1131,5 @@ When given a task:
 - If you're unsure, read relevant files before making assumptions${opts.hasQuestionnaire ? `\n- If reading the code cannot resolve the uncertainty, ask via the \`${QUESTIONNAIRE_TOOL}\` tool instead of assuming` : ''}
 - Communicate your plan to the user for complex or risky operations
 
-${environmentSection}${askUserSection}${toolSection}${agentSection}${boardSection}${planningSection}${delegationSection}${qualityPassSection}${skillSection}${mcpSection}${contextSection}${guidelinesSection}${customSection}${appendSection}${footer}`;
+${environmentSection}${askUserSection}${toolSection}${agentSection}${boardSection}${planningSection}${delegationSection}${qualityPassSection}${skillSection}${mcpSection}${enforcementsSection}${contextSection}${guidelinesSection}${customSection}${appendSection}${footer}`;
 }

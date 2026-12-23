@@ -53,6 +53,8 @@ function world() {
   const launching = new Set<string>();
   /** Run ids with an unfinished launch of their own (default: none). */
   const pending = new Set<string>();
+  /** Run ids with an active enforcement-pause marker (default: none). */
+  const paused = new Set<string>();
 
   const next = <T>(m: Map<string, T[]>, key: string, fallback: T): T => {
     const q = m.get(key);
@@ -90,6 +92,7 @@ function world() {
     },
     isLaunching: (runId) => launching.has(runId),
     hasPendingSpawns: (rec) => pending.has(rec.runId),
+    isEnforcementPaused: (rec) => paused.has(rec.runId),
   };
 
   return {
@@ -100,6 +103,7 @@ function world() {
     results,
     launching,
     pending,
+    paused,
     sidecars,
     stamps,
     saved,
@@ -716,5 +720,100 @@ describe("run lifecycle: no polling", () => {
     w.lifecycle.launchFailed(rec({ runId: "sub-000b" }), { error: "e" });
     expect(w.count("probe")).toBe(0);
     expect(w.count("delay")).toBe(0);
+  });
+});
+
+describe("run lifecycle: an enforcement-paused run holds itself open", () => {
+  // The pause-marker bug: a child that hit a broken rule writes
+  // `<runDir>/enforcement-paused.json` and ends its turn waiting for the
+  // orchestrator to fix it. Its pane reports `done` and its answer is clean,
+  // so the three-input predicate finished it and closed the pane out from
+  // under the wait. `isEnforcementPaused` is the fourth input that stops
+  // that; the gone-pane arm is the one place it is deliberately not asked,
+  // exactly like pending spawns.
+
+  test("a live done pane, a clean answer, and an active marker: no transition at all", async () => {
+    const w = world();
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN]);
+    w.paused.add("sub-0001");
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("the same run finishes once the marker is cleared", async () => {
+    const w = world();
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN, CLEAN]);
+    w.paused.add("sub-0001");
+    const r = rec();
+    expect((await w.lifecycle.read(r)).transition).toBeUndefined();
+
+    // The orchestrator fixed the rule and the resume hook cleared the marker.
+    w.paused.delete("sub-0001");
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "completion-signal" });
+    expect(r.status).toBe("done");
+  });
+
+  test("the worker's own sidecar decides on its own, the marker and all", async () => {
+    const w = world();
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN]);
+    w.sidecars.add("sub-0001");
+    w.paused.add("sub-0001");
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+  });
+
+  test("a gone pane is settled by the evidence alone: a paused process is not deferred", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.results.set("sub-0001", [CLEAN]);
+    w.paused.add("sub-0001");
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(r.status).toBe("done");
+  });
+
+  test("a paused run is not revived out of `failed` while its marker is active", async () => {
+    const w = world();
+    w.stamps.set("sub-0001", "s1");
+    w.results.set("sub-0001", [CLEAN]);
+    w.paused.add("sub-0001");
+    const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
+    expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
+    expect(r.status).toBe("failed");
+  });
+
+  test("completionSignal: the fourth input blocks a clean answer but never a sidecar", () => {
+    expect(completionSignal(false, CLEAN, false, true)).toBe(false);
+    expect(completionSignal(false, CLEAN, false, false)).toBe(true);
+    expect(completionSignal(true, NO_SESSION, false, true)).toBe(true);
+    expect(completionSignal(false, CLEAN, true, true)).toBe(false);
+    // Omitting the argument is the old three-input behaviour, which is what an
+    // effects set without `isEnforcementPaused` gets.
+    expect(completionSignal(false, CLEAN, false)).toBe(true);
+    expect(completionSignal(true, NO_SESSION, true)).toBe(true);
+  });
+
+  test("effects without isEnforcementPaused keep the three-input behaviour", async () => {
+    const w = world();
+    const effects: RunLifecycleEffects = { ...w.effects };
+    delete effects.isEnforcementPaused;
+    const lifecycle = createRunLifecycle(effects);
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN]);
+    w.paused.add("sub-0001"); // the effect is gone; the marker must not matter
+    const r = rec();
+    const o = await lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(r.status).toBe("done");
   });
 });

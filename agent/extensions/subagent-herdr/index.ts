@@ -164,6 +164,14 @@ import {
   delegationRoster,
 } from "../lib/agents.js";
 import { agentDir } from "../lib/layout.js";
+import {
+  enforcementRoots,
+  registerEnforcementResumeHook,
+  renderEnforcementsSection,
+  syncAllSkills,
+  type EnforcementResumeReport,
+  type EnforcementResumeRequest,
+} from "../lib/enforcements.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 import {
@@ -175,6 +183,8 @@ import {
   metaPath,
   pendingSpawnsOf,
   readExitSidecarAt,
+  readEnforcementPaused,
+  removeEnforcementPauseByPath,
   readRunRecordFromDisk,
   type Notice,
   parseNotice,
@@ -266,6 +276,11 @@ const dirFor = (runId: string): string => adoptedRunDirs.get(runId) ?? runDir(ag
  */
 const evidence = createEvidenceReader({
   hasExitSidecar,
+  // The fourth input: a run whose `enforcement-paused.json` marker is active
+  // is waiting for the orchestrator to fix the broken rule, so its clean
+  // waiting-turn answer is not completion. Read off disk through the dir the
+  // caller resolved (adoption-aware), the same source as the lifecycle's effect.
+  isEnforcementPaused: (dir) => readEnforcementPaused(dir).paused.length > 0,
   evidenceStamp,
   extractRunResult,
   // Through a thunk: the candidate scan is declared below with the writers that
@@ -513,6 +528,12 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   // (every run dir under both bases), which is why it is an effect — the
   // lifecycle must not learn to enumerate the registry itself.
   hasPendingSpawns: (rec) => pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0,
+  // The fourth input to the completion predicate: a run whose
+  // `enforcement-paused.json` marker is active is waiting for the orchestrator
+  // to fix the broken rule, so a clean waiting-turn answer is not completion.
+  // Read off disk through `dirFor` (adoption-aware), which is why it is an
+  // effect — the lifecycle must not learn to read run dirs itself.
+  isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
 });
 
 // ---------------------------------------------------------------------------
@@ -900,15 +921,31 @@ async function launchRegisteredRun(
   // prompt. Discovery failing costs the catalogue, never the launch.
   const promptPath = systemPromptPath(dir);
   let promptBody = agent.promptBody;
+  const canRead = !agent.tools || agent.tools.length === 0 ||
+    agent.tools.some((t) => READING_TOOLS.has(t));
   if (agent.skills && agent.skills.length > 0) {
     // pi's own resolved list covers packages and project scope and has the
     // human's resource filters already applied; scanning `agent/skills/` is the
     // fallback for the case where no turn has started yet.
     const available = piSkillCatalogue ?? (await discoverSkills(roots.skillsDirs));
     const selected = selectSkills(agent.skills, available);
-    const canRead = !agent.tools || agent.tools.length === 0 ||
-      agent.tools.some((t) => READING_TOOLS.has(t));
     promptBody = appendSkillCatalogue(promptBody, selected, canRead);
+  }
+  // Active enforcement rules cross into every child's prompt regardless of the
+  // agent's `skills:` allowlist; a discovery/validation failure costs the section,
+  // never the launch. Rule-authored text is `<result>`-escaped for children.
+  try {
+    const eCwd = roots.projectDir ? dirname(roots.projectDir) : rec.cwd;
+    const eRoots = enforcementRoots({
+      profileDir: agentDir(),
+      cwd: eCwd,
+      projectTrusted: roots.projectDir !== undefined,
+    });
+    const rules = await syncAllSkills(eRoots);
+    const section = renderEnforcementsSection(rules, { forChild: true, canRead });
+    if (section) promptBody = `${promptBody.trimEnd()}\n\n${section.trim()}\n`;
+  } catch {
+    // Never block launch over enforcement skill discovery/rendering.
   }
   // The card id came off disk (a revival re-renders the prompt): the spawn
   // site validated it, this reader guards too — a malformed id would write a
@@ -1544,6 +1581,44 @@ export default function (pi: ExtensionAPI): void {
   // which for a child means "while one of my launches is unreconciled". A child
   // that has spawned nothing never sweeps anything.
   const childRunId = process.env.PI_SUBAGENT_RUN_ID;
+
+  if (!childRunId) {
+    // The orchestrator owns resume: a fixed/disabled/removed rule triggers a fresh
+    // disk scan of every running record (including foreign grandchildren), trims
+    // or clears each pause marker, and only then wakes the child's pane. A
+    // foreign record is never settled or closed here.
+    registerEnforcementResumeHook(async (req: EnforcementResumeRequest): Promise<EnforcementResumeReport> => {
+      const report: EnforcementResumeReport = { resumed: [], stillPaused: [], failed: [] };
+      const candidates = listRunCandidates(runDirBasesOf(runsDir(agentDir())));
+      const wakeText = `Enforcement rule "${req.ruleId}" was ${req.action}. You are no longer paused — resume the interrupted command or task.`;
+      for (const { rec, dir } of candidates) {
+        if (rec.status !== "running") continue;
+        try {
+          const removed = removeEnforcementPauseByPath(dir, req.canonicalPath);
+          if (!removed.matched) continue;
+          if (!removed.cleared) {
+            report.stillPaused.push({
+              runId: rec.runId,
+              remaining: removed.remaining.map((e) => e.ruleId),
+            });
+            continue;
+          }
+          // The marker is already deleted before the prompt is delivered, so a
+          // child reacting immediately never observes a paused state.
+          if (!rec.paneId) {
+            report.failed.push({ runId: rec.runId, error: "no pane recorded" });
+            continue;
+          }
+          const sent = await sendPrompt(rec.paneId, wakeText);
+          if (sent.ok) report.resumed.push(rec.runId);
+          else report.failed.push({ runId: rec.runId, error: sent.error ?? "delivery failed" });
+        } catch (err) {
+          report.failed.push({ runId: rec.runId, error: String(err) });
+        }
+      }
+      return report;
+    });
+  }
 
   // The one-time cleanup: every `running` record a sidecar proves finished, whose
   // owner is not this process and has had `STUCK_SIDECAR_MIN_AGE_MS` to settle it,

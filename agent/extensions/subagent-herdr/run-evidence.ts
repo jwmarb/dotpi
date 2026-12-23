@@ -41,7 +41,9 @@
  * id loop — on the answer branch; the sidecar branch pays neither, with or
  * without the memo, because `hasExitSidecar` decides first. The sidecar check
  * runs before the memo, so a sidecar that arrives re-proves; the stamp re-proves
- * a transcript (or prompt file) that moves. No TTL: the verdict is a function of
+ * a transcript (or prompt file) that moves, and the pause state — read after the
+ * sidecar short-circuit and compared alongside the stamp — re-proves a marker
+ * that appears or is released. No TTL: the verdict is a function of
  * the on-disk bytes the read sees, and both movers invalidate the stamp — the one
  * byte mover the stamp cannot see is an equal-size restore (the Nextcloud sync
  * restore `readSessionTail` documents): a transcript (or prompt file) restored
@@ -102,6 +104,12 @@ export type CompletionEvidence =
 export interface RunEvidenceDeps {
   /** Is the run's `.exit` sidecar on disk? The first input, and the short-circuit. */
   hasExitSidecar(runDirPath: string, runId: string): boolean;
+  /**
+   * Is the run's `enforcement-paused.json` marker active? The fourth input to
+   * {@link completionSignal}, read after the sidecar short-circuit and part of
+   * the memo comparison, so a pause released re-proves.
+   */
+  isEnforcementPaused(runDirPath: string, runId: string): boolean;
   /** The fingerprint the memo is keyed on — {@link evidenceStamp} in production. */
   evidenceStamp(runDirPath: string, runId: string): string | undefined;
   /** The run's transcript answer, read as a bounded tail. */
@@ -162,7 +170,10 @@ export interface EvidenceReader {
  */
 export function createEvidenceReader(deps: RunEvidenceDeps): EvidenceReader {
   /** Keyed `${dir}\u0000${runId}`; policy in this module's header. */
-  const memo = new Map<string, { stamp: string | undefined; value: CompletionEvidence }>();
+  const memo = new Map<
+    string,
+    { stamp: string | undefined; paused: boolean; value: CompletionEvidence }
+  >();
 
   /**
    * Does this run have a launch of its own that has not finished? The same third
@@ -180,9 +191,13 @@ export function createEvidenceReader(deps: RunEvidenceDeps): EvidenceReader {
     const sidecar = deps.hasExitSidecar(dir, runId);
     if (sidecar) return { finished: true, from: "sidecar" };
     const stamp = deps.evidenceStamp(dir, runId);
+    // The fourth input, read after the sidecar short-circuit: a paused run is
+    // waiting for the orchestrator to fix the broken rule, so its clean
+    // waiting-turn answer is not completion yet.
+    const paused = deps.isEnforcementPaused(dir, runId);
     const key = `${dir}\u0000${runId}`;
     const hit = memo.get(key);
-    if (hit !== undefined && hit.stamp === stamp) return hit.value;
+    if (hit !== undefined && hit.stamp === stamp && hit.paused === paused) return hit.value;
     const result = await deps.extractRunResult(dir, runId, EVIDENCE_TAIL_BYTES);
     // The record's own pane, passed by the caller: every call site holds the
     // record in hand, and a run missing from this process's registry is not a
@@ -190,10 +205,10 @@ export function createEvidenceReader(deps: RunEvidenceDeps): EvidenceReader {
     // unregistered record speaks, and dropping it would make `finished` MORE
     // likely, the direction a read must not lean.
     const hasPending = hasPendingSpawns(runId, paneId);
-    const value: CompletionEvidence = completionSignal(sidecar, result, hasPending)
+    const value: CompletionEvidence = completionSignal(sidecar, result, hasPending, paused)
       ? { finished: true, from: "answer", result }
       : { finished: false };
-    memo.set(key, { stamp, value });
+    memo.set(key, { stamp, paused, value });
     return value;
   };
 

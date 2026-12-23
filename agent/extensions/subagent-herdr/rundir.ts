@@ -45,7 +45,8 @@
  * @module subagent-herdr/rundir
  */
 
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
@@ -1163,4 +1164,194 @@ export const EVIDENCE_TAIL_BYTES = 4 * 1024 * 1024;
 export function qualifiesAsSalvage(text: string, systemPrompt: string | undefined): boolean {
 	if (qualifiesAsAnswer(text, systemPrompt)) return true;
 	return text.trim().length >= SUBSTANTIAL_ANSWER_CHARS;
+}
+
+// ---------------------------------------------------------------------------
+// The enforcement pause marker: a broken rule pauses a subagent until fixed
+// ---------------------------------------------------------------------------
+
+/** Name of the marker file a subagent writes when an enforcement rule errors. */
+export const ENFORCEMENT_PAUSED_FILE = "enforcement-paused.json";
+
+/** One broken enforcement rule that has paused a subagent run. */
+export interface EnforcementPausedEntry {
+	readonly ruleId: string;
+	readonly scope: "global" | "project";
+	readonly rulePath: string;
+	readonly error: string;
+	readonly toolName: string;
+	readonly pausedAt: number;
+}
+
+/** The marker's contents: `{ paused: [...] }`. */
+export interface EnforcementPausedState {
+	readonly paused: readonly EnforcementPausedEntry[];
+}
+
+/** Path to the pause marker inside a run directory. */
+export function enforcementPausedPath(runDirPath: string): string {
+	return join(runDirPath, ENFORCEMENT_PAUSED_FILE);
+}
+
+/** Is this parsed item a well-formed {@link EnforcementPausedEntry}? */
+function isPausedEntry(value: unknown): value is EnforcementPausedEntry {
+	if (typeof value !== "object" || value === null) return false;
+	const e = value as Record<string, unknown>;
+	return (
+		typeof e.ruleId === "string" &&
+		e.ruleId.length > 0 &&
+		(e.scope === "global" || e.scope === "project") &&
+		typeof e.rulePath === "string" &&
+		e.rulePath.length > 0 &&
+		typeof e.error === "string" &&
+		e.error.length > 0 &&
+		typeof e.toolName === "string" &&
+		e.toolName.length > 0 &&
+		typeof e.pausedAt === "number" &&
+		Number.isFinite(e.pausedAt)
+	);
+}
+
+/**
+ * Read the pause marker. Missing, corrupt, or malformed state is
+ * `{ paused: [] }`; malformed items are filtered out so a torn write or a
+ * partially bad list never wedges a child permanently.
+ */
+export function readEnforcementPaused(runDirPath: string): EnforcementPausedState {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(enforcementPausedPath(runDirPath), "utf-8"));
+	} catch {
+		return { paused: [] };
+	}
+	if (typeof parsed !== "object" || parsed === null) return { paused: [] };
+	const paused = (parsed as { paused?: unknown }).paused;
+	if (!Array.isArray(paused)) return { paused: [] };
+	return { paused: paused.filter(isPausedEntry) };
+}
+
+/**
+ * The pause marker's temp-name state: a per-process nonce plus a monotonic
+ * sequence, so two writes in the same millisecond — and two processes that
+ * reuse a pid — never share a temp name. The reset seam lets a test pin the
+ * name exactly.
+ */
+let pauseTempNonce = randomNonce();
+let pauseTempSeq = 0;
+
+function randomNonce(): string {
+	return randomBytes(4).toString("hex");
+}
+
+function nextPauseTempPath(path: string): string {
+	pauseTempSeq += 1;
+	return `${path}.${pauseTempNonce}.${pauseTempSeq}.tmp`;
+}
+
+/**
+ * Test-only: reset the nonce and the sequence so the next temp names are
+ * predictable (`<marker>.<nonce>.<seq>.tmp`, seq restarting at 1).
+ */
+export function resetEnforcementPausedTemp(nonce: string = randomNonce()): void {
+	pauseTempNonce = nonce;
+	pauseTempSeq = 0;
+}
+
+/**
+ * Write the pause marker atomically (temp file + rename). An empty list
+ * deletes the marker instead of writing `{ paused: [] }`. On Windows a rename
+ * over an existing destination fails with EPERM, so an EPERM rename removes
+ * the old marker best-effort and retries the rename once; any other rename
+ * failure (EACCES, …) is not retried and the old marker survives. fs errors
+ * throw so callers report them loudly; the temp file is removed best-effort
+ * when the write or the rename fails, and the original failure is preserved.
+ */
+export function writeEnforcementPaused(
+	runDirPath: string,
+	state: EnforcementPausedState,
+): void {
+	const path = enforcementPausedPath(runDirPath);
+	if (state.paused.length === 0) {
+		rmSync(path, { force: true });
+		return;
+	}
+	const tmp = nextPauseTempPath(path);
+	try {
+		writeFileSync(tmp, JSON.stringify(state, null, 2));
+		try {
+			renameSync(tmp, path);
+		} catch (err) {
+			// Windows: rename over an existing destination fails with EPERM.
+			// Remove the old marker best-effort and retry the rename once; a
+			// non-EPERM failure is not retried and propagates unchanged.
+			if (!isEperm(err)) throw err;
+			try {
+				rmSync(path, { force: true });
+			} catch {
+				// Best-effort; the retry below reports the real failure.
+			}
+			renameSync(tmp, path);
+		}
+	} catch (err) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// Best-effort cleanup; preserve the original failure.
+		}
+		throw err;
+	}
+}
+
+/** Is `err` the Windows rename-over-existing-destination failure? */
+function isEperm(err: unknown): boolean {
+	return typeof err === "object" && err !== null && (err as { code?: unknown }).code === "EPERM";
+}
+
+/**
+ * Record one broken rule, keyed by canonical `rulePath`. Identical
+ * `(rulePath, error)` is a no-op; a changed error updates in place; a new
+ * path appends. Always atomic.
+ */
+export function recordEnforcementPause(
+	runDirPath: string,
+	entry: EnforcementPausedEntry,
+): { state: EnforcementPausedState; added: boolean } {
+	const current = readEnforcementPaused(runDirPath);
+	const index = current.paused.findIndex((e) => e.rulePath === entry.rulePath);
+	if (index !== -1) {
+		const existing = current.paused[index];
+		if (existing.error === entry.error) {
+			return { state: current, added: false };
+		}
+		const paused = current.paused.slice();
+		paused[index] = entry;
+		const state: EnforcementPausedState = { paused };
+		writeEnforcementPaused(runDirPath, state);
+		return { state, added: true };
+	}
+	const state: EnforcementPausedState = { paused: [...current.paused, entry] };
+	writeEnforcementPaused(runDirPath, state);
+	return { state, added: true };
+}
+
+/**
+ * Remove every entry whose `rulePath === canonicalRulePath`. A non-matching
+ * path leaves the file untouched. A non-empty remainder is written back; an
+ * empty remainder deletes the marker. fs write/unlink errors throw.
+ */
+export function removeEnforcementPauseByPath(
+	runDirPath: string,
+	canonicalRulePath: string,
+): { matched: boolean; remaining: readonly EnforcementPausedEntry[]; cleared: boolean } {
+	const current = readEnforcementPaused(runDirPath);
+	const remaining = current.paused.filter((e) => e.rulePath !== canonicalRulePath);
+	if (remaining.length === current.paused.length) {
+		return { matched: false, remaining: current.paused, cleared: false };
+	}
+	if (remaining.length > 0) {
+		writeEnforcementPaused(runDirPath, { paused: remaining });
+		return { matched: true, remaining, cleared: false };
+	}
+	writeEnforcementPaused(runDirPath, { paused: [] });
+	return { matched: true, remaining: [], cleared: true };
 }

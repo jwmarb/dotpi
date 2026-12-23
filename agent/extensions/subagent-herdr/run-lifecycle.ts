@@ -90,6 +90,14 @@ export interface RunLifecycleEffects {
    * predicate gained the input.
    */
   hasPendingSpawns?(rec: RunRecord): boolean;
+  /**
+   * Is this run paused by a broken enforcement rule (its
+   * `enforcement-paused.json` marker active)? The fourth input to
+   * {@link completionSignal} for live-pane reads and revival: a paused run is
+   * waiting for the orchestrator to fix the rule, so a clean answer is not
+   * completion yet. Absent means "no".
+   */
+  isEnforcementPaused?(rec: RunRecord): boolean;
 }
 
 /**
@@ -132,6 +140,11 @@ export type LifecycleCause =
  * its spawns look like, and it is the child's own write that settles the question
  * (the anti-pattern that the sidecar *is* the done classification).
  *
+ * `isEnforcementPaused` is the fourth input, and the same reasoning applies to
+ * a child a broken rule has paused: it wrote the marker, ended its turn and
+ * waits for the orchestrator to fix the rule, so its clean waiting-turn answer
+ * is not completion either. The sidecar still wins over it, and the gone-pane
+ * arm pins it off exactly as it pins off the third input.
  * Injected by the caller rather than computed here, so this module stays pi-free
  * and disk-free about the rest of the registry: only the factory can enumerate
  * every run dir.
@@ -140,10 +153,14 @@ export function completionSignal(
   hasSidecar: boolean,
   result: RunResult,
   hasPendingSpawns = false,
+  isEnforcementPaused = false,
 ): boolean {
   return (
     hasSidecar ||
-    (result.answered && result.salvagedFrom === undefined && !hasPendingSpawns)
+    (result.answered &&
+      result.salvagedFrom === undefined &&
+      !hasPendingSpawns &&
+      !isEnforcementPaused)
   );
 }
 
@@ -237,12 +254,13 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId),
       result,
       effects.hasPendingSpawns?.(rec) ?? false,
+      effects.isEnforcementPaused?.(rec) ?? false,
     );
 
   /**
    * The same rule for a run whose pane is **gone** (or was never recorded): the
-   * pending input pinned off, which is the one place the third input is not
-   * consulted.
+   * The pending and pause inputs pinned off, which is the one place the third
+   * and fourth inputs are not consulted.
    *
    * A deferral is a promise that the run will be looked at again, and only a live
    * pane can keep that promise. The process behind a gone pane cannot be woken by

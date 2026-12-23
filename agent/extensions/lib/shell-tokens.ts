@@ -46,6 +46,21 @@ const SEPARATOR_CHARS = new Set([";", "&", "|", "\n"]);
 const WORD_BREAK = /[\t \n]/;
 
 /**
+ * The end of a separator run that is exactly `&&` followed by horizontal
+ * whitespace and a newline — a line continuation, one separator — or `runEnd`
+ * unchanged when the run is not that. `runStart`/`runEnd` bound the run of
+ * separator characters (`runEnd` is just past the last one). Both the
+ * tokenizer and the raw splitter apply this one rule, so a continued line is
+ * one separator and one segment boundary in both.
+ */
+export function separatorRunEnd(command: string, runStart: number, runEnd: number): number {
+	if (command.slice(runStart, runEnd) !== "&&") return runEnd;
+	let k = runEnd;
+	while (k < command.length && (command[k] === " " || command[k] === "\t" || command[k] === "\r")) k += 1;
+	return k < command.length && command[k] === "\n" ? k + 1 : runEnd;
+}
+
+/**
  * Consume one expansion starting at `at` and return the index just past it.
  * Nesting is counted for `$( … )` because a `)` inside a quoted string in a
  * substitution is not the end of it.
@@ -108,7 +123,12 @@ export function tokenize(command: string): Token[][] | null {
 			else text += ch;
 			continue;
 		}
-		if (ch === "'") {
+		// An apostrophe inside double quotes is literal text, not a quote toggle;
+		// a double quote inside single quotes is literal for the same reason (the
+		// inSingle branch above keeps it). A backslash escapes the next character
+		// inside double quotes and stays literal inside single ones, as a shell
+		// reads them.
+		if (ch === "'" && !inDouble) {
 			inSingle = true;
 			started = true;
 			continue;
@@ -141,7 +161,11 @@ export function tokenize(command: string): Token[][] | null {
 			continue;
 		}
 		if (!inDouble && SEPARATOR_CHARS.has(ch)) {
+			const runStart = at;
 			while (at + 1 < command.length && SEPARATOR_CHARS.has(command[at + 1] as string)) at++;
+			// `&&` followed by horizontal whitespace and a newline is one separator:
+			// a line continuation, not a standalone break with an empty segment.
+			at = separatorRunEnd(command, runStart, at + 1) - 1;
 			endSegment();
 			continue;
 		}

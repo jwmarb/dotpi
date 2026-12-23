@@ -30,16 +30,20 @@ import childDone, {
   pendingSpawnsGuidance,
   pendingSpawnsOfEnv,
   MAX_CONTINUATIONS,
+  MAX_REFUSED_COMPLETIONS,
   NOTICE_WALK_SCRIPT,
   noticeRoute,
   noticeWalkArgv,
+  pausedRulesGuidance,
+  rootNoticeRoute,
   type NoticeHop,
   type NoticeRoute,
   STREAMING_STALL_MS,
   TOOL_STALL_MS,
   WATCHDOG_TICK_MS,
 } from "./child-done.js";
-import { formatNotice, runsDir } from "./rundir.js";
+import { type EnforcementPausedEntry, formatNotice, runsDir } from "./rundir.js";
+import { invokeEnforcementReport } from "../lib/enforcements.js";
 import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -122,6 +126,7 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
     // produces. Default empty, which is every test's world before a delegating
     // child existed.
     pendingSpawns: () => overrides.pendingSpawns?.() ?? [],
+    pausedRules: () => overrides.pausedRules?.() ?? [],
   };
 
   return { effects, calls };
@@ -2402,5 +2407,277 @@ describe("pendingSpawnsOfEnv: what a child believes about its own spawns", () =>
     const bases = [makeRunsDir([{ runId: "sub-2222", parentRunId: "sub-1111", agent: hostile }], NOW)];
     const [only] = pendingSpawnsOfEnv({ PI_SUBAGENT_RUN_ID: "sub-1111" }, NOW, bases);
     expect(only.agent).toBe("?");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Grandchild-to-root routing and broken-rule pause deferral
+// ---------------------------------------------------------------------------
+
+describe("rootNoticeRoute", () => {
+  test("a grandchild with verified ancestry targets the root orchestrator pane", () => {
+    const route = rootNoticeRoute(ANCESTOR_ENV, "report", "m")!;
+    expect(route.pane).toBe("w1:p1");
+    expect(route.notice).toBe(formatNotice("sub-9331", "reviewer", "report", "m"));
+    expect(route.fallbacks).toEqual([]);
+  });
+
+  test("picks the outermost root when several ancestors sit above the parent", () => {
+    const route = rootNoticeRoute(
+      {
+        ...ANCESTOR_ENV,
+        PI_SUBAGENT_ANCESTRY: "w5:p3|sub-96ba|worker;w4:p4|sub-aaaa|reviewer;w1:p1||",
+      },
+      "report",
+      "m",
+    )!;
+    expect(route.pane).toBe("w1:p1");
+    expect(route.fallbacks).toEqual([]);
+  });
+
+  test("a spoofed or mismatched head pane ignores the chain and falls back to the parent pane", () => {
+    const route = rootNoticeRoute(
+      { ...ANCESTOR_ENV, PI_SUBAGENT_ANCESTRY: "w9:p9|sub-1111|worker;w1:p1||" },
+      "report",
+      "m",
+    )!;
+    expect(route.pane).toBe("w5:p3");
+    expect(route.fallbacks).toEqual([]);
+  });
+
+  test("a head with an empty runId is not a verified parent, so the chain is ignored", () => {
+    const route = rootNoticeRoute(
+      { ...ANCESTOR_ENV, PI_SUBAGENT_ANCESTRY: "w5:p3||;w1:p1||" },
+      "report",
+      "m",
+    )!;
+    expect(route.pane).toBe("w5:p3");
+  });
+
+  test("a direct child targets PI_SUBAGENT_PARENT_PANE", () => {
+    const route = rootNoticeRoute(BASE_ENV, "report", "m")!;
+    expect(route.pane).toBe("parent-pane-456");
+    expect(route.notice).toBe(formatNotice("run-789", "worker", "report", "m"));
+    expect(route.fallbacks).toEqual([]);
+  });
+
+  test("a chain with no root entry falls back to the parent pane", () => {
+    const route = rootNoticeRoute(
+      { ...ANCESTOR_ENV, PI_SUBAGENT_ANCESTRY: "w5:p3|sub-96ba|worker;w2:p2|sub-abcd|worker" },
+      "report",
+      "m",
+    )!;
+    expect(route.pane).toBe("w5:p3");
+  });
+
+  test("no parent pane is no route", () => {
+    expect(
+      rootNoticeRoute({ ...ANCESTOR_ENV, PI_SUBAGENT_PARENT_PANE: undefined }, "report", "m"),
+    ).toBeUndefined();
+  });
+});
+
+describe("pausedRulesGuidance", () => {
+  const paused: EnforcementPausedEntry[] = [
+    {
+      ruleId: "rule-a",
+      scope: "global",
+      rulePath: "/rules/a.ts",
+      error: "boom",
+      toolName: "bash",
+      pausedAt: 1_700_000_000_000,
+    },
+    {
+      ruleId: "rule-b",
+      scope: "project",
+      rulePath: "/rules/b.ts",
+      error: "bang",
+      toolName: "powershell",
+      pausedAt: 1_700_000_000_001,
+    },
+  ];
+
+  test("names every paused ruleId and tells the child to wait without retrying or calling subagent_done", () => {
+    const text = pausedRulesGuidance(paused);
+    expect(text).toContain("rule-a");
+    expect(text).toContain("rule-b");
+    expect(text).toContain("subagent_done");
+    expect(text.toLowerCase()).toContain("do not retry");
+    expect(text).toContain("status note");
+    expect(text).toContain("paused");
+    expect(text).toContain("orchestrator");
+    expect(text).toContain("END YOUR TURN");
+  });
+});
+
+describe("createChildDoneHandshake: paused on broken enforcement rules", () => {
+  const PAUSED: EnforcementPausedEntry[] = [
+    {
+      ruleId: "rule-a",
+      scope: "global",
+      rulePath: "/rules/a.ts",
+      error: "boom",
+      toolName: "bash",
+      pausedAt: 1_700_000_000_000,
+    },
+    {
+      ruleId: "rule-b",
+      scope: "project",
+      rulePath: "/rules/b.ts",
+      error: "bang",
+      toolName: "powershell",
+      pausedAt: 1_700_000_000_001,
+    },
+  ];
+
+  test("a clean end with paused rules performs no side effect at all", () => {
+    const { effects, calls } = makeRecordingEffects({ pausedRules: () => PAUSED });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    let shutdownCalled = false;
+
+    handshake.onAgentEnd(
+      [withText(ANSWERED, "stop")],
+      "/tmp/s.jsonl",
+      () => {
+        shutdownCalled = true;
+      },
+      RESULT_PROMPT,
+    );
+
+    expect(calls.map((c) => c.name)).toEqual([]);
+    expect(shutdownCalled).toBe(false);
+  });
+
+  test("a truncation is not continued while paused", () => {
+    const { effects, calls } = makeRecordingEffects({ pausedRules: () => PAUSED });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+
+    handshake.onAgentEnd(
+      [withText("half an answer", "length")],
+      "/tmp/s.jsonl",
+      () => {},
+      RESULT_PROMPT,
+    );
+
+    expect(calls.map((c) => c.name)).toEqual([]);
+  });
+
+  test("subagent_done with paused rules is refused naming every ruleId and does not consume the refusal budget", () => {
+    const { effects, calls } = makeRecordingEffects({ pausedRules: () => PAUSED });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    const answer = { messages: [withText(ANSWERED, "stop")], systemPrompt: RESULT_PROMPT };
+
+    // More than MAX_REFUSED_COMPLETIONS calls: the refusal is unbounded.
+    for (let i = 0; i < MAX_REFUSED_COMPLETIONS + 2; i++) {
+      const outcome = handshake.complete("/tmp/s.jsonl", () => {}, answer);
+      expect(outcome.kind).toBe("no-answer");
+      if (outcome.kind !== "no-answer") throw new Error("unreachable");
+      expect(outcome.guidance).toContain("rule-a");
+      expect(outcome.guidance).toContain("rule-b");
+      expect(outcome.guidance).toContain("subagent_done");
+      expect(outcome.attemptsLeft).toBeUndefined();
+    }
+    expect(calls.map((c) => c.name)).toEqual([]);
+  });
+
+  test("paused rules are checked before pending spawns", () => {
+    const { effects } = makeRecordingEffects({
+      pendingSpawns: () => PENDING,
+      pausedRules: () => PAUSED,
+    });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    const answer = { messages: [withText(ANSWERED, "stop")], systemPrompt: RESULT_PROMPT };
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, answer);
+    expect(outcome.kind).toBe("no-answer");
+    if (outcome.kind !== "no-answer") throw new Error("unreachable");
+    expect(outcome.guidance).toContain("rule-a");
+    expect(outcome.guidance).not.toContain("sub-1111");
+  });
+
+  test("paused refusals never spend the answer gate's budget", () => {
+    let paused: readonly EnforcementPausedEntry[] = PAUSED;
+    const { effects, calls } = makeRecordingEffects({ pausedRules: () => paused });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    const answered = { messages: [withText(ANSWERED, "stop")], systemPrompt: RESULT_PROMPT };
+
+    for (let i = 0; i < 3; i++) {
+      expect(handshake.complete("/tmp/s.jsonl", () => {}, answered).kind).toBe("no-answer");
+    }
+
+    paused = [];
+    const noAnswer = {
+      messages: [withText("thinking, no answer", "stop")],
+      systemPrompt: RESULT_PROMPT,
+    };
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, noAnswer).kind).toBe("no-answer");
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, noAnswer).kind).toBe("no-answer");
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, noAnswer).kind).toBe("completed");
+    expect(calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  });
+
+  test("a directToRoot report routes straight to the root pane and still appends to reports.jsonl", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const outcome = handshake.report("broken rule", "/tmp/run", { directToRoot: true });
+    expect(outcome.kind).toBe("delivered");
+    expect(calls.map((c) => c.name)).toEqual(["appendReport", "sendNotice"]);
+    expect(String(calls[0].args[0]).endsWith("reports.jsonl")).toBe(true);
+    const route = calls[1].args[0] as NoticeRoute;
+    expect(route.pane).toBe("w1:p1");
+    expect(route.notice).toBe(formatNotice("sub-9331", "reviewer", "report", "broken rule"));
+    expect(route.fallbacks).toEqual([]);
+  });
+
+  test("without directToRoot the report keeps the existing ancestry route", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    handshake.report("status", "/tmp/run");
+    const route = calls[1].args[0] as NoticeRoute;
+    expect(route.pane).toBe("w5:p3");
+    expect(route.fallbacks[0].pane).toBe("w1:p1");
+  });
+});
+
+describe("default-export wiring: enforcement report hook", () => {
+  test("the factory registers a report hook that routes through the handshake", () => {
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const pi = {
+      registerTool: () => {},
+      on(event: string, handler: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      sendUserMessage: () => {},
+    } as unknown as ExtensionAPI;
+
+    const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
+    const savedParent = process.env.PI_SUBAGENT_PARENT_PANE;
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    const savedAgent = process.env.PI_SUBAGENT_AGENT;
+    const runDir = mkdtempSync(join(tmpdir(), "child-done-hook-"));
+    process.env.PI_SUBAGENT_RUN_DIR = runDir;
+    process.env.PI_SUBAGENT_RUN_ID = "sub-7777";
+    process.env.PI_SUBAGENT_AGENT = "worker";
+    delete process.env.PI_SUBAGENT_PARENT_PANE;
+
+    try {
+      childDone(pi);
+      // No parent pane: the report is recorded but not delivered, so the
+      // hook's boolean is false while reports.jsonl still receives the line.
+      const delivered = invokeEnforcementReport("rule broke", { directToRoot: true });
+      expect(delivered).toBe(false);
+      expect(readFileSync(join(runDir, "reports.jsonl"), "utf-8")).toContain("rule broke");
+    } finally {
+      for (const h of handlers.get("session_shutdown") ?? []) h();
+      if (savedRunDir === undefined) delete process.env.PI_SUBAGENT_RUN_DIR;
+      else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
+      if (savedParent === undefined) delete process.env.PI_SUBAGENT_PARENT_PANE;
+      else process.env.PI_SUBAGENT_PARENT_PANE = savedParent;
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+      if (savedAgent === undefined) delete process.env.PI_SUBAGENT_AGENT;
+      else process.env.PI_SUBAGENT_AGENT = savedAgent;
+    }
   });
 });

@@ -66,6 +66,26 @@ describe("tokenize — the one shell-command grammar", () => {
 		]);
 	});
 
+	test("an apostrophe inside double quotes and a double quote inside single quotes are literal", () => {
+		expect(one(`echo "it's"`)).toEqual([tok("echo"), tok("it's")]);
+		expect(one(`echo 'say "hi"'`)).toEqual([tok("echo"), tok('say "hi"')]);
+		// The literal quote does not let a separator inside the quoted prose separate.
+		expect(tokenize(`echo "it's; here" | cat`)).toEqual([
+			[tok("echo"), tok("it's; here")],
+			[tok("cat")],
+		]);
+	});
+
+	test("a backslash escapes inside double quotes; inside single quotes it is literal", () => {
+		expect(one('echo "a\\"b"')).toEqual([tok("echo"), tok('a"b')]);
+		expect(one("echo 'a\\b'")).toEqual([tok("echo"), tok("a\\b")]);
+	});
+
+	test("a nested quote that never closes still returns null", () => {
+		expect(tokenize(`echo "it's`)).toBeNull();
+		expect(tokenize(`echo 'say "hi"`)).toBeNull();
+	});
+
 	test("separators split segments; consecutive ones do not invent empty commands", () => {
 		expect(tokenize("a && b; c\nd")).toEqual([
 			[tok("a")],

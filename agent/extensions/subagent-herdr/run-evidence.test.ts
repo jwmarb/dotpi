@@ -47,9 +47,11 @@ function child(over: Partial<RunRecord> & { runId: string }): RunRecord {
  * spawns. Each knob is a field on `state`; `counts` is what these tests assert.
  */
 function world() {
-  const counts = { sidecar: 0, stamp: 0, extract: 0, candidates: 0, now: 0 };
+  const counts = { sidecar: 0, stamp: 0, extract: 0, candidates: 0, now: 0, paused: 0 };
   const state = {
     sidecar: false,
+    /** The run's `enforcement-paused.json` marker is active. */
+    paused: false,
     /** Per-dir stamp; unset dirs answer the base `STAMP`. */
     stamps: new Map<string, string | undefined>(),
     /** What the transcript extraction returns for ANY dir. */
@@ -64,6 +66,10 @@ function world() {
     hasExitSidecar: (_dir, _runId) => {
       counts.sidecar++;
       return state.sidecar;
+    },
+    isEnforcementPaused: (_dir, _runId) => {
+      counts.paused++;
+      return state.paused;
     },
     evidenceStamp: (dir, _runId) => {
       counts.stamp++;
@@ -195,6 +201,51 @@ describe("completionEvidence", () => {
       result: state.answer,
     });
     expect(counts.candidates).toBe(1);
+  });
+
+  test("an active pause holds a clean answer, read off the deps after the sidecar short-circuit", async () => {
+    const { counts, state, reader } = world();
+    state.answer = answer();
+    state.paused = true;
+
+    const verdict = await reader.completionEvidence(DIR_A, RUN, "pane-1");
+    expect(verdict).toEqual({ finished: false });
+    // The pause is the deps' fourth input, read after the sidecar check.
+    expect(counts.paused).toBe(1);
+    expect(counts.sidecar).toBe(1);
+  });
+
+  test("the sidecar still wins over an active pause", async () => {
+    const { counts, state, reader } = world();
+    state.sidecar = true;
+    state.paused = true;
+
+    expect(await reader.completionEvidence(DIR_A, RUN, "pane-1")).toEqual({
+      finished: true,
+      from: "sidecar",
+    });
+    // The sidecar short-circuits before the pause is ever read.
+    expect(counts.paused).toBe(0);
+  });
+
+  test("the pause state is part of the memo comparison: releasing the pause re-proves", async () => {
+    const { counts, state, reader } = world();
+    state.answer = answer();
+    state.paused = true;
+
+    const held = await reader.completionEvidence(DIR_A, RUN, "pane-1");
+    expect(held).toEqual({ finished: false });
+    expect(counts.extract).toBe(1);
+
+    // Same stamp, the pause released: the memo must NOT serve the held negative.
+    state.paused = false;
+    const released = await reader.completionEvidence(DIR_A, RUN, "pane-1");
+    expect(released).toEqual({ finished: true, from: "answer", result: state.answer });
+    expect(counts.extract).toBe(2);
+
+    // And the released verdict is now the memoized one.
+    expect(await reader.completionEvidence(DIR_A, RUN, "pane-1")).toBe(released);
+    expect(counts.extract).toBe(2);
   });
 });
 

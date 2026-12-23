@@ -76,7 +76,8 @@ afterAll(() => {
 });
 
 import * as realHerdr from "./herdr.js";
-import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, type RunRecord } from "./rundir.js";
+import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
   PROMPT_SETTLE_MS as PromptSettleMs,
@@ -112,6 +113,10 @@ const herdrState = {
   probeAgent: async (_paneId: string, _timeoutMs?: number): Promise<realHerdr.AgentProbe> => GONE,
   paneLabel: async (): Promise<string | undefined> => undefined,
   readAgent: async (): Promise<string | null> => null,
+  sendPrompt: async (_paneId: string, _text: string): Promise<{ ok: boolean; error: string | null }> => ({
+    ok: true,
+    error: null,
+  }),
 };
 
 mock.module("./herdr.js", () => ({
@@ -129,6 +134,7 @@ mock.module("./herdr.js", () => ({
   probeAgent: (paneId: string, timeoutMs?: number) => herdrState.probeAgent(paneId, timeoutMs),
   paneLabel: (paneId: string, timeoutMs?: number) => herdrState.paneLabel(paneId, timeoutMs),
   readAgent: (paneId: string, lines?: number) => herdrState.readAgent(paneId, lines),
+  sendPrompt: (paneId: string, text: string) => herdrState.sendPrompt(paneId, text),
 }));
 
 // ---------------------------------------------------------------------------
@@ -432,6 +438,7 @@ beforeEach(() => {
   herdrState.promptAgent = async () => ({ ok: true, error: null });
   herdrState.sendKeys = async () => true;
   herdrState.waitAgentWorking = async () => true;
+  herdrState.sendPrompt = async () => ({ ok: true, error: null });
 });
 
 afterEach(() => {
@@ -3881,6 +3888,72 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
   );
 
   test(
+    "a foreign running record paused by a broken rule is not finished, even with a clean answer on disk",
+    async () => {
+      // The `isEnforcementPaused` arm of `completionEvidence`: the transcript
+      // carries a clean answer, there is no sidecar — without the fourth input
+      // this record would read as finished. Its active pause marker is what
+      // keeps it running, on the display path exactly as on the settle path
+      // (one `completionSignal`), and the read must not lean the other way.
+      const { factory, dir } = await freshExtensionWithDir([
+        {
+          runId: "sub-e950",
+          agent: "worker",
+          answer: "the waiting turn's answer",
+          hasSession: true,
+          hasSidecar: false,
+          status: "running",
+          paneId: "w9:pE5",
+          ownerPane: "w9:pForeign",
+        },
+      ]);
+      const stub = stubPi();
+      try {
+        factory(stub.pi);
+        await drain();
+
+        // The pause marker is written AFTER the factory loaded: the evidence
+        // read must see it fresh, not a cached verdict.
+        writeEnforcementPaused(join(dir, "subagent-runs", "sub-e950"), {
+          paused: [
+            {
+              ruleId: "rule-paused",
+              scope: "global",
+              rulePath: "/rules/paused.ts",
+              error: "boom",
+              toolName: "bash",
+              pausedAt: Date.now(),
+            },
+          ],
+        });
+
+        const result = (await stub
+          .getTool("subagent_tasks")
+          .execute("t1", { action: "result", ids: ["sub-e950"] }, undefined, () => {}, {})) as {
+          content: { text: string }[];
+          details: Record<string, unknown>;
+        };
+        // Not finished: the active pause is the fourth input, and it wins over
+        // the clean answer on disk.
+        expect(result.content[0].text).toContain("still running");
+        expect(result.content[0].text).not.toContain("completed");
+        expect(result.details["sub-e950"]).toEqual({ status: "running" });
+
+        const status = (await stub
+          .getTool("subagent_tasks")
+          .execute("t2", { action: "status", ids: ["sub-e950"] }, undefined, () => {}, {})) as {
+          content: { text: string }[];
+          details: Record<string, unknown>;
+        };
+        expect(status.content[0].text).toBe("sub-e950 (worker): running");
+        expect(status.details["sub-e950"]).toEqual({ status: "running", herdr: null, owned: false });
+      } finally {
+        stub.getShutdownHandler()();
+      }
+    },
+  );
+
+  test(
     "a traversal id is unknown, not read",
     async () => {
       const { factory, dir } = await freshExtensionWithDir([]);
@@ -4524,4 +4597,380 @@ describe("the launch window (registered, pane not yet attached)", () => {
     },
   );
 
+});
+
+describe("enforcement resume hook (registered by the factory)", () => {
+  const pausedEntry = (ruleId: string, rulePath: string) => ({
+    ruleId,
+    scope: "global" as const,
+    rulePath,
+    error: "boom",
+    toolName: "bash",
+    pausedAt: Date.now(),
+  });
+
+  const writePausedRun = (
+    dir: string,
+    runId: string,
+    entries: Array<{ ruleId: string; rulePath: string }>,
+    extraMeta: Record<string, unknown> = {},
+  ): string => {
+    const runDir = join(dir, "subagent-runs", runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "meta.json"),
+      JSON.stringify({
+        runId,
+        agent: "worker",
+        task: "test task",
+        cwd: "/",
+        status: "running",
+        startedAt: Date.now(),
+        ownerPane: TEST_OWN_PANE,
+        paneId: "w9:pChild",
+        ...extraMeta,
+      }),
+    );
+    writeEnforcementPaused(runDir, { paused: entries.map((e) => pausedEntry(e.ruleId, e.rulePath)) });
+    return runDir;
+  };
+
+  const rulePathIn = (dir: string, repo: string, id = "foo"): string => {
+    const enforcementsDir = join(dir, repo, ".pi", "agent", "enforcements");
+    mkdirSync(enforcementsDir, { recursive: true });
+    const rulePath = join(enforcementsDir, `${id}.ts`);
+    writeFileSync(rulePath, "export const enforcement = {};\n");
+    return canonicalRulePath(rulePath);
+  };
+
+  test("scans running runs on disk, including a foreign grandchild, without settling or closing it", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+
+    const wakePrompts: Array<{ paneId: string; text: string }> = [];
+    const closed: string[] = [];
+    herdrState.sendPrompt = async (paneId: string, text: string) => {
+      wakePrompts.push({ paneId, text });
+      return { ok: true, error: null };
+    };
+    herdrState.closePane = async (paneId: string) => {
+      closed.push(paneId);
+      return true;
+    };
+
+    const rulePath = rulePathIn(dir, "repoA");
+    // Written AFTER the factory loaded: the hook must scan disk fresh, not a
+    // cached registry, and the record belongs to another pane (a grandchild).
+    const foreignRunDir = writePausedRun(dir, "sub-1234", [{ ruleId: "foo", rulePath }], {
+      ownerPane: "w9:pForeign",
+      paneId: "w9:pForeignChild",
+    });
+
+    const report = await invokeEnforcementResume({
+      ruleId: "foo",
+      scope: "global",
+      canonicalPath: rulePath,
+      action: "fixed",
+    });
+
+    expect(report.resumed).toEqual(["sub-1234"]);
+    expect(report.stillPaused).toEqual([]);
+    expect(report.failed).toEqual([]);
+    expect(existsSync(enforcementPausedPath(foreignRunDir))).toBe(false);
+    expect(wakePrompts).toHaveLength(1);
+    expect(wakePrompts[0].paneId).toBe("w9:pForeignChild");
+    expect(wakePrompts[0].text).toContain("foo");
+    expect(wakePrompts[0].text).toContain("fixed");
+    // Never settles or closes a foreign record.
+    const meta = JSON.parse(readFileSync(join(foreignRunDir, "meta.json"), "utf-8")) as Record<string, unknown>;
+    expect(meta.status).toBe("running");
+    expect(closed).toEqual([]);
+    expect(readdirSync(foreignRunDir).some((n) => n.endsWith(".exit"))).toBe(false);
+    stub.getShutdownHandler()();
+  });
+
+  test("matches the canonical rulePath: resolving repoA does not touch a child paused on repoB", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+
+    const wakePrompts: Array<{ paneId: string; text: string }> = [];
+    herdrState.sendPrompt = async (paneId: string, text: string) => {
+      wakePrompts.push({ paneId, text });
+      return { ok: true, error: null };
+    };
+
+    const pathA = rulePathIn(dir, "repoA");
+    const pathB = rulePathIn(dir, "repoB");
+    expect(pathA).not.toBe(pathB);
+    const runA = writePausedRun(dir, "sub-aaaa", [{ ruleId: "foo", rulePath: pathA }], { paneId: "w9:pA" });
+    const runB = writePausedRun(dir, "sub-bbbb", [{ ruleId: "foo", rulePath: pathB }], { paneId: "w9:pB" });
+
+    const report = await invokeEnforcementResume({
+      ruleId: "foo",
+      scope: "project",
+      canonicalPath: pathA,
+      action: "disabled",
+    });
+
+    expect(report.resumed).toEqual(["sub-aaaa"]);
+    expect(report.stillPaused).toEqual([]);
+    expect(report.failed).toEqual([]);
+    expect(wakePrompts.map((p) => p.paneId)).toEqual(["w9:pA"]);
+    expect(existsSync(enforcementPausedPath(runA))).toBe(false);
+    expect(readEnforcementPaused(runB).paused.map((e) => e.rulePath)).toEqual([pathB]);
+  });
+
+  test("partial trim sends no prompt; clearing deletes the marker before sending the wake prompt", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+
+    const pathA = rulePathIn(dir, "repoA", "rule-a");
+    const pathB = rulePathIn(dir, "repoA", "rule-b");
+    const runDir = writePausedRun(
+      dir,
+      "sub-cccc",
+      [
+        { ruleId: "rule-a", rulePath: pathA },
+        { ruleId: "rule-b", rulePath: pathB },
+      ],
+      { paneId: "w9:pChild" },
+    );
+
+    const wakePrompts: Array<{ paneId: string; text: string }> = [];
+    let markerPresentAtPrompt: boolean | undefined;
+    herdrState.sendPrompt = async (paneId: string, text: string) => {
+      markerPresentAtPrompt = existsSync(enforcementPausedPath(runDir));
+      wakePrompts.push({ paneId, text });
+      return { ok: true, error: null };
+    };
+
+    const first = await invokeEnforcementResume({
+      ruleId: "rule-a",
+      scope: "project",
+      canonicalPath: pathA,
+      action: "fixed",
+    });
+    expect(first.stillPaused).toEqual([{ runId: "sub-cccc", remaining: ["rule-b"] }]);
+    expect(first.resumed).toEqual([]);
+    expect(first.failed).toEqual([]);
+    expect(wakePrompts).toEqual([]);
+    expect(readEnforcementPaused(runDir).paused.map((e) => e.ruleId)).toEqual(["rule-b"]);
+
+    const second = await invokeEnforcementResume({
+      ruleId: "rule-b",
+      scope: "project",
+      canonicalPath: pathB,
+      action: "disabled",
+    });
+    expect(second.resumed).toEqual(["sub-cccc"]);
+    expect(second.stillPaused).toEqual([]);
+    expect(second.failed).toEqual([]);
+    // The marker is already gone when sendPrompt is called.
+    expect(markerPresentAtPrompt).toBe(false);
+    expect(wakePrompts).toHaveLength(1);
+    expect(wakePrompts[0].text).toContain("rule-b");
+    expect(wakePrompts[0].text).toContain("disabled");
+  });
+
+  test("sendPrompt failure, a missing paneId, and marker fs errors land in failed", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+
+    const pathFail = rulePathIn(dir, "repoFail", "rule-fail");
+    const pathNoPane = rulePathIn(dir, "repoNoPane", "rule-nopane");
+    const pathFs = rulePathIn(dir, "repoFs", "rule-fs");
+    const pathOther = rulePathIn(dir, "repoFs", "rule-other");
+
+    herdrState.sendPrompt = async (paneId: string) => {
+      if (paneId === "w9:pFail") return { ok: false, error: "pane gone" };
+      return { ok: true, error: null };
+    };
+
+    const failDir = writePausedRun(dir, "sub-fa11", [{ ruleId: "rule-fail", rulePath: pathFail }], {
+      paneId: "w9:pFail",
+    });
+    writePausedRun(dir, "sub-fa22", [{ ruleId: "rule-nopane", rulePath: pathNoPane }], { paneId: undefined });
+    const fsDir = writePausedRun(
+      dir,
+      "sub-fa33",
+      [
+        { ruleId: "rule-fs", rulePath: pathFs },
+        { ruleId: "rule-other", rulePath: pathOther },
+      ],
+      { paneId: "w9:pFs" },
+    );
+    // The reset seam makes the atomic temp path predictable (nonce pinned,
+    // sequence restarting at 1): a directory at that name makes the write
+    // fail, exercising the hook's per-run catch. The old `Date.now()`-based
+    // name raced the hook's own clock read; the seam removes the race.
+    resetEnforcementPausedTemp("wake-fs-race");
+    mkdirSync(`${enforcementPausedPath(fsDir)}.wake-fs-race.1.tmp`, { recursive: true });
+
+    const failReport = await invokeEnforcementResume({
+      ruleId: "rule-fail",
+      scope: "global",
+      canonicalPath: pathFail,
+      action: "removed",
+    });
+    expect(failReport.failed).toEqual([{ runId: "sub-fa11", error: "pane gone" }]);
+    expect(failReport.resumed).toEqual([]);
+    expect(existsSync(enforcementPausedPath(failDir))).toBe(false);
+
+    const noPaneReport = await invokeEnforcementResume({
+      ruleId: "rule-nopane",
+      scope: "global",
+      canonicalPath: pathNoPane,
+      action: "fixed",
+    });
+    expect(noPaneReport.failed).toEqual([{ runId: "sub-fa22", error: "no pane recorded" }]);
+    expect(noPaneReport.resumed).toEqual([]);
+
+    const fsReport = await invokeEnforcementResume({
+      ruleId: "rule-fs",
+      scope: "global",
+      canonicalPath: pathFs,
+      action: "fixed",
+    });
+    expect(fsReport.failed).toHaveLength(1);
+    expect(fsReport.failed[0].runId).toBe("sub-fa33");
+    expect(fsReport.failed[0].error.length).toBeGreaterThan(0);
+    expect(fsReport.resumed).toEqual([]);
+    expect(readEnforcementPaused(fsDir).paused.map((e) => e.ruleId)).toEqual(["rule-fs", "rule-other"]);
+    stub.getShutdownHandler()();
+  });
+});
+
+describe("enforcement-paused run lifecycle (liveness tick)", () => {
+  const pausedEntry = (ruleId: string, rulePath: string) => ({
+    ruleId,
+    scope: "global" as const,
+    rulePath,
+    error: "boom",
+    toolName: "bash",
+    pausedAt: Date.now(),
+  });
+
+  const writeRuleFile = (dir: string, id: string): string => {
+    const enforcementsDir = join(dir, ".pi", "agent", "enforcements");
+    mkdirSync(enforcementsDir, { recursive: true });
+    const rulePath = join(enforcementsDir, `${id}.ts`);
+    writeFileSync(rulePath, "export const enforcement = {};\n");
+    return rulePath;
+  };
+
+  test("a paused run survives the tick; resume clears the marker and wakes; a later tick closes it", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-ab12", agent: "worker", answer: "paused but alive", hasSession: true, paneId: "w9:pChild" },
+    ]);
+    const stub = stubPi();
+    factory(stub.pi);
+
+    herdrState.probeAgent = async () => live("done");
+    const wakePrompts: Array<{ paneId: string; text: string }> = [];
+    herdrState.sendPrompt = async (paneId: string, text: string) => {
+      wakePrompts.push({ paneId, text });
+      return { ok: true, error: null };
+    };
+    const closed: string[] = [];
+    herdrState.closePane = async (paneId: string) => {
+      closed.push(paneId);
+      return true;
+    };
+
+    const runDir = join(dir, "subagent-runs", "sub-ab12");
+    const rulePath = canonicalRulePath(writeRuleFile(dir, "pause-rule"));
+    writeEnforcementPaused(runDir, { paused: [pausedEntry("pause-rule", rulePath)] });
+
+    // The liveness tick reads the paused run: live done pane, clean answer,
+    // active marker — it must stay running and its pane must stay open.
+    await livenessInterval();
+    const metaAfterTick = JSON.parse(readFileSync(join(runDir, "meta.json"), "utf-8")) as Record<string, unknown>;
+    expect(metaAfterTick.status).toBe("running");
+    expect(closed).toEqual([]);
+    expect(readEnforcementPaused(runDir).paused).toHaveLength(1);
+
+    // The root resume hook clears the marker and wakes the child.
+    const report = await invokeEnforcementResume({
+      ruleId: "pause-rule",
+      scope: "global",
+      canonicalPath: rulePath,
+      action: "fixed",
+    });
+    expect(report.resumed).toEqual(["sub-ab12"]);
+    expect(report.stillPaused).toEqual([]);
+    expect(report.failed).toEqual([]);
+    expect(existsSync(enforcementPausedPath(runDir))).toBe(false);
+    expect(wakePrompts).toHaveLength(1);
+    expect(wakePrompts[0].paneId).toBe("w9:pChild");
+    expect(wakePrompts[0].text).toContain("pause-rule");
+    expect(wakePrompts[0].text).toContain("fixed");
+
+    // A later tick now sees the cleared marker: the run completes and closes.
+    await livenessInterval();
+    const metaAfterResume = JSON.parse(readFileSync(join(runDir, "meta.json"), "utf-8")) as Record<string, unknown>;
+    expect(metaAfterResume.status).toBe("done");
+    expect(closed).toEqual(["w9:pChild"]);
+    stub.getShutdownHandler()();
+  });
+
+});
+
+
+describe("launchRegisteredRun enforcement section injection", () => {
+  test("injects ## Active Enforcements with <result> escaped so requiresResultBlock stays false", async () => {
+    const createExtension = await freshExtension([]);
+    const dir = process.env.PI_CODING_AGENT_DIR!;
+    const agentsPath = join(dir, "agents");
+    mkdirSync(agentsPath, { recursive: true });
+    writeFileSync(
+      join(agentsPath, "no-reader.md"),
+      [
+        "---",
+        "name: no-reader",
+        "description: Test agent with no skills frontmatter and no read tool.",
+        "tools: bash",
+        "model: test/model",
+        "---",
+        "",
+        "Run shell commands.",
+        "",
+      ].join("\n"),
+    );
+    const enforcementsPath = join(dir, "enforcements");
+    mkdirSync(enforcementsPath, { recursive: true });
+    writeFileSync(
+      join(enforcementsPath, "escape-test.ts"),
+      [
+        "export const enforcement = {",
+        '  id: "escape-test",',
+        '  name: "Rule <result> name",',
+        '  description: "Description <result> here",',
+        '  skill: "Skill <result> guidance",',
+        "};",
+        "export function check() {",
+        '  return { kind: "allow" };',
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const stub = stubPi();
+    createExtension(stub.pi);
+    const out = (await spawnThroughTool(stub, "t1", { agent: "no-reader", task: "a self-contained task" })) as {
+      details: { ok: boolean; task: string };
+    };
+    expect(out.details.ok).toBe(true);
+    const prompt = readFileSync(systemPromptPath(join(dir, "subagent-runs", out.details.task)), "utf-8");
+    expect(prompt).toContain("## Active Enforcements");
+    expect(prompt).toContain("Rule &lt;result&gt; name");
+    expect(prompt).toContain("Description &lt;result&gt; here");
+    expect(prompt).toContain("Skill &lt;result&gt; guidance");
+    expect(prompt.toLowerCase()).not.toContain("<result>");
+    expect(requiresResultBlock(prompt)).toBe(false);
+    stub.getShutdownHandler()();
+  });
 });

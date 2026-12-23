@@ -9,12 +9,21 @@
  * Run from the repo root: `bun test agent/extensions/subagent-herdr/rundir.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   DEFER_MAX_MS,
+  ENFORCEMENT_PAUSED_FILE,
+  enforcementPausedPath,
+  type EnforcementPausedEntry,
+  type EnforcementPausedState,
+  readEnforcementPaused,
+  recordEnforcementPause,
+  removeEnforcementPauseByPath,
+  writeEnforcementPaused,
+  resetEnforcementPausedTemp,
   REVIVAL_WINDOW_MS,
   deferWithin,
   hasExitSidecar,
@@ -605,5 +614,170 @@ describe("listRunCandidates", () => {
     const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
     writeFileSync(join(base, "sub-eeee"), "{}");
     expect(listRunCandidates([base])).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The broken-rule pause marker: shared between enforcements.ts, child-done.ts,
+// and the parent's resume hook
+// ---------------------------------------------------------------------------
+
+describe("enforcement pause marker", () => {
+  const entry = (
+    over: Partial<EnforcementPausedEntry> = {},
+  ): EnforcementPausedEntry => ({
+    ruleId: "rule-a",
+    scope: "global",
+    rulePath: "/rules/a.ts",
+    error: "boom",
+    toolName: "bash",
+    pausedAt: 1_700_000_000_000,
+    ...over,
+  });
+
+  test("enforcementPausedPath lives inside the run dir under the fixed name", () => {
+    expect(ENFORCEMENT_PAUSED_FILE).toBe("enforcement-paused.json");
+    expect(enforcementPausedPath("/runs/sub-a3f1")).toBe(
+      join("/runs/sub-a3f1", "enforcement-paused.json"),
+    );
+  });
+
+  test("recordEnforcementPause writes the entry atomically and dedupes identical (rulePath, error)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    const first = recordEnforcementPause(dir, entry());
+    expect(first.added).toBe(true);
+    expect(first.state.paused).toHaveLength(1);
+    expect(existsSync(enforcementPausedPath(dir))).toBe(true);
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [entry()] });
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+
+    const second = recordEnforcementPause(dir, entry());
+    expect(second.added).toBe(false);
+    expect(second.state.paused).toHaveLength(1);
+  });
+
+  test("a changed error on the same rulePath updates the entry in place", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    recordEnforcementPause(dir, entry());
+    const updated = recordEnforcementPause(dir, entry({ error: "boom-2" }));
+    expect(updated.added).toBe(true);
+    expect(updated.state.paused).toHaveLength(1);
+    expect(updated.state.paused[0].error).toBe("boom-2");
+    expect(readEnforcementPaused(dir).paused[0].error).toBe("boom-2");
+  });
+
+  test("distinct rulePaths accumulate in the paused array", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    recordEnforcementPause(dir, entry());
+    const second = recordEnforcementPause(
+      dir,
+      entry({ ruleId: "rule-b", rulePath: "/rules/b.ts", error: "other" }),
+    );
+    expect(second.added).toBe(true);
+    expect(second.state.paused.map((e) => e.rulePath)).toEqual(["/rules/a.ts", "/rules/b.ts"]);
+    expect(readEnforcementPaused(dir).paused.map((e) => e.ruleId)).toEqual(["rule-a", "rule-b"]);
+  });
+
+  test("readEnforcementPaused returns empty on missing, corrupt, or malformed state", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [] });
+
+    writeFileSync(enforcementPausedPath(dir), "{not json");
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [] });
+
+    writeFileSync(enforcementPausedPath(dir), JSON.stringify({ paused: "nope" }));
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [] });
+
+    writeFileSync(enforcementPausedPath(dir), JSON.stringify(null));
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [] });
+  });
+
+  test("readEnforcementPaused filters malformed items rather than failing the whole file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    const good = entry();
+    writeFileSync(
+      enforcementPausedPath(dir),
+      JSON.stringify({
+        paused: [
+          null,
+          {},
+          { ...good, ruleId: "" },
+          { ...good, rulePath: "" },
+          { ...good, error: "" },
+          { ...good, toolName: "" },
+          { ...good, scope: "bogus" },
+          { ...good, pausedAt: "yesterday" },
+          { ...good, pausedAt: Number.NaN },
+          good,
+        ],
+      }),
+    );
+    expect(readEnforcementPaused(dir)).toEqual({ paused: [good] });
+  });
+
+  test("writeEnforcementPaused deletes the marker when the paused list is empty", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    writeEnforcementPaused(dir, { paused: [entry()] });
+    expect(existsSync(enforcementPausedPath(dir))).toBe(true);
+    const empty: EnforcementPausedState = { paused: [] };
+    writeEnforcementPaused(dir, empty);
+    expect(existsSync(enforcementPausedPath(dir))).toBe(false);
+  });
+
+  test("writeEnforcementPaused throws on an fs write error", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    expect(() =>
+      writeEnforcementPaused(join(dir, "missing-dir"), { paused: [entry()] }),
+    ).toThrow();
+  });
+
+
+  test("the reset seam pins the temp name: a blocked first temp fails the write and the next sequence lands", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    resetEnforcementPausedTemp("collision-test");
+    // The first temp name the reset sequence takes, blocked as a directory so
+    // the write fails.
+    const blockedName = `${ENFORCEMENT_PAUSED_FILE}.collision-test.1.tmp`;
+    const blocked = join(dir, blockedName);
+    mkdirSync(blocked, { recursive: true });
+    expect(() => writeEnforcementPaused(dir, { paused: [entry()] })).toThrow();
+    // The failed write cleaned up best-effort (a directory cannot be removed
+    // with force alone, so the blocked name is the test's own), and the second
+    // write takes the NEXT sequence number and lands.
+    writeEnforcementPaused(dir, { paused: [entry({ ruleId: "rule-b", rulePath: "/rules/b.ts" })] });
+    expect(readEnforcementPaused(dir).paused.map((e) => e.ruleId)).toEqual(["rule-b"]);
+    const temps = readdirSync(dir).filter((n) => n.endsWith(".tmp"));
+    expect(temps).toEqual([blockedName]);
+    rmSync(blocked, { recursive: true, force: true });
+  });
+  test("removeEnforcementPauseByPath trims one of two entries and keeps the file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    recordEnforcementPause(dir, entry());
+    recordEnforcementPause(dir, entry({ ruleId: "rule-b", rulePath: "/rules/b.ts", error: "other" }));
+    const result = removeEnforcementPauseByPath(dir, "/rules/a.ts");
+    expect(result.matched).toBe(true);
+    expect(result.cleared).toBe(false);
+    expect(result.remaining.map((e) => e.rulePath)).toEqual(["/rules/b.ts"]);
+    expect(existsSync(enforcementPausedPath(dir))).toBe(true);
+    expect(readEnforcementPaused(dir).paused.map((e) => e.rulePath)).toEqual(["/rules/b.ts"]);
+  });
+
+  test("removeEnforcementPauseByPath deletes the marker when the last entry goes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    recordEnforcementPause(dir, entry({ ruleId: "rule-b", rulePath: "/rules/b.ts" }));
+    const result = removeEnforcementPauseByPath(dir, "/rules/b.ts");
+    expect(result).toEqual({ matched: true, remaining: [], cleared: true });
+    expect(existsSync(enforcementPausedPath(dir))).toBe(false);
+  });
+
+  test("removeEnforcementPauseByPath leaves the file untouched on a non-match", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-paused-"));
+    recordEnforcementPause(dir, entry());
+    const before = readFileSync(enforcementPausedPath(dir), "utf-8");
+    const result = removeEnforcementPauseByPath(dir, "/rules/other.ts");
+    expect(result.matched).toBe(false);
+    expect(result.cleared).toBe(false);
+    expect(result.remaining).toHaveLength(1);
+    expect(readFileSync(enforcementPausedPath(dir), "utf-8")).toBe(before);
   });
 });

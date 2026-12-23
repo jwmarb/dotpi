@@ -1420,6 +1420,28 @@ describe("the ## Environment section (the environment axis)", () => {
   });
 });
 
+describe("the Active Enforcements section", () => {
+  const sectionText =
+    "## Active Enforcements\n\nActive runtime enforcement rules apply to shell commands (read the SKILL.md for details):\n\n- **Stop inference engine** (global) — stop it before benchmarking (`/tmp/SKILL.md`)";
+
+  test("absent or blank: the prompt is byte-identical to prior output", () => {
+    const before = build();
+    expect(build({ enforcementsSection: undefined })).toBe(before);
+    expect(build({ enforcementsSection: "" })).toBe(before);
+    expect(build({ enforcementsSection: "  \n " })).toBe(before);
+  });
+
+  test("renders ## Active Enforcements right before ## Project Context", () => {
+    const p = build({
+      contextInventory: [{ path: "/work/repo/AGENTS.md" }],
+      enforcementsSection: sectionText,
+    });
+    expect(p).toContain("## Active Enforcements");
+    expect(p).toContain("Stop inference engine");
+    expect(p.indexOf("## Active Enforcements")).toBeLessThan(p.indexOf("## Project Context"));
+  });
+});
+
 describe("caller-supplied text", () => {
   test("a custom prompt and an appended prompt both land", () => {
     const p = build({ customPrompt: "CUSTOM-MARK", appendSystemPrompt: "APPEND-MARK" });
