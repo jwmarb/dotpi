@@ -24,6 +24,8 @@ import { join } from "node:path";
 
 import { allowedControls } from "./state.js";
 import type { AgentStatus } from "./snapshot.js";
+import { activeBranch, capTail, compactionBoundaryIndex } from "./branch.js";
+import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 
 import {
 	activityShapeFromEvent,
@@ -1051,5 +1053,79 @@ describe("splitDiffLines", () => {
 			{ mark: " ", text: "" },
 			{ mark: "+", text: "+b" },
 		]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Shared fixtures (fixtures/*.json) — the same checked-in JSON the server-side
+// suites (questionnaire/keys/branch .test.ts) read; test-only, never fetched
+// or built into the SPA.
+// ---------------------------------------------------------------------------
+
+const qFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "questionnaire.json"), "utf8")) as {
+	questionsArgs: { questions: unknown[] };
+	pendingEntries: TranscriptEntry[];
+	answeredEntries: TranscriptEntry[];
+	answers: { option?: number; other?: string }[];
+};
+const kFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "keys.json"), "utf8")) as {
+	cases: { name: string; questions: unknown[]; answers: { option?: number; other?: string }[]; expectedKeys: string[] }[];
+};
+const bFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "branch.json"), "utf8")) as {
+	entries: TranscriptEntry[];
+	leafId: string;
+	expectedActiveIds: string[];
+	expectedCompactionIndex: number;
+	cap: number;
+	expectedCappedIds: string[];
+};
+
+describe("shared fixtures: questionnaire agreement (SPA detection vs the fixture's own arguments)", () => {
+	test("findPendingQuestionnaire and parseQuestions agree on toolCallId and questions", () => {
+		const pending = findPendingQuestionnaire(qFixture.pendingEntries);
+		expect(pending).not.toBeNull();
+		const parsed = parseQuestions(qFixture.questionsArgs);
+		expect(parsed).not.toBeNull();
+		const call = qFixture.pendingEntries.flatMap((e) => (e.kind === "message" && e.toolCalls ? e.toolCalls : []))[0]!;
+		expect(pending!.toolCallId).toBe(call.id);
+		expect(pending!.questions).toEqual(parsed);
+	});
+
+	test("the matching tool_result closes it: the answered fixture branch is not pending", () => {
+		expect(findPendingQuestionnaire(qFixture.answeredEntries)).toBeNull();
+	});
+});
+
+describe("shared fixtures: keys.json through the SPA validators", () => {
+	test("every case's answers validate, and answerPayload round-trips them", () => {
+		for (const c of kFixture.cases) {
+			const qs = parseQuestions({ questions: c.questions });
+			expect(qs, c.name).not.toBeNull();
+			expect(validateAnswers(qs!, c.answers), c.name).toBeNull();
+			expect(answerPayload(qs!, c.answers), c.name).toEqual(c.answers);
+		}
+	});
+});
+
+describe("shared fixtures: branch.json through boundaryFor (uncapped index → capped payload)", () => {
+	test("the uncapped compaction index translates onto the capped slice", () => {
+		const branch = activeBranch(bFixture.entries, bFixture.leafId);
+		expect(branch.map((e) => e.id)).toEqual(bFixture.expectedActiveIds);
+		const capped = capTail(branch, bFixture.cap);
+		expect(capped.map((e) => e.id)).toEqual(bFixture.expectedCappedIds);
+		const uncappedIndex = compactionBoundaryIndex(branch);
+		expect(uncappedIndex).toBe(bFixture.expectedCompactionIndex);
+		// The daemon ships the uncapped index against the capped slice: boundaryFor
+		// must translate it onto the compaction's position in the served window.
+		const compInCapped = capped.findIndex((e) => e.kind === "compaction");
+		expect(compInCapped).toBeGreaterThanOrEqual(0);
+		expect(boundaryFor(capped, uncappedIndex)).toEqual({ index: compInCapped, beforeWindow: false });
+		expect(boundaryIndex(capped)).toBe(compInCapped);
+	});
+
+	test("a cap that cuts the marker off reports beforeWindow, not none", () => {
+		const branch = activeBranch(bFixture.entries, bFixture.leafId);
+		const capped = capTail(branch, bFixture.expectedCompactionIndex - 1); // the compaction falls off the head
+		expect(boundaryFor(capped, bFixture.expectedCompactionIndex)).toEqual({ index: -1, beforeWindow: true });
 	});
 });

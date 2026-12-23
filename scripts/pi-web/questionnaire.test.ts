@@ -10,6 +10,8 @@
  * Run from the repo root: `bun test scripts/pi-web/questionnaire.test.ts`
  */
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { QUESTIONNAIRE_TOOL } from "../../agent/extensions/lib/prompt-inputs.js";
 import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
@@ -24,6 +26,8 @@ import {
 import type { QuestionnaireEffects } from "./questionnaire.js";
 import type { SocketReply } from "./herdr-socket.js";
 import { createInjectQueue } from "./queue.js";
+import { validateAnswers } from "./keys.js";
+import type { AnswerTarget } from "./keys.js";
 
 const TS = "2026-12-17T00:00:00.000Z";
 const ok: SocketReply = { ok: true, result: { type: "ok" } };
@@ -273,5 +277,66 @@ describe("proof timing", () => {
 	});
 	test("DELIVERY_PROOF_MS keeps the measured ~400× headroom over the 16–77 ms toolResult latency", () => {
 		expect(DELIVERY_PROOF_MS).toBe(30_000);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Shared fixtures (fixtures/questionnaire.json) — the same checked-in JSON the
+// SPA suite (view-model.test.ts) reads; test-only, never fetched or built.
+// ---------------------------------------------------------------------------
+
+const qFixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "questionnaire.json"), "utf8")) as {
+	_source: string;
+	questionsArgs: { questions: { id?: string; options: { label: string; value?: string }[]; allowOther?: boolean }[] };
+	pendingEntries: TranscriptEntry[];
+	answeredEntries: TranscriptEntry[];
+	answers: AnswerTarget[];
+};
+
+/** The fixture's questionnaire toolCall, derived from the entries themselves. */
+const fixtureCall = (): { id: string; name: string; arguments: unknown } =>
+	qFixture.pendingEntries.flatMap((e) => (e.kind === "message" && e.toolCalls ? e.toolCalls : []))[0]!;
+
+describe("shared fixtures: parsing, pending, answered", () => {
+	test("the pending entry carries exactly the fixture's questionsArgs", () => {
+		const call = fixtureCall();
+		expect(call.name).toBe(QUESTIONNAIRE_TOOL);
+		expect(call.arguments).toEqual(qFixture.questionsArgs);
+	});
+
+	test("parseQuestions normalises the fixture arguments — every default derived from the fixture's own shape", () => {
+		const parsed = parseQuestions(qFixture.questionsArgs);
+		expect(parsed).not.toBeNull();
+		expect(parsed).toHaveLength(qFixture.questionsArgs.questions.length);
+		qFixture.questionsArgs.questions.forEach((raw, i) => {
+			const got = parsed![i]!;
+			expect(got.id, `question ${i}`).toBe(raw.id ?? `Q${i + 1}`);
+			expect(got.allowOther, `question ${i}`).toBe(raw.allowOther !== false); // ask-user's default, spelled once
+			expect(got.options).toHaveLength(raw.options.length);
+			raw.options.forEach((o, j) => {
+				expect(got.options[j]!.label, `question ${i} option ${j}`).toBe(o.label);
+				expect(got.options[j]!.value, `question ${i} option ${j}`).toBe(o.value ?? o.label); // value falls back to the label
+			});
+		});
+	});
+
+	test("pendingQuestionnaire: the un-answered fixture call is pending, with the parsed questions and the entry's ts", () => {
+		const pending = pendingQuestionnaire(qFixture.pendingEntries);
+		expect(pending).not.toBeNull();
+		const call = fixtureCall();
+		expect(pending!.toolCallId).toBe(call.id);
+		expect(pending!.questions).toEqual(parseQuestions(qFixture.questionsArgs)); // the wiring: detection parses the arguments
+		const callEntry = qFixture.pendingEntries.find((e) => e.kind === "message" && e.toolCalls);
+		expect(pending!.ts).toBe(callEntry!.ts);
+	});
+
+	test("the matching toolResult closes it: the answered fixture branch is not pending", () => {
+		expect(pendingQuestionnaire(qFixture.answeredEntries)).toBeNull();
+		const result = qFixture.answeredEntries.find((e) => e.kind === "tool_result")!;
+		expect(toolResultPresent(qFixture.answeredEntries, result.toolCallId!)).toBe(true);
+	});
+
+	test("the fixture answers validate against the fixture questions", () => {
+		expect(validateAnswers(parseQuestions(qFixture.questionsArgs)!, qFixture.answers)).toBeNull();
 	});
 });

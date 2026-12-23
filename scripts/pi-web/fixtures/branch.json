@@ -1,0 +1,17 @@
+{
+  "_source": "Shared test fixture (test-only): a branched transcript tree read by scripts/pi-web/branch.test.ts (server walk/cap) and scripts/pi-web/view-model.test.ts (boundaryFor translation). expectedActiveIds, expectedCompactionIndex, and expectedCappedIds are verified against the real APIs (activeBranch, compactionBoundaryIndex, capTail), not hand-derived. Not a generated artifact; never fetched or imported by production code.",
+  "entries": [
+    { "kind": "session", "ts": "2026-12-23T00:00:00.000Z", "id": "root", "cwd": "C:\\x" },
+    { "kind": "message", "ts": "2026-12-23T00:00:01.000Z", "role": "user", "text": "shared parent", "id": "shared", "parentId": "root" },
+    { "kind": "message", "ts": "2026-12-23T00:00:02.000Z", "role": "user", "text": "abandoned branch text", "id": "abandoned", "parentId": "shared" },
+    { "kind": "message", "ts": "2026-12-23T00:00:03.000Z", "role": "user", "text": "active branch", "id": "active", "parentId": "shared" },
+    { "kind": "compaction", "ts": "2026-12-23T00:00:04.000Z", "id": "c1", "parentId": "active" },
+    { "kind": "message", "ts": "2026-12-23T00:00:05.000Z", "role": "assistant", "text": "post-compaction reply", "id": "post", "parentId": "c1" },
+    { "kind": "message", "ts": "2026-12-23T00:00:06.000Z", "role": "user", "text": "newest", "id": "leaf", "parentId": "post" }
+  ],
+  "leafId": "leaf",
+  "expectedActiveIds": ["root", "shared", "active", "c1", "post", "leaf"],
+  "expectedCompactionIndex": 3,
+  "cap": 4,
+  "expectedCappedIds": ["active", "c1", "post", "leaf"]
+}

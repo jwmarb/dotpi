@@ -1,0 +1,47 @@
+{
+  "_source": "Shared test fixture (test-only): keymap cases read by scripts/pi-web/keys.test.ts (server keymap) and scripts/pi-web/view-model.test.ts (SPA validators). expectedKeys is the flattened keystroke program keyProgramFor must produce — text segments as <text:...> — verified against the real APIs, not hand-derived. Not a generated artifact; never fetched or imported by production code.",
+  "cases": [
+    {
+      "name": "single-option",
+      "questions": [
+        {
+          "id": "q1",
+          "label": "Colour",
+          "options": [{ "label": "Red opt" }, { "label": "Green opt" }, { "label": "Blue opt" }]
+        }
+      ],
+      "answers": [{ "option": 2 }],
+      "expectedKeys": ["up", "up", "up", "up", "down", "down", "enter"]
+    },
+    {
+      "name": "multi",
+      "questions": [
+        {
+          "id": "q1",
+          "label": "First",
+          "options": [{ "label": "A1" }, { "label": "A2" }, { "label": "A3" }]
+        },
+        {
+          "id": "q2",
+          "label": "Second",
+          "allowOther": false,
+          "options": [{ "label": "B1" }, { "label": "B2" }]
+        }
+      ],
+      "answers": [{ "option": 1 }, { "option": 0 }],
+      "expectedKeys": ["up", "up", "up", "up", "down", "enter", "up", "up", "enter", "enter"]
+    },
+    {
+      "name": "allow-other",
+      "questions": [
+        {
+          "id": "q1",
+          "label": "Free",
+          "options": [{ "label": "Yes" }, { "label": "No" }, { "label": "Maybe" }]
+        }
+      ],
+      "answers": [{ "other": "purple-ish web answer" }],
+      "expectedKeys": ["up", "up", "up", "up", "down", "down", "down", "enter", "<text:purple-ish web answer>", "enter"]
+    }
+  ]
+}
