@@ -137,6 +137,8 @@ stage-tag.js
 # pi-remote: the built agent (rebuilt by the extension) and the cargo target dir.
 agent/extensions/pi-remote/bin/
 agent/extensions/pi-remote/rust/target/
+# Derived skill files regenerated from <id>.ts enforcement rules.
+agent/enforcements/generated-skills/
 # Scratch materialisation of the git index by scripts/check.sh (CHECK_STAGED=1).
 .git-check/
 
