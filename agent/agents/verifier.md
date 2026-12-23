@@ -4,7 +4,7 @@ description: Runtime verification in a container. Runs the project's own tests/b
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks, on_halt
 callable_by: orchestrator, worker
 skills: scrape-web-as-markdown, systematic-debugging, verification-before-completion
-model: qwen/qwen4-35b-a3b|low
+model: qwen/qwen4-35b-a3b|off
 fallback_models: deepseek/deepseek-v4-flash|off
 ---
 
