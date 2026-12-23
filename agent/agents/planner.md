@@ -4,7 +4,7 @@ description: Read-only implementation planner. Turns a goal into an ordered, fil
 tools: read, ffgrep, fffind, grep, find, ls, read_skill
 skills: writing-plans
 callable_by: orchestrator
-model: mistralai/mistral-nano-5|xhigh
+model: mistralai/mistral-5-nano|xhigh
 fallback_models: deepseek/deepseek-v4-flash|max
 ---
 
