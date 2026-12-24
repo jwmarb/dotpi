@@ -1,10 +1,37 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { NavigateProps } from "react-router-dom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { EnrollmentGate } from "./components/EnrollmentGate";
 import { paneRoute } from "./workspace";
 import type { WorkspacePayload, WorkspacePane } from "./types";
+
+const navigateGate = vi.hoisted(() => ({
+  hold: false,
+  props: null as { to: NavigateProps["to"]; replace?: boolean } | null,
+  release: null as (() => void) | null,
+  reset() {
+    this.hold = false;
+    this.props = null;
+    this.release = null;
+  },
+}));
+
+vi.mock("react-router-dom", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-router-dom")>();
+  const React = await import("react");
+  function ControllableNavigate(props: NavigateProps) {
+    const [released, setReleased] = React.useState(false);
+    if (navigateGate.hold && !released) {
+      navigateGate.props = { to: props.to, replace: props.replace };
+      navigateGate.release = () => setReleased(true);
+      return React.createElement("span", { "data-testid": "held-navigate", "data-to": String(props.to) });
+    }
+    return React.createElement(actual.Navigate, props);
+  }
+  return { ...actual, Navigate: ControllableNavigate };
+});
 
 const controls = {
   prompt: { allowed: true, reason: "" },
@@ -70,6 +97,7 @@ function mockWorkspaces(data: WorkspacePayload) {
 }
 
 afterEach(() => {
+  navigateGate.reset();
   cleanup();
   vi.unstubAllGlobals();
   window.history.pushState(null, "", "/");
@@ -351,7 +379,8 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
   });
 
-  test("ready / redirect navigates to the first pane only after workspaces load", async () => {
+  test("ready / redirect renders a focusable main skip target before navigating to the first pane", async () => {
+    navigateGate.hold = true;
     let resolveWorkspaces!: (value: unknown) => void;
     const pending = new Promise<unknown>((resolve) => { resolveWorkspaces = resolve; });
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
@@ -360,16 +389,36 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     }));
     window.history.pushState(null, "", "/");
     render(<App />);
-    // Loading branch only: focusable main exists, but no navigation or shell yet.
+    // Loading branch: focusable main exists, pathname is still /, and no Workspaces nav yet.
     expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
     expect(document.getElementById("main-content")?.getAttribute("tabindex")).toBe("-1");
     expect(screen.getByRole("status")).toHaveTextContent(/Loading workspaces/i);
     expect(window.location.pathname).toBe("/");
     expect(screen.queryByRole("navigation", { name: "Workspaces" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("held-navigate")).not.toBeInTheDocument();
+
+    // Ready / redirect branch: hold Navigate before it redirects and verify the skip target
+    // is rendered by the ready branch itself (neither loading UI nor WorkspaceShell is mounted).
     resolveWorkspaces({});
+    await waitFor(() => expect(screen.getByTestId("held-navigate")).toBeInTheDocument());
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("navigation", { name: "Workspaces" })).not.toBeInTheDocument();
+    expect(navigateGate.props).toEqual({ to: "/w/w5/t/w5%3At1/p/w5%3Ap1", replace: true });
+    const readyMain = document.getElementById("main-content");
+    expect(readyMain).not.toBeNull();
+    expect(readyMain?.tagName).toBe("MAIN");
+    expect(readyMain?.getAttribute("tabindex")).toBe("-1");
+    expect(readyMain).toContainElement(screen.getByTestId("held-navigate"));
+
+    // Release navigation and verify landing on the first pane with the shell rendered.
+    act(() => {
+      navigateGate.release?.();
+    });
     await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
     await waitFor(() => expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument());
     expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
+    expect(document.getElementById("main-content")?.getAttribute("tabindex")).toBe("-1");
   });
 
   test("literal %2F in a raw herdr id resolves through the real App/React Router path", async () => {
