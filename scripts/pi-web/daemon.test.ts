@@ -627,6 +627,27 @@ describe("daemon × herdr wire contract (protocol §4) — the REAL calls, no li
 		);
 	});
 
+	test("startSession returns workspaceId, tabId and pane from tab.create's reply, through the daemon wiring", async () => {
+		await withDaemon(
+			{
+				snapshots: [snapshotReply([])],
+				replies: {
+					"tab.create": { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } } },
+					"agent.start": { ok: true, result: { type: "agent_started", agent: {} } },
+					"agent.get": { ok: true, result: { type: "agent", agent: { pane_id: "w5:p9", agent_status: "idle" } } },
+				},
+			},
+			async (app, { rec }) => {
+				const outcome = await app.controls.startSession("proj", "C:\\somewhere");
+				expect(outcome).toMatchObject({ ok: true, pane: "w5:p9", tabId: "w5:t9", workspaceId: "w5" });
+				const created = rec.calls.find((c) => c.method === "tab.create");
+				expect(created?.params.workspace_id).toBe("w5");
+				expect(created?.params.focus).toBe(false);
+				expect(created?.params.cwd).toBe("C:\\somewhere");
+			},
+		);
+	});
+
 	test("#3: the daemon SUBSCRIBES before start — global discovery specs + one pane-scoped status spec per snapshot pane", async () => {
 		await withDaemon(
 			{

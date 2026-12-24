@@ -45,13 +45,16 @@ interface Harness {
 	logs: string[];
 }
 
-function harness(opts: { bridge?: QuestionnaireBridge | null; branch?: readonly TranscriptEntry[] } = {}): Harness {
+function harness(opts: { bridge?: QuestionnaireBridge | null; branch?: readonly TranscriptEntry[]; tabCreate?: SocketReply; agentStart?: SocketReply; agentGet?: SocketReply } = {}): Harness {
 	const calls: { method: string; params: Record<string, unknown> }[] = [];
 	const logs: string[] = [];
 	const queue = createInjectQueue({ now: () => 0, send: () => {} });
 	const socket: Pick<HerdrSocket, "call"> = {
 		async call(method, params = {}) {
 			calls.push({ method, params });
+			if (method === "tab.create") return opts.tabCreate ?? ok;
+			if (method === "agent.start") return opts.agentStart ?? ok;
+			if (method === "agent.get") return opts.agentGet ?? { ok: true, result: { type: "agent", agent: { agent_status: "idle" } } };
 			return ok;
 		},
 	};
@@ -116,5 +119,32 @@ describe("createControls — the composition seam", () => {
 		// The lease is taken and released by the verb itself — the queue is the
 		// collaborator, not a shared effects bag.
 		expect(h.queue.busyInfo("w5:p1")).toEqual({ busy: false, reason: "idle", queueDepth: 0 });
+	});
+
+	test("startSession returns workspaceId, tabId and pane from tab.create, preserving tab.create params", async () => {
+		const h = harness({
+			tabCreate: { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } } },
+		});
+		const out = await h.controls.startSession("proj", "C:\\somewhere");
+		expect(out).toMatchObject({ ok: true, pane: "w5:p9", tabId: "w5:t9", workspaceId: "w5" });
+		if (out.ok) expect(typeof out.name).toBe("string");
+		const created = h.calls.find((c) => c.method === "tab.create");
+		expect(created?.params).toEqual({ workspace_id: "w5", cwd: "C:\\somewhere", label: "proj", focus: false });
+	});
+
+	test("startSession preserves failures: a failed agent.start reports herdr's code with no IDs", async () => {
+		const h = harness({
+			tabCreate: { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } } },
+			agentStart: { ok: false, code: "timeout", message: "never became ready" },
+			agentGet: { ok: false, code: "agent_not_found", message: "no agent on the pane" },
+		});
+		const out = await h.controls.startSession("proj", "C:\\somewhere");
+		expect(out.ok).toBe(false);
+		if (!out.ok) {
+			expect(out.code).toBe("timeout");
+			expect(out.reason).toContain("interactive-ready");
+		}
+		expect("tabId" in out).toBe(false);
+		expect("workspaceId" in out).toBe(false);
 	});
 });

@@ -80,6 +80,12 @@ export function tabIdFrom(reply: SocketReply): string | undefined {
 	return readString(body, ["tab", "tab_id"]) ?? readString(body, ["result", "tab", "tab_id"]);
 }
 
+/** `tab.create`'s workspace id (§4.3): `result.tab.workspace_id`. */
+export function workspaceIdFrom(reply: SocketReply): string | undefined {
+	const body = resultBody(reply);
+	return readString(body, ["tab", "workspace_id"]) ?? readString(body, ["result", "tab", "workspace_id"]);
+}
+
 /** A refused reply carries no result at all: an empty body reads as "no id". */
 function resultBody(reply: SocketReply): Record<string, unknown> {
 	return reply.ok ? reply.result : {};
@@ -150,6 +156,7 @@ export type StartOutcome =
 			ok: true;
 			paneId: string;
 			tabId?: string;
+			workspaceId?: string;
 			name: string;
 			/** Start attempts it took (1 when the first name was free). */
 			attempts: number;
@@ -195,6 +202,9 @@ export async function startSession(options: StartOptions, effects: StartEffects)
 		};
 	}
 	const tabId = tabIdFrom(created);
+	// The created workspace, when the reply names one; otherwise the focused
+	// workspace already read above (tab.create targets it when no id rides).
+	const effectiveWorkspaceId = workspaceIdFrom(created) ?? workspaceId;
 
 	// 3. The agent: a fresh name per attempt, always on THIS pane.
 	for (let attempt = 1; attempt <= NAME_ATTEMPTS; attempt++) {
@@ -202,10 +212,10 @@ export async function startSession(options: StartOptions, effects: StartEffects)
 		const started = await effects.start(name, paneId, [APPROVE_FLAG], timeoutMs);
 
 		if (started.ok) {
-			if (!options.firstPrompt) return { ok: true, paneId, ...(tabId ? { tabId } : {}), name, attempts: attempt };
+			if (!options.firstPrompt) return { ok: true, paneId, ...(tabId ? { tabId } : {}), ...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}), name, attempts: attempt };
 			const prompted = await effects.prompt(paneId, options.firstPrompt);
 			if (!prompted.ok) effects.log?.(`start ${paneId}: the session is up; its first prompt was not delivered (${prompted.code ?? "unknown"})`);
-			return { ok: true, paneId, ...(tabId ? { tabId } : {}), name, attempts: attempt, prompted };
+			return { ok: true, paneId, ...(tabId ? { tabId } : {}), ...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}), name, attempts: attempt, prompted };
 		}
 
 		// `invalid_agent_name` is a bug in the name this module minted, not a

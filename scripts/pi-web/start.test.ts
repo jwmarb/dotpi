@@ -29,6 +29,7 @@ import {
 	rootPaneIdFrom,
 	startSession,
 	tabIdFrom,
+	workspaceIdFrom,
 } from "./start.js";
 import type { StartEffects, StartOptions } from "./start.js";
 import type { SocketReply } from "./herdr-socket.js";
@@ -113,6 +114,31 @@ describe("the argv program (pinned, not probed)", () => {
 		expect(h.starts[0]!.paneId).toBe("w9:p4242");
 	});
 
+	test("a tab.create reply carrying workspace_id returns workspaceId, tabId and paneId", async () => {
+		const h = harness([{ ok: true, error: null }], {
+			create: okReply({ type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } }),
+		});
+		const out = await startSession(options(), h.effects);
+		expect(out).toMatchObject({ ok: true, workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+	});
+
+	test("a reply without workspace_id falls back to the already-read focused workspace", async () => {
+		const h = harness([{ ok: true, error: null }], {
+			create: okReply({ type: "tab_created", tab: { tab_id: "w5:t9" }, root_pane: { pane_id: "w5:p9" } }),
+		});
+		const out = await startSession(options(), h.effects);
+		expect(out).toMatchObject({ ok: true, workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+	});
+
+	test("the created workspace wins over the focused one when the reply names one", async () => {
+		const h = harness([{ ok: true, error: null }], {
+			workspace: "w9",
+			create: okReply({ type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } }),
+		});
+		const out = await startSession(options(), h.effects);
+		expect(out).toMatchObject({ ok: true, workspaceId: "w5" });
+	});
+
 	test("agent start: name, --kind pi, the pane, the 30 s bound, `--` argv `--approve` (startAgent's shape)", async () => {
 		const h = harness([{ ok: true, error: null }], { create: paneReply("w5:p7M") });
 		await startSession(options(), h.effects);
@@ -147,6 +173,10 @@ describe("the argv program (pinned, not probed)", () => {
 		expect(rootPaneIdFrom(okReply({ result: { root_pane: { pane_id: "b" } } }))).toBe("b");
 		expect(tabIdFrom(okReply({ tab: { tab_id: "t" } }))).toBe("t");
 		expect(rootPaneIdFrom({ ok: false, code: "pane_not_found" })).toBeUndefined();
+		expect(workspaceIdFrom(okReply({ tab: { tab_id: "t", workspace_id: "w5" } }))).toBe("w5");
+		expect(workspaceIdFrom(okReply({ result: { tab: { tab_id: "t", workspace_id: "w9" } } }))).toBe("w9");
+		expect(workspaceIdFrom(okReply({ tab: { tab_id: "t" } }))).toBeUndefined();
+		expect(workspaceIdFrom({ ok: false, code: "pane_not_found" })).toBeUndefined();
 		expect(rootPaneIdFrom(okReply({ root_pane: { pane_id: "" } }))).toBeUndefined();
 	});
 });

@@ -322,6 +322,23 @@ describe("control × state is enforced SERVER-side (D10) — 409 + the reason", 
 	});
 });
 
+describe("POST /api/session/start — ID preservation", () => {
+	test("the control result passes through unchanged, including pane, tabId and workspaceId", async () => {
+		const { deps } = makeDeps({
+			controls: {
+				...fakeControls(),
+				startSession: async () => ({ ok: true, pane: "w5:p9", tabId: "w5:t9", workspaceId: "w5", name: "pi-0001" }),
+			},
+		});
+		const res = await createApp(deps)(
+			new Request("http://h/api/session/start", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ project: "proj", cwd: "C:\\somewhere" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ ok: true, pane: "w5:p9", tabId: "w5:t9", workspaceId: "w5", name: "pi-0001" });
+	});
+});
+
 describe("GET /api/transcript", () => {
 	test("missing ?session= ⇒ 400", async () => {
 		const { deps } = makeDeps();

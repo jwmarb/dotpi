@@ -288,7 +288,7 @@ export function createControls(deps: ControlsDeps): Controls {
 					log,
 				},
 			);
-			return outcome.ok ? { ok: true, pane: outcome.paneId, name: outcome.name } : { ok: false, code: outcome.code, reason: outcome.detail };
+			return outcome.ok ? { ok: true, pane: outcome.paneId, name: outcome.name, ...(outcome.tabId ? { tabId: outcome.tabId } : {}), ...(outcome.workspaceId ? { workspaceId: outcome.workspaceId } : {}) } : { ok: false, code: outcome.code, reason: outcome.detail };
 		},
 		stopSession: async (pane, opts) => {
 			const outcome = await stopSession(
