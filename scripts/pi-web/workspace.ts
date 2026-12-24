@@ -42,23 +42,27 @@ export function classifyWorkspacePane(pane: SnapshotPane, row: SessionRow): Work
 
 /**
  * Project the snapshot + sessions rows into the workspace payload. A row
- * whose pane is absent from the snapshot still projects (empty identity,
- * `unknown` kind) rather than throwing: the row order and fields are the
- * contract, the identity is best-effort over the matching pane.
+ * whose pane is absent from the snapshot, or whose matching pane has no
+ * usable (non-empty) workspace/tab identity, is omitted: emitting an empty
+ * `workspaceId`/`tabId` would produce a `/w//t//p/<pane>` route that no
+ * router can resolve, so unroutable rows are dropped rather than faked.
+ * Routable rows keep their order and every existing `SessionRow` field.
  */
 export function projectWorkspace(snapshot: Snapshot, rows: readonly SessionRow[]): WorkspacePayload {
 	const { panes: _panes, ...meta } = snapshot;
 	const byId = new Map(snapshot.panes.map((pane) => [pane.paneId, pane]));
-	const panes: WorkspacePane[] = rows.map((row) => {
+	const panes: WorkspacePane[] = [];
+	for (const row of rows) {
 		const pane = byId.get(row.pane);
-		return {
+		if (!pane || !pane.workspaceId || !pane.tabId) continue;
+		panes.push({
 			...row,
-			workspaceId: pane?.workspaceId ?? "",
-			tabId: pane?.tabId ?? "",
-			...(pane?.terminalId === undefined ? {} : { terminalId: pane.terminalId }),
-			...(pane?.agentKind === undefined ? {} : { agentKind: pane.agentKind }),
-			kind: pane ? classifyWorkspacePane(pane, row) : "unknown",
-		};
-	});
+			workspaceId: pane.workspaceId,
+			tabId: pane.tabId,
+			...(pane.terminalId === undefined ? {} : { terminalId: pane.terminalId }),
+			...(pane.agentKind === undefined ? {} : { agentKind: pane.agentKind }),
+			kind: classifyWorkspacePane(pane, row),
+		});
+	}
 	return { ...meta, panes };
 }

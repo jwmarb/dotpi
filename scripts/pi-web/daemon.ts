@@ -734,13 +734,13 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// dropped (tailer stopped), so a long-lived daemon does not hold every
 		// session it ever listed.
 		transcripts.prune(
-			snapshot.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== ""),
+			next.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== ""),
 		);
 		// ALERT follow-up: the bridges follow the snapshot too — a pane that left
 		// the tree is never consulted again (registerBridge is keyed by live panes
 		// only), so keeping its bridge was unbounded per-pane memory for the
 		// daemon's lifetime.
-		const livePaneIds = new Set(snapshot.panes.map((pane) => pane.paneId));
+		const livePaneIds = new Set(next.panes.map((pane) => pane.paneId));
 		for (const paneId of bridges.keys()) {
 			if (!livePaneIds.has(paneId)) bridges.delete(paneId);
 		}
@@ -791,14 +791,24 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	};
 
 	/** The pane's session JSONL, as its active branch (the branch the UI renders). */
-	const branchOf = async (paneId: string): Promise<readonly TranscriptEntry[]> => {
-		const path = paneById(paneId)?.sessionPath;
+	/**
+	 * Branch read against one captured snapshot generation: the pane's
+	 * `sessionPath` is resolved from `generation`, never from the mutable
+	 * global, so a concurrent refresh replacing the global mid-await cannot
+	 * redirect this read to a different generation's pane.
+	 */
+	const branchOfIn = async (generation: Snapshot, paneId: string): Promise<readonly TranscriptEntry[]> => {
+		const path = generation.panes.find((p) => p.paneId === paneId)?.sessionPath;
 		if (!path) return [];
 		return transcripts.branch(path); // cached; re-parsed only when the tailer saw growth
 	};
+	const pendingQuestionnaireOfIn = async (generation: Snapshot, paneId: string): Promise<PendingQuestionnaire | null> => pendingQuestionnaire(await branchOfIn(generation, paneId));
+
+	/** The pane's session JSONL, as its active branch (the branch the UI renders). */
+	const branchOf = async (paneId: string): Promise<readonly TranscriptEntry[]> => branchOfIn(snapshot, paneId);
 
 	/** D6: pending is the JSONL signal, and it rolls up to the parent (D1/D3). */
-	const pendingQuestionnaireOf = async (paneId: string): Promise<PendingQuestionnaire | null> => pendingQuestionnaire(await branchOf(paneId));
+	const pendingQuestionnaireOf = async (paneId: string): Promise<PendingQuestionnaire | null> => pendingQuestionnaireOfIn(snapshot, paneId);
 	const pendingOf = async (paneId: string): Promise<boolean> => (await pendingQuestionnaireOf(paneId)) !== null;
 
 	/** The pane's last non-empty JSONL line — stop's truncation warning reads it, read-only. */
@@ -813,7 +823,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		}
 	};
 
-	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null): QuestionnaireBridge | null => {
+	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null, branch: () => Promise<readonly TranscriptEntry[]> = () => branchOf(paneId)): QuestionnaireBridge | null => {
 		const existing = bridges.get(paneId);
 		if (existing && (pending === null || existing.toolCallId !== pending.toolCallId)) bridges.delete(paneId);
 		if (!pending) return null; // nothing to answer or cancel: no bridge to keep
@@ -821,7 +831,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		if (kept) return kept.bridge;
 		const bridge = createQuestionnaireBridge(paneId, {
 			call: (m, p) => socket.call(m, p),
-			branch: () => branchOf(paneId),
+			branch,
 			sleep,
 			now,
 			queue,
@@ -842,11 +852,11 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 * after the first; the pass is metadata-only (pane ids, labels, statuses, a
 	 * pending flag — never transcript text).
 	 */
-	const observePass = async (): Promise<void> => {
-		const { owners } = attributionFor(snapshot.panes, runMetaFor);
+	const observePass = async (generation: Snapshot = snapshot): Promise<void> => {
+		const { owners } = attributionFor(generation.panes, runMetaFor);
 		const pending = new Map<string, boolean>();
-		for (const pane of snapshot.panes) pending.set(pane.paneId, (await pendingQuestionnaireOf(pane.paneId)) !== null);
-		for (const observation of rolledUpObservations(snapshot.panes, owners, (paneId) => pending.get(paneId) ?? false)) {
+		for (const pane of generation.panes) pending.set(pane.paneId, (await pendingQuestionnaireOfIn(generation, pane.paneId)) !== null);
+		for (const observation of rolledUpObservations(generation.panes, owners, (paneId) => pending.get(paneId) ?? false)) {
 			void webhook.observe(observation); // D1's alert: fire-and-forget, edge-triggered, never thrown
 		}
 	};
@@ -854,13 +864,17 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	/** fetchSnapshot + fan the tree's status out to SSE (the push-driven tree, D3) + the D1 alert pass (W6). */
 	const refresh = async (): Promise<void> => {
 		if (!(await fetchSnapshot())) return;
+		// Capture the generation synchronously after the await: a concurrent
+		// refresh may replace the global afterwards, but this pass must stay
+		// on the generation fetchSnapshot just adopted.
+		const generation = snapshot;
 		// W7: the cheap signal over every watched transcript. One `stat` per pane —
 		// growth fires the `append` event even when no request is in flight.
 		transcripts.poll();
-		for (const pane of snapshot.panes) {
+		for (const pane of generation.panes) {
 			publish("status", JSON.stringify({ pane: pane.paneId, status: pane.status, label: pane.label ?? "" }));
 		}
-		await observePass();
+		await observePass(generation);
 	};
 
 	// #3: subscribe BEFORE start — `herdr-socket` opens the push connection only
@@ -914,19 +928,30 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	});
 
 	/** The sessions payload build, shared by /api/sessions and /api/workspaces so the two cannot drift. */
-	const sessionsPayload = async (): Promise<{ panes: SessionRow[] }> => {
+	/**
+	 * The sessions payload build, shared by /api/sessions and /api/workspaces
+	 * so the two cannot drift. Returns the captured snapshot generation
+	 * alongside the rows: every awaited row, questionnaire, and branch read
+	 * below is threaded through that one generation, never re-read from the
+	 * mutable global after an await.
+	 */
+	const sessionsPayload = async (): Promise<{ panes: SessionRow[]; snapshot: Snapshot }> => {
 		await refresh();
+		// Capture synchronously after the await — a concurrent refresh may
+		// replace the global during the awaited reads below, but this payload
+		// must stay on the generation refresh() just adopted.
+		const generation = snapshot;
 		// D3's attribution rides the payload: a child pane carries `ownerPane`
 		// (the live parent's pane id) when its run record names one — read
 		// through the run-dir's ONE parser, the seam sessions.ts expects.
-		return buildSessionsPayload(snapshot.panes, {
+		const { panes } = await buildSessionsPayload(generation.panes, {
 			metaFor: runMetaFor,
 			questionnaireOf: async (paneId) => {
 				// ONE branch read per pane feeds both D6 signals (#6):
 				// pending, and the bridge's unproven latch — registerBridge
 				// evicts spent latches on the same read.
-				const pending = await pendingQuestionnaireOf(paneId);
-				const bridge = registerBridge(paneId, pending);
+				const pending = await pendingQuestionnaireOfIn(generation, paneId);
+				const bridge = registerBridge(paneId, pending, () => branchOfIn(generation, paneId));
 				return { pending: pending !== null, modalDisabled: bridge?.modalDisabled() ?? false };
 			},
 			busyInfo: (paneId) => queue.busyInfo(paneId),
@@ -935,6 +960,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				void webhook.observe(observation);
 			},
 		});
+		return { panes, snapshot: generation };
 	};
 
 	const app: AppDeps = {
@@ -942,7 +968,10 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// against a RUNNING daemon instead of waiting for a restart.
 		token: currentToken,
 		trust: config.trust,
-		sessions: async () => sessionsPayload(),
+		sessions: async () => {
+			const { panes } = await sessionsPayload();
+			return { panes };
+		},
 		transcript: async (session) => {
 			const pane = snapshot.panes.find((p) => p.paneId === session || p.name === session || p.sessionPath === session);
 			if (!pane?.sessionPath) return { error: "not-found", session };
@@ -971,8 +1000,8 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		extensions: [
 			createAdditionalApi({
 				workspace: async () => {
-					const { panes } = await sessionsPayload();
-					return projectWorkspace(snapshot, panes);
+					const { panes, snapshot: generation } = await sessionsPayload();
+					return projectWorkspace(generation, panes);
 				},
 			}),
 		],

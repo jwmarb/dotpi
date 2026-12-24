@@ -98,7 +98,7 @@ describe("projectWorkspace — additive projection over the sessions rows", () =
 		expect("workspaceId" in rows[0]!).toBe(false);
 	});
 
-	test("a row with no matching pane projects with empty identity and unknown kind, never throws", () => {
+	test("a row with no matching pane is omitted from WorkspacePayload, never throws", () => {
 		const ghost: SessionRow = {
 			pane: "w9:p99",
 			status: "idle",
@@ -113,7 +113,43 @@ describe("projectWorkspace — additive projection over the sessions rows", () =
 			controls: { prompt: { allowed: true }, abort: { allowed: false }, steer: { allowed: false }, forceClose: { allowed: false } } as SessionRow["controls"],
 		};
 		const payload = projectWorkspace({ panes: [] }, [ghost]);
-		expect(payload.panes).toEqual([{ ...ghost, workspaceId: "", tabId: "", kind: "unknown" }]);
+		expect(payload.panes).toEqual([]);
+	});
+
+	test("rows whose matching pane has no usable workspaceId/tabId are omitted; routable rows keep order", () => {
+		const row = (pane: string): SessionRow => ({
+			pane,
+			status: "idle",
+			role: "none",
+			label: "",
+			name: "",
+			cwd: "",
+			sessionPath: "",
+			pending: false,
+			modalDisabled: false,
+			busy: { ...IDLE_BUSY },
+			controls: {} as SessionRow["controls"],
+		});
+		const pane = (over: Partial<SnapshotPane>): SnapshotPane => ({ paneId: "w5:p1", focused: false, status: "idle", ...over });
+		const snapshot: Snapshot = {
+			panes: [
+				pane({ paneId: "w5:p1", workspaceId: "w5", tabId: "w5:t1" }),
+				pane({ paneId: "w5:p2", tabId: "w5:t1" }), // no workspaceId
+				pane({ paneId: "w5:p3", workspaceId: "w5" }), // no tabId
+				pane({ paneId: "w5:p4", workspaceId: "", tabId: "w5:t1" }), // empty workspaceId
+				pane({ paneId: "w5:p5", workspaceId: "w5", tabId: "" }), // empty tabId
+				pane({ paneId: "w5:p6", workspaceId: "w5", tabId: "w5:t2" }),
+			],
+		};
+		const payload = projectWorkspace(snapshot, ["w5:p1", "w5:p2", "w5:p3", "w5:p4", "w5:p5", "w5:p6", "w5:p99"].map(row));
+		expect(payload.panes.map((p) => [p.pane, p.workspaceId, p.tabId])).toEqual([
+			["w5:p1", "w5", "w5:t1"],
+			["w5:p6", "w5", "w5:t2"],
+		]);
+		for (const p of payload.panes) {
+			expect(p.workspaceId).not.toBe("");
+			expect(p.tabId).not.toBe("");
+		}
 	});
 });
 

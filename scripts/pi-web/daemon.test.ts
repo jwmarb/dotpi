@@ -1315,4 +1315,54 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 			}
 		});
 	});
+	test("a snapshot replaced during the awaited row build does not mix generations in /api/workspaces", async () => {
+		const generation = (ws: string): SocketReply => ({
+			ok: true,
+			result: {
+				type: "session_snapshot",
+				snapshot: {
+					version: "0.9.3",
+					protocol: 22,
+					focused_workspace_id: ws,
+					focused_tab_id: `${ws}:t1`,
+					workspaces: [{ workspace_id: ws, number: 1, label: ws, focused: true, pane_count: 10, active_tab_id: `${ws}:t1` }],
+					tabs: [{ tab_id: `${ws}:t1`, workspace_id: ws, number: 1, label: "1", focused: true, pane_count: 10 }],
+					panes: Array.from({ length: 10 }, (_, i) => ({ pane_id: `${ws}:p${i + 1}`, workspace_id: ws, tab_id: `${ws}:t1`, agent: "pi", agent_status: "idle" })),
+				},
+			},
+		});
+		const genA = generation("w5");
+		const genB = generation("w9");
+		await withDaemon({ snapshots: [genA, genB] }, async (app, { fire, setSnapshots }) => {
+			// Settle the boot refresh (consumes genA), then queue genA for the
+			// workspace request and genB for the concurrent push refresh.
+			await new Promise((r) => setTimeout(r, 0));
+			setSnapshots([genA, genB]);
+			const token = app.token()!;
+			const fakeServer = { timeout: () => undefined };
+			const pending = createApp(app)(new Request("http://h/api/workspaces", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
+			// Let the request pass its refresh and enter the awaited per-pane
+			// row build, then replace the global snapshot underneath it.
+			for (let i = 0; i < 25; i++) await Promise.resolve();
+			fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w9:p1" } });
+			const res = await pending;
+			expect(res.status).toBe(200);
+			const body = await res.json() as { focusedWorkspaceId: string; workspaces: { workspaceId: string }[]; panes: { pane: string; workspaceId: string; tabId: string }[] };
+			// One generation only: metadata and every pane identity agree.
+			expect(body.focusedWorkspaceId).toBe(body.workspaces[0]?.workspaceId);
+			expect(body.panes.length).toBe(10);
+			for (const pane of body.panes) {
+				expect(pane.workspaceId).toBe(body.focusedWorkspaceId);
+				expect(pane.tabId).toBe(`${body.focusedWorkspaceId}:t1`);
+				expect(pane.pane.startsWith(`${body.focusedWorkspaceId}:p`)).toBe(true);
+			}
+			// /api/sessions remains the old contract: no workspace fields.
+			const sessions = (await app.sessions()) as { panes: Record<string, unknown>[] };
+			for (const row of sessions.panes) {
+				expect("workspaceId" in row).toBe(false);
+				expect("tabId" in row).toBe(false);
+				expect("kind" in row).toBe(false);
+			}
+		});
+	});
 });
