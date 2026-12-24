@@ -27,6 +27,7 @@ export const PROMPT_READINESS_TIMEOUT_MS = 60_000;
 export const PROMPT_READINESS_ATTACH_TIMEOUT_MS = 10_000;
 
 const DEFAULT_ATTACH_POLL_MS = 10;
+const DEFAULT_CLOSE_DRAIN_TIMEOUT_MS = 250;
 
 export type AttachResult =
   | { ok: true }
@@ -51,7 +52,8 @@ export interface PromptReadiness {
   wait(signal?: AbortSignal): Promise<ReadinessWaitResult>;
   /**
    * Idempotent async cleanup: unsubscribes the event handler, closes the
-   * subscription socket, and drains any in-flight `agent.get` probe.
+   * subscription socket, and waits up to a bounded window for any in-flight
+   * `agent.get` probe to settle without hanging on a non-settling socket.
    */
   close(): Promise<void>;
 }
@@ -202,10 +204,19 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
       }
       const inFlight = probeInFlight;
       if (inFlight) {
+        let drainTimer: ReturnType<typeof setTimeout> | null = null;
         try {
-          await inFlight;
-        } catch {
-          // Probe errors are never fatal during cleanup.
+          await Promise.race([
+            inFlight.catch(() => {
+              // Probe errors are never fatal during cleanup.
+            }),
+            new Promise<void>((resolve) => {
+              drainTimer = setTimeout(resolve, DEFAULT_CLOSE_DRAIN_TIMEOUT_MS);
+              if (typeof drainTimer.unref === "function") drainTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (drainTimer !== null) clearTimeout(drainTimer);
         }
       }
     })();

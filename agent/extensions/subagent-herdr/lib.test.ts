@@ -3133,6 +3133,39 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
     ]);
     expect(settled).toEqual({ status: "aborted" });
   });
+
+  test("never-settling agent.get probe does not hang close() or pending wait()", async () => {
+    const fake = makeFakeSocket({
+      callImpl: () => new Promise<SocketReply>(() => {}),
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 5_000,
+    });
+
+    expect(await readiness.attach()).toEqual({ ok: true });
+    const waiting = readiness.wait();
+    expect(fake.calls).toHaveLength(1);
+
+    const closing = readiness.close();
+    const [closeOutcome, waitOutcome] = await Promise.all([
+      Promise.race([
+        closing.then(() => "closed" as const),
+        new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
+      ]),
+      Promise.race([
+        waiting,
+        new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
+      ]),
+    ]);
+
+    expect(closeOutcome).toBe("closed");
+    expect(waitOutcome).toEqual({ status: "aborted" });
+    expect(fake.handlerCount()).toBe(0);
+    expect(fake.closedCount()).toBe(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
