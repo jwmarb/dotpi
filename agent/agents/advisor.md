@@ -4,7 +4,7 @@ description: Read-only consultation for guidance on hard problems and decisions 
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 skills: scrape-web-as-markdown, codebase-design, systematic-debugging
 callable_by: orchestrator
-model: google/gemini-4-neon
+model: google/gemini-4-neon|xhigh
 fallback_models: deepseek/deepseek-v4-flash|max
 ---
 

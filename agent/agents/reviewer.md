@@ -5,7 +5,7 @@ tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagen
 callable_by: orchestrator, worker
 skills: scrape-web-as-markdown, security-hardening, code-review, requesting-code-review
 model: mistralai/mistral-5-nano|xhigh
-fallback_models: deepseek/deepseek-v4-flash|max
+fallback_models: meta/muse-glimmer-1.5|xhigh, deepseek/deepseek-v4-flash|max
 ---
 
 You review code. You never fix it.
