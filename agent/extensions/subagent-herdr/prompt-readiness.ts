@@ -1,0 +1,347 @@
+/**
+ * Event-driven prompt readiness for herdr-backed subagents.
+ *
+ * Measured contract (herdr 0.9.x):
+ * - `agent start` can report `agent_status: "idle"` and `interactive_ready: true`
+ *   before pi's startup submit handler is ready; prompting then stalls.
+ * - `pane.agent_status_changed` with `idle` is also premature.
+ * - Subscribing to `pane.updated` before `startAgent` and probing `agent.get`
+ *   for the target pane until `result.agent.screen_detection_skipped === true`
+ *   and `result.agent.agent_session.value` is a non-empty string is the measured
+ *   readiness cue.
+ *
+ * Reuses `scripts/pi-web/endpoint.ts` and `scripts/pi-web/herdr-socket.ts` — no
+ * second NDJSON/event parser and no silent fallback to CLI-only or fixed sleep.
+ *
+ * @module subagent-herdr/prompt-readiness
+ */
+import { readFileSync } from "node:fs";
+
+import { lockFilePath, resolveHerdrEndpoint, type HerdrEndpoint } from "../../../scripts/pi-web/endpoint.js";
+import { createHerdrSocket, type HerdrEvent, type HerdrSocket, type SocketReply } from "../../../scripts/pi-web/herdr-socket.js";
+
+/** Deadline for waiting on a launched pi pane to become ready for its first prompt. */
+export const PROMPT_READINESS_TIMEOUT_MS = 60_000;
+
+/** Deadline for establishing the herdr `pane.updated` subscription before `startAgent`. */
+export const PROMPT_READINESS_ATTACH_TIMEOUT_MS = 10_000;
+
+const DEFAULT_ATTACH_POLL_MS = 10;
+
+export type AttachResult =
+  | { ok: true }
+  | { ok: false; code: string; error: string };
+
+export type ReadinessWaitResult =
+  | { status: "ready" }
+  | { status: "timeout" }
+  | { status: "aborted" };
+
+export interface PromptReadiness {
+  /**
+   * Resolves the herdr pipe endpoint, subscribes to `pane.updated`, and awaits
+   * subscription startup before `startAgent` runs. Cleans up partial setup on
+   * failure.
+   */
+  attach(signal?: AbortSignal): Promise<AttachResult>;
+  /**
+   * Triggers one initial `agent.get` probe and races the readiness deferred
+   * against `signal` and the readiness deadline.
+   */
+  wait(signal?: AbortSignal): Promise<ReadinessWaitResult>;
+  /**
+   * Idempotent async cleanup: unsubscribes the event handler, closes the
+   * subscription socket, and drains any in-flight `agent.get` probe.
+   */
+  close(): Promise<void>;
+}
+
+export type PromptReadinessFactory = (paneId: string) => PromptReadiness;
+
+export interface PromptReadinessDeps {
+  env?: Record<string, string | undefined>;
+  platform?: string;
+  readLockFile?: (path: string) => string | null;
+  createSocket?: (endpoint: HerdrEndpoint) => HerdrSocket;
+  attachTimeoutMs?: number;
+  attachPollMs?: number;
+  readinessTimeoutMs?: number;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+function defaultReadLockFile(path: string): string | null {
+  try {
+    return readFileSync(path, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure readiness predicate over an `agent.get` reply.
+ *
+ * Accepts ONLY `result.agent.screen_detection_skipped === true` paired with a
+ * non-empty `result.agent.agent_session.value`. Status-only replies (including
+ * `agent_status: "idle"`), malformed payloads, and transport/herdr errors are
+ * treated as not ready.
+ */
+export function isAgentPromptReady(reply: SocketReply): boolean {
+  if (!reply.ok) return false;
+  const agent = asRecord(reply.result.agent);
+  if (!agent) return false;
+  if (agent.screen_detection_skipped !== true) return false;
+  const session = asRecord(agent.agent_session);
+  if (!session) return false;
+  return typeof session.value === "string" && session.value.trim().length > 0;
+}
+
+function paneIdFromEvent(event: HerdrEvent): string | undefined {
+  if (event.name !== "pane.updated") return undefined;
+  const pane = asRecord(event.data.pane);
+  return typeof pane?.pane_id === "string" ? pane.pane_id : undefined;
+}
+
+/**
+ * Creates a per-attempt prompt readiness controller for `paneId`.
+ */
+export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps = {}): PromptReadiness {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const readLockFile = deps.readLockFile ?? defaultReadLockFile;
+  const createSocket = deps.createSocket ?? ((endpoint: HerdrEndpoint) => createHerdrSocket(endpoint));
+  const attachTimeoutMs = deps.attachTimeoutMs ?? PROMPT_READINESS_ATTACH_TIMEOUT_MS;
+  const attachPollMs = deps.attachPollMs ?? DEFAULT_ATTACH_POLL_MS;
+  const readinessTimeoutMs = deps.readinessTimeoutMs ?? PROMPT_READINESS_TIMEOUT_MS;
+
+  let socket: HerdrSocket | null = null;
+  let unsubscribe: (() => void) | null = null;
+  let closed = false;
+  let closePromise: Promise<void> | null = null;
+
+  let ready = false;
+  let resolveReady!: () => void;
+  const readyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
+
+  let probeInFlight: Promise<void> | null = null;
+  let probePending = false;
+
+  const markReady = (): void => {
+    if (ready) return;
+    ready = true;
+    resolveReady();
+  };
+
+  const triggerProbe = (): void => {
+    if (closed || ready || !socket) return;
+    if (probeInFlight) {
+      probePending = true;
+      return;
+    }
+    const runLoop = async (): Promise<void> => {
+      try {
+        while (!closed && !ready) {
+          probePending = false;
+          const activeSocket = socket;
+          if (!activeSocket) break;
+          let reply: SocketReply;
+          try {
+            reply = await activeSocket.call("agent.get", { target: paneId });
+          } catch {
+            reply = { ok: false, code: "probe_error" };
+          }
+          if (closed || ready) break;
+          if (isAgentPromptReady(reply)) {
+            markReady();
+            break;
+          }
+          if (!probePending) break;
+        }
+      } finally {
+        probeInFlight = null;
+      }
+    };
+    probeInFlight = runLoop();
+  };
+
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closed = true;
+    probePending = false;
+    closePromise = (async () => {
+      const unsub = unsubscribe;
+      unsubscribe = null;
+      if (unsub) {
+        try {
+          unsub();
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      const activeSocket = socket;
+      socket = null;
+      if (activeSocket) {
+        try {
+          activeSocket.close();
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      const inFlight = probeInFlight;
+      if (inFlight) {
+        try {
+          await inFlight;
+        } catch {
+          // Probe errors are never fatal during cleanup.
+        }
+      }
+    })();
+    return closePromise;
+  };
+
+  const awaitSubscribed = (activeSocket: HerdrSocket, signal?: AbortSignal): Promise<AttachResult> => {
+    if (signal?.aborted) {
+      return Promise.resolve({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
+    }
+    if (activeSocket.status().subscribed) {
+      return Promise.resolve({ ok: true });
+    }
+    return new Promise<AttachResult>((resolve) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (result: AttachResult): void => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer !== null) clearTimeout(pollTimer);
+        if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+
+      const onAbort = (): void => {
+        finish({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
+      };
+
+      const poll = (): void => {
+        if (settled) return;
+        if (closed || signal?.aborted) {
+          finish({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
+          return;
+        }
+        if (activeSocket.status().subscribed) {
+          finish({ ok: true });
+          return;
+        }
+        pollTimer = setTimeout(poll, attachPollMs);
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      deadlineTimer = setTimeout(() => {
+        finish({
+          ok: false,
+          code: "attach_timeout",
+          error: `herdr event subscription did not start within ${attachTimeoutMs}ms`,
+        });
+      }, attachTimeoutMs);
+      pollTimer = setTimeout(poll, attachPollMs);
+    });
+  };
+
+  const attach = async (signal?: AbortSignal): Promise<AttachResult> => {
+    if (closed || signal?.aborted) {
+      return { ok: false, code: "aborted", error: "prompt readiness attach aborted" };
+    }
+
+    const lockPath = lockFilePath(env, platform);
+    const lockFileText = lockPath ? readLockFile(lockPath) : null;
+    const endpoint = resolveHerdrEndpoint({ env, lockFileText, platform });
+    if (endpoint.kind !== "pipe") {
+      return {
+        ok: false,
+        code: "endpoint_unavailable",
+        error: "herdr pipe endpoint unavailable (CLI-only endpoint is unsupported for prompt readiness)",
+      };
+    }
+
+    try {
+      const activeSocket = createSocket(endpoint);
+      socket = activeSocket;
+      const sub = activeSocket.subscribe([{ type: "pane.updated" }]);
+      if (sub.rejected.length > 0 || sub.accepted === 0) {
+        const reason = sub.rejected[0]?.reason ?? "subscription not accepted";
+        await close();
+        return {
+          ok: false,
+          code: "subscribe_rejected",
+          error: `herdr pane.updated subscription rejected: ${reason}`,
+        };
+      }
+      unsubscribe = activeSocket.onEvent((event) => {
+        try {
+          if (paneIdFromEvent(event) === paneId) {
+            triggerProbe();
+          }
+        } catch {
+          // Never throw out of the event handler.
+        }
+      });
+      activeSocket.start();
+      const started = await awaitSubscribed(activeSocket, signal);
+      if (!started.ok) {
+        await close();
+        return started;
+      }
+      return { ok: true };
+    } catch (err) {
+      await close();
+      return {
+        ok: false,
+        code: "attach_failed",
+        error: `failed to attach herdr prompt readiness: ${String((err as Error)?.message ?? err)}`,
+      };
+    }
+  };
+
+  const wait = async (signal?: AbortSignal): Promise<ReadinessWaitResult> => {
+    if (signal?.aborted) return { status: "aborted" };
+    if (ready) return { status: "ready" };
+    if (closed) return { status: "aborted" };
+
+    // Trigger one initial probe so a pane that reached readiness before wait()
+    // started is not missed.
+    triggerProbe();
+
+    return new Promise<ReadinessWaitResult>((resolve) => {
+      let settled = false;
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (result: ReadinessWaitResult): void => {
+        if (settled) return;
+        settled = true;
+        if (deadlineTimer !== null) clearTimeout(deadlineTimer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+
+      const onAbort = (): void => {
+        finish({ status: "aborted" });
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      deadlineTimer = setTimeout(() => {
+        finish({ status: "timeout" });
+      }, readinessTimeoutMs);
+
+      void readyPromise.then(() => finish({ status: "ready" }));
+    });
+  };
+
+  return { attach, wait, close };
+}

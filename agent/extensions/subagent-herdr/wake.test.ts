@@ -80,10 +80,10 @@ import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, re
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
-  PROMPT_SETTLE_MS as PromptSettleMs,
   WAKE_PROBE_TIMEOUT_MS as WakeProbeTimeoutMs,
 } from "./index.js";
 import { LIVENESS_BACKSTOP_MS, NOTICE_COALESCE_MS } from "./release-ledger.js";
+import type { AttachResult, PromptReadiness, ReadinessWaitResult } from "./prompt-readiness.js";
 // ---------------------------------------------------------------------------
 // herdr CLI mock
 // ---------------------------------------------------------------------------
@@ -135,6 +135,20 @@ mock.module("./herdr.js", () => ({
   paneLabel: (paneId: string, timeoutMs?: number) => herdrState.paneLabel(paneId, timeoutMs),
   readAgent: (paneId: string, lines?: number) => herdrState.readAgent(paneId, lines),
   sendPrompt: (paneId: string, text: string) => herdrState.sendPrompt(paneId, text),
+}));
+
+const readinessState = {
+  attach: async (_paneId: string, _signal?: AbortSignal): Promise<AttachResult> => ({ ok: true }),
+  wait: async (_paneId: string, _signal?: AbortSignal): Promise<ReadinessWaitResult> => ({ status: "ready" }),
+  close: async (_paneId: string): Promise<void> => undefined,
+};
+
+mock.module("./prompt-readiness.js", () => ({
+  createPromptReadiness: (paneId: string): PromptReadiness => ({
+    attach: (signal?: AbortSignal) => readinessState.attach(paneId, signal),
+    wait: (signal?: AbortSignal) => readinessState.wait(paneId, signal),
+    close: () => readinessState.close(paneId),
+  }),
 }));
 
 // ---------------------------------------------------------------------------
@@ -313,9 +327,8 @@ function stubPi() {
 }
 
 /**
- * Runs the `subagent` tool through a successful launch: spawnRun waits out
- * PROMPT_SETTLE_MS on a (fake) timer before prompting, so the call is started,
- * that settle is advanced past, and only then is the result awaited.
+ * Runs the `subagent` tool through a successful launch: prompt readiness is
+ * mocked to resolve immediately by default, so the call can be awaited directly.
  */
 async function spawnThroughTool(
   stub: ReturnType<typeof stubPi>,
@@ -323,9 +336,7 @@ async function spawnThroughTool(
   params: Record<string, unknown>,
   ctx: { cwd: string; isProjectTrusted: () => boolean } = toolCtx,
 ): Promise<any> {
-  const pending = stub.getTool("subagent").execute(id, params, undefined, () => {}, ctx);
-  await advance(PROMPT_SETTLE_MS);
-  return pending;
+  return stub.getTool("subagent").execute(id, params, undefined, () => {}, ctx);
 }
 
 /** The `subagent_tasks` list action, used to inspect the in-memory registry. */
@@ -343,15 +354,6 @@ async function listTasks(stub: ReturnType<typeof stubPi>): Promise<Array<Record<
 // ---------------------------------------------------------------------------
 // Fake time
 // ---------------------------------------------------------------------------
-
-/**
- * spawnRun's settle between `agent start` and the first prompt. Mirrors the
- * exported `PROMPT_SETTLE_MS` in index.ts; a value import would load a module
- * instance outside the per-test query-string bust. The `typeof` pin does not
- * get typechecked by the gate (the tsconfig excludes the test files), so the
- * runtime assertion below is what `bun test` enforces.
- */
-const PROMPT_SETTLE_MS: typeof PromptSettleMs = 1500;
 
 /**
  * The wake path's parent-probe patience. Mirrors the exported
@@ -377,7 +379,7 @@ test("the mirrored wake-path constants match the module's exports", async () => 
   // tsc). This runtime pin is what `bun test` enforces: a changed export in
   // index.ts fails it. The import is busted like every other in this file.
   const mod = await import(`./index.js?wake=${++importCounter}`);
-  expect(PROMPT_SETTLE_MS).toBe(mod.PROMPT_SETTLE_MS);
+  expect("PROMPT_SETTLE_MS" in mod).toBe(false);
   expect(WAKE_PROBE_TIMEOUT_MS).toBe(mod.WAKE_PROBE_TIMEOUT_MS);
   expect(PARENT_PROOF_TTL_MS).toBe(mod.PARENT_PROOF_TTL_MS);
   // The approved identity, pinned against the shared constant directly
@@ -439,6 +441,9 @@ beforeEach(() => {
   herdrState.sendKeys = async () => true;
   herdrState.waitAgentWorking = async () => true;
   herdrState.sendPrompt = async () => ({ ok: true, error: null });
+  readinessState.attach = async () => ({ ok: true });
+  readinessState.wait = async () => ({ status: "ready" });
+  readinessState.close = async () => undefined;
 });
 
 afterEach(() => {
@@ -609,9 +614,8 @@ describe("wake path (extension factory)", () => {
         text: formatNotice("sub-eeee", "explorer", "stalled", "phase=tool elapsedMs=600000 tool=bash"),
       });
 
-      // The flush spawns the health check, which waits out spawnRun's settle.
+      // The flush spawns the health check.
       await flushWindow();
-      await advance(PROMPT_SETTLE_MS);
 
       // The raw stall was consumed: no briefing, no raw notice text.
       expect(sent.length).toBe(0);
@@ -646,9 +650,8 @@ describe("wake path (extension factory)", () => {
       const handler = getInputHandler();
       // The target ends without an answer: deferred behind its health check, no wake.
       handler({ text: formatNotice("sub-eeee", "worker", "done") });
-      // The flush spawns the health check, which waits out spawnRun's settle.
+      // The flush spawns the health check.
       await flushWindow();
-      await advance(PROMPT_SETTLE_MS);
       expect(sent.length).toBe(0);
 
       // Cancel the health check through the real dispatch: the cancel action
@@ -4148,7 +4151,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       herdrState.promptAgent = () => prompt.promise;
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS); // past the settle; now held in promptAgent
 
         // The reconciliation that used to fail it: one full liveness tick.
         await livenessInterval();
@@ -4203,7 +4205,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       herdrState.promptAgent = () => prompt.promise;
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
 
         await stub.getTool("subagent_tasks").execute("t1", { action: "cancel", ids: [runId] }, undefined, () => {}, {});
         // Persisted before anything else, and with no pane yet there was nothing to close.
@@ -4286,7 +4287,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       herdrState.promptAgent = () => prompt.promise;
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
 
         const tasksTool = stub.getTool("subagent_tasks");
         const msg = (await tasksTool.execute("t1", { action: "message", ids: [runId], text: "hi" }, undefined, () => {}, {})) as {
@@ -4399,7 +4399,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       };
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
         const out = await pending;
         expect(out.details.ok).toBe(true);
         expect(entered).toEqual([["w9:pHC", "enter"], ["w9:pHC", "enter"]]);
@@ -4442,7 +4441,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       };
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
         const out = await pending;
         expect(out.details.ok).toBe(false);
         expect(out.content[0]!.text).toContain(
@@ -4493,7 +4491,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       };
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
         const out = await pending;
         expect(out.details.ok).toBe(true);
         expect(keyCalls).toBe(0);
@@ -4525,7 +4522,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       herdrState.waitAgentWorking = async () => true; // …but the turn is observed working
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
         const out = await pending;
         expect(out.details.ok).toBe(true);
         // The loop did not bail on the failed sendKeys: exactly one attempt,
@@ -4569,7 +4565,6 @@ describe("the launch window (registered, pane not yet attached)", () => {
       };
       try {
         const { pending, runId } = await startSpawn(stub);
-        await advance(PROMPT_SETTLE_MS);
         await drain(); // settle through promptAgent + the first sendKeys into the gated wait
 
         await stub
@@ -4592,6 +4587,123 @@ describe("the launch window (registered, pane not yet attached)", () => {
         herdrState.sendKeys = realKeys;
         herdrState.waitAgentWorking = realWait;
         herdrState.closePane = realClose;
+        stub.getShutdownHandler()();
+      }
+    },
+  );
+
+  test(
+    "does not prompt before prompt readiness resolves, then prompts immediately once ready",
+    async () => {
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+
+      const events: string[] = [];
+      const ready = gate<ReadinessWaitResult>();
+      const realStart = herdrState.startAgent;
+      const realPrompt = herdrState.promptAgent;
+      readinessState.attach = async (paneId: string) => {
+        events.push(`attach:${paneId}`);
+        return { ok: true };
+      };
+      readinessState.wait = async (paneId: string) => {
+        events.push(`wait:${paneId}`);
+        return ready.promise;
+      };
+      readinessState.close = async (paneId: string) => {
+        events.push(`close:${paneId}`);
+      };
+      herdrState.startAgent = async (_name: string, paneId: string) => {
+        events.push(`start:${paneId}`);
+        return { ok: true, error: null };
+      };
+      herdrState.promptAgent = async (paneId: string) => {
+        events.push(`prompt:${paneId}`);
+        return { ok: true, error: null };
+      };
+      try {
+        const { pending } = await startSpawn(stub);
+        expect(events).toEqual(["attach:w9:pHC", "start:w9:pHC", "wait:w9:pHC"]);
+
+        ready.open({ status: "ready" });
+        const out = await pending;
+        expect(out.details.ok).toBe(true);
+        expect(events).toEqual([
+          "attach:w9:pHC",
+          "start:w9:pHC",
+          "wait:w9:pHC",
+          "close:w9:pHC",
+          "prompt:w9:pHC",
+        ]);
+      } finally {
+        herdrState.startAgent = realStart;
+        herdrState.promptAgent = realPrompt;
+        stub.getShutdownHandler()();
+      }
+    },
+  );
+
+  test(
+    "cancellation during readiness wait aborts the wait, closes readiness and pane once, and keeps cancelled metadata",
+    async () => {
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+
+      const closedPanes: string[] = [];
+      let readinessClosed = 0;
+      let promptCalled = false;
+      let abortedInWait = false;
+      const realClose = herdrState.closePane;
+      const realPrompt = herdrState.promptAgent;
+      herdrState.closePane = async (paneId: string) => {
+        closedPanes.push(paneId);
+        return true;
+      };
+      herdrState.promptAgent = async () => {
+        promptCalled = true;
+        return { ok: true, error: null };
+      };
+      readinessState.wait = (_paneId: string, signal?: AbortSignal) =>
+        new Promise<ReadinessWaitResult>((resolve) => {
+          if (signal?.aborted) {
+            abortedInWait = true;
+            resolve({ status: "aborted" });
+            return;
+          }
+          signal?.addEventListener(
+            "abort",
+            () => {
+              abortedInWait = true;
+              resolve({ status: "aborted" });
+            },
+            { once: true },
+          );
+        });
+      readinessState.close = async () => {
+        readinessClosed += 1;
+      };
+      try {
+        const { pending, runId } = await startSpawn(stub);
+        await stub
+          .getTool("subagent_tasks")
+          .execute("t1", { action: "cancel", ids: [runId] }, undefined, () => {}, {});
+        const out = await pending;
+
+        expect(abortedInWait).toBe(true);
+        expect(promptCalled).toBe(false);
+        expect(readinessClosed).toBe(1);
+        expect(closedPanes).toEqual(["w9:pHC"]);
+        expect(out.details.ok).toBe(false);
+        expect(out.content[0]!.text).toContain("cancelled while it was launching");
+        const meta = readMetaOf(runId);
+        expect(meta.status).toBe("cancelled");
+        expect(meta.failedAttempts).toBeUndefined();
+        expect(meta.paneId).toBeUndefined();
+      } finally {
+        herdrState.closePane = realClose;
+        herdrState.promptAgent = realPrompt;
         stub.getShutdownHandler()();
       }
     },

@@ -50,6 +50,8 @@ import {
 import { endedCleanly } from "./child-done.js";
 import { classifyExecFailure, errorPayload, paneRectFrom, probeFromCall, splitArgs, waitArgs, type HerdrCall } from "./herdr.js";
 import factory, { createTerminalResultCache, interruptRun, launchAttempt, type Launcher } from "./index.js";
+import { createPromptReadiness, isAgentPromptReady, PROMPT_READINESS_TIMEOUT_MS, type PromptReadinessFactory } from "./prompt-readiness.js";
+import type { HerdrEvent, HerdrSocket, SocketReply } from "../../../scripts/pi-web/herdr-socket.js";
 import { completionSignal, type RunObservation } from "./run-lifecycle.js";
 import {
   ANCESTRY_ENV,
@@ -2289,6 +2291,12 @@ describe("errorPayload", () => {
 // ---------------------------------------------------------------------------
 
 /** A launcher whose `startAgent` fails with one herdr code, recording cleanup. */
+const instantReadiness: PromptReadinessFactory = () => ({
+  attach: async () => ({ ok: true }),
+  wait: async () => ({ status: "ready" }),
+  close: async () => undefined,
+});
+
 function stubLauncher(startError: string | null, closed: string[] = []): Launcher {
   return {
     createChildPane: async () => ({ paneId: "w9:p1", tabId: "w9:t1" }),
@@ -2298,6 +2306,7 @@ function stubLauncher(startError: string | null, closed: string[] = []): Launche
       closed.push(paneId);
       return true;
     },
+    createPromptReadiness: instantReadiness,
   };
 }
 
@@ -2390,6 +2399,7 @@ function recordingLauncher(): {
       return { ok: true, error: null };
     },
     closePane: async () => true,
+    createPromptReadiness: instantReadiness,
   };
   return { launcher, env: () => seenEnv, argv: () => seenArgv };
 }
@@ -2502,6 +2512,407 @@ describe("launchAttempt fallback chain handoff", () => {
   test("a successful start reports the pane and tab it got", async () => {
     const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", stubLauncher(null), stubChain);
     expect(out).toMatchObject({ ok: true, paneId: "w9:p1", tabId: "w9:t1" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// launchAttempt — prompt readiness lifecycle
+// ---------------------------------------------------------------------------
+
+describe("launchAttempt prompt readiness", () => {
+  function makeFakeReadiness(
+    events: string[],
+    opts: {
+      attach?: (signal?: AbortSignal) => Promise<{ ok: true } | { ok: false; code: string; error: string }>;
+      wait?: (signal?: AbortSignal) => Promise<{ status: "ready" } | { status: "timeout" } | { status: "aborted" }>;
+    } = {},
+  ) {
+    let closed = 0;
+    return {
+      factory: (paneId: string) => ({
+        attach: async (signal?: AbortSignal) => {
+          events.push(`attach:${paneId}`);
+          return opts.attach ? opts.attach(signal) : { ok: true as const };
+        },
+        wait: async (signal?: AbortSignal) => {
+          events.push(`wait:${paneId}`);
+          return opts.wait ? opts.wait(signal) : { status: "ready" as const };
+        },
+        close: async () => {
+          closed += 1;
+          events.push(`close:${paneId}`);
+        },
+      }),
+      closedCount: () => closed,
+    };
+  }
+
+  test("attaches before startAgent, waits before returning ok, and closes on success", async () => {
+    const events: string[] = [];
+    const readiness = makeFakeReadiness(events);
+    const r = recordingLauncher();
+    const launcher = {
+      ...r.launcher,
+      preparePane: async (paneId: string) => {
+        events.push(`prepare:${paneId}`);
+      },
+      startAgent: async (name: string, paneId: string, argv: string[]) => {
+        events.push(`start:${paneId}`);
+        return r.launcher.startAgent(name, paneId, argv);
+      },
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out).toMatchObject({ ok: true, paneId: "w9:p1", tabId: "w9:t1" });
+    expect(events).toEqual(["prepare:w9:p1", "attach:w9:p1", "start:w9:p1", "wait:w9:p1", "close:w9:p1"]);
+    expect(readiness.closedCount()).toBe(1);
+  });
+
+  test("closes readiness on startAgent refusal without waiting", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const readiness = makeFakeReadiness(events);
+    const launcher = {
+      ...stubLauncher("agent_name_taken", closedPanes),
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBeUndefined();
+    expect(closedPanes).toEqual(["w9:p1"]);
+    expect(events).toEqual(["attach:w9:p1", "close:w9:p1"]);
+  });
+
+  test("attach failure does not call startAgent, keeps pane evidence, and closes readiness", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const readiness = makeFakeReadiness(events, {
+      attach: async () => ({ ok: false, code: "endpoint_unavailable", error: "herdr pipe endpoint unavailable" }),
+    });
+    const base = stubLauncher(null, closedPanes);
+    const launcher = {
+      ...base,
+      startAgent: async (...args: Parameters<Launcher["startAgent"]>) => {
+        events.push("start");
+        return base.startAgent(...args);
+      },
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("herdr pipe endpoint unavailable");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual(["attach:w9:p1", "close:w9:p1"]);
+  });
+
+  test("readiness timeout returns failure with kept pane and closes readiness", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const readiness = makeFakeReadiness(events, {
+      wait: async () => ({ status: "timeout" }),
+    });
+    const launcher = {
+      ...stubLauncher(null, closedPanes),
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("did not become ready for prompts");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual(["attach:w9:p1", "wait:w9:p1", "close:w9:p1"]);
+  });
+
+  test("abort signal propagates to readiness wait and closes readiness", async () => {
+    const events: string[] = [];
+    const ac = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    const readiness = makeFakeReadiness(events, {
+      wait: async (signal?: AbortSignal) => {
+        receivedSignal = signal;
+        return { status: "aborted" };
+      },
+    });
+    const launcher = {
+      ...stubLauncher(null),
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    ac.abort();
+    const out = await (launchAttempt as (...args: unknown[]) => Promise<Awaited<ReturnType<typeof launchAttempt>>>)(
+      stubAgent,
+      stubRec,
+      "/tmp",
+      "/tmp/p.md",
+      launcher,
+      stubChain,
+      ac.signal,
+    );
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(receivedSignal).toBe(ac.signal);
+    expect(events).toEqual(["attach:w9:p1", "wait:w9:p1", "close:w9:p1"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// prompt-readiness — predicate and controller contract
+// ---------------------------------------------------------------------------
+
+describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => {
+  function makeFakeSocket(opts: {
+    subscribed?: boolean;
+    callImpl?: (method: string, params?: Record<string, unknown>) => Promise<SocketReply>;
+  } = {}) {
+    let subscribed = opts.subscribed ?? true;
+    let started = false;
+    let closed = 0;
+    let subscribedSpecs: unknown[] = [];
+    const handlers = new Set<(event: HerdrEvent) => void>();
+    const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+
+    const socket: HerdrSocket = {
+      start: () => {
+        started = true;
+      },
+      close: () => {
+        closed += 1;
+        subscribed = false;
+      },
+      call: async (method: string, params?: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (opts.callImpl) return opts.callImpl(method, params);
+        return { ok: true, result: { agent: { agent_status: "idle", interactive_ready: true } } };
+      },
+      subscribe: (specs) => {
+        subscribedSpecs = [...specs];
+        return { accepted: specs.length, rejected: [] };
+      },
+      replace: (specs) => {
+        subscribedSpecs = [...specs];
+        return { accepted: specs.length, removed: 0, rejected: [] };
+      },
+      onEvent: (handler) => {
+        handlers.add(handler);
+        return () => {
+          handlers.delete(handler);
+        };
+      },
+      status: () => ({
+        endpoint: "pipe",
+        subscribed,
+        subscriptionCount: subscribedSpecs.length,
+        reconnects: 0,
+        requests: calls.length,
+        cliFallbacks: 0,
+        malformedFrames: 0,
+        unknownIds: 0,
+      }),
+    };
+
+    return {
+      socket,
+      calls,
+      emit: (event: HerdrEvent) => {
+        for (const h of handlers) h(event);
+      },
+      setSubscribed: (value: boolean) => {
+        subscribed = value;
+      },
+      handlerCount: () => handlers.size,
+      closedCount: () => closed,
+      isStarted: () => started,
+      subscribedSpecs: () => subscribedSpecs,
+    };
+  }
+
+  test("isAgentPromptReady rejects idle-only, malformed, and error replies; accepts skipped + non-empty session", () => {
+    expect(isAgentPromptReady({ ok: false, code: "timeout" })).toBe(false);
+    expect(isAgentPromptReady({ ok: true, result: {} })).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true } },
+      }),
+    ).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: { agent: { agent_status: "idle", screen_detection_skipped: true } },
+      }),
+    ).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: { agent: { screen_detection_skipped: true, agent_session: { value: "   " } } },
+      }),
+    ).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: { agent: { screen_detection_skipped: false, agent_session: { value: "sess-1" } } },
+      }),
+    ).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: {
+          agent: {
+            agent_status: "idle",
+            screen_detection_skipped: true,
+            agent_session: { value: "sess-abc" },
+          },
+        },
+      }),
+    ).toBe(true);
+  });
+
+  test("fails with endpoint_unavailable when only a CLI endpoint is resolvable", async () => {
+    let socketCreated = false;
+    const readiness = createPromptReadiness("w9:p1", {
+      env: {},
+      platform: "win32",
+      readLockFile: () => null,
+      createSocket: () => {
+        socketCreated = true;
+        return makeFakeSocket().socket;
+      },
+    });
+
+    const attached = await readiness.attach();
+    expect(attached.ok).toBe(false);
+    if (!attached.ok) expect(attached.code).toBe("endpoint_unavailable");
+    expect(socketCreated).toBe(false);
+    await readiness.close();
+  });
+
+  test("subscribes to pane.updated, ignores idle-only probes, coalesces events, and resolves on skipped+session", async () => {
+    let releaseFirstProbe!: (reply: SocketReply) => void;
+    let probeCount = 0;
+    const fake = makeFakeSocket({
+      callImpl: async () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return new Promise<SocketReply>((resolve) => {
+            releaseFirstProbe = resolve;
+          });
+        }
+        return {
+          ok: true,
+          result: {
+            agent: {
+              agent_status: "idle",
+              screen_detection_skipped: true,
+              agent_session: { value: "session-42" },
+            },
+          },
+        };
+      },
+    });
+
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: PROMPT_READINESS_TIMEOUT_MS,
+    });
+
+    const attached = await readiness.attach();
+    expect(attached).toEqual({ ok: true });
+    expect(fake.isStarted()).toBe(true);
+    expect(fake.subscribedSpecs()).toEqual([{ type: "pane.updated" }]);
+
+    // Events for other panes are ignored.
+    fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:pOther" } } });
+    expect(fake.calls).toHaveLength(0);
+
+    // Event arriving before wait() (during startAgent) is captured and serialized.
+    fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:p1" } } });
+    fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:p1" } } });
+    fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:p1" } } });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]).toEqual({ method: "agent.get", params: { target: "w9:p1" } });
+
+    const waitPromise = readiness.wait();
+    // First probe returns idle-only: must not resolve yet, and coalesced pending triggers probe #2.
+    releaseFirstProbe({
+      ok: true,
+      result: { agent: { agent_status: "idle", interactive_ready: true } },
+    });
+
+    const result = await waitPromise;
+    expect(result).toEqual({ status: "ready" });
+    expect(fake.calls).toHaveLength(2);
+
+    // close() is idempotent and unsubscribes + closes socket once.
+    await readiness.close();
+    await readiness.close();
+    expect(fake.handlerCount()).toBe(0);
+    expect(fake.closedCount()).toBe(1);
+  });
+
+  test("aborting wait returns aborted and close drains an in-flight probe", async () => {
+    let releaseProbe!: (reply: SocketReply) => void;
+    let probeSettled = false;
+    const fake = makeFakeSocket({
+      callImpl: () =>
+        new Promise<SocketReply>((resolve) => {
+          releaseProbe = (reply) => {
+            probeSettled = true;
+            resolve(reply);
+          };
+        }),
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+    });
+
+    expect(await readiness.attach()).toEqual({ ok: true });
+    const ac = new AbortController();
+    const waiting = readiness.wait(ac.signal);
+    expect(fake.calls).toHaveLength(1);
+
+    ac.abort();
+    expect(await waiting).toEqual({ status: "aborted" });
+
+    let closeDone = false;
+    const closing = readiness.close().then(() => {
+      closeDone = true;
+    });
+    await Promise.resolve();
+    expect(closeDone).toBe(false);
+    expect(fake.closedCount()).toBe(1);
+
+    releaseProbe({ ok: false, code: "closed" });
+    await closing;
+    expect(probeSettled).toBe(true);
+    expect(closeDone).toBe(true);
+  });
+
+  test("attach timeout cleans up partial subscription setup", async () => {
+    const fake = makeFakeSocket({ subscribed: false });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+      attachTimeoutMs: 25,
+      attachPollMs: 5,
+    });
+
+    const attached = await readiness.attach();
+    expect(attached.ok).toBe(false);
+    if (!attached.ok) expect(attached.code).toBe("attach_timeout");
+    expect(fake.handlerCount()).toBe(0);
+    expect(fake.closedCount()).toBe(1);
   });
 });
 

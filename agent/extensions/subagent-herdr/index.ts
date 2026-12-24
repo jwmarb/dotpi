@@ -231,6 +231,7 @@ import { createParentProof } from "./parent-proof.js";
 import { settleOrphans, settleStuckRecords, STUCK_SIDECAR_MIN_AGE_MS } from "./settle-stuck.js";
 import { createBriefing, formatResultHeader, startedAtOf } from "./briefing.js";
 import { createEvidenceReader, evidenceStamp } from "./run-evidence.js";
+import { createPromptReadiness, type PromptReadinessFactory } from "./prompt-readiness.js";
 
 // The terminal result cache moved to the release ledger; re-exported so its
 // importers keep their path.
@@ -291,15 +292,6 @@ const evidence = createEvidenceReader({
 
 /** Directory of this extension, so `child-done.ts` can be passed to a child by absolute path. */
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
-
-/**
- * Settle delay between `agent start` resolving and the first prompt. herdr
- * reports interactive-ready as soon as pi's TUI is up, but the first
- * keypress can still race the input layer; a short pause plus the
- * stall-detecting prompt (see herdr.ts) makes the loss of a submission Enter
- * rare, and the recovery path makes it harmless.
- */
-export const PROMPT_SETTLE_MS = 1500;
 
 /**
  * Bounded launch recovery for a stalled first prompt. When the submitting
@@ -363,6 +355,8 @@ const runs = new Map<string, RunRecord>();
  * paneless record left by a crash mid-spawn still settles.
  */
 const launchingRunIds = new Set<string>();
+/** Per-run abort controllers for in-flight launches, used to wake readiness waits on cancel. */
+const launchingAbortControllers = new Map<string, AbortController>();
 
 /**
  * pi's resolved skill catalogue for this session, captured from the most recent
@@ -577,6 +571,11 @@ export interface Launcher {
    * as the child (see {@link prepareChildShell}).
    */
   preparePane?: (paneId: string) => Promise<void>;
+  /**
+   * Creates a per-attempt event-driven prompt readiness controller. Optional:
+   * test stubs may omit it and retain their existing behavior.
+   */
+  createPromptReadiness?: PromptReadinessFactory;
 }
 
 /**
@@ -595,7 +594,14 @@ async function prepareChildShell(paneId: string): Promise<void> {
   if (!ran.ok) console.warn(`subagent-herdr: child may run a non-Pi-Bolt pi (shim: ${ran.error ?? "herdr refused"})`);
 }
 
-const realLauncher: Launcher = { createChildPane, renamePane, startAgent, closePane, preparePane: prepareChildShell };
+const realLauncher: Launcher = {
+  createChildPane,
+  renamePane,
+  startAgent,
+  closePane,
+  preparePane: prepareChildShell,
+  createPromptReadiness,
+};
 
 /** Outcome of the one launch attempt. */
 export interface AttemptOutcome {
@@ -634,6 +640,7 @@ export async function launchAttempt(
   promptPath: string,
   launcher: Launcher = realLauncher,
   fallbackChain: readonly string[],
+  signal?: AbortSignal,
 ): Promise<AttemptOutcome> {
   // The child's pane env: its run identity, and — the key to child →
   // orchestrator messaging — this orchestrator's own pane id, which herdr
@@ -695,49 +702,85 @@ export async function launchAttempt(
   // Registered under a *run-scoped* name: herdr agent names are globally
   // unique, so the bare `agent.name` let one live child lock out every sibling
   // (see herdrAgentName). The label above stays human-readable.
-  const started = await launcher.startAgent(herdrAgentName(agent.name, rec.runId), pane.paneId, argv);
-  if (started.ok) {
-    return { ok: true, paneId: pane.paneId, tabId: pane.tabId };
-  }
+  const readiness = launcher.createPromptReadiness?.(pane.paneId);
+  try {
+    if (readiness) {
+      const attached = await readiness.attach(signal);
+      if (!attached.ok) {
+        return {
+          ok: false,
+          paneId: pane.paneId,
+          tabId: pane.tabId,
+          error: attached.error,
+        };
+      }
+    }
 
-  // Name rejections are not launch failures: herdr refused before pi ever ran,
-  // and the pane holds nothing but a shell prompt (no scrollback to preserve,
-  // hence the unconditional close). Reported without a pane id so the refusal
-  // is not read as a dead model.
-  //
-  // The two codes get different remedies on purpose: they are distinct failures
-  // and `herdr agent list` is a dead end for a malformed name. Collapsing them
-  // into one message would repeat, one level up, the flattening this whole
-  // change exists to undo.
-  const scoped = herdrAgentName(agent.name, rec.runId);
-  if (started.error === "agent_name_taken") {
-    await launcher.closePane(pane.paneId);
+    const started = await launcher.startAgent(herdrAgentName(agent.name, rec.runId), pane.paneId, argv);
+    if (started.ok) {
+      if (readiness) {
+        const ready = await readiness.wait(signal);
+        if (ready.status === "aborted") {
+          return {
+            ok: false,
+            paneId: pane.paneId,
+            tabId: pane.tabId,
+            error: `Launch of pane ${pane.paneId} was aborted while waiting for prompt readiness.`,
+          };
+        }
+        if (ready.status === "timeout") {
+          return {
+            ok: false,
+            paneId: pane.paneId,
+            tabId: pane.tabId,
+            error: `pi in pane ${pane.paneId} did not become ready for prompts on ${FALLBACK_MODEL_REF} (see that pane's output).`,
+          };
+        }
+      }
+      return { ok: true, paneId: pane.paneId, tabId: pane.tabId };
+    }
+
+    // Name rejections are not launch failures: herdr refused before pi ever ran,
+    // and the pane holds nothing but a shell prompt (no scrollback to preserve,
+    // hence the unconditional close). Reported without a pane id so the refusal
+    // is not read as a dead model.
+    //
+    // The two codes get different remedies on purpose: they are distinct failures
+    // and `herdr agent list` is a dead end for a malformed name. Collapsing them
+    // into one message would repeat, one level up, the flattening this whole
+    // change exists to undo.
+    const scoped = herdrAgentName(agent.name, rec.runId);
+    if (started.error === "agent_name_taken") {
+      await launcher.closePane(pane.paneId);
+      return {
+        ok: false,
+        error:
+          `herdr already has a live agent named "${scoped}" (agent_name_taken), so this child could not register. ` +
+          `Names are unique among live agents; run \`herdr agent list\` to see what holds it.`,
+      };
+    }
+    if (started.error === "invalid_agent_name") {
+      await launcher.closePane(pane.paneId);
+      return {
+        ok: false,
+        error:
+          `herdr rejected the name "${scoped}" as malformed (invalid_agent_name). A name must match ` +
+          `[a-z][a-z0-9_-]{0,31} — at most 32 characters including the "-${rec.runId}" suffix (9). ` +
+          `Rename the agent definition's \`name\` field.`,
+      };
+    }
+
     return {
       ok: false,
-      error:
-        `herdr already has a live agent named "${scoped}" (agent_name_taken), so this child could not register. ` +
-        `Names are unique among live agents; run \`herdr agent list\` to see what holds it.`,
+      paneId: pane.paneId,
+      tabId: pane.tabId,
+      error: `pi in pane ${pane.paneId} did not become interactive on ${FALLBACK_MODEL_REF}${
+        started.error ? ` (herdr said: ${started.error})` : ""
+      } (see that pane's output).`,
     };
+  } finally {
+    await readiness?.close();
   }
-  if (started.error === "invalid_agent_name") {
-    await launcher.closePane(pane.paneId);
-    return {
-      ok: false,
-      error:
-        `herdr rejected the name "${scoped}" as malformed (invalid_agent_name). A name must match ` +
-        `[a-z][a-z0-9_-]{0,31} — at most 32 characters including the "-${rec.runId}" suffix (9). ` +
-        `Rename the agent definition's \`name\` field.`,
-    };
-  }
-
-  return {
-    ok: false,
-    paneId: pane.paneId,
-    tabId: pane.tabId,
-    error: `pi in pane ${pane.paneId} did not become interactive on ${FALLBACK_MODEL_REF}${
-      started.error ? ` (herdr said: ${started.error})` : ""
-    } (see that pane's output).`,
-  };
 }
 
 /**
@@ -864,12 +907,15 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   // a *restarted* parent rebuilds). The launch marker goes in first and comes
   // out only once the launch has settled, so no sweep in between reads the
   // pane-less record as evidence.
+  const launchAbort = new AbortController();
   launchingRunIds.add(rec.runId);
+  launchingAbortControllers.set(rec.runId, launchAbort);
   runs.set(rec.runId, rec);
   try {
-    return await launchRegisteredRun(agent, rec, dir, admission.task, chain);
+    return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal);
   } finally {
     launchingRunIds.delete(rec.runId);
+    launchingAbortControllers.delete(rec.runId);
   }
 }
 
@@ -890,6 +936,7 @@ async function launchRegisteredRun(
   dir: string,
   task: string,
   chain: readonly string[],
+  signal?: AbortSignal,
 ): Promise<SpawnOutcome> {
   // A closure, not an inline comparison: TypeScript keeps `rec.status`
   // narrowed across awaits, and the cancel that changes it happens elsewhere.
@@ -968,7 +1015,11 @@ async function launchRegisteredRun(
   // task accepted. The prompt half is a guard against a lost keypress, not a
   // model check: with a non-empty chain the router registers and pi starts,
   // so an unservable chain fails at the first request, after the prompt is in.
-  const attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain);
+  const attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal);
+  if (signal?.aborted) {
+    await lifecycle.cancel(rec);
+    return abandon(attempt.paneId);
+  }
   // Cancelled mid-launch: the cancel closed nothing, so a pane opened since —
   // even a failed attempt's, normally kept as evidence — is closed here.
   if (superseded()) return abandon(attempt.paneId);
@@ -986,8 +1037,6 @@ async function launchRegisteredRun(
 
   // Deliver the task and verify the turn actually started (see promptAgent in
   // herdr.ts for why the plain form is not enough).
-  await sleep(PROMPT_SETTLE_MS);
-  if (superseded()) return abandon(attempt.paneId);
   const prompted = await promptAgent(attempt.paneId!, task);
   let turnStarted = prompted.ok;
   if (!turnStarted) {
@@ -1955,7 +2004,9 @@ async function dispatchTasks(
         // The lifecycle persists the cancellation before it closes the pane
         // (closing is destructive and can hang or fail; the cancel must stay
         // durable either way). A non-running record does not transition.
-        const observation = await lifecycle.cancel(rec);
+        const cancelPending = lifecycle.cancel(rec);
+        launchingAbortControllers.get(rec.runId)?.abort();
+        const observation = await cancelPending;
         if (observation.transition?.to === "cancelled") {
           // A cancelled health check releases its deferred target: its done
           // notice is what carries the release through the ordinary

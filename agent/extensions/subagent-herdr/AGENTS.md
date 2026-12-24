@@ -18,6 +18,7 @@ gets a run dir under `agent/subagent-runs/`. Line refs were checked on 2026-11-2
 | `release-ledger.ts` | Pi-free wake policy: coalescing (`NOTICE_COALESCE_MS` 1.2 s `:153`), dedup, the health-check/target release pairing (`MAX_DEGRADED_RELEASE_ATTEMPTS` `:187`), and `LIVENESS_BACKSTOP_MS` 60 s (`:167`). Every briefing branch adds the reroute note through `withRerouteNote`. Also `ownsRunningRecord` (`:239`, the child-tick gate) and `renderSpawnsBlock` (`:336`). Its `ReleaseRenderer` (`:440`) is the seam `briefing.ts` implements. Takes `now` and has no timers. Also the query arms' `foreignRunningRecord` (the foreign-and-still-running conjunction) and `undeliverableClause` (the three delivery-refusal reasons, in the order both arms asked them, answering from an observed status when the caller has one) |
 | `parent-proof.ts` | Pi-free running-parent proof for reroutes: `createParentProof(effects)` with the positive-only, TTL-bounded memo, plus `WAKE_PROBE_TIMEOUT_MS`/`PARENT_PROOF_TTL_MS` (re-exported by `index.ts`). Its `completionEvidence` effect is typed `Promise<CompletionEvidence>` from `run-evidence.ts`; its own positives-only, TTL-bounded memo stays separate on purpose — a proof is not a verdict |
 | `herdr.ts` | The only herdr seam, a CLI wrapper (`HERDR_TIMEOUT_MS` 30 s). The measured herdr behaviours are in its header. It also exports the pane primitives that kanban uses |
+| `prompt-readiness.ts` | Event-driven pre-prompt readiness controller (`createPromptReadiness`, `isAgentPromptReady`, `PROMPT_READINESS_TIMEOUT_MS` = 60 s). Reuses `scripts/pi-web/endpoint.ts` and `scripts/pi-web/herdr-socket.ts` (pipe endpoint required; no CLI-only or fixed-sleep fallback): `attach` subscribes to `pane.updated` before `startAgent`, coalesces `agent.get` probes until `screen_detection_skipped === true` and non-empty `agent_session.value`, `wait` races readiness against abort and the 60 s deadline, and idempotent async `close` unsubscribes, closes the socket, and drains any in-flight probe |
 | `child-done.ts` | The child half, loaded with `-e`: `subagent_done`/`subagent_report`/`subagent_ask` (card children only), the answer gate, the truncation continuation, the **pending-spawn deferral** (`agent_end` returns early at `:854`; `subagent_done` refuses at `:749`), the `.exit` sidecar, and the detached notice |
 | `package.json` / `tsconfig.json` | Dev-only `typescript` + `@types/node`, with no `main`/`scripts`/runtime deps. The tsconfig has **no `paths`** |
 
@@ -94,6 +95,7 @@ gets a run dir under `agent/subagent-runs/`. Line refs were checked on 2026-11-2
   from disk" unless its notice is proven collected; `COLLECTED_DONE_IDS` (`briefing.ts:102`) is empty **on purpose** — an `input` hook answering `handled` returns before pi creates
   a message, so a swallowed notice is nowhere on disk, and a briefing header is text a model can also write. The label states what the disk supports (nothing
   proves delivery), never that the block above omitted the verdict: after the deferral a delegating child settles *because* the runs it launched woke it.
+- **Prompt delivery waits for the measured readiness event, never a fixed sleep.** `launchAttempt` calls `readiness.attach(signal)` before `startAgent` (requiring a herdr pipe endpoint via `scripts/pi-web/endpoint.ts` and subscribing to `pane.updated` via `scripts/pi-web/herdr-socket.ts`), then `readiness.wait(signal)` after `startAgent` succeeds, and always runs idempotent async `readiness.close()` in `finally` (unsubscribing, closing the socket, and draining any in-flight `agent.get` probe). Readiness resolves only on `agent.get` returning `screen_detection_skipped === true` with a non-empty `agent_session.value` (`idle`-only status is ignored). Mid-launch `cancel` initiates `lifecycle.cancel(rec)` first and aborts the run's launch controller to wake `wait`; bounded `PROMPT_RECOVERY_ATTEMPTS` Enter recovery stays in place after readiness for stochastic keypress loss.
 
 ## COMMANDS
 
@@ -109,7 +111,7 @@ to fail if that link is missing. An opt-in `paths` entry must be written for the
 
 ### Test harness notes
 
-- `tsconfig.json` `include` omits every `*.test.ts` — `tsc -p tsconfig.json` typechecks only the 11 runtime modules. Tests are never typechecked by this config.
+- `tsconfig.json` `include` omits every `*.test.ts` — `tsc -p tsconfig.json` typechecks only the 12 runtime modules. Tests are never typechecked by this config.
 - `wake.test.ts` has no corresponding `wake.ts` — it is the largest suite and tests `index.ts` factory wiring (`wc -l` when a size is genuinely wanted). Naming trap.
 - Test env isolation is manual: `loadExtensionInDir` repoints `PI_CODING_AGENT_DIR` at a temp dir per test and *leaves it set*, so each suite must capture and restore it or sibling suites in the same process see the wrong env.
 
