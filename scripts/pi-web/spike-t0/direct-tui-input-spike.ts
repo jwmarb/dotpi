@@ -13,9 +13,19 @@
  * Enter, the staging path) and pane.send_keys — and record every push.
  * pane.read before/after proves the input landed in the pane.
  *
+ * LIMITATION (preserved, not resolved here): the input was RPC-STAGED
+ * (pane.send_text / pane.send_keys over the socket), not a physical keyboard
+ * press — this probe therefore proves what staged RPC input does at the wire,
+ * not physical-keyboard behaviour. The owner's browser-only policy stands:
+ * only an explicit browser terminal input path refreshes the lease; output
+ * echo is never human activity.
+ *
  * Also records the production call-site facts for observeTerminalActivity
- * (the human-lease refresh): grep results are printed by the runner, not
- * here; this probe measures the WIRE side only.
+ * (the human-lease refresh): the grep matches are the definition
+ * (queue.ts:117,205), a doc comment (queue.ts:27), test callers
+ * (queue.test.ts:176,184,186,201), and spike-probe comments — no production
+ * caller outside tests; the runner prints the grep, this probe measures the
+ * WIRE side only.
  */
 import net from "node:net";
 import fs from "node:fs";
@@ -125,7 +135,8 @@ async function main(): Promise<void> {
 			anyEventOnStagedInputAlone: (out.pushesAfterStagedInput as string[]).length > 0,
 			eventsAfterEnter: out.pushKinds,
 			inputEventKindExists: false, // schema: SubscriptionEventKind enum has no input variant
-			leaseSignalExists: false,   // observeTerminalActivity has no production caller (measured by grep, recorded in the report)
+			inputEventKindExists: false, // schema: SubscriptionEventKind enum has no input variant
+			leaseSignalExists: false,   // observeTerminalActivity has no production caller outside tests — grep matches are definition, doc comment, queue.test.ts callers, and spike comments (recorded in the report)
 		};
 	} finally {
 		if (sub) { try { sub.destroy(); } catch { /* already gone */ } }
@@ -133,9 +144,11 @@ async function main(): Promise<void> {
 		if (tabId) {
 			try {
 				const close = await oneShot("tab.close", { tab_id: tabId });
-				// a resolved frame is NOT proof: oneShot resolves parsed error frames too.
-				// Proof = the reply carries a result and no error field.
-				tabClosed = close.json !== null && close.json.error === undefined && close.json.result !== undefined;
+				// A resolved frame is NOT proof: oneShot resolves parsed error frames
+				// too. Proof = the reply carries result.type "ok" and no error field
+				// (the real close-reply shape, measured: {"id":…,"result":{"type":"ok"}}).
+				const result = close.json?.result as Record<string, unknown> | undefined;
+				tabClosed = close.json !== null && close.json.error === undefined && result?.type === "ok";
 				out.cleanupCloseRaw = close.raw;
 			} catch { tabClosed = false; }
 		}

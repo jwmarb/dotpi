@@ -17,7 +17,9 @@
  *      and a tag outside the 64 KiB tail all return undefined — the caller
  *      cannot tell them apart (owner decision recorded, not resolved here);
  *   7. the real session files: last-touch recovery, env-only shape, sidecar cache.
- * Remote test-tree cleanup runs in finally. Ends with stopAll().
+ * Remote test-tree cleanup runs in finally and is PROVEN (rm exit code 0 plus a
+ * follow-up `test -e` absence check, both retained); the refusal cases are
+ * self-checking assertions, not records. Ends with stopAll().
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -111,24 +113,61 @@ async function main(): Promise<void> {
 			out.execDepth2AbsentProof = { checkedPath: `${dir}/a/b`, present: lsStdout.includes(`${dir}/a/b`), lines: lsStdout.trim().split("\n").filter(Boolean) };
 
 			// 6. refusal/error cases the fixture claims
+			// 6. refusal/error cases the fixture claims — SELF-CHECKING: the expected
+			// error must be asserted, and an unexpected success fails the probe.
+			const refusals: Record<string, unknown> = {};
 			let outsideRootError: string | null = null;
-			try { await ops.readFile("/home/joseph/definitely-outside-t0fix"); } catch (err) { outsideRootError = String(err); }
-			out.refusals = { outsideRoot: { path: "/home/joseph/definitely-outside-t0fix", error: outsideRootError } };
+			let outsideRootSucceeded = false;
+			try { await ops.readFile("/home/joseph/definitely-outside-t0fix"); outsideRootSucceeded = true; } catch (err) { outsideRootError = String(err); }
+			const outsideRootExpected = "is outside the roots this session can reach";
+			refusals.outsideRoot = {
+				path: "/home/joseph/definitely-outside-t0fix",
+				error: outsideRootError,
+				unexpectedlySucceeded: outsideRootSucceeded,
+				expectedErrorContains: outsideRootExpected,
+				pass: !outsideRootSucceeded && outsideRootError !== null && outsideRootError.includes(outsideRootExpected),
+			};
 			// execCwdMustExist: a cwd that MAPS into the root but does not exist
 			// remotely must fail at spawn (the fixture's claimed error), not at the
 			// path gate. A local path under localCwd maps into the target's cwd.
 			let execCwdError: string | null = null;
-			try { await ops.exec({ command: "true", cwd: path.join(localDir, "no-such-dir"), timeoutSec: 10, onData: () => undefined }); } catch (err) { execCwdError = String(err); }
-			out.refusals.execCwdMustExist = { cwd: path.join(localDir, "no-such-dir"), error: execCwdError };
+			let execCwdSucceeded = false;
+			try { await ops.exec({ command: "true", cwd: path.join(localDir, "no-such-dir"), timeoutSec: 10, onData: () => undefined }); execCwdSucceeded = true; } catch (err) { execCwdError = String(err); }
+			const execCwdExpected = "failed to spawn bash: No such file or directory (os error 2)";
+			refusals.execCwdMustExist = {
+				cwd: path.join(localDir, "no-such-dir"),
+				error: execCwdError,
+				unexpectedlySucceeded: execCwdSucceeded,
+				expectedErrorContains: execCwdExpected,
+				pass: !execCwdSucceeded && execCwdError !== null && execCwdError.includes(execCwdExpected),
+			};
+			out.refusals = refusals;
+			if (!refusals.outsideRoot || !(refusals.outsideRoot as { pass: boolean }).pass || !(refusals.execCwdMustExist as { pass: boolean }).pass) {
+				out.refusalVerdict = "FAIL — a refusal did not produce its expected error";
+				process.exitCode = 1;
+			} else {
+				out.refusalVerdict = "PASS — both refusals asserted their expected errors";
+			}
 		} else {
 			out.verdict = "no ready tunnel after 150 s — RemoteOps surface stays source-measured";
 		}
 	} finally {
 		// cleanup — finally, so a failure mid-probe leaves no remote artifacts
+		// cleanup — finally, so a failure mid-probe leaves no remote artifacts.
+		// W1: exec can RESOLVE with a nonzero exit or a timeout, so the flag is
+		// set only when the rm exit code is 0 AND a follow-up `test -e` proves
+		// the path is gone; both pieces of evidence are retained.
 		if (ops && remoteDir) {
-			try { await ops.exec({ command: `rm -rf '${remoteDir}'`, cwd: process.cwd(), timeoutSec: 20, onData: () => undefined }); out.cleanup = { remoteTreeRemoved: true }; }
+			try {
+				const rm = await ops.exec({ command: `rm -rf '${remoteDir}'`, cwd: process.cwd(), timeoutSec: 20, onData: () => undefined });
+				let absentStdout = "";
+				const probe = await ops.exec({ command: `test -e '${remoteDir}' && echo PRESENT || echo ABSENT`, cwd: process.cwd(), timeoutSec: 20, onData: (b) => { absentStdout += b.toString("utf8"); } });
+				const gone = rm.exitCode === 0 && probe.exitCode === 0 && absentStdout.trim() === "ABSENT";
+				out.cleanup = { remoteTreeRemoved: gone, rmExitCode: rm.exitCode, probeExitCode: probe.exitCode, probeOutput: absentStdout.trim(), checkedPath: remoteDir };
+			}
 			catch (err) { out.cleanup = { remoteTreeRemoved: false, error: String(err) }; }
 		}
+		if (out.cleanup && (out.cleanup as { remoteTreeRemoved?: boolean }).remoteTreeRemoved !== true) process.exitCode = 1;
 		if (synthDir) { try { fs.rmSync(synthDir, { recursive: true, force: true }); } catch { /* best effort */ } }
 	}
 

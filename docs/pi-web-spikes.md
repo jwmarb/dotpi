@@ -380,7 +380,10 @@ observed true); no product code touched.
   with output, because neither fires for input. Output/revision polling must NOT call
   `observeTerminalActivity`; only an explicit browser keystroke/injection path (Task 5's
   terminal input) may refresh the lease. Measured: `observeTerminalActivity`
-  (scripts/pi-web/queue.ts:205) has NO production caller — only `queue.test.ts` calls it.
+  (scripts/pi-web/queue.ts:205) has NO production caller outside tests — the recursive grep
+  matches are the definition (queue.ts:117,205), a doc comment (queue.ts:27), test callers
+  (queue.test.ts:176,184,186,201), and spike-probe comments; comments and test callers are
+  not production callers.
   Terminal input is owned by Task 5; the direct-TUI limitation (a daemon cannot see
   herdr-level keystrokes made outside the UI) is marked for owner approval. **Direct-TUI
   probe (fix round 2, `scripts/pi-web/spike-t0/direct-tui-input-spike.ts`):** a disposable
@@ -390,10 +393,11 @@ observed true); no product code touched.
   before/after proved the input landed (57→74 chars). Measured negative evidence: direct
   human input yields no usable event beyond its output echo and no lease signal (the schema's
   `SubscriptionEventKind` enum has no input variant; `observeTerminalActivity` has no
-  production caller). Remaining owner decision, precisely: whether the output echo of a
-  staged line counts as human activity for lease purposes, or the lease is refreshed ONLY by
-  the explicit browser input path (Task 5) — at the wire level the echo is indistinguishable
-  from program output.
+  production caller outside tests). OWNER DECISION (binding, fix round 3): the lease is
+  refreshed ONLY by the explicit browser terminal input path (Task 5); the output echo of a
+  staged line is NEVER human activity. LIMITATION (preserved): the probe's input was
+  RPC-STAGED (pane.send_text/pane.send_keys over the socket), not a physical keyboard press
+  — it proves what staged RPC input does at the wire, not physical-keyboard behaviour.
 - **Shell Enter:** `pane.send_text` with a trailing `\n` does NOT execute (the newline is
   delivered literally; PowerShell shows a `>>` continuation). `pane.send_text` (stage) +
   `pane.send_keys ["enter"]` (submit) DOES execute. Same split as the pi composer headline.
@@ -447,7 +451,10 @@ observed true); no product code touched.
   Authoritative recovery: `recoverTagFromSessionFile` (session-env.ts:228, 64 KiB tail,
   last decodable entry; measured live, including last-touch over an earlier host tag).
   `SessionEnvTag {env, host?, at?, legacy?}` — the ENV-ONLY shape `{env:"local",at}` is
-  valid (measured); a host tag keeps `host`; no-env is rejected; no tag → legacy local.
+  valid (measured); a host tag keeps `host`; no-env is rejected; no tag → the CURRENT SOURCE
+  fallback writes a legacy-local row, but that is NOT the approved rule — the owner-approved
+  rule (binding, fix round 3) is unknown/refuse for undefined recovery with no local
+  fallback; only an explicit `env:"local"` tag is local/legacy.
   `tag.host` → `opsFor(host)` (the single path-policy gate). **Measured END TO END (fix
   round 2):** a session file whose LAST `pi-session-env` entry carries a host tag is recovered
   with `recoverTagFromSessionFile`, and the RECOVERED `tag.host` — not the ready host name —
@@ -455,11 +462,16 @@ observed true); no product code touched.
   14-op surface. The session cwd is the root (local `process.cwd()`, or `remoteCwdOf(host)`
   in remote mode). No second mapper needed. **Recovery boundaries (measured):** `undefined`
   is returned for three indistinguishable causes — genuinely absent tag, read failure, and a
-  tag older than the 64 KiB tail — so the unknown-versus-legacy-local rule is an explicit
-  OWNER decision (current source behaviour: undefined → the caller writes the legacy-local
-  row). Refusals exercised live: a path outside the roots is refused by the path gate, and an
-  exec cwd that maps into the root but does not exist remotely fails at spawn with
-  'failed to spawn bash: No such file or directory (os error 2)'.
+  tag older than the 64 KiB tail — so the unknown-versus-legacy-local rule was an explicit
+  OWNER decision, now BINDING (fix round 3): undefined → UNKNOWN, REFUSE, no local fallback;
+  only an explicit `env:"local"` tag is local/legacy. The current source behaviour
+  (undefined → the caller writes the legacy-local row) is the fallback being replaced.
+  Refusals exercised live and SELF-CHECKING (fix round 3): a path outside the roots is
+  refused by the path gate with the expected "is outside the roots this session can reach"
+  error, and an exec cwd that maps into the root but does not exist remotely fails at spawn
+  with 'failed to spawn bash: No such file or directory (os error 2)' — both asserted, and an
+  unexpected success fails the probe. Remote-tree cleanup is likewise PROVEN: rm exit code 0
+  plus a follow-up `test -e` absence check, both retained in the output.
 - **File-read cap:** `MAX_SINGLE_FRAME_BYTES` = 786,336 bytes (confirmed from
   `remote-protocol.ts`: `floor(((1<<20)-128)*3/4)`), matching the plan's stated cap.
 
@@ -474,11 +486,15 @@ observed true); no product code touched.
 - The human-lease refresh path is recorded as a consequence (no herdr input event exists),
   not as a working daemon integration — terminal input is owned by Task 5. The direct-TUI
   probe (fix round 2) measured the negative evidence: direct human input produces no usable
-  event beyond its output echo and no lease signal. The remaining owner decision is precise:
-  whether the output echo of a staged line counts as human activity for lease purposes, or
-  the lease is refreshed ONLY by the explicit browser input path (Task 5).
+  event beyond its output echo and no lease signal. OWNER DECISION (binding, fix round 3):
+  the lease is refreshed ONLY by the explicit browser terminal input path (Task 5); the
+  output echo of a staged line is never human activity. The probe's input was RPC-STAGED, not
+  a physical keyboard press — the physical-keyboard proof is not claimed.
 - **Text-snapshot diffing is verified only for the tested cases** (fix round 2 pure probe,
   `scripts/pi-web/spike-t0/text-snapshot-diff-spike.ts`: prefix append, overlapping
   snapshots, truncation, non-prefix reset, idempotence, empty accumulator — 6/6 pass, plus a
-  chained append→overlap→truncate→reset sequence). It is NOT a claim that general text
-  diffing is verified; the daemon adapter must implement exactly this rule.
+  chained append→append→overlap-append→reset sequence whose expected outcomes AND resulting
+  text are asserted in the probe and part of its pass/fail exit status). The exact rule, as
+  implemented and documented: prefix append; strict-suffix truncation replacement;
+  otherwise longest suffix/prefix overlap append; non-overlap reset. It is NOT a claim that
+  general text diffing is verified; the daemon adapter must implement exactly this rule.

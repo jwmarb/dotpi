@@ -12,9 +12,11 @@
  *     - if it overlaps the accumulated text's tail (the snapshot window
  *       slid: new text shares a suffix/prefix overlap with what we have) →
  *       append only the non-overlapping remainder;
- *     - if it is SHORTER than the accumulated text and is a prefix of it
- *       (truncation: the buffer window moved off the front) → the accumulated
- *       text is replaced by the snapshot (front truncation);
+ *     - if it is SHORTER than the accumulated text and is a STRICT SUFFIX of
+ *       it (truncation: the buffer window moved off the front and nothing new
+ *       arrived) → the accumulated text is REPLACED by the snapshot (front
+ *       truncation); this is the exact rule implemented below —
+ *       accumulated.endsWith(snapshot) && snapshot.length < accumulated.length;
  *     - if neither holds (non-prefix reset: the pane was cleared / a new
  *       program took over) → reset the accumulator to the snapshot.
  *
@@ -67,14 +69,23 @@ const results = cases.map((c) => {
 	return { name: c.name, pass, gotOutcome: got.outcome, gotText: got.text, expectedOutcome: c.expect.outcome };
 });
 
-// chained sequence: append → overlap → truncate → reset, each step fed the previous result
+// chained sequence: append → append → overlap-append → reset, each step fed the
+// previous result. The expected outcomes are asserted and part of the exit status.
 let acc = "";
 const chain: Array<{ step: string; outcome: DiffOutcome; text: string }> = [];
+const expectedChain: Array<{ step: string; outcome: DiffOutcome; text: string }> = [
+	{ step: "a\n", outcome: "append", text: "a\n" },
+	{ step: "a\nb\n", outcome: "append", text: "a\nb\n" },
+	{ step: "b\nc\n", outcome: "overlap-append", text: "a\nb\nc\n" },
+	{ step: "z\n", outcome: "reset", text: "z\n" },
+];
 for (const snap of ["a\n", "a\nb\n", "b\nc\n", "z\n"]) {
 	const r = diffSnapshot(acc, snap);
 	acc = r.text;
 	chain.push({ step: snap, outcome: r.outcome, text: acc });
 }
-
-console.log(JSON.stringify({ cases: results, allPass: results.every((r) => r.pass), chain }, null, 2));
-if (!results.every((r) => r.pass)) process.exit(1);
+const chainPass = chain.length === expectedChain.length && chain.every((c, i) =>
+	c.step === expectedChain[i].step && c.outcome === expectedChain[i].outcome && c.text === expectedChain[i].text);
+const allPass = results.every((r) => r.pass) && chainPass;
+console.log(JSON.stringify({ cases: results, allPass, chain, chainPass, expectedChain }, null, 2));
+if (!allPass) process.exit(1);
