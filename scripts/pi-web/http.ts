@@ -165,6 +165,13 @@ export interface Events {
 	ring: ReplayRing;
 }
 
+/** An additive, authenticated `/api/*` extension. Runs only after the auth gate
+ * and after the built-in routes, so it can never shadow them. Returning
+ * `undefined` passes the request on to the next extension (or the 404). */
+export interface ApiExtension {
+	route(req: Request, url: URL, path: string): Promise<Response | undefined>;
+}
+
 export interface AppDeps {
 	/** The live token (root-equivalent); `null` when none is enrolled yet. */
 	token(): string | null;
@@ -178,6 +185,8 @@ export interface AppDeps {
 	exchangeCode(code: string): { ok: boolean; reason?: string };
 	health(): { daemonVersion: string; webhookFailures: number };
 	log?(message: string): void;
+	/** Additive authenticated API extensions, tried after the built-in routes. */
+	extensions?: readonly ApiExtension[];
 }
 
 /** The POST control name for a path, or null when the path is not a control. */
@@ -303,6 +312,10 @@ async function routeApiInner(deps: AppDeps, req: Request, url: URL, path: string
 		const result = await runControl(deps, control, pane, body);
 		if (!result.ok) return withCors(json(422, { error: result.code, reason: result.reason ?? "" }), cors);
 		return withCors(json(200, result), cors);
+	}
+	for (const extension of deps.extensions ?? []) {
+		const res = await extension.route(req, url, path);
+		if (res !== undefined) return withCors(res, cors);
 	}
 	return withCors(json(404, { error: "not-found" }), cors);
 }

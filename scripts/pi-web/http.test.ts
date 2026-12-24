@@ -7,8 +7,8 @@
  */
 import { describe, expect, test } from "bun:test";
 
-import { createApp, corsHeaders, redact, ReplayRing, sseFrame } from "./http.js";
-import type { AppDeps, BunServerLike, ControlResult, Controls } from "./http.js";
+import { createApp, corsHeaders, json, redact, ReplayRing, sseFrame } from "./http.js";
+import type { ApiExtension, AppDeps, BunServerLike, ControlResult, Controls } from "./http.js";
 import type { PaneState } from "./http.js";
 
 const TOKEN = "0123456789abcdef0123456789abcdef";
@@ -443,6 +443,38 @@ describe("no secret logging (redaction)", () => {
 		expect(joined).not.toContain(TOKEN);
 		expect(joined).not.toContain("SECRETSESSION");
 		expect(joined).not.toContain("SECRET PROMPT TEXT");
+	});
+});
+
+describe("API extensions (authenticated extension seam)", () => {
+	test("extensions are auth-gated and additive: /api/test is 401 without a token, 200 with one, and /api/sessions keeps its {panes} shape", async () => {
+		let routeCalls = 0;
+		const extension: ApiExtension = {
+			route: async (_req, _url, path) => {
+				routeCalls++;
+				if (path === "/api/test") return json(200, { extension: true });
+				return undefined;
+			},
+		};
+		const { deps } = makeDeps({
+			extensions: [extension],
+			sessions: async () => ({ panes: [{ pane: "w1:p1" }] }),
+		});
+		const app = createApp(deps);
+
+		const noToken = await app(new Request("http://h/api/test"), fakeServer());
+		expect(noToken.status).toBe(401);
+		expect(routeCalls).toBe(0); // auth gates BEFORE the extension runs
+
+		const authed = await app(new Request("http://h/api/test", { headers: bearer(TOKEN) }), fakeServer());
+		expect(authed.status).toBe(200);
+		expect(await authed.json()).toEqual({ extension: true });
+		expect(routeCalls).toBe(1);
+
+		const sessions = await app(new Request("http://h/api/sessions", { headers: bearer(TOKEN) }), fakeServer());
+		expect(sessions.status).toBe(200);
+		expect(await sessions.json()).toEqual({ panes: [{ pane: "w1:p1" }] });
+		expect(routeCalls).toBe(1); // the existing route is handled before extensions
 	});
 });
 
