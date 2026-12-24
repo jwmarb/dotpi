@@ -1836,3 +1836,68 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 		}
 	});
 });
+
+describe("serve() wires the terminal transport (Task 5)", () => {
+	test("POST /api/terminal/input sends pane.send_text with no D10 gate", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", agent_status: "working" }])],
+			replies: { "pane.send_text": { ok: true, result: { type: "ok" } } },
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/input", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ pane: "w5:p61", text: "echo hi" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			expect(ctx.rec.calls.filter((c) => c.method === "pane.send_text")).toEqual([{ method: "pane.send_text", params: { pane_id: "w5:p61", text: "echo hi" } }]);
+		});
+	});
+
+	test("GET /api/terminal/read reads result.read.text via recent_unwrapped", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", agent_status: "idle" }])],
+			replies: { "pane.read": { ok: true, result: { type: "pane_read", read: { pane_id: "w5:p61", source: "recent_unwrapped", text: "PS> ", revision: 0, truncated: false } } } },
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/read?pane=w5:p61", { headers: { authorization: `Bearer ${app.token()!}` } }), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({ text: "PS> ", source: "recent_unwrapped" });
+			const reads = ctx.rec.calls.filter((c) => c.method === "pane.read");
+			expect(reads.at(-1)?.params).toEqual({ pane_id: "w5:p61", source: "recent_unwrapped" });
+		});
+	});
+
+	test("POST /api/terminal/create with no matching terminal calls tab.create and returns reply IDs", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent: "pi", agent_status: "idle", agent_session: { value: "s.jsonl" } }])],
+			replies: { "tab.create": { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9", workspace_id: "w5" }, root_pane: { pane_id: "w5:p9" } } } },
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/create", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ workspaceId: "w5", cwd: "C:\\x", label: "term" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+			expect(ctx.rec.calls.filter((c) => c.method === "tab.create")).toEqual([{ method: "tab.create", params: { workspace_id: "w5", cwd: "C:\\x", label: "term", focus: false } }]);
+			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("agent.start");
+		});
+	});
+
+	test("POST /api/terminal/create reuses an existing terminal pane in the same workspace/cwd", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([
+				{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent: "pi", agent_status: "idle", agent_session: { value: "s.jsonl" } },
+				{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent_status: "idle" },
+			])],
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/create", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ workspaceId: "w5", cwd: "C:\\x", label: "term" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p61" });
+			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("tab.create");
+		});
+	});
+});

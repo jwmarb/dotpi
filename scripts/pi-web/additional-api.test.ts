@@ -137,3 +137,122 @@ describe("/api/sessions — unchanged by the workspace API", () => {
 		expect(built.panes.map((r) => r.pane)).toEqual(["w5:p1", "w5:p61", "w5:p65"]);
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Terminal routes (Task 5) — authenticated, no D10 gate
+// ---------------------------------------------------------------------------
+
+import type { AdditionalApiDeps } from "./additional-api.js";
+import type { TerminalRead } from "./terminal.js";
+
+function makeTerminalDeps(calls: { input: unknown[]; create: unknown[]; read: unknown[]; attach: string[] }, overrides: Partial<AdditionalApiDeps> = {}): AppDeps {
+	return {
+		token: () => TOKEN,
+		trust: "mesh",
+		sessions: async () => ({ panes: [] }),
+		transcript: async (session: string) => ({ session, entries: [] }),
+		paneState: async () => ({ status: "working", pending: false }),
+		controls,
+		events: { subscribe: () => () => {}, ring: new ReplayRing(200) },
+		exchangeCode: () => ({ ok: false, reason: "invalid code" }),
+		health: () => ({ daemonVersion: "1.2.3", webhookFailures: 0 }),
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => payload,
+				terminalInput: async (pane, body) => { calls.input.push({ pane, body }); return { ok: true }; },
+				terminalCreate: async (options) => { calls.create.push(options); return { workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" }; },
+				terminalRead: async (paneId, source) => { calls.read.push({ paneId, source }); return { text: "PS> ", source, revision: 0, truncated: false } as TerminalRead; },
+				attachTerminalOutput: (paneId) => { calls.attach.push(paneId); },
+				...overrides,
+			}),
+		],
+	};
+}
+
+describe("terminal routes — authenticated, bypass the Pi D10 matrix", () => {
+	test("all three routes require auth and never run their deps without a token", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls));
+		for (const req of [
+			new Request("http://h/api/terminal/input", { method: "POST", body: JSON.stringify({ pane: "w5:p1", text: "x" }) }),
+			new Request("http://h/api/terminal/create", { method: "POST", body: JSON.stringify({ cwd: "C:\\x", label: "term" }) }),
+			new Request("http://h/api/terminal/read?pane=w5:p1"),
+		]) {
+			expect((await app(req, fakeServer())).status).toBe(401);
+		}
+		expect(calls).toEqual({ input: [], create: [], read: [], attach: [] });
+	});
+
+	test("POST /api/terminal/input forwards text and attaches output, even while working", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const res = await createApp(makeTerminalDeps(calls))(
+			new Request("http://h/api/terminal/input", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w5:p1", text: "echo hi" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(calls.input).toEqual([{ pane: "w5:p1", body: { pane: "w5:p1", text: "echo hi" } }]);
+		expect(calls.attach).toEqual(["w5:p1"]);
+	});
+
+	test("POST /api/terminal/input forwards keys and maps a refusal to 422", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls, { terminalInput: async () => ({ ok: false, code: "lease-held", reason: "held" }) }));
+		const res = await app(new Request("http://h/api/terminal/input", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w5:p1", keys: ["enter"] }) }), fakeServer());
+		expect(res.status).toBe(422);
+		expect(await res.json()).toMatchObject({ error: "lease-held" });
+		expect(calls.attach).toEqual([]);
+	});
+
+	test("POST /api/terminal/create forwards options and attaches the new pane", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const res = await createApp(makeTerminalDeps(calls))(
+			new Request("http://h/api/terminal/create", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ workspaceId: "w5", cwd: "C:\\x", label: "term" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+		expect(calls.create).toEqual([{ workspaceId: "w5", cwd: "C:\\x", label: "term" }]);
+		expect(calls.attach).toEqual(["w5:p9"]);
+	});
+
+	test("POST /api/terminal/create without cwd or label is 400", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const res = await createApp(makeTerminalDeps(calls))(
+			new Request("http://h/api/terminal/create", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ label: "term" }) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(400);
+		expect(calls.create).toEqual([]);
+	});
+
+	test("GET /api/terminal/read defaults to recent_unwrapped and attaches output", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const res = await createApp(makeTerminalDeps(calls))(
+			new Request("http://h/api/terminal/read?pane=w5:p1", { headers: bearer(TOKEN) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ text: "PS> ", source: "recent_unwrapped" });
+		expect(calls.read).toEqual([{ paneId: "w5:p1", source: "recent_unwrapped" }]);
+		expect(calls.attach).toEqual(["w5:p1"]);
+	});
+
+	test("GET /api/terminal/read honours an explicit source and rejects a bad one", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls));
+		const ok = await app(new Request("http://h/api/terminal/read?pane=w5:p1&source=visible", { headers: bearer(TOKEN) }), fakeServer());
+		expect(ok.status).toBe(200);
+		expect(calls.read.at(-1)).toEqual({ paneId: "w5:p1", source: "visible" });
+		const bad = await app(new Request("http://h/api/terminal/read?pane=w5:p1&source=recent-unwrapped", { headers: bearer(TOKEN) }), fakeServer());
+		expect(bad.status).toBe(400);
+	});
+
+	test("GET /api/terminal/read without pane is 400; a throwing read dep is 422", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls, { terminalRead: async () => { throw Object.assign(new Error("pane_not_found: gone"), { code: "pane_not_found" }); } }));
+		expect((await app(new Request("http://h/api/terminal/read", { headers: bearer(TOKEN) }), fakeServer())).status).toBe(400);
+		const res = await app(new Request("http://h/api/terminal/read?pane=w5:p1", { headers: bearer(TOKEN) }), fakeServer());
+		expect(res.status).toBe(422);
+		expect(await res.json()).toMatchObject({ error: "pane_not_found" });
+	});
+});

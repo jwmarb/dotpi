@@ -1,25 +1,112 @@
 /**
  * additional-api — additive, authenticated `/api/*` extensions.
  *
- * Each extension runs only after the auth gate and after the built-in routes
- * (`http.ts`'s `ApiExtension` seam), so it can never shadow an existing
- * endpoint. This module owns only `GET /api/workspaces`; anything else
- * returns `undefined` and falls through to the next extension or the 404.
+ * Each extension runs only after the auth gate and after the built-in
+ * routes (`http.ts`'s `ApiExtension` seam), so it can never shadow an
+ * existing endpoint. This module owns `GET /api/workspaces` plus the
+ * Task 5 terminal transport (`POST /api/terminal/input`,
+ * `POST /api/terminal/create`, `GET /api/terminal/read`). Terminal
+ * routes deliberately bypass the Pi D10 matrix: they are not in
+ * `http.ts`'s `CONTROL_ROUTES`, and non-Pi input must never be gated
+ * by a Pi pane's state. Anything else returns `undefined` and falls
+ * through to the next extension or the 404.
  *
  * @module scripts/pi-web/additional-api
  */
-import { json } from "./http.js";
-import type { ApiExtension } from "./http.js";
+import { badRequest, json } from "./http.js";
+import type { ApiExtension, ControlResult } from "./http.js";
+import type { TerminalInputBody, TerminalRead, TerminalReadSource } from "./terminal.js";
 import type { WorkspacePayload } from "./workspace.js";
 
 export interface AdditionalApiDeps {
 	workspace(): Promise<WorkspacePayload>;
+	/** Inject one terminal input (terminal.ts `injectTerminalInput`). */
+	terminalInput?(pane: string, body: TerminalInputBody): Promise<ControlResult>;
+	/** Create (or reuse) a terminal pane (daemon wiring). */
+	terminalCreate?(options: { workspaceId?: string; cwd: string; label: string; host?: string }): Promise<{ workspaceId: string; tabId: string; paneId: string }>;
+	/** Read one pane (terminal.ts `readTerminalPane`). */
+	terminalRead?(paneId: string, source: TerminalReadSource): Promise<TerminalRead>;
+	/** Start 500 ms `terminal.output` streaming for a pane (daemon wiring). */
+	attachTerminalOutput?(paneId: string): void;
+}
+
+const READ_SOURCES: ReadonlySet<string> = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
+
+async function readBody(req: Request): Promise<Record<string, unknown> | null> {
+	try {
+		const parsed = await req.json();
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+/** A thrown terminal dep error is a structured 422, never a 500. */
+function thrownError(err: unknown): Response {
+	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "terminal-failed";
+	return json(422, { error: code, reason: err instanceof Error ? err.message : "terminal operation failed" });
 }
 
 export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 	return {
-		async route(_req, _url, path) {
-			if (path === "/api/workspaces" && _req.method === "GET") return json(200, await deps.workspace());
+		async route(req, url, path) {
+			if (path === "/api/workspaces" && req.method === "GET") return json(200, await deps.workspace());
+
+			if (path === "/api/terminal/input" && req.method === "POST") {
+				if (!deps.terminalInput) return undefined;
+				const body = (await readBody(req)) ?? {};
+				const pane = typeof body.pane === "string" ? body.pane : "";
+				if (!pane) return badRequest("missing pane");
+				const hasText = typeof body.text === "string";
+				const hasKeys = Array.isArray(body.keys) && body.keys.every((k) => typeof k === "string");
+				if (hasText === hasKeys) return badRequest("terminal input needs exactly one of text or keys");
+				const inputBody: TerminalInputBody = hasText ? { pane, text: body.text as string } : { pane, keys: body.keys as string[] };
+				let result: ControlResult;
+				try {
+					result = await deps.terminalInput(pane, inputBody);
+				} catch (err) {
+					return thrownError(err);
+				}
+				if (!result.ok) return json(422, { error: result.code, reason: result.reason ?? "" });
+				deps.attachTerminalOutput?.(pane);
+				return json(200, result);
+			}
+
+			if (path === "/api/terminal/create" && req.method === "POST") {
+				if (!deps.terminalCreate) return undefined;
+				const body = (await readBody(req)) ?? {};
+				if (typeof body.cwd !== "string" || body.cwd.length === 0 || typeof body.label !== "string" || body.label.length === 0) {
+					return badRequest("terminal create needs cwd and label");
+				}
+				const options: { workspaceId?: string; cwd: string; label: string; host?: string } = { cwd: body.cwd, label: body.label };
+				if (typeof body.workspaceId === "string" && body.workspaceId.length > 0) options.workspaceId = body.workspaceId;
+				if (typeof body.host === "string" && body.host.length > 0) options.host = body.host;
+				let created: { workspaceId: string; tabId: string; paneId: string };
+				try {
+					created = await deps.terminalCreate(options);
+				} catch (err) {
+					return thrownError(err);
+				}
+				deps.attachTerminalOutput?.(created.paneId);
+				return json(200, created);
+			}
+
+			if (path === "/api/terminal/read" && req.method === "GET") {
+				if (!deps.terminalRead) return undefined;
+				const paneId = url.searchParams.get("pane") ?? url.searchParams.get("paneId") ?? "";
+				if (!paneId) return badRequest("missing ?pane=");
+				const source = url.searchParams.get("source") ?? "recent_unwrapped";
+				if (!READ_SOURCES.has(source)) return badRequest(`unknown ?source= ${source}`);
+				let read: TerminalRead;
+				try {
+					read = await deps.terminalRead(paneId, source as TerminalReadSource);
+				} catch (err) {
+					return thrownError(err);
+				}
+				deps.attachTerminalOutput?.(paneId);
+				return json(200, read);
+			}
+
 			return undefined;
 		},
 	};

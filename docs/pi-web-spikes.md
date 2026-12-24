@@ -498,3 +498,33 @@ observed true); no product code touched.
   implemented and documented: prefix append; strict-suffix truncation replacement;
   otherwise longest suffix/prefix overlap append; non-overlap reset. It is NOT a claim that
   general text diffing is verified; the daemon adapter must implement exactly this rule.
+
+## Task 5 — verified terminal transport (implemented from the Task 0 gate)
+
+- **Read:** socket `pane.read` with `source: "recent_unwrapped"` (underscore);
+  the CLI arm maps it to `--source recent-unwrapped` (dash). Text is read
+  only from `result.read.text`; a reply at `result.text`, with a
+  non-string text, or with a non-`pane_read` result is refused as
+  `malformed_pane_read`, never guessed.
+- **Output streaming:** `pane.output_matched` is snapshot-only and
+  match-driven, and `revision` stayed 0 at every observation point, so
+  neither drives continuous output. `terminal-output.ts` polls
+  `pane.read` every 500 ms per attached pane and diffs the text with
+  the verified rule above (prefix append; strict-suffix truncation
+  replacement before overlap; longest suffix/prefix overlap append;
+  otherwise reset). `revision` is carried through when present but is
+  never a delta key, and output/text snapshots never call
+  `observeTerminalActivity`.
+- **Input:** exactly one `pane.send_text {pane_id, text}` (no implicit
+  Enter — a trailing `\n` is literal) or one `pane.send_keys
+  {pane_id, keys}`, under the existing per-pane queue lease. Explicit
+  browser input calls `queue.observeTerminalActivity` first, then takes
+  the observed lease; a refused acquire returns `lease-held` with zero
+  socket calls and the lease is released in `finally`. Non-Pi input
+  never goes through the Pi D10 matrix. **Limitation:** direct-TUI
+  (physical) input has no herdr event and cannot refresh the lease —
+  only the explicit browser path does.
+- **Create:** `tab.create {workspace_id?, cwd, label, focus: false}`;
+  IDs come from `result.root_pane.pane_id` / `result.tab.*`. No
+  `agent.start`, no daemon-owned shell. An existing `kind: "terminal"`
+  pane in the same workspace/cwd/host is reused first.

@@ -150,6 +150,17 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		expect(cliArgsFor("pane.close", P.paneClose!)).toEqual(["pane", "close", "w5:p5"]);
 		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "pi-web", "--cwd", "C:\\x", "--no-focus"]);
 		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
+		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
+	});
+
+	test("pane.read maps the socket source spelling to the CLI spelling (spike)", () => {
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "recent_unwrapped" })).toEqual(["pane", "read", "w5:p1", "--source", "recent-unwrapped"]);
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "recent" })).toEqual(["pane", "read", "w5:p1", "--source", "recent"]);
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "visible" })).toEqual(["pane", "read", "w5:p1", "--source", "visible"]);
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "detection" })).toEqual(["pane", "read", "w5:p1", "--source", "detection"]);
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1" })).toEqual(["pane", "read", "w5:p1"]);
+		expect(cliArgsFor("pane.read", { source: "recent" })).toBeNull();
+		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "recent-unwrapped" })).toBeNull(); // CLI spelling is not a socket source
 	});
 
 	test("missing required params and unmapped methods produce null — no invented verbs", () => {

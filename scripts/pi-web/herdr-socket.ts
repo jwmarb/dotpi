@@ -271,6 +271,18 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 			const paneId = str(params, "pane_id");
 			return paneId ? ["pane", "get", paneId] : null;
 		}
+		case "pane.read": {
+			// Spike-gated (Task 0): CLI `--source` uses dashes —
+			// `recent-unwrapped`, where the socket enum is `recent_unwrapped`.
+			// Any other spelling has no CLI arm, rather than a guessed one.
+			const paneId = str(params, "pane_id");
+			if (!paneId) return null;
+			const source = str(params, "source");
+			if (source !== null && source !== "visible" && source !== "recent" && source !== "recent_unwrapped" && source !== "detection") return null;
+			const args = ["pane", "read", paneId];
+			if (source) args.push("--source", source === "recent_unwrapped" ? "recent-unwrapped" : source);
+			return args;
+		}
 		case "pane.send_text": {
 			const paneId = str(params, "pane_id");
 			const text = typeof params.text === "string" ? params.text : null;

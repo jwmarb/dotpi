@@ -1,0 +1,125 @@
+/**
+ * terminal-output — spike-gated terminal streaming by text-snapshot polling.
+ *
+ * `pane.output_matched` is the only subscribable output event and it is
+ * match-driven (it carries a full `recent_unwrapped` snapshot, not a
+ * delta), and `revision` stayed 0 at every spike observation point, so
+ * neither can drive continuous output. This tracker polls `pane.read`
+ * (through the injected `TerminalOutputSource`) every 500 ms per
+ * attached pane and diffs the snapshot text with the Task 0 verified
+ * rule — in this exact order:
+ *
+ *   1. prefix append — the snapshot starts with the accumulated text:
+ *      append only the remainder;
+ *   2. strict-suffix truncation replacement — the snapshot is shorter
+ *      than the accumulated text and a strict suffix of it: replace
+ *      (checked BEFORE overlap, since a strict suffix also satisfies
+ *      the overlap test);
+ *   3. longest suffix/prefix overlap append — the largest `k` whose
+ *      snapshot head equals the accumulated tail: append only the
+ *      non-overlapping remainder;
+ *   4. otherwise reset to the snapshot.
+ *
+ * Identical snapshots publish nothing (idempotent). Output/text
+ * snapshots are NEVER human activity: this module has no queue and
+ * never calls `observeTerminalActivity` — only explicit browser
+ * terminal input (terminal.ts) may refresh a lease.
+ *
+ * @module scripts/pi-web/terminal-output
+ */
+import type { TerminalRead } from "./terminal.js";
+
+/** One published delta on `/api/events` as `terminal.output`. */
+export interface TerminalOutputDelta {
+	pane: string;
+	text: string;
+	reset: boolean;
+}
+
+/** The read seam: daemon wiring supplies `pane.read` via `recent_unwrapped`. */
+export interface TerminalOutputSource {
+	readRecent(paneId: string): Promise<TerminalRead>;
+}
+
+/** Poll cadence per attached pane (the proof-loop cadence the daemon already uses). */
+export const TERMINAL_OUTPUT_POLL_MS = 500;
+
+interface TerminalTimers {
+	setTimeout(cb: () => void, ms: number): unknown;
+	clearTimeout(handle: unknown): void;
+}
+
+const realTimers: TerminalTimers = {
+	setTimeout: (cb, ms) => setTimeout(cb, ms),
+	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+interface PaneState {
+	accumulated: string;
+	timer: unknown | null;
+}
+
+/** Diff one snapshot against the accumulated text. `delta` is undefined when nothing changed. */
+function diffSnapshot(accumulated: string, snapshot: string): { accumulated: string; delta: { text: string; reset: boolean } | undefined } {
+	if (snapshot.startsWith(accumulated)) {
+		const remainder = snapshot.slice(accumulated.length);
+		if (remainder === "") return { accumulated, delta: undefined };
+		return { accumulated: snapshot, delta: { text: remainder, reset: false } };
+	}
+	if (accumulated.endsWith(snapshot) && snapshot.length < accumulated.length) {
+		return { accumulated: snapshot, delta: { text: snapshot, reset: true } };
+	}
+	const maxK = Math.min(accumulated.length, snapshot.length);
+	for (let k = maxK; k > 0; k--) {
+		if (accumulated.endsWith(snapshot.slice(0, k))) {
+			return { accumulated: accumulated + snapshot.slice(k), delta: { text: snapshot.slice(k), reset: false } };
+		}
+	}
+	return { accumulated: snapshot, delta: { text: snapshot, reset: true } };
+}
+
+export function createTerminalOutputTracker(
+	source: TerminalOutputSource,
+	publish: (delta: TerminalOutputDelta) => void,
+	timers: TerminalTimers = realTimers,
+): { attach(paneId: string): Promise<void>; detach(paneId: string): void } {
+	const states = new Map<string, PaneState>();
+
+	const pollOnce = async (paneId: string, state: PaneState): Promise<void> => {
+		try {
+			const read = await source.readRecent(paneId);
+			const diff = diffSnapshot(state.accumulated, read.text);
+			state.accumulated = diff.accumulated;
+			if (diff.delta) publish({ pane: paneId, ...diff.delta });
+		} catch {
+			// A failed read keeps the accumulator; the next poll retries.
+			// Streaming is additive — a transport blip must not lose state.
+		}
+	};
+
+	const schedule = (paneId: string, state: PaneState): void => {
+		state.timer = timers.setTimeout(() => {
+			void (async () => {
+				if (states.get(paneId) !== state) return;
+				await pollOnce(paneId, state);
+				if (states.get(paneId) === state) schedule(paneId, state);
+			})();
+		}, TERMINAL_OUTPUT_POLL_MS);
+	};
+
+	return {
+		async attach(paneId: string): Promise<void> {
+			if (states.has(paneId)) return; // idempotent: no reset, no double poll
+			const state: PaneState = { accumulated: "", timer: null };
+			states.set(paneId, state);
+			await pollOnce(paneId, state);
+			if (states.get(paneId) === state) schedule(paneId, state);
+		},
+		detach(paneId: string): void {
+			const state = states.get(paneId);
+			if (!state) return;
+			if (state.timer !== null) timers.clearTimeout(state.timer);
+			states.delete(paneId);
+		},
+	};
+}

@@ -48,6 +48,9 @@ import { agentDir } from "../../agent/extensions/lib/layout.js";
 import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { createAdditionalApi } from "./additional-api.js";
+import { createTerminalPane, injectTerminalInput, readTerminalPane, selectTerminalTarget } from "./terminal.js";
+import type { TerminalInputBody, TerminalReadSource } from "./terminal.js";
+import { createTerminalOutputTracker } from "./terminal-output.js";
 import { projectWorkspace } from "./workspace.js";
 
 import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
@@ -59,7 +62,7 @@ import { lockFilePath, resolveHerdrEndpoint } from "./endpoint.js";
 import type { HerdrEndpoint } from "./endpoint.js";
 import { scrubDaemonEnv } from "./env-scrub.js";
 import { createHerdrSocket, defaultCliCall } from "./herdr-socket.js";
-import type { HerdrSocket, SubscriptionSpec } from "./herdr-socket.js";
+import type { HerdrSocket, SocketReply, SubscriptionSpec } from "./herdr-socket.js";
 import { ReplayRing } from "./http.js";
 import type { AppDeps } from "./http.js";
 import { createQuestionnaireBridge, pendingQuestionnaire } from "./questionnaire.js";
@@ -1021,6 +1024,40 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		});
 		return { panes, snapshot: generation };
 	};
+	// Task 5: terminal transport. The tracker polls `pane.read`
+	// (`recent_unwrapped`) every 500 ms per attached pane and publishes
+	// normalised `terminal.output` deltas on the existing events bus.
+	// Attaching happens only on explicit terminal routes (input/create/read),
+	// never on refresh — a snapshot is not human activity, and polling every
+	// terminal pane in the tree would cost reads nobody asked for.
+	let terminalInputSeq = 0;
+	const terminalCall = (method: string, params: Record<string, unknown>): Promise<SocketReply> => socket.call(method, params);
+	const terminalOutputTracker = createTerminalOutputTracker(
+		{ readRecent: (paneId: string) => readTerminalPane(terminalCall, paneId, "recent_unwrapped") },
+		(delta) => { publish("terminal.output", JSON.stringify(delta)); },
+	);
+	const attachedTerminalPanes = new Set<string>();
+	const attachTerminalOutput = (paneId: string): void => {
+		attachedTerminalPanes.add(paneId);
+		void terminalOutputTracker.attach(paneId).catch((err: unknown) => log(`terminal output attach failed for ${paneId}: ${err instanceof Error ? err.name : "error"}`));
+	};
+	const terminalInput = (pane: string, body: TerminalInputBody) =>
+		injectTerminalInput(pane, body, { call: terminalCall, queue, now, id: () => `terminal-${++terminalInputSeq}` });
+	const terminalRead = (paneId: string, source: TerminalReadSource) => readTerminalPane(terminalCall, paneId, source);
+	const terminalCreate = async (options: { workspaceId?: string; cwd: string; label: string; host?: string }): Promise<{ workspaceId: string; tabId: string; paneId: string }> => {
+		const { panes, snapshot: generation } = await sessionsPayload();
+		const existing = selectTerminalTarget(projectWorkspace(generation, panes).panes, {
+			workspaceId: options.workspaceId ?? generation.focusedWorkspaceId ?? "",
+			cwd: options.cwd,
+			...(options.host ? { host: options.host } : {}),
+		});
+		if (existing) return { workspaceId: existing.workspaceId, tabId: existing.tabId, paneId: existing.pane };
+		return createTerminalPane(terminalCall, {
+			...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+			cwd: options.cwd,
+			label: options.label,
+		});
+	};
 
 	const app: AppDeps = {
 		// W4: re-read per request, so `pi-web token --rotate` revokes the old token
@@ -1072,6 +1109,10 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 					const { panes, snapshot: generation } = await sessionsPayload();
 					return projectWorkspace(generation, panes);
 				},
+				terminalInput,
+				terminalCreate,
+				terminalRead,
+				attachTerminalOutput,
 			}),
 		],
 	};
@@ -1090,6 +1131,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				socket.close();
 				// W7: drop the tailers (watchers/poll timers) with the server.
 				transcripts.stop();
+				for (const paneId of attachedTerminalPanes) terminalOutputTracker.detach(paneId);
 			},
 		},
 	};
