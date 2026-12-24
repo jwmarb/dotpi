@@ -348,8 +348,10 @@ Pre-Tasks-5–8 gate for the React workspace plan. Probes run from the repo root
 re-confirmed), `bun scripts/pi-web-probe-pipe.ts` (PASS 3/3). Fixtures:
 `fixtures/terminal-spike.json` · `fixtures/remote-files-spike.json` ·
 `fixtures/completion-spike.json` · `fixtures/kanban-spike.json`. Disposable tab
-`pi-web-t0term` (original run) and `pi-web-t0fix` (fix round — cleanup inside a verified
-try/finally: tab closed, temp cwd removed, both observed true); no product code touched.
+`pi-web-t0term` (original run) and `pi-web-t0fix` (fix rounds — cleanup inside a real
+try/finally; the fix-round probe verifies the close by the reply shape — `tab.close`
+returns `{"result":{"type":"ok"}}` — and the temp cwd removal by existence check; both
+observed true); no product code touched.
 
 ### Terminal facts (measured on a live shell pane)
 
@@ -380,7 +382,18 @@ try/finally: tab closed, temp cwd removed, both observed true); no product code 
   terminal input) may refresh the lease. Measured: `observeTerminalActivity`
   (scripts/pi-web/queue.ts:205) has NO production caller — only `queue.test.ts` calls it.
   Terminal input is owned by Task 5; the direct-TUI limitation (a daemon cannot see
-  herdr-level keystrokes made outside the UI) is marked for owner approval.
+  herdr-level keystrokes made outside the UI) is marked for owner approval. **Direct-TUI
+  probe (fix round 2, `scripts/pi-web/spike-t0/direct-tui-input-spike.ts`):** a disposable
+  pane subscribed to ALL THREE subscribable event kinds; direct input delivered as a human's
+  keystrokes would arrive (staged text, no Enter) produced NO input-specific event — the only
+  push was `pane.output_matched` firing on the ECHO of the staged line, and `pane.read`
+  before/after proved the input landed (57→74 chars). Measured negative evidence: direct
+  human input yields no usable event beyond its output echo and no lease signal (the schema's
+  `SubscriptionEventKind` enum has no input variant; `observeTerminalActivity` has no
+  production caller). Remaining owner decision, precisely: whether the output echo of a
+  staged line counts as human activity for lease purposes, or the lease is refreshed ONLY by
+  the explicit browser input path (Task 5) — at the wire level the echo is indistinguishable
+  from program output.
 - **Shell Enter:** `pane.send_text` with a trailing `\n` does NOT execute (the newline is
   delivered literally; PowerShell shows a `>>` continuation). `pane.send_text` (stage) +
   `pane.send_keys ["enter"]` (submit) DOES execute. Same split as the pi composer headline.
@@ -410,16 +423,22 @@ try/finally: tab closed, temp cwd removed, both observed true); no product code 
   live):** KanbanProjection carries NO workspace id — map workspaceId → snapshot pane's
   `agent_session.value` (sessionPath) → the JSONL first line `{"type":"session","id":…}` →
   that id IS the projection's `sessionId` (writer: `ctx.sessionManager.getSessionId()`,
-  index.ts:394); cwd is the fallback. **Selection rule (measured, 6 negative cases pass):**
-  sessionId match (else cwd) → drop dead `ownerPid` (`process.kill(pid,0)`) → newest
-  `generatedAt` → higher `seq` on tie; no match → empty, never another board. Live capture
-  observed this session (schemaVersion
+  index.ts:394); cwd is the fallback. **Selection rule (fix round 2, measured, 8 negative
+  cases pass):** sessionId match (else cwd; a target with NEITHER has no selection basis →
+  empty) → drop dead `ownerPid` (`process.kill(pid,0)`) — if EVERY candidate is dead the
+  result is EMPTY, a dead projection is never returned (round 1 fell back to the dead
+  candidates, contradicting the rule; fixed and re-measured) → newest `generatedAt` → higher
+  `seq` on tie; no match → empty, never another board. Live capture (fix round 2 retained
+  output `.spike-t0/kanban-out2.json`): the same projection file re-observed at seq 2428,
+  ownerPid 9180 alive, sessionId matching the snapshot session's JSONL header id.
 - **RemoteOps immediate children (fix round, measured over a LIVE tunnel):** there is NO
   readdir/list op. `glob("*", cwd)` maps to the remote `find` op (`rg --files --glob`,
   find(1) fallback with `-type f`) — RECURSIVE and FILES ONLY: depth-1 filtering yields the
   immediate FILES but misses the immediate SUBDIRECTORIES, so it is NOT a complete listing.
   The directory-capable operation is `exec` with `find <dir> -maxdepth 1 -mindepth 1`
-  (measured: lists the directory `a` and the file `top1`, omits depth-2 `b`). Windows path
+  (measured: lists the directory `a` and the file `top1`, omits the depth-2 path `${dir}/a/b`
+  — round 1 checked `${dir}/b`, a path that never existed; the corrected assertion and the
+  absence proof are in the retained output). Windows path
   policy: every path arg resolves against localCwd — remote absolutes are refused; express
   targets under the local cwd. `startAll` brought all three hosts to `ready`; `stopAll`
   returned them to `idle`.
@@ -429,9 +448,18 @@ try/finally: tab closed, temp cwd removed, both observed true); no product code 
   last decodable entry; measured live, including last-touch over an earlier host tag).
   `SessionEnvTag {env, host?, at?, legacy?}` — the ENV-ONLY shape `{env:"local",at}` is
   valid (measured); a host tag keeps `host`; no-env is rejected; no tag → legacy local.
-  `tag.host` → `opsFor(host)` (the single path-policy gate; measured live with hornet.lan
-  ready); the session cwd is the root (local `process.cwd()`, or `remoteCwdOf(host)` in
-  remote mode). No second mapper needed.
+  `tag.host` → `opsFor(host)` (the single path-policy gate). **Measured END TO END (fix
+  round 2):** a session file whose LAST `pi-session-env` entry carries a host tag is recovered
+  with `recoverTagFromSessionFile`, and the RECOVERED `tag.host` — not the ready host name —
+  is what `opsFor()` is called with; over the ready hornet.lan tunnel it returned the full
+  14-op surface. The session cwd is the root (local `process.cwd()`, or `remoteCwdOf(host)`
+  in remote mode). No second mapper needed. **Recovery boundaries (measured):** `undefined`
+  is returned for three indistinguishable causes — genuinely absent tag, read failure, and a
+  tag older than the 64 KiB tail — so the unknown-versus-legacy-local rule is an explicit
+  OWNER decision (current source behaviour: undefined → the caller writes the legacy-local
+  row). Refusals exercised live: a path outside the roots is refused by the path gate, and an
+  exec cwd that maps into the root but does not exist remotely fails at spawn with
+  'failed to spawn bash: No such file or directory (os error 2)'.
 - **File-read cap:** `MAX_SINGLE_FRAME_BYTES` = 786,336 bytes (confirmed from
   `remote-protocol.ts`: `floor(((1<<20)-128)*3/4)`), matching the plan's stated cap.
 
@@ -444,5 +472,13 @@ try/finally: tab closed, temp cwd removed, both observed true); no product code 
   The monotonic-counter claim is not carried; polling must diff text or wait for a pane
   where revision moves.
 - The human-lease refresh path is recorded as a consequence (no herdr input event exists),
-  not as a working daemon integration — terminal input is owned by Task 5, and the
-  direct-TUI limitation awaits owner approval.
+  not as a working daemon integration — terminal input is owned by Task 5. The direct-TUI
+  probe (fix round 2) measured the negative evidence: direct human input produces no usable
+  event beyond its output echo and no lease signal. The remaining owner decision is precise:
+  whether the output echo of a staged line counts as human activity for lease purposes, or
+  the lease is refreshed ONLY by the explicit browser input path (Task 5).
+- **Text-snapshot diffing is verified only for the tested cases** (fix round 2 pure probe,
+  `scripts/pi-web/spike-t0/text-snapshot-diff-spike.ts`: prefix append, overlapping
+  snapshots, truncation, non-prefix reset, idempotence, empty accumulator — 6/6 pass, plus a
+  chained append→overlap→truncate→reset sequence). It is NOT a claim that general text
+  diffing is verified; the daemon adapter must implement exactly this rule.

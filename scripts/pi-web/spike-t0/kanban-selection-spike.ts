@@ -44,19 +44,24 @@ function pidAlive(pid: number): boolean {
 	try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-/** The deterministic selection rule under test (what the daemon adapter must do). */
+/** The deterministic selection rule under test (what the daemon adapter must do).
+ * Fix round 2: a dead-owner candidate is NEVER returned — when every match is
+ * dead the result is empty (undefined), matching the fixture's "drop candidates
+ * whose ownerPid is not alive" + "No match → empty". A target with neither
+ * sessionId nor cwd has no selection basis and is also empty. */
 function selectProjection(projections: Array<Record<string, unknown>>, target: { sessionId?: string; cwd?: string }): Record<string, unknown> | undefined {
 	let candidates = projections;
 	if (target.sessionId !== undefined) candidates = candidates.filter((p) => p.sessionId === target.sessionId);
 	else if (target.cwd !== undefined) candidates = candidates.filter((p) => p.cwd === target.cwd);
+	else return undefined; // no target key → no basis to select
 	const alive = candidates.filter((p) => pidAlive(p.ownerPid as number));
-	const pool = alive.length > 0 ? alive : candidates;
-	pool.sort((a, b) => {
+	if (alive.length === 0) return undefined; // all dead → empty, never a dead board
+	alive.sort((a, b) => {
 		const ga = String(a.generatedAt), gb = String(b.generatedAt);
 		if (ga !== gb) return ga < gb ? 1 : -1; // newest generatedAt first
 		return (b.seq as number) - (a.seq as number); // tie → higher seq
 	});
-	return pool[0];
+	return alive[0];
 }
 
 function synth(over: Record<string, unknown>): Record<string, unknown> {
@@ -111,7 +116,7 @@ async function main(): Promise<void> {
 		}
 	}
 	out.scannedProjectionFiles = scanned;
-	out.liveProjections = projections.map((p) => ({ sessionId: p.sessionId, ownerPid: p.ownerPid, ownerAlive: pidAlive(p.ownerPid as number), cwd: p.cwd, generatedAt: p.generatedAt, seq: p.seq }));
+	out.liveProjections = projections.map((p) => ({ sessionId: p.sessionId, ownerPid: p.ownerPid, ownerAlive: pidAlive(p.ownerPid as number), cwd: p.cwd, generatedAt: p.generatedAt, seq: p.seq, leafId: p.leafId, cards: (p.state as Record<string, unknown> | undefined)?.cards !== undefined ? Array.isArray((p.state as Record<string, unknown>).cards) ? ((p.state as Record<string, unknown>).cards as unknown[]).length : null : null, hosts: Array.isArray(p.hosts) ? (p.hosts as unknown[]).length : null, changedFiles: Array.isArray(p.changedFiles) ? (p.changedFiles as unknown[]).length : null }));
 
 	// mapping check: live projection sessionId ↔ a snapshot session's JSONL header id
 	const headerIds = new Set(mappings.map((m) => m.headerId).filter((id) => typeof id === "string"));
@@ -146,6 +151,14 @@ async function main(): Promise<void> {
 		{ name: "noMatchIsEmptyNeverAnotherBoard", projections: [
 			synth({ sessionId: "other", ownerPid: process.pid }),
 		], target: { sessionId: "mine" }, expect: undefined },
+		// Fix round 2: the two cases the round-1 array missed.
+		{ name: "allDeadCandidatesIsEmpty", projections: [
+			synth({ sessionId: "live", ownerPid: deadPid, generatedAt: "2026-12-24T01:00:00.000Z", seq: 5 }),
+			synth({ sessionId: "live", ownerPid: deadPid, generatedAt: "2026-12-24T02:00:00.000Z", seq: 9 }),
+		], target: { sessionId: "live" }, expect: undefined },
+		{ name: "targetWithoutSessionIdOrCwdIsEmpty", projections: [
+			synth({ sessionId: "a", cwd: "C:\\x", ownerPid: process.pid }),
+		], target: {}, expect: undefined },
 	];
 	out.selectionCases = cases.map((c) => {
 		const picked = selectProjection(c.projections, c.target);

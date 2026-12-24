@@ -1,19 +1,19 @@
 {
-  "_source": "Task 0 spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3). Live capture on disposable tabs `pi-web-t0term` (original) and `pi-web-t0fix` (fix round 1). Fix-round probes: scripts/pi-web/spike-t0/terminal-revision-spike.ts (revision + raw envelope + try/finally cleanup) and scripts/pi-web/spike-t0/revision-tracker-spike.ts (revision boundary probes). Raw run outputs: .spike-t0/terminal-out.json, .spike-t0/terminal-raw.json, .spike-t0/terminal-revision-out.json. Every value below was observed, not inferred.",
+  "_source": "Task 0 spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3). Live capture on disposable tabs `pi-web-t0term` (original) and `pi-web-t0fix` (fix rounds 1–2). Fix-round probes: scripts/pi-web/spike-t0/terminal-revision-spike.ts (revision + raw envelope + verified try/finally cleanup), scripts/pi-web/spike-t0/revision-tracker-spike.ts (revision boundary probes), scripts/pi-web/spike-t0/direct-tui-input-spike.ts (direct-TUI input/event probe), scripts/pi-web/spike-t0/text-snapshot-diff-spike.ts (pure snapshot-diff rule). Raw run outputs: .spike-t0/terminal-out.json, .spike-t0/terminal-raw.json, .spike-t0/terminal-revision-out.json, .spike-t0/terminal-revision-out2.json, .spike-t0/direct-tui-out.json, .spike-t0/text-diff-out.json. Every value below was observed, not inferred.",
   "paneRead": {
     "request": { "method": "pane.read", "params": { "pane_id": "<pane>", "source": "visible|recent|recent_unwrapped|detection", "lines": "<optional uint32>", "format": "text|ansi (default text)", "strip_ansi": "<default true>" } },
     "replyEnvelope": {
-      "_note": "The ACTUAL socket reply, captured raw (fix round, pane w5:pEQ). The reply is an envelope {id, result:{type, read:{…}}}; text is at result.read.text, NOT result.text.",
-      "raw": "{\"id\":\"t0fix-pane.read\",\"result\":{\"type\":\"pane_read\",\"read\":{\"pane_id\":\"w5:pEQ\",\"workspace_id\":\"w5\",\"tab_id\":\"w5:tCR\",\"source\":\"recent\",\"format\":\"text\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn>\\n\",\"revision\":0,\"truncated\":false}}}",
+      "_note": "The ACTUAL socket reply, captured raw (fix round 2 re-run, pane w5:pEX, retained in .spike-t0/terminal-revision-out2.json). The reply is an envelope {id, result:{type, read:{…}}}; text is at result.read.text, NOT result.text.",
+      "raw": "{\"id\":\"t0fix-pane.read\",\"result\":{\"type\":\"pane_read\",\"read\":{\"pane_id\":\"w5:pEX\",\"workspace_id\":\"w5\",\"tab_id\":\"w5:tCY\",\"source\":\"recent\",\"format\":\"text\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-Tue8yV>\\n\",\"revision\":0,\"truncated\":false}}}",
       "result": {
         "type": "pane_read",
         "read": {
-          "pane_id": "w5:pEQ",
+          "pane_id": "w5:pEX",
           "workspace_id": "w5",
-          "tab_id": "w5:tCR",
+          "tab_id": "w5:tCY",
           "source": "recent",
           "format": "text",
-          "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn>\n",
+          "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-Tue8yV>\n",
           "revision": 0,
           "truncated": false
         }
@@ -61,12 +61,12 @@
     "paneOutputMatched": {
       "subscription": { "type": "pane.output_matched", "pane_id": "<pane>", "source": "recent", "match": { "type": "substring", "value": "<marker>" }, "lines": "<optional>" },
       "pushObserved": {
-        "raw": "{\"data\":{\"matched_line\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn> echo T0FIX3842\",\"pane_id\":\"w5:pEQ\",\"read\":{\"format\":\"text\",\"pane_id\":\"w5:pEQ\",\"revision\":0,\"source\":\"recent_unwrapped\",\"tab_id\":\"w5:tCR\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn> echo T0FIX3842\",\"truncated\":false,\"workspace_id\":\"w5\"}},\"event\":\"pane.output_matched\"}",
+        "raw": "{\"data\":{\"matched_line\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-Tue8yV> echo T0FIX32422\",\"pane_id\":\"w5:pEX\",\"read\":{\"format\":\"text\",\"pane_id\":\"w5:pEX\",\"revision\":0,\"source\":\"recent_unwrapped\",\"tab_id\":\"w5:tCY\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-Tue8yV> echo T0FIX32422\",\"truncated\":false,\"workspace_id\":\"w5\"}},\"event\":\"pane.output_matched\"}",
         "event": "pane.output_matched",
         "data": {
-          "matched_line": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn> echo T0FIX3842",
-          "pane_id": "w5:pEQ",
-          "read": { "format": "text", "pane_id": "w5:pEQ", "revision": 0, "source": "recent_unwrapped", "tab_id": "w5:tCR", "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn> echo T0FIX3842", "truncated": false, "workspace_id": "w5" }
+          "matched_line": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-Tue8yV> echo T0FIX32422",
+          "pane_id": "w5:pEX",
+          "read": { "format": "text", "pane_id": "w5:pEX", "revision": 0, "source": "recent_unwrapped", "tab_id": "w5:tCY", "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-Tue8yV> echo T0FIX32422", "truncated": false, "workspace_id": "w5" }
         }
       },
       "notes": [
@@ -77,6 +77,7 @@
     },
     "inputEvents": {
       "observed": "NONE. During the whole input+output window the subscription received exactly one push (pane.output_matched). pane.updated, pane.scroll_changed and pane.agent_status_changed never fired for plain shell input or output.",
+      "directTuiProbe": "Fix round 2 dedicated probe (scripts/pi-web/spike-t0/direct-tui-input-spike.ts, output .spike-t0/direct-tui-out.json): a disposable pane subscribed to ALL THREE subscribable event kinds (pane.output_matched, pane.agent_status_changed, pane.scroll_changed); direct input delivered as a human's keystrokes would arrive (pane.send_text staging, no Enter) produced NO input-specific event — the only push was pane.output_matched firing on the ECHO of the staged line (matched_line carried the echoed text). pane.read before/after proved the input landed (57→74 chars, staged line present). After Enter, the only push kind was still pane.output_matched. Measured negative evidence: direct human input produces no usable event beyond its output echo, and no lease signal — the schema's SubscriptionEventKind enum has no input variant, and observeTerminalActivity has no production caller. Remaining owner decision: whether the daemon treats the output echo of a staged line as human activity for lease purposes, or whether the lease is refreshed ONLY by the explicit browser input path (Task 5); the echo is indistinguishable from program output at the wire level.",
       "consequence": "herdr exposes no input-specific event, so the daemon cannot distinguish human input from output via pushes. The queue's observeTerminalActivity (human lease refresh) cannot be driven by a herdr input event; output must NOT be treated as human activity, and output/revision polling must NOT call observeTerminalActivity. Only an explicit browser keystroke/injection path (Task 5's terminal input) may refresh the lease. Measured: observeTerminalActivity (scripts/pi-web/queue.ts:205) has NO production caller — only queue.test.ts calls it — so the daemon-side wiring does not exist yet. Terminal input is owned by Task 5; the direct-TUI limitation (a daemon cannot see herdr-level keystrokes made outside the UI) is marked for owner approval, not resolved here."
     }
   },
@@ -95,5 +96,19 @@
   "tabCreateReply": {
     "shape": { "type": "tab_created", "tab": ["tab_id", "workspace_id", "number", "label", "focused", "pane_count", "agent_status"], "root_pane": ["pane_id", "terminal_id", "workspace_id", "tab_id", "focused", "cwd", "agent_status", "scroll{offset_from_bottom, max_offset_from_bottom, viewport_rows}", "revision"] },
     "note": "The root pane is at result.root_pane.pane_id (not root_pane_id). tab.create with focus:false + cwd + label works as the plan assumes. root_pane.revision observed 0 at creation."
+  },
+  "textSnapshotDiff": {
+    "_note": "Fix round 2 pure probe (scripts/pi-web/spike-t0/text-snapshot-diff-spike.ts, output .spike-t0/text-diff-out.json): the snapshot-diff rule the terminal streaming design must use, tested with NO wire involved. NOT a claim that general text diffing is verified — only these cases are.",
+    "rule": "keep the accumulated text; a new snapshot that STARTS WITH it appends the remainder (prefix append); a snapshot that is a strict SUFFIX of it (front of the window moved off, nothing new) replaces the accumulator (truncation); otherwise the largest k whose snapshot HEAD equals the accumulated TAIL appends only the remainder (overlap/window slide); failing all of those, the accumulator RESETS to the snapshot (non-prefix reset, e.g. pane cleared).",
+    "casesMeasured": [
+      { "name": "prefixAppend", "pass": true },
+      { "name": "overlappingSnapshotWindowSlide", "pass": true },
+      { "name": "truncationFrontWindowMovedOff", "pass": true },
+      { "name": "nonPrefixResetPaneCleared", "pass": true },
+      { "name": "identicalSnapshotIsIdempotent", "pass": true },
+      { "name": "emptyAccumulatorTakesSnapshot", "pass": true }
+    ],
+    "chainedSequenceMeasured": "append → append → overlap-append → reset over the sequence [\"a\\n\", \"a\\nb\\n\", \"b\\nc\\n\", \"z\\n\"], each step fed the previous result; all outcomes as designed.",
+    "allPass": true
   }
 }

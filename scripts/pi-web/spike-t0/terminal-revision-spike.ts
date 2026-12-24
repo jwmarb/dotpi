@@ -133,7 +133,15 @@ async function main(): Promise<void> {
 		if (sub) { try { sub.destroy(); } catch { /* already gone */ } }
 		let tabClosed = false;
 		if (tabId) {
-			try { await oneShot("tab.close", { tab_id: tabId }); tabClosed = true; } catch { tabClosed = false; }
+			try {
+				const close = await oneShot("tab.close", { tab_id: tabId });
+				// A resolved frame is NOT proof — oneShot resolves parsed error frames
+				// too. Proof = the reply carries result.type "ok" and no error field
+				// (the real close-reply shape, measured: {"id":…,"result":{"type":"ok"}}).
+				const result = close.json?.result as Record<string, unknown> | undefined;
+				tabClosed = close.json !== null && close.json.error === undefined && result?.type === "ok";
+				out.cleanupCloseRaw = close.raw;
+			} catch { tabClosed = false; }
 		}
 		fs.rmSync(tmpCwd, { recursive: true, force: true });
 		out.cleanup = { tabClosed, tmpRemoved: !fs.existsSync(tmpCwd) };
