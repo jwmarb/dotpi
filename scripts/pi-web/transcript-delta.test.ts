@@ -222,3 +222,80 @@ describe("review edge cases — compaction, identical growth, prune, capped prim
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [entry("c", "b")], reset: false });
 	});
 });
+
+describe("Step 3c — complete-payload comparison, not just id/parentId/kind", () => {
+	function harness(initial: readonly TranscriptEntry[]) {
+		let current: readonly TranscriptEntry[] = initial;
+		const tracker = createTranscriptDeltaTracker(() => current);
+		return { tracker, set(next: readonly TranscriptEntry[]): void { current = next; } };
+	}
+	const noIdText = (text: string, parentId: string | null): TranscriptEntry =>
+		({ kind: "message", ts: "t", role: "user", text, parentId }) as TranscriptEntry;
+
+	test("branchDelta: same id/parentId/kind but changed text in the prefix resets", () => {
+		expect(branchDelta([entry("a", null, "before")], [entry("a", null, "after")])).toEqual({ entries: [], reset: true });
+	});
+
+	test("branchDelta: same id/parentId/kind but changed ts resets", () => {
+		const before: TranscriptEntry = { kind: "message", ts: "t1", role: "user", text: "a", id: "a", parentId: null };
+		const after: TranscriptEntry = { kind: "message", ts: "t2", role: "user", text: "a", id: "a", parentId: null };
+		expect(branchDelta([before], [after])).toEqual({ entries: [], reset: true });
+	});
+
+	test("branchDelta: same id/parentId/kind but changed toolCalls resets", () => {
+		const before: TranscriptEntry = { kind: "message", ts: "t", role: "assistant", text: "a", id: "a", parentId: null, toolCalls: [{ id: "c1", name: "bash" }] };
+		const after: TranscriptEntry = { kind: "message", ts: "t", role: "assistant", text: "a", id: "a", parentId: null, toolCalls: [{ id: "c2", name: "bash" }] };
+		expect(branchDelta([before], [after])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a rewrite with stable ids but a changed payload resets, then exact repeats stay idempotent", () => {
+		const a = entry("a", null, "before");
+		const b = entry("b", "a");
+		const aChanged = entry("a", null, "after");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl", [a, b]);
+		set([aChanged, b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toEqual({ path: "s.jsonl", kind: "rewrite", entries: [], reset: true });
+		// Exact repeat of the rewritten branch: no duplicate reset.
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toBeUndefined();
+		set([aChanged, b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [c], reset: false });
+	});
+
+	test("an append whose prefix payload changed resets instead of emitting a suffix", () => {
+		const a = entry("a", null, "before");
+		const b = entry("b", "a");
+		const aChanged = entry("a", null, "after");
+		const c = entry("c", "b");
+		const d = entry("d", "c");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl", [a, b]);
+		set([aChanged, b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		set([aChanged, b, c, d]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [d], reset: false });
+	});
+
+	test("a changed missing-ID entry resets, while an exact missing-ID repeat stays idempotent", () => {
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([noIdText("before", null), b]);
+		tracker.prime("s.jsonl", [noIdText("before", null), b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		set([noIdText("after", null), b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		set([noIdText("after", null), b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+	});
+
+	test("exact repeats of a rich-payload entry stay idempotent", () => {
+		const rich: TranscriptEntry = { kind: "message", ts: "t", role: "assistant", text: "a", id: "a", parentId: null, usage: { input: 1, output: 2, cacheRead: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, totalFromProvider: false } }, toolCalls: [{ id: "c1", name: "bash", arguments: { command: "ls" } }] };
+		const { tracker } = harness([rich]);
+		tracker.prime("s.jsonl", [rich]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toBeUndefined();
+	});
+});

@@ -1087,38 +1087,46 @@ describe("transcript.delta — incremental deltas, legacy append preserved", () 
 			}
 		});
 
-	test("prime is tied to the captured branch: growth during pendingOf does not change the served payload or the baseline", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-prime-race-"));
+	test("transcript response and prime are atomic: pending derives from the captured branch, no branch re-read after priming, and growth after prime leaves the served baseline intact", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-prime-atomic-"));
 		const jsonl = join(dir, "session.jsonl");
 		try {
 			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
 			let gateArmed = false;
-			const blocked = deferred();
+			let branchReadCalls = 0;
 			const release = deferred();
 			const branchRead = async (): Promise<void> => {
+				branchReadCalls++;
 				if (!gateArmed) return;
 				gateArmed = false;
-				blocked.resolve();
-				await release.promise;
+				await release.promise; // old pendingOf path: gated branch re-read
 			};
 			await withDaemon(
 					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
 					async (app) => {
 						await app.sessions(); // settle boot reads
+						branchReadCalls = 0;
 						gateArmed = true;
 						const pending = app.transcript("w5:p1");
-						await blocked.promise; // pendingOf is gated; branch was already captured
+						// Growth arriving while (in the old code) pendingOf was gated:
+						// the served payload and the prime must both stay at [e0].
 						appendFileSync(jsonl, `${transcriptLine("e1", "e0")}\n`, "utf8");
 						release.resolve();
-						const served = (await pending) as { entries: { id?: string }[] };
+						const served = (await pending) as { entries: { id?: string }[]; pending: boolean };
 						expect(served.entries.map((e) => e.id)).toEqual(["e0"]); // captured, not re-read
-						await app.sessions(); // poll sees the growth against the primed [e0]
+						expect(served.pending).toBe(false); // derived from the captured branch
+						expect(branchReadCalls).toBe(0); // no branch re-read after priming
+						// The growth above must not have advanced the baseline during
+						// response construction: no delta yet.
+						expect(ringItems(app).filter((item) => item.event === "transcript.delta")).toHaveLength(0);
+						appendFileSync(jsonl, `${transcriptLine("e2", "e1")}\n`, "utf8");
+						await app.sessions(); // poll sees both new entries against the served [e0]
 						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
 						expect(deltas).toHaveLength(1);
 						const delta = JSON.parse(deltas[0]!.data) as { kind: string; entries: { id?: string }[]; reset: boolean };
 						expect(delta.kind).toBe("append");
 						expect(delta.reset).toBe(false);
-						expect(delta.entries.map((e) => e.id)).toEqual(["e1"]);
+						expect(delta.entries.map((e) => e.id)).toEqual(["e1", "e2"]);
 					},
 					{ branchRead },
 				);

@@ -12,7 +12,9 @@
  * delta is a pure common-prefix comparison over the resulting branches.
  *
  * Safety rule: a delta is only an append suffix when every previous entry is
- * still present, in order, with the same stable `id` and `parentId`. Any
+ * still present, in order, with the complete entry payload unchanged — `id`
+ * and `parentId` alone do not prove that (a rewrite can keep both while
+ * changing `text`, `usage`, `toolCalls`, `ts`, or any other field). Any
  * non-prefix change, a missing stable `id`, a shortened branch, or a rewrite
  * (compaction, D9) is a `reset` with no entries — the client refetches
  * `/api/transcript` instead of merging a suffix onto a branch that no
@@ -36,17 +38,17 @@ export interface TranscriptDelta {
 }
 
 /**
- * Diff two active branches by stable identity. Returns the suffix only when
- * `previous` is an exact prefix of `next` by `id` and `parentId`; every
- * other shape (divergence, shortening, missing stable id, or a compaction in
- * the appended suffix) is a reset.
+ * Diff two active branches by complete entry payload. Returns the suffix only when
+ * `previous` is an exact prefix of `next` — every previous entry must be
+ * deeply equal to its counterpart, not merely share `id`/`parentId`; every
+ * other shape (divergence, shortening, missing stable id, payload change, or a compaction in
  */
 export function branchDelta(previous: readonly TranscriptEntry[], next: readonly TranscriptEntry[]): { entries: TranscriptEntry[]; reset: boolean } {
 	if (next.length < previous.length) return { entries: [], reset: true };
 	for (let i = 0; i < previous.length; i++) {
 		const prev = previous[i]!;
 		const curr = next[i]!;
-		if (prev.id === undefined || curr.id === undefined || prev.id !== curr.id || prev.parentId !== curr.parentId) {
+		if (prev.id === undefined || curr.id === undefined || !sameEntry(prev, curr)) {
 			return { entries: [], reset: true };
 		}
 	}
@@ -65,16 +67,36 @@ export interface TranscriptDeltaTracker {
 	prune(paths: readonly string[]): void;
 }
 
+/** Structural deep equality over entry payloads (plain objects/arrays/primitives). `undefined` values count as absent, matching how optional entry fields are omitted. */
+function deepEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		return a.every((item, i) => deepEqual(item, b[i]));
+	}
+	if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {
+		const aKeys = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+		const bKeys = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+		if (aKeys.length !== bKeys.length) return false;
+		return aKeys.every((k) => Object.hasOwn(b, k) && deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+	}
+	return false;
+}
+
+function sameEntry(a: TranscriptEntry, b: TranscriptEntry): boolean {
+	return deepEqual(a, b);
+}
+
 /**
- * Whether two branches are the same by stable identity (`id` + `parentId` + `kind`).
- * Deliberately independent of `branchDelta`'s missing-id rule: an unchanged branch
+ * Whether two branches are the same by complete entry payload. Deliberately independent of `branchDelta`'s missing-id rule: an unchanged branch
  * that happens to contain a missing-id entry is still unchanged, and must not
- * re-emit a reset on every growth.
+ * re-emit a reset on every growth. A payload change with the same `id` /
+ * `parentId` / `kind` is NOT unchanged — it must reset, not be suppressed.
  */
 function sameBranch(previous: readonly TranscriptEntry[], next: readonly TranscriptEntry[]): boolean {
 	if (previous.length !== next.length) return false;
 	for (let i = 0; i < previous.length; i++) {
-		if (previous[i]!.id !== next[i]!.id || previous[i]!.parentId !== next[i]!.parentId || previous[i]!.kind !== next[i]!.kind) return false;
+		if (!sameEntry(previous[i]!, next[i]!)) return false;
 	}
 	return true;
 }

@@ -1036,13 +1036,17 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			if (!pane?.sessionPath) return { error: "not-found", session };
 			// W7: the cached branch — a 32 MB transcript is not re-parsed per request.
 			const branch = transcripts.branch(pane.sessionPath);
-			// Capture the payload from this branch, then prime from exactly the
-			// capped entries served — before awaiting `pendingOf`, so a snapshot
-			// change or growth during that await cannot move the baseline away
-			// from the response. No re-read: the served slice is the baseline.
+			// Atomic response/prime (Step 3c): capture the branch once, derive
+			// `pending` synchronously from that same captured branch, build the
+			// payload from it, then prime from exactly the capped entries
+			// served. No await and no branch re-read after priming — the old
+			// `pendingOf` re-read polled the tailer via `transcripts.branch`
+			// and could synchronously fire growth, advancing the baseline
+			// past entries the client never received.
+			const pending = pendingQuestionnaire(branch) !== null;
 			const payload = transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, false);
 			deltaTracker.prime(pane.sessionPath, payload.entries);
-			return { ...payload, pending: await pendingOf(pane.paneId) };
+			return { ...payload, pending };
 		},
 		paneState: async (pane) => {
 			// #4: refresh BEFORE consulting — the D10 gate must see herdr's live
