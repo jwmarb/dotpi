@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BrowserRouter, Link, Navigate, Route, Routes, useParams } from "react-router-dom";
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiError, api } from "./api";
 import { EnrollmentGate } from "./components/EnrollmentGate";
 import { WorkspaceShell } from "./components/WorkspaceShell";
 import { enrollFromHash } from "./enrollment";
 import { initTheme } from "./theme";
 import type { WorkspacePayload } from "./types";
-import { routeState, selectInitialRoute } from "./workspace";
+import { parsePaneRoute, routeState, selectInitialRoute } from "./workspace";
 
 type LoadState =
   | { status: "loading" }
@@ -78,11 +78,11 @@ function HomeRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState;
       </Main>
     );
   }
-  return <Navigate to={target} replace />;
+  return <Main><Navigate to={target} replace /></Main>;
 }
 
 function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
-  const { workspaceId, tabId, paneId } = useParams();
+  const { pathname } = useLocation();
   const { state, reload } = useWorkspaces(enrollment === "done");
   if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;
   if (enrollment === "failed") {
@@ -91,11 +91,12 @@ function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState;
   if (state.status === "loading") return <Main><p role="status">Loading workspaces…</p></Main>;
   if (state.status === "unauthorized") return <EnrollmentGate onEnrolled={() => void reload()} />;
   if (state.status === "error") return <Main><p role="alert">{state.message}</p></Main>;
-  if (!workspaceId || !tabId || !paneId) return <Main><p role="alert">Incomplete route.</p></Main>;
-
-  // useParams already decodes each segment (react-router decodes per segment);
-  // routeState matches on the raw herdr ids, unchanged.
-  const result = routeState(state.payload, { workspaceId, tabId, paneId });
+  // Parse the RAW pathname exactly once (parsePaneRoute): React Router's
+  // useParams applies a second %2F -> / rewrite, which would corrupt a raw
+  // herdr id that literally contains "%2F" (e.g. w5%2Ft1 encoded as w5%252Ft1).
+  const route = parsePaneRoute(pathname);
+  if (!route) return <Main><p role="alert">Incomplete route.</p></Main>;
+  const result = routeState(state.payload, route);
   if (result.error) {
     const first = selectInitialRoute(state.payload);
     return (
@@ -116,6 +117,18 @@ function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState;
   }
   return <WorkspaceShell payload={state.payload} pane={result.pane} />;
 }
+function NotFoundRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
+  if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;
+  if (enrollment === "failed") {
+    return <EnrollmentGate onEnrolled={() => setEnrollment("done")} />;
+  }
+  return (
+    <Main>
+      <h1>Page not found</h1>
+      <Link to="/">Go to the first available pane</Link>
+    </Main>
+  );
+}
 
 export default function App() {
   const [enrollment, setEnrollment] = useEnrollmentBootstrap();
@@ -126,15 +139,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<HomeRoute enrollment={enrollment} setEnrollment={setEnrollment} />} />
         <Route path="/w/:workspaceId/t/:tabId/p/:paneId" element={<PaneRoute enrollment={enrollment} setEnrollment={setEnrollment} />} />
-        <Route
-          path="*"
-          element={
-            <Main>
-              <h1>Page not found</h1>
-              <Link to="/">Go to the first available pane</Link>
-            </Main>
-          }
-        />
+        <Route path="*" element={<NotFoundRoute enrollment={enrollment} setEnrollment={setEnrollment} />} />
       </Routes>
     </BrowserRouter>
   );

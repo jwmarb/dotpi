@@ -23,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { THEME_DARK_IDS, THEME_IDS, themeMetaColor } from "./web/assets/view-model.js";
+import { THEME_DARK_IDS as SRC_DARK_IDS, THEME_IDS as SRC_IDS, THEME_LABELS, themeMetaColor as srcThemeMetaColor, validateThemeId } from "./web/src/theme.ts";
 
 // ---------------------------------------------------------------------------
 // Parsing — read the real stylesheet, no fixture
@@ -159,5 +160,53 @@ describe("index.html pre-paint theme script", () => {
 			expect(m![1], `index.html's theme-color for "${id}" drifted from themeMetaColor`).toBe(themeMetaColor(id));
 		}
 	});
+});
 
+// ---------------------------------------------------------------------------
+// src/theme.ts (the new module) — all 13 mappings and the bell/danger pair
+// ---------------------------------------------------------------------------
+
+function blockVars(selector: RegExp): Record<string, string> {
+	const vars: Record<string, string> = {};
+	for (const m of css.matchAll(selector)) {
+		for (const [, name, value] of m[1]!.matchAll(/--([\w-]+)\s*:\s*([^;]+);/g)) vars[name!] = value!.trim();
+	}
+	return vars;
+}
+
+function dangerForTheme(id: string): string {
+	const perTheme = THEMES.get(id);
+	if (perTheme?.["danger"]) return perTheme["danger"]!;
+	if ((SRC_DARK_IDS as readonly string[]).includes(id)) return blockVars(/html\.dark\s*\{([^}]*)\}/g)["danger"]!;
+	return blockVars(/:root\s*\{([^}]*)\}/g)["danger"]!;
+}
+
+describe("src/theme.ts all-13 mappings and bell/danger contrast", () => {
+	test("src/theme.ts THEME_IDS / THEME_DARK_IDS match the legacy lists exactly", () => {
+		expect([...SRC_IDS].sort()).toEqual([...THEME_IDS].sort());
+		expect([...SRC_DARK_IDS].sort()).toEqual([...THEME_DARK_IDS].sort());
+		expect(SRC_IDS).toHaveLength(13);
+	});
+
+	test("every src/theme.ts id validates, has a label, and its meta color equals themes.css --bg", () => {
+		for (const id of SRC_IDS) {
+			expect(validateThemeId(id)).toBe(id);
+			expect(THEME_LABELS[id]).toBeTruthy();
+			expect(srcThemeMetaColor(id)).toBe(THEMES.get(id)?.["bg"], `${id}: meta color drifted from --bg`);
+			expect(srcThemeMetaColor(id)).toBe(themeMetaColor(id));
+		}
+	});
+
+	test(".bell-count --bg on --danger meets 4.5:1 for every theme", () => {
+		const styles = readFileSync(join(import.meta.dir, "web", "src", "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+		const bell = /\.bell-count\s*\{([^}]*)\}/.exec(styles)?.[1] ?? "";
+		expect(bell).toContain("background: var(--danger");
+		expect(bell).toContain("color: var(--bg");
+		for (const id of SRC_IDS) {
+			const bg = parseHex(THEMES.get(id)?.["bg"]!, id, "bg");
+			const danger = parseHex(dangerForTheme(id), id, "danger");
+			const ratio = contrast(bg, danger);
+			expect(ratio, `${id}: .bell-count --bg on --danger is ${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(4.5);
+		}
+});
 });

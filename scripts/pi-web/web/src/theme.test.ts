@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { applyTheme, currentThemePref, initTheme, resolveTheme, THEME_DARK_IDS, THEME_IDS, THEME_KEY, themeMetaColor, validateThemeId } from "./theme";
+import { applyTheme, currentThemePref, initTheme, resolveTheme, THEME_DARK_IDS, THEME_IDS, THEME_KEY, THEME_LABELS, themeMetaColor, validateThemeId } from "./theme";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -75,4 +75,22 @@ describe("theme helpers", () => {
     localStorage.setItem(THEME_KEY, "dusk");
     expect(currentThemePref()).toBe("dusk");
   });
+  test("all 13 ids: validate, meta color, label, dark toggle, and persistence", () => {
+    const expectedMeta: Record<string, string> = {
+      light: "#ffffff", dark: "#1a1a1a", mist: "#f4f8f7", rose: "#fcf7f8", pine: "#19201f",
+      sand: "#faf6ee", slate: "#161b26", dusk: "#1e1a24", lilac: "#f8f6fc", ember: "#1f1a16",
+      "contrast-light": "#ffffff", "contrast-dark": "#000000", zenburn: "#3f3f3f",
+    };
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    for (const id of THEME_IDS) {
+      expect(validateThemeId(id)).toBe(id);
+      expect(themeMetaColor(id)).toBe(expectedMeta[id]);
+      expect(THEME_LABELS[id]).toBeTruthy();
+      applyTheme(id);
+      expect(document.documentElement.dataset.theme).toBe(id);
+      expect(document.documentElement.classList.contains("dark")).toBe(THEME_DARK_IDS.includes(id));
+      expect(localStorage.getItem(THEME_KEY)).toBe(id);
+    }
+  });
+
 });

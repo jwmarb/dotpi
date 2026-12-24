@@ -1,8 +1,9 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { EnrollmentGate } from "./components/EnrollmentGate";
+import { paneRoute } from "./workspace";
 import type { WorkspacePayload, WorkspacePane } from "./types";
 
 const controls = {
@@ -325,4 +326,71 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     expect(localStorage.getItem("pi-web.theme")).toBe("pine");
     expect(document.documentElement.dataset.theme).toBe("pine");
   });
+  test("wildcard route shows the enrollment failure gate, not Page not found", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      seen.push(url);
+      if (url === "/api/enroll") return { ok: false, status: 401, json: async () => ({ error: "bad" }) };
+      return { ok: false, status: 404, json: async () => ({ error: "not-found" }) };
+    }));
+    window.history.pushState(null, "", "/nope#enroll=BAD");
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText(/one-time enrollment code/i)).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: /page not found/i })).not.toBeInTheDocument();
+    expect(seen).toEqual(["/api/enroll"]);
+  });
+
+  test("wildcard route shows Page not found only after a successful enrollment", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/enroll") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return { ok: false, status: 404, json: async () => ({ error: "not-found" }) };
+    }));
+    window.history.pushState(null, "", "/nope#enroll=CODE");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: /page not found/i })).toBeInTheDocument());
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
+  });
+
+  test("redirect render keeps a focusable main while Navigate is pending", async () => {
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/");
+    const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
+    render(<App />);
+    await waitFor(() => expect(document.getElementById("main-content")?.tagName).toBe("MAIN"));
+    expect(window.location.pathname).toBe("/");
+    expect(document.getElementById("main-content")?.getAttribute("tabindex")).toBe("-1");
+    replaceState.mockRestore();
+  });
+
+  test("literal %2F in a raw herdr id resolves through the real App/React Router path", async () => {
+    const pctPayload: WorkspacePayload = {
+      panes: [pane({ pane: "w5%2Fp1", tabId: "w5%2Ft1", label: "pct pane" })],
+      workspaces: [{ workspaceId: "w5", label: ".pi", focused: true }],
+      tabs: [{ tabId: "w5%2Ft1", workspaceId: "w5", focused: true }],
+    };
+    mockWorkspaces(pctPayload);
+    window.history.pushState(null, "", paneRoute({ workspaceId: "w5", tabId: "w5%2Ft1", paneId: "w5%2Fp1" }));
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: /stale-/ })).not.toBeInTheDocument();
+  });
+
+  test("mobile sheet shows pending indicators and lists each orphan exactly once", async () => {
+    const pendingOrphan: WorkspacePayload = {
+      ...payload,
+      panes: payload.panes.map((p) => (p.pane === "w5:p99" ? { ...p, pending: true } : p)),
+    };
+    mockWorkspaces(pendingOrphan);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /switch workspace or tab/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /switch workspace or tab/i }));
+    const dialog = screen.getByRole("dialog", { name: /switch workspace or tab/i });
+    expect(dialog).toBeInTheDocument();
+    const orphanLinks = within(dialog).getAllByRole("link", { name: /w5:p99/ });
+    expect(orphanLinks).toHaveLength(1);
+    expect(dialog.textContent).toMatch(/waiting for your answer/i);
+    expect(orphanLinks[0]?.textContent).toMatch(/waiting for your answer/i);
+  });
+
 });

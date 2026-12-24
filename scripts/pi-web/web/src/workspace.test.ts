@@ -161,6 +161,12 @@ describe("route encoding and workspace-aware first pane", () => {
     expect(decodeRouteSegment("%bad")).toBe("%bad");
   });
 
+  test("literal %2F in a raw herdr id round-trips through exactly one decode", () => {
+    const route = { workspaceId: "w5", tabId: "w5%2Ft1", paneId: "w5%2Fp1" };
+    expect(paneRoute(route)).toBe("/w/w5/t/w5%252Ft1/p/w5%252Fp1");
+    expect(parsePaneRoute(paneRoute(route))).toEqual(route);
+  });
+
   test("firstPaneInTab is workspace-aware when tabIds collide", () => {
     const two: WorkspacePayload = {
       panes: [

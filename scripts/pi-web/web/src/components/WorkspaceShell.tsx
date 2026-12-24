@@ -209,7 +209,7 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
               <section key={w.workspaceId}>
                 <h3>{w.label ?? w.workspaceId}</h3>
                 {tabsForWorkspace(payload, w.workspaceId).map((tab) => {
-                  const panesInTab = payload.panes.filter((p) => p.workspaceId === w.workspaceId && p.tabId === tab.tabId);
+                  const panesInTab = payload.panes.filter((p) => p.workspaceId === w.workspaceId && p.tabId === tab.tabId && !isOrphan(p, payload.panes));
                   return (
                     <div key={tab.tabId}>
                       <h4>{tab.tabId} — {tab.label ?? tab.tabId}</h4>
@@ -217,7 +217,7 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
                         {panesInTab.map((p) => (
                           <li key={p.pane}>
                             <Link to={paneRouteFor(p)} onClick={() => setSwitcherOpen(false)}>
-                              {p.label || p.name || p.pane} ({tab.tabId} / {p.pane})
+                              {p.label || p.name || p.pane} ({tab.tabId} / {p.pane}){p.pending && <span className="chip-wait">waiting for your answer</span>}
                             </Link>
                           </li>
                         ))}
@@ -232,7 +232,7 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
                       {orphans.map((p) => (
                         <li key={p.pane}>
                           <Link to={paneRouteFor(p)} onClick={() => setSwitcherOpen(false)}>
-                            {p.label || p.name || p.pane} ({p.pane})
+                            {p.label || p.name || p.pane} ({p.pane}){p.pending && <span className="chip-wait">waiting for your answer</span>}
                           </Link>
                         </li>
                       ))}
