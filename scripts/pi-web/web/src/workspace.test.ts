@@ -167,6 +167,18 @@ describe("route encoding and workspace-aware first pane", () => {
     expect(parsePaneRoute(paneRoute(route))).toEqual(route);
   });
 
+  test("parsePaneRoute accepts optional trailing slash(es) like router end matching", () => {
+    expect(parsePaneRoute("/w/w5/t/w5%3At1/p/w5%3Ap1/")).toEqual({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" });
+    expect(parsePaneRoute("/w/w5/t/w5%3At1/p/w5%3Ap1//")).toEqual({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" });
+    expect(parsePaneRoute("/w/w5/t/w5:t1/p")).toBeUndefined();
+    expect(parsePaneRoute("/w//t/w5:t1/p/w5:p1")).toBeUndefined();
+  });
+
+  test("parsePaneRoute matches route literals case-insensitively while preserving id case", () => {
+    expect(parsePaneRoute("/W/w5/T/w5%3At1/P/w5%3Ap1")).toEqual({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" });
+    expect(parsePaneRoute("/w/W5/t/W5%3At1/p/W5%3Ap1/")).toEqual({ workspaceId: "W5", tabId: "W5:t1", paneId: "W5:p1" });
+  });
+
   test("firstPaneInTab is workspace-aware when tabIds collide", () => {
     const two: WorkspacePayload = {
       panes: [

@@ -15,7 +15,11 @@ export function decodeRouteSegment(segment: string): string {
 }
 
 export function parsePaneRoute(path: string): WorkspaceRoute | undefined {
-  const m = /^\/w\/([^/]+)\/t\/([^/]+)\/p\/([^/]+)$/.exec(path);
+  // Match the installed router's end-matching for `/w/:workspaceId/t/:tabId/p/:paneId`:
+  // case-insensitive literals and zero-or-more trailing slashes (`\/*$`,
+  // @remix-run/router compilePath). Each segment is decoded exactly once, so a
+  // literal `%2F` in a raw id (encoded as `%252F`) survives as `%2F`.
+  const m = /^\/w\/([^/]+)\/t\/([^/]+)\/p\/([^/]+)\/*$/i.exec(path);
   if (!m) return undefined;
   return { workspaceId: decodeRouteSegment(m[1]!), tabId: decodeRouteSegment(m[2]!), paneId: decodeRouteSegment(m[3]!) };
 }

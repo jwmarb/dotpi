@@ -351,15 +351,25 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
   });
 
-  test("redirect render keeps a focusable main while Navigate is pending", async () => {
-    mockWorkspaces(payload);
+  test("ready / redirect navigates to the first pane only after workspaces load", async () => {
+    let resolveWorkspaces!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => { resolveWorkspaces = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/workspaces") return pending.then(() => ({ ok: true, status: 200, json: async () => payload }));
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
     window.history.pushState(null, "", "/");
-    const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
     render(<App />);
-    await waitFor(() => expect(document.getElementById("main-content")?.tagName).toBe("MAIN"));
-    expect(window.location.pathname).toBe("/");
+    // Loading branch only: focusable main exists, but no navigation or shell yet.
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
     expect(document.getElementById("main-content")?.getAttribute("tabindex")).toBe("-1");
-    replaceState.mockRestore();
+    expect(screen.getByRole("status")).toHaveTextContent(/Loading workspaces/i);
+    expect(window.location.pathname).toBe("/");
+    expect(screen.queryByRole("navigation", { name: "Workspaces" })).not.toBeInTheDocument();
+    resolveWorkspaces({});
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
+    await waitFor(() => expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument());
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
   });
 
   test("literal %2F in a raw herdr id resolves through the real App/React Router path", async () => {
@@ -375,6 +385,37 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     expect(screen.queryByRole("heading", { name: /stale-/ })).not.toBeInTheDocument();
   });
 
+
+  test("trailing slash on a pane route renders the pane, not Incomplete route", async () => {
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5%3At1/p/w5%3Ap1/");
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument();
+    expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
+  });
+
+  test("case-insensitive route literals render the pane through the real router", async () => {
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/W/w5/T/w5%3At1/P/w5%3Ap1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
+  });
+
+  test("literal %2F ids still resolve with a trailing slash (single decode preserved)", async () => {
+    const pctPayload: WorkspacePayload = {
+      panes: [pane({ pane: "w5%2Fp1", tabId: "w5%2Ft1", label: "pct pane" })],
+      workspaces: [{ workspaceId: "w5", label: ".pi", focused: true }],
+      tabs: [{ tabId: "w5%2Ft1", workspaceId: "w5", focused: true }],
+    };
+    mockWorkspaces(pctPayload);
+    window.history.pushState(null, "", paneRoute({ workspaceId: "w5", tabId: "w5%2Ft1", paneId: "w5%2Fp1" }) + "/");
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    expect(screen.queryByRole("heading", { name: /stale-/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
+  });
   test("mobile sheet shows pending indicators and lists each orphan exactly once", async () => {
     const pendingOrphan: WorkspacePayload = {
       ...payload,
