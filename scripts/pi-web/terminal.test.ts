@@ -301,6 +301,30 @@ describe("injectTerminalInput", () => {
 		const third = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "third" }, { call, queue, now: () => now, id: () => "req-3" });
 		expect(third).toEqual({ ok: true });
 	});
+	test("non-expiring send lease: a second owner stays lease-held past 45_000 ms until the first send settles", async () => {
+		let now = 0;
+		const queue = createInjectQueue({ now: () => now, send: () => {} });
+		let releaseFirst!: () => void;
+		const firstSend = new Promise<SocketReply>((resolve) => { releaseFirst = () => resolve({ ok: true, result: { type: "ok" } }); });
+		const calls: { method: string; params: Record<string, unknown> }[] = [];
+		const call: Call = async (method, params) => {
+			calls.push({ method, params });
+			return method === "pane.send_text" && calls.length === 1 ? firstSend : { ok: true, result: { type: "ok" } };
+		};
+		const first = injectTerminalInput("w5:p1", { pane: "w5:p1", text: "first" }, { call, queue, now: () => now, id: () => "req-1" });
+		for (let i = 0; i < 10; i++) await Promise.resolve(); // first acquires and blocks in send
+		now = 46_000; // beyond the former 45_000 ms send-lease TTL, still pending
+		const second = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "second" }, { call, queue, now: () => now, id: () => "req-2" });
+		expect(second).toMatchObject({ ok: false, code: "lease-held" });
+		expect(calls).toHaveLength(1); // zero second sends while the first is in flight
+		releaseFirst();
+		expect(await first).toEqual({ ok: true });
+		// Settlement (the finally release), not time expiry, frees the pane.
+		const third = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "third" }, { call, queue, now: () => now, id: () => "req-3" });
+		expect(third).toEqual({ ok: true });
+		expect(calls).toHaveLength(2);
+	});
+
 
 	test("validatePane refusal happens before observe, with zero socket calls", async () => {
 		const { queue, events } = fakeQueue(false);

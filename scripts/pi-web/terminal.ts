@@ -176,9 +176,12 @@ export async function createTerminalPane(
  * FIRST under a per-request owner (`deps.id()`), because an explicit
  * browser keystroke is the only human-activity signal protocol 22 exposes
  * (no input event exists). Both observe and acquire take
- * `TERMINAL_SEND_LEASE_TTL_MS` — the short 3 s observed TTL would expire
+ * `TERMINAL_SEND_LEASE_TTL_MS` — non-expiring. A finite TTL would expire
  * while the awaited send is still in flight, letting another owner reclaim
- * the pane and overlap sends; the send lease must cover the await. The
+ * the pane and overlap sends; the request-owner lease must be held until
+ * the send settles (released in `finally`, below). A permanently pending
+ * call therefore keeps the pane leased fail-closed. (The separate human
+ * `observeTerminalActivity` path keeps its 3 s observed TTL.) The
  * lease is then taken with the same owner and `observed: true`, so the
  * queue's own refresh arm applies and a second request is `lease-held`
  * while the first send is in flight. A held lease returns `lease-held`
@@ -187,8 +190,8 @@ export async function createTerminalPane(
  * is touched and refuses non-pure panes.
  * modules; the observed lease needs neither.
  */
-/** Lease TTL for an awaited terminal send: covers the socket request bound (10 s) and the CLI herdr round-trip (30 s) with slack, so the observed lease cannot expire mid-send. */
-export const TERMINAL_SEND_LEASE_TTL_MS = 45_000;
+/** Non-expiring lease TTL for an awaited terminal send: `expiresAt` becomes `Infinity`, so the queue's `now < expiresAt` check holds the pane until the `finally` release — never on time expiry. */
+export const TERMINAL_SEND_LEASE_TTL_MS = Number.POSITIVE_INFINITY;
 
 export async function injectTerminalInput(
 	pane: string,
