@@ -539,6 +539,7 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 	// --- request arm -------------------------------------------------------
 	let requests = 0;
 	let cliFallbacks = 0;
+	const inflightRequests = new Set<() => void>();
 
 	const requestOverOneShot = (method: string, params: Record<string, unknown>): Promise<SocketReply> =>
 		new Promise<SocketReply>((resolve) => {
@@ -550,6 +551,7 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 			const finish = (reply: SocketReply): void => {
 				if (settled) return;
 				settled = true;
+				inflightRequests.delete(cancel);
 				if (timer !== null) eff.clearTimer(timer);
 				try {
 					sock.destroy();
@@ -558,12 +560,14 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 				}
 				resolve(reply);
 			};
+			const cancel = (): void => finish({ ok: false, code: "closed", message: `${method}: herdr-socket closed` });
 			try {
 				sock = eff.connect(endpoint.kind === "pipe" ? endpoint.pipeName : "");
 			} catch (e) {
 				finish({ ok: false, code: "connect_failed", message: String((e as Error)?.message ?? e) });
 				return;
 			}
+			inflightRequests.add(cancel);
 			timer = eff.setTimer(() => finish({ ok: false, code: "timeout", message: `${method}: no reply in ${REQUEST_TIMEOUT_MS}ms` }), REQUEST_TIMEOUT_MS);
 			sock.on("connect", () => {
 				try {
@@ -723,6 +727,8 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 				subSocket = null;
 			}
 			subscribed = false;
+			for (const cancel of [...inflightRequests]) cancel();
+			inflightRequests.clear();
 		},
 		call,
 		subscribe(specs) {

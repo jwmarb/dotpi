@@ -476,6 +476,28 @@ describe("call — RPC is one-shot per connection (§3)", () => {
 		const reply = await h.hs.call("pane.list", {});
 		expect(!reply.ok && reply.code).toBe("closed");
 	});
+
+	test("close() settles an in-flight request as closed and destroys its socket without waiting for timeout", async () => {
+		const h = harness();
+		const p = h.hs.call("agent.get", { target: "w5:p1" });
+		expect(h.sockets.length).toBe(1);
+		h.sockets[0]!.emit("connect");
+		expect(h.sched.pending()).toBe(1);
+
+		h.hs.close();
+
+		expect(h.sockets[0]!.destroyed).toBe(true);
+		expect(h.sched.pending()).toBe(0);
+		const settled = await Promise.race([
+			p,
+			new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 25)),
+		]);
+		expect(settled).not.toBe("pending");
+		if (settled === "pending") return;
+		expect(settled.ok).toBe(false);
+		expect(!settled.ok && settled.code).toBe("closed");
+		expect(h.cliCalls).toHaveLength(0);
+	});
 });
 
 describe("subscriptions — the persistent push connection", () => {

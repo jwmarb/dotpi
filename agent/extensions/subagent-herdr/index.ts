@@ -702,8 +702,9 @@ export async function launchAttempt(
   // Registered under a *run-scoped* name: herdr agent names are globally
   // unique, so the bare `agent.name` let one live child lock out every sibling
   // (see herdrAgentName). The label above stays human-readable.
-  const readiness = launcher.createPromptReadiness?.(pane.paneId);
+  let readiness: ReturnType<PromptReadinessFactory> | undefined;
   try {
+    readiness = launcher.createPromptReadiness?.(pane.paneId);
     if (readiness) {
       const attached = await readiness.attach(signal);
       if (!attached.ok) {
@@ -778,8 +779,22 @@ export async function launchAttempt(
         started.error ? ` (herdr said: ${started.error})` : ""
       } (see that pane's output).`,
     };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      paneId: pane.paneId,
+      tabId: pane.tabId,
+      error: `Launch failed for pane ${pane.paneId}: ${message}`,
+    };
   } finally {
-    await readiness?.close();
+    if (readiness) {
+      try {
+        await readiness.close();
+      } catch {
+        // Cleanup failures must never mask the launch outcome or create an uncaught rejection.
+      }
+    }
   }
 }
 
@@ -1015,7 +1030,26 @@ async function launchRegisteredRun(
   // task accepted. The prompt half is a guard against a lost keypress, not a
   // model check: with a non-empty chain the router registers and pi starts,
   // so an unservable chain fails at the first request, after the prompt is in.
-  const attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal);
+  let attempt: AttemptOutcome;
+  try {
+    attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const paneId =
+      typeof (err as { paneId?: unknown } | null)?.paneId === "string"
+        ? (err as { paneId: string }).paneId
+        : undefined;
+    const tabId =
+      typeof (err as { tabId?: unknown } | null)?.tabId === "string"
+        ? (err as { tabId: string }).tabId
+        : undefined;
+    attempt = {
+      ok: false,
+      ...(paneId ? { paneId } : {}),
+      ...(tabId ? { tabId } : {}),
+      error: message,
+    };
+  }
   if (signal?.aborted) {
     await lifecycle.cancel(rec);
     return abandon(attempt.paneId);

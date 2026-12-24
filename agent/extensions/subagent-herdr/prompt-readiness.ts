@@ -90,8 +90,11 @@ function defaultReadLockFile(path: string): string | null {
  * treated as not ready.
  */
 export function isAgentPromptReady(reply: SocketReply): boolean {
-  if (!reply.ok) return false;
-  const agent = asRecord(reply.result.agent);
+  const outer = asRecord(reply);
+  if (!outer || outer.ok !== true) return false;
+  const result = asRecord(outer.result);
+  if (!result) return false;
+  const agent = asRecord(result.agent);
   if (!agent) return false;
   if (agent.screen_detection_skipped !== true) return false;
   const session = asRecord(agent.agent_session);
@@ -127,6 +130,7 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
   const readyPromise = new Promise<void>((resolve) => {
     resolveReady = resolve;
   });
+  const closeWaiters = new Set<() => void>();
 
   let probeInFlight: Promise<void> | null = null;
   let probePending = false;
@@ -162,6 +166,8 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
           }
           if (!probePending) break;
         }
+      } catch {
+        // Treat unexpected probe-loop failures as not-ready; never leave an unhandled rejection.
       } finally {
         probeInFlight = null;
       }
@@ -173,6 +179,8 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
     if (closePromise) return closePromise;
     closed = true;
     probePending = false;
+    for (const wake of [...closeWaiters]) wake();
+    closeWaiters.clear();
     closePromise = (async () => {
       const unsub = unsubscribe;
       unsubscribe = null;
@@ -205,7 +213,7 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
   };
 
   const awaitSubscribed = (activeSocket: HerdrSocket, signal?: AbortSignal): Promise<AttachResult> => {
-    if (signal?.aborted) {
+    if (closed || signal?.aborted) {
       return Promise.resolve({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
     }
     if (activeSocket.status().subscribed) {
@@ -222,10 +230,15 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
         if (pollTimer !== null) clearTimeout(pollTimer);
         if (deadlineTimer !== null) clearTimeout(deadlineTimer);
         signal?.removeEventListener("abort", onAbort);
+        closeWaiters.delete(onClose);
         resolve(result);
       };
 
       const onAbort = (): void => {
+        finish({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
+      };
+
+      const onClose = (): void => {
         finish({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
       };
 
@@ -243,6 +256,15 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
       };
 
       signal?.addEventListener("abort", onAbort, { once: true });
+      closeWaiters.add(onClose);
+      if (closed || signal?.aborted) {
+        finish({ ok: false, code: "aborted", error: "prompt readiness attach aborted" });
+        return;
+      }
+      if (activeSocket.status().subscribed) {
+        finish({ ok: true });
+        return;
+      }
       deadlineTimer = setTimeout(() => {
         finish({
           ok: false,
@@ -259,18 +281,17 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
       return { ok: false, code: "aborted", error: "prompt readiness attach aborted" };
     }
 
-    const lockPath = lockFilePath(env, platform);
-    const lockFileText = lockPath ? readLockFile(lockPath) : null;
-    const endpoint = resolveHerdrEndpoint({ env, lockFileText, platform });
-    if (endpoint.kind !== "pipe") {
-      return {
-        ok: false,
-        code: "endpoint_unavailable",
-        error: "herdr pipe endpoint unavailable (CLI-only endpoint is unsupported for prompt readiness)",
-      };
-    }
-
     try {
+      const lockPath = lockFilePath(env, platform);
+      const lockFileText = lockPath ? readLockFile(lockPath) : null;
+      const endpoint = resolveHerdrEndpoint({ env, lockFileText, platform });
+      if (endpoint.kind !== "pipe") {
+        return {
+          ok: false,
+          code: "endpoint_unavailable",
+          error: "herdr pipe endpoint unavailable (CLI-only endpoint is unsupported for prompt readiness)",
+        };
+      }
       const activeSocket = createSocket(endpoint);
       socket = activeSocket;
       const sub = activeSocket.subscribe([{ type: "pane.updated" }]);
@@ -327,6 +348,7 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
         settled = true;
         if (deadlineTimer !== null) clearTimeout(deadlineTimer);
         signal?.removeEventListener("abort", onAbort);
+        closeWaiters.delete(onClose);
         resolve(result);
       };
 
@@ -334,7 +356,20 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
         finish({ status: "aborted" });
       };
 
+      const onClose = (): void => {
+        finish({ status: "aborted" });
+      };
+
       signal?.addEventListener("abort", onAbort, { once: true });
+      closeWaiters.add(onClose);
+      if (signal?.aborted || closed) {
+        finish({ status: "aborted" });
+        return;
+      }
+      if (ready) {
+        finish({ status: "ready" });
+        return;
+      }
       deadlineTimer = setTimeout(() => {
         finish({ status: "timeout" });
       }, readinessTimeoutMs);

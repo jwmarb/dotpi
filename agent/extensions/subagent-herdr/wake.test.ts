@@ -4709,6 +4709,89 @@ describe("the launch window (registered, pane not yet attached)", () => {
     },
   );
 
+  test(
+    "launch-cancel race: cancelled metadata is durable before any prompt and no stale running write follows",
+    async () => {
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+
+      const events: string[] = [];
+      const ready = gate<ReadinessWaitResult>();
+      const realStart = herdrState.startAgent;
+      const realClose = herdrState.closePane;
+      const realPrompt = herdrState.promptAgent;
+      let activeRunId = "";
+      const metaStatus = (): string => {
+        if (!activeRunId) return "none";
+        try {
+          return String(readMetaOf(activeRunId).status ?? "none");
+        } catch {
+          return "none";
+        }
+      };
+
+      herdrState.startAgent = async (_name: string, paneId: string) => {
+        events.push(`start:${paneId}:meta=${metaStatus()}`);
+        return { ok: true, error: null };
+      };
+      herdrState.closePane = async (paneId: string) => {
+        events.push(`closePane:${paneId}:meta=${metaStatus()}`);
+        return true;
+      };
+      herdrState.promptAgent = async (paneId: string) => {
+        events.push(`prompt:${paneId}:meta=${metaStatus()}`);
+        return { ok: true, error: null };
+      };
+      readinessState.wait = (paneId: string, signal?: AbortSignal) => {
+        signal?.addEventListener(
+          "abort",
+          () => {
+            events.push(`abort:${paneId}:meta=${metaStatus()}`);
+            // Even if readiness races to resolve "ready" on the same tick as abort,
+            // launchRegisteredRun must still cancel durably and never prompt.
+            ready.open({ status: "ready" });
+          },
+          { once: true },
+        );
+        return ready.promise;
+      };
+      readinessState.close = async (paneId: string) => {
+        events.push(`closeReadiness:${paneId}:meta=${metaStatus()}`);
+      };
+
+      try {
+        const { pending, runId } = await startSpawn(stub);
+        activeRunId = runId;
+
+        await stub
+          .getTool("subagent_tasks")
+          .execute("t1", { action: "cancel", ids: [runId] }, undefined, () => {}, {});
+        events.push(`cancelDone:meta=${metaStatus()}`);
+
+        const out = await pending;
+        events.push(`spawnDone:meta=${metaStatus()}`);
+
+        expect(out.details.ok).toBe(false);
+        expect(out.content[0]!.text).toContain("cancelled while it was launching");
+        expect(events.some((e) => e.startsWith("prompt:"))).toBe(false);
+        expect(events).toContain("closePane:w9:pHC:meta=cancelled");
+        expect(events).toContain("cancelDone:meta=cancelled");
+        expect(events).toContain("spawnDone:meta=cancelled");
+
+        const meta = readMetaOf(runId);
+        expect(meta.status).toBe("cancelled");
+        expect(meta.paneId).toBeUndefined();
+        expect(meta.failedAttempts).toBeUndefined();
+      } finally {
+        herdrState.startAgent = realStart;
+        herdrState.closePane = realClose;
+        herdrState.promptAgent = realPrompt;
+        stub.getShutdownHandler()();
+      }
+    },
+  );
+
 });
 
 describe("enforcement resume hook (registered by the factory)", () => {

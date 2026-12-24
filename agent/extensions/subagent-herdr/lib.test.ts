@@ -2660,6 +2660,109 @@ describe("launchAttempt prompt readiness", () => {
     expect(receivedSignal).toBe(ac.signal);
     expect(events).toEqual(["attach:w9:p1", "wait:w9:p1", "close:w9:p1"]);
   });
+
+  test("factory throw returns structured failure with kept pane and skips startAgent", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const base = stubLauncher(null, closedPanes);
+    const launcher = {
+      ...base,
+      startAgent: async (...args: Parameters<Launcher["startAgent"]>) => {
+        events.push("start");
+        return base.startAgent(...args);
+      },
+      createPromptReadiness: () => {
+        throw new Error("factory boom");
+      },
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("factory boom");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test("rejected attach returns structured failure with kept pane and closes readiness", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const readiness = makeFakeReadiness(events, {
+      attach: async () => {
+        throw new Error("attach boom");
+      },
+    });
+    const base = stubLauncher(null, closedPanes);
+    const launcher = {
+      ...base,
+      startAgent: async (...args: Parameters<Launcher["startAgent"]>) => {
+        events.push("start");
+        return base.startAgent(...args);
+      },
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("attach boom");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual(["attach:w9:p1", "close:w9:p1"]);
+  });
+
+  test("rejected startAgent returns structured failure with kept pane and closes readiness", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const readiness = makeFakeReadiness(events);
+    const launcher = {
+      ...stubLauncher(null, closedPanes),
+      startAgent: async () => {
+        events.push("start");
+        throw new Error("start boom");
+      },
+      createPromptReadiness: readiness.factory,
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("start boom");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual(["attach:w9:p1", "start", "close:w9:p1"]);
+  });
+
+  test("rejected wait and failing close return structured failure without rejecting", async () => {
+    const events: string[] = [];
+    const closedPanes: string[] = [];
+    const launcher = {
+      ...stubLauncher(null, closedPanes),
+      createPromptReadiness: (paneId: string) => ({
+        attach: async () => {
+          events.push(`attach:${paneId}`);
+          return { ok: true as const };
+        },
+        wait: async () => {
+          events.push(`wait:${paneId}`);
+          throw new Error("wait boom");
+        },
+        close: async () => {
+          events.push(`close:${paneId}`);
+          throw new Error("close boom");
+        },
+      }),
+    } as Launcher;
+
+    const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", launcher, stubChain);
+    expect(out.ok).toBe(false);
+    expect(out.paneId).toBe("w9:p1");
+    expect(out.tabId).toBe("w9:t1");
+    expect(out.error).toContain("wait boom");
+    expect(closedPanes).toEqual([]);
+    expect(events).toEqual(["attach:w9:p1", "wait:w9:p1", "close:w9:p1"]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2735,6 +2838,10 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
 
   test("isAgentPromptReady rejects idle-only, malformed, and error replies; accepts skipped + non-empty session", () => {
     expect(isAgentPromptReady({ ok: false, code: "timeout" })).toBe(false);
+    expect(isAgentPromptReady(null as unknown as SocketReply)).toBe(false);
+    expect(isAgentPromptReady(undefined as unknown as SocketReply)).toBe(false);
+    expect(isAgentPromptReady({ ok: true, result: null } as unknown as SocketReply)).toBe(false);
+    expect(isAgentPromptReady({ ok: true, result: undefined } as unknown as SocketReply)).toBe(false);
     expect(isAgentPromptReady({ ok: true, result: {} })).toBe(false);
     expect(
       isAgentPromptReady({
@@ -2797,6 +2904,7 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
     let releaseFirstProbe!: (reply: SocketReply) => void;
     let probeCount = 0;
     const fake = makeFakeSocket({
+      subscribed: false,
       callImpl: async () => {
         probeCount += 1;
         if (probeCount === 1) {
@@ -2822,9 +2930,13 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
       platform: "win32",
       createSocket: () => fake.socket,
       readinessTimeoutMs: PROMPT_READINESS_TIMEOUT_MS,
+      attachPollMs: 5,
     });
 
-    const attached = await readiness.attach();
+    const attachPromise = readiness.attach();
+    expect(fake.socket.status().subscribed).toBe(false);
+    setTimeout(() => fake.setSubscribed(true), 10);
+    const attached = await attachPromise;
     expect(attached).toEqual({ ok: true });
     expect(fake.isStarted()).toBe(true);
     expect(fake.subscribedSpecs()).toEqual([{ type: "pane.updated" }]);
@@ -2913,6 +3025,113 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
     if (!attached.ok) expect(attached.code).toBe("attach_timeout");
     expect(fake.handlerCount()).toBe(0);
     expect(fake.closedCount()).toBe(1);
+  });
+
+  test("attach catches throwing readLockFile and returns structured AttachResult", async () => {
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { APPDATA: "C:\\Users\\test\\AppData\\Roaming" },
+      platform: "win32",
+      readLockFile: () => {
+        throw new Error("EACCES lock file");
+      },
+    });
+
+    const attached = await readiness.attach();
+    expect(attached.ok).toBe(false);
+    if (!attached.ok) {
+      expect(attached.code).toBe("attach_failed");
+      expect(attached.error).toContain("EACCES lock file");
+    }
+    await readiness.close();
+  });
+
+  test("real short readiness deadline resolves to timeout when pane never becomes ready", async () => {
+    const fake = makeFakeSocket({
+      callImpl: async () => ({
+        ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true } },
+      }),
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 30,
+    });
+
+    expect(await readiness.attach()).toEqual({ ok: true });
+    const result = await readiness.wait();
+    expect(result).toEqual({ status: "timeout" });
+    expect(fake.calls.length).toBeGreaterThanOrEqual(1);
+    await readiness.close();
+  });
+
+  test("rejected probe does not cause an unhandled rejection and subsequent ready probe still resolves", async () => {
+    let probeCount = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fake = makeFakeSocket({
+        callImpl: async () => {
+          probeCount += 1;
+          if (probeCount === 1) throw new Error("probe exploded");
+          return {
+            ok: true,
+            result: {
+              agent: {
+                agent_status: "idle",
+                screen_detection_skipped: true,
+                agent_session: { value: "sess-ok" },
+              },
+            },
+          };
+        },
+      });
+      const readiness = createPromptReadiness("w9:p1", {
+        env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+        platform: "win32",
+        createSocket: () => fake.socket,
+        readinessTimeoutMs: 500,
+      });
+
+      expect(await readiness.attach()).toEqual({ ok: true });
+      const waiting = readiness.wait();
+      await new Promise((r) => setTimeout(r, 15));
+      fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:p1" } } });
+      expect(await waiting).toEqual({ status: "ready" });
+      expect(unhandled).toEqual([]);
+      await readiness.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("direct close() during pending wait() resolves wait as aborted promptly", async () => {
+    const fake = makeFakeSocket({
+      callImpl: async () => ({
+        ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true } },
+      }),
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "win32",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 5_000,
+    });
+
+    expect(await readiness.attach()).toEqual({ ok: true });
+    const waiting = readiness.wait();
+    await readiness.close();
+
+    const settled = await Promise.race([
+      waiting,
+      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 50)),
+    ]);
+    expect(settled).toEqual({ status: "aborted" });
   });
 });
 
