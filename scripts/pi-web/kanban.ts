@@ -1,6 +1,5 @@
 /**
  * kanban — the read-only Kanban projection adapter.
- *
  * The kanban extension is the sole writer: it atomically renames a tmp file
  * onto `<runtimeDir>/projection.json`, under `$XDG_RUNTIME_DIR/pi-kanban/<pid>-<rand>`
  * or `<tmpdir>/pi-kanban-<pid>-<rand>`. This module only reads. It uses the
@@ -13,14 +12,24 @@
  * newest `generatedAt` wins, and ties break on the per-process `seq` — never
  * on `state.revision`, which legitimately falls on a rewind.
  *
+ * Startup contract: this module is pi-free at load time. `parseProjection`
+ * lives in `agent/extensions/kanban/lib.js`, whose `@earendil-works/pi-tui`
+ * dependency resolves only through the upward `node_modules` link, so the
+ * parser is loaded lazily with a dynamic import inside
+ * {@link readKanbanProjection}. If that optional dependency is unavailable
+ * the read degrades to `undefined` (an empty `GET /api/kanban`) without
+ * preventing daemon startup or any other API. Discovery tries every Pi pane
+ * (classified by `projectWorkspace`, never the first session/cwd-bearing
+ * pane) and reads only a bounded first line of each session JSONL.
+ *
  * @module scripts/pi-web/kanban
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseProjection, type KanbanProjection } from "../../agent/extensions/kanban/lib.js";
-
+import type { KanbanProjection } from "../../agent/extensions/kanban/lib.js";
+import type { WorkspaceKind } from "./workspace.js";
 /** The selection basis for one workspace: a session id, or — only when no id is known — a cwd. */
 export interface KanbanTarget {
 	sessionId?: string;
@@ -37,8 +46,9 @@ export interface KanbanSessionHeader {
 export interface KanbanPaneRef {
 	sessionPath?: string;
 	cwd?: string;
+	/** `projectWorkspace` classification, when the seam supplies it. Non-Pi panes never supply a discovery basis. */
+	kind?: WorkspaceKind;
 }
-
 /** An approved scan root. `entryPrefix: null` accepts every entry (the XDG root); otherwise entries must carry the prefix (the tmpdir root). */
 export interface KanbanRoot {
 	root: string;
@@ -53,7 +63,7 @@ export interface KanbanDiscoveryEffects {
 	/** The approved roots to scan. Default: `$XDG_RUNTIME_DIR/pi-kanban` (when set) plus the tmpdir. */
 	roots?(): readonly KanbanRoot[];
 	/** Parse one projection file. Default: {@link readKanbanProjection}. */
-	readProjection?(filePath: string): KanbanProjection | undefined;
+	readProjection?(filePath: string): Promise<KanbanProjection | undefined>;
 	/** Owner liveness. Default: `process.kill(pid, 0)` (EPERM counts as alive). */
 	isAlive?(pid: number): boolean;
 }
@@ -64,10 +74,15 @@ export interface KanbanReader {
 
 /**
  * Read and validate one projection file through the existing `parseProjection`.
- * Missing, malformed, or rejected files are `undefined` — never a throw.
+ * The parser is loaded lazily (dynamic import) so this module — and the
+ * daemon that imports it — stays pi-free at startup: if the optional
+ * `@earendil-works/pi-tui` dependency is unavailable, the import fails and
+ * this degrades to `undefined` (an empty Kanban) instead of preventing
+ * startup. Missing, malformed, or rejected files are `undefined` — never a throw.
  */
-export function readKanbanProjection(filePath: string): KanbanProjection | undefined {
+export async function readKanbanProjection(filePath: string): Promise<KanbanProjection | undefined> {
 	try {
+		const { parseProjection } = await import("../../agent/extensions/kanban/lib.js");
 		return parseProjection(JSON.parse(readFileSync(filePath, "utf8")));
 	} catch {
 		return undefined;
@@ -84,16 +99,43 @@ function defaultIsAlive(pid: number): boolean {
 	}
 }
 
-/** The session JSONL first line only — the header that carries the session id. */
-function defaultHeader(sessionPath: string): KanbanSessionHeader | undefined {
+/**
+ * Bytes read from a session JSONL to find its first line. Session headers
+ * are short (`{type, id, cwd}`); the cap keeps a 32 MB transcript from
+ * being materialised on every discovery (tailer.ts's fd-read precedent).
+ * A first line longer than this is treated as unreadable.
+ */
+export const SESSION_HEADER_READ_LIMIT = 8192;
+
+/**
+ * The session JSONL first line only — the header that carries the session
+ * id. Reads at most {@link SESSION_HEADER_READ_LIMIT} bytes through a
+ * file descriptor and stops at the first `\n`, never materialising the
+ * whole transcript.
+ */
+export function readSessionHeader(sessionPath: string): KanbanSessionHeader | undefined {
 	try {
-		const first = readFileSync(sessionPath, "utf8").split("\n")[0];
-		const parsed = JSON.parse(first) as Record<string, unknown>;
-		if (parsed.type !== "session") return undefined;
-		const header: KanbanSessionHeader = {};
-		if (typeof parsed.id === "string" && parsed.id) header.id = parsed.id;
-		if (typeof parsed.cwd === "string" && parsed.cwd) header.cwd = parsed.cwd;
-		return header;
+		const fd = openSync(sessionPath, "r");
+		try {
+			const buf = Buffer.allocUnsafe(SESSION_HEADER_READ_LIMIT);
+			let filled = 0;
+			while (filled < buf.length) {
+				const n = readSync(fd, buf, filled, buf.length - filled, filled);
+				if (n === 0) break;
+				filled += n;
+				const newline = buf.subarray(0, filled).indexOf(0x0a);
+				if (newline !== -1) break;
+			}
+			const first = buf.subarray(0, filled).toString("utf8").split("\n")[0];
+			const parsed = JSON.parse(first) as Record<string, unknown>;
+			if (parsed.type !== "session") return undefined;
+			const header: KanbanSessionHeader = {};
+			if (typeof parsed.id === "string" && parsed.id) header.id = parsed.id;
+			if (typeof parsed.cwd === "string" && parsed.cwd) header.cwd = parsed.cwd;
+			return header;
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
 		return undefined;
 	}
@@ -132,50 +174,63 @@ export function selectKanbanProjection(
 
 /**
  * Build a discoverer: `(workspaceId) => Promise<string | undefined>` returning
- * the selected projection's path. It resolves the workspace's first
- * session-bearing pane (snapshot order), reads its JSONL first-line id, and
- * falls back to the pane cwd only when no id is known. It scans only the
- * approved roots, parses each candidate through {@link readKanbanProjection},
- * and selects by {@link selectKanbanProjection}. Any failure is `undefined`.
+ * the selected projection's path. It tries every Pi pane in snapshot order
+ * (panes classified non-Pi by `projectWorkspace` never supply a basis),
+ * reads each Pi pane's JSONL first-line id, and falls back to the pane cwd
+ * only when no id is known — an empty-string pane cwd falls through to the
+ * header cwd (logical OR, never `??` on an empty string). A pane that
+ * yields no target, or no matching projection, falls through to the next
+ * Pi pane. It scans only the approved roots, parses each candidate through
+ * {@link readKanbanProjection}, and selects by {@link selectKanbanProjection}.
+ * Any failure is `undefined`.
  */
 export function createKanbanDiscoverer(effects: KanbanDiscoveryEffects): (workspaceId: string) => Promise<string | undefined> {
-	const header = effects.header ?? defaultHeader;
+	const header = effects.header ?? readSessionHeader;
 	const roots = effects.roots ?? defaultRoots;
 	const readProjection = effects.readProjection ?? readKanbanProjection;
 	const isAlive = effects.isAlive ?? defaultIsAlive;
 
+	async function findForTarget(target: KanbanTarget): Promise<string | undefined> {
+		const found: { path: string; projection: KanbanProjection }[] = [];
+		for (const { root, entryPrefix } of roots()) {
+			let entries: string[];
+			try {
+				entries = readdirSync(root);
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				if (entryPrefix !== null && !entry.startsWith(entryPrefix)) continue;
+				const file = join(root, entry, "projection.json");
+				const projection = await readProjection(file);
+				if (projection) found.push({ path: file, projection });
+			}
+		}
+		const selected = selectKanbanProjection(found.map((f) => f.projection), target, isAlive);
+		return selected ? found.find((f) => f.projection === selected)?.path : undefined;
+	}
+
 	return async (workspaceId: string): Promise<string | undefined> => {
 		try {
 			const panes = await effects.panes(workspaceId);
-			const pane = panes.find((p) => p.sessionPath) ?? panes.find((p) => p.cwd);
-			if (!pane) return undefined;
-			let target: KanbanTarget | undefined;
-			if (pane.sessionPath) {
-				const h = header(pane.sessionPath);
-				if (h?.id) target = { sessionId: h.id };
-				else if (pane.cwd || h?.cwd) target = { cwd: pane.cwd ?? h?.cwd };
-			} else if (pane.cwd) {
-				target = { cwd: pane.cwd };
-			}
-			if (!target) return undefined;
-
-			const found: { path: string; projection: KanbanProjection }[] = [];
-			for (const { root, entryPrefix } of roots()) {
-				let entries: string[];
-				try {
-					entries = readdirSync(root);
-				} catch {
-					continue;
+			for (const pane of panes) {
+				if (pane.kind !== undefined && pane.kind !== "pi") continue;
+				let target: KanbanTarget | undefined;
+				if (pane.sessionPath) {
+					const h = header(pane.sessionPath);
+					if (h?.id) target = { sessionId: h.id };
+					else {
+						const cwd = pane.cwd || h?.cwd;
+						if (cwd) target = { cwd };
+					}
+				} else if (pane.cwd) {
+					target = { cwd: pane.cwd };
 				}
-				for (const entry of entries) {
-					if (entryPrefix !== null && !entry.startsWith(entryPrefix)) continue;
-					const file = join(root, entry, "projection.json");
-					const projection = readProjection(file);
-					if (projection) found.push({ path: file, projection });
-				}
+				if (!target) continue;
+				const foundPath = await findForTarget(target);
+				if (foundPath) return foundPath;
 			}
-			const selected = selectKanbanProjection(found.map((f) => f.projection), target, isAlive);
-			return selected ? found.find((f) => f.projection === selected)?.path : undefined;
+			return undefined;
 		} catch {
 			return undefined;
 		}
@@ -195,7 +250,7 @@ export function createKanbanReader(
 			try {
 				const filePath = await discover(workspaceId);
 				if (!filePath) return undefined;
-				return parse(filePath) ?? undefined;
+				return (await parse(filePath)) ?? undefined;
 			} catch {
 				return undefined;
 			}

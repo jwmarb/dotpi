@@ -1186,16 +1186,19 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	};
 
 
-	// Task 8: read-only Kanban. The discoverer maps a workspace to its first
-	// session-bearing pane (snapshot order) through `sessionsPayload`, then
-	// selects among the approved runtime roots only.
+	// Task 8: read-only Kanban. The discoverer maps a workspace to its Pi
+	// panes (classified by `projectWorkspace`, snapshot order) through
+	// `sessionsPayload`, tries every Pi pane, then selects among the
+	// approved runtime roots only. `readKanbanProjection` lazily imports
+	// the parser, so a missing optional pi-tui dependency degrades Kanban
+	// to empty without preventing startup.
 	const kanbanReader: KanbanReader = seams.kanbanReader ?? createKanbanReader(
 		createKanbanDiscoverer({
 			panes: async (workspaceId) => {
-				const { snapshot: generation } = await sessionsPayload();
-				return generation.panes
-					.filter((pane) => pane.workspaceId === workspaceId)
-					.map((pane) => ({ sessionPath: pane.sessionPath, cwd: pane.cwd }));
+				const { panes, snapshot: generation } = await sessionsPayload();
+				return projectWorkspace(generation, panes).panes
+					.filter((pane) => pane.workspaceId === workspaceId && pane.kind === "pi")
+					.map((pane) => ({ sessionPath: pane.sessionPath || undefined, cwd: pane.cwd || undefined, kind: pane.kind }));
 			},
 		}),
 		readKanbanProjection,

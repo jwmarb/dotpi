@@ -180,15 +180,7 @@ writes).
   running daemon keeps the code it started with until it restarts (it re-reads code on restart).
   `/healthz` reports `daemonVersion` (and webhook failure counts) so skew is visible — to pick up
   new code, `cli.ts stop` and let the next parent start respawn (or `cli.ts serve`).
-- **Dependency-free at runtime.** No `package.json`, no `node_modules` under `scripts/pi-web/`:
-  bun builtins (`Bun.serve`, `node:net`, `node:fs`) plus vendored pure TypeScript only (the QR
-  encoder, `vendor/qr.ts`, MIT-provenanced). There is no install step. The spawn argv is
-  `[<bun>, scripts/pi-web/daemon.ts]`, never a `pi` program (`pi.exe` hangs as a JS runner;
-  measured shape: `docs/pi-web-spikes.md` §Step 5b). **bun is required — node is not a runtime
-  option**: node's type-stripping does not remap the daemon's `.js` specifiers to `.ts`
-  (ERR_MODULE_NOT_FOUND), and the daemon serves with `Bun.serve`. Under a node-hosted pi the
-  launcher resolves bun from PATH (kanban's `findBun()` precedent); no bun found ⇒ no spawn,
-  logged, startup unaffected.
+- **Dependency-free at runtime.** No `package.json`, no `node_modules` under `scripts/pi-web/`: bun builtins (`Bun.serve`, `node:net`, `node:fs`) plus vendored pure TypeScript only (the QR encoder, `vendor/qr.ts`, MIT-provenanced). There is no install step. The spawn argv is `[<bun>, scripts/pi-web/daemon.ts]`, never a `pi` program (`pi.exe` hangs as a JS runner; measured shape: `docs/pi-web-spikes.md` §Step 5b). **bun is required — node is not a runtime option**: node's type-stripping does not remap the daemon's `.js` specifiers to `.ts` (ERR_MODULE_NOT_FOUND), and the daemon serves with `Bun.serve`. Under a node-hosted pi the launcher resolves bun from PATH (kanban's `findBun()` precedent); no bun found ⇒ no spawn, logged, startup unaffected. Kanban is the one optional exception: its projection parser (`agent/extensions/kanban/lib.js`, which needs `@earendil-works/pi-tui`) is loaded lazily at request time, never at daemon startup. If that dependency is unavailable, `GET /api/kanban` degrades to an empty (`null`) result and every other API keeps working; the daemon still starts.
 - **The mesh was disconnected at build time.** The exchange and the SSE stream are verified over
   loopback; the phone-over-mesh end-to-end pass is deferred to a mesh-up window (set this
   machine's Pangolin address in `interfaces` first).

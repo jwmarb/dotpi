@@ -2188,4 +2188,39 @@ describe("kanban routes — daemon wiring", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+	test("the default reader skips a terminal pane preceding the Pi pane and uses the Pi pane's board", async () => {
+		const savedXdg = process.env.XDG_RUNTIME_DIR;
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-kanban-daemon-multi-"));
+		const xdg = join(dir, "xdg");
+		try {
+			const terminalSession = join(dir, "terminal.jsonl");
+			writeFileSync(terminalSession, JSON.stringify({ type: "session", id: "terminal-sess", cwd: dir }) + "\n", "utf8");
+			const piSession = join(dir, "pi.jsonl");
+			writeFileSync(piSession, JSON.stringify({ type: "session", id: "pi-sess", cwd: dir }) + "\n", "utf8");
+			const runtimeDir = join(xdg, "pi-kanban", `${process.pid}-abc`);
+			mkdirSync(runtimeDir, { recursive: true });
+			const terminalBoard = buildProjection({ seq: 9, ownerPid: process.pid, sessionId: "terminal-sess", cwd: dir, leafId: null, generatedAt: "2026-12-24T03:39:32.895Z", state: { schemaVersion: 1, cards: [{ id: "k1", title: "Terminal board", column: "backlog" }], nextId: 2, revision: 0 } });
+			writeFileSync(join(runtimeDir, "projection.json"), JSON.stringify(terminalBoard), "utf8");
+			const piBoard = buildProjection({ seq: 3, ownerPid: process.pid, sessionId: "pi-sess", cwd: dir, leafId: null, generatedAt: "2026-12-24T01:00:00.000Z", state: { schemaVersion: 1, cards: [{ id: "k1", title: "Pi board", column: "backlog" }], nextId: 2, revision: 0 } });
+			const piRuntimeDir = join(xdg, "pi-kanban", `${process.pid}-pi`);
+			mkdirSync(piRuntimeDir, { recursive: true });
+			writeFileSync(join(piRuntimeDir, "projection.json"), JSON.stringify(piBoard), "utf8");
+			process.env.XDG_RUNTIME_DIR = xdg;
+			await withDaemon(
+				{ snapshots: [snapshotReply([
+					{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent: "shell", agent_status: "idle", cwd: dir, agent_session: { value: terminalSession } },
+					{ pane_id: "w5:p2", workspace_id: "w5", tab_id: "w5:t1", agent: "pi", agent_status: "idle", cwd: dir, agent_session: { value: piSession } },
+				])] },
+				async (app) => {
+					const token = app.token()!;
+					const res = await createApp(app)(new Request("http://h/api/kanban?workspace=w5", { headers: { authorization: `Bearer ${token}` } }), { timeout: () => undefined });
+					expect(res.status).toBe(200);
+					expect(await res.json()).toEqual(piBoard);
+				},
+			);
+		} finally {
+			if (savedXdg === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = savedXdg;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

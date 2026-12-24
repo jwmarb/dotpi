@@ -19,9 +19,10 @@ import {
 	createKanbanDiscoverer,
 	createKanbanReader,
 	readKanbanProjection,
+	readSessionHeader,
 	selectKanbanProjection,
+	SESSION_HEADER_READ_LIMIT,
 } from "./kanban.js";
-
 const DEAD_PID = 2_000_000_000;
 
 function stateWith(cards: KanbanProjection["state"]["cards"], revision = 0): KanbanProjection["state"] {
@@ -55,7 +56,7 @@ function writeProjectionFile(dir: string, name: string, value: unknown): string 
 }
 
 describe("readKanbanProjection — existing parseProjection only", () => {
-	test("a valid projection keeps exact card, column and state fields", () => {
+	test("a valid projection keeps exact card, column and state fields", async () => {
 		const dir = tempDir("pi-web-kanban-read-");
 		try {
 			const expected = projection({
@@ -74,14 +75,14 @@ describe("readKanbanProjection — existing parseProjection only", () => {
 			});
 			const file = writeProjectionFile(dir, "projection.json", expected);
 			const before = readFileSync(file, "utf8");
-			expect(readKanbanProjection(file)).toEqual(expected);
+			expect(await readKanbanProjection(file)).toEqual(expected);
 			expect(readFileSync(file, "utf8")).toBe(before); // read-only: file untouched
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	test("approved spike liveCapture values survive the parse", () => {
+	test("approved spike liveCapture values survive the parse", async () => {
 		const spike = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "kanban-spike.json"), "utf8")) as {
 			liveCapture: { values: { seq: number; ownerPid: number; sessionId: string; generatedAt: string; cwd: string } };
 		};
@@ -89,7 +90,7 @@ describe("readKanbanProjection — existing parseProjection only", () => {
 		const dir = tempDir("pi-web-kanban-spike-");
 		try {
 			const file = writeProjectionFile(dir, "projection.json", projection({ seq: v.seq, ownerPid: v.ownerPid, sessionId: v.sessionId, cwd: v.cwd, generatedAt: v.generatedAt }));
-			const parsed = readKanbanProjection(file);
+			const parsed = await readKanbanProjection(file);
 			expect(parsed?.seq).toBe(v.seq);
 			expect(parsed?.ownerPid).toBe(v.ownerPid);
 			expect(parsed?.sessionId).toBe(v.sessionId);
@@ -100,37 +101,53 @@ describe("readKanbanProjection — existing parseProjection only", () => {
 		}
 	});
 
-	test("malformed JSON and a missing file are undefined, never a throw", () => {
+	test("malformed JSON and a missing file are undefined, never a throw", async () => {
 		const dir = tempDir("pi-web-kanban-bad-");
 		try {
-			expect(readKanbanProjection(writeProjectionFile(dir, "bad.json", "{not json"))).toBeUndefined();
-			expect(readKanbanProjection(join(dir, "missing.json"))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "bad.json", "{not json"))).toBeUndefined();
+			expect(await readKanbanProjection(join(dir, "missing.json"))).toBeUndefined();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	test("schemaVersion mismatch and missing/non-integer seq/ownerPid are rejected by parseProjection", () => {
+	test("schemaVersion mismatch and missing/non-integer seq/ownerPid are rejected by parseProjection", async () => {
 		const dir = tempDir("pi-web-kanban-reject-");
 		try {
 			const base = projection();
-			expect(readKanbanProjection(writeProjectionFile(dir, "a.json", { ...base, schemaVersion: 2 }))).toBeUndefined();
-			expect(readKanbanProjection(writeProjectionFile(dir, "b.json", { ...base, seq: 1.5 }))).toBeUndefined();
-			expect(readKanbanProjection(writeProjectionFile(dir, "c.json", { ...base, seq: undefined }))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "a.json", { ...base, schemaVersion: 2 }))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "b.json", { ...base, seq: 1.5 }))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "c.json", { ...base, seq: undefined }))).toBeUndefined();
 			const noOwner = { ...base } as Record<string, unknown>;
 			delete noOwner.ownerPid;
-			expect(readKanbanProjection(writeProjectionFile(dir, "d.json", noOwner))).toBeUndefined();
-			expect(readKanbanProjection(writeProjectionFile(dir, "e.json", { ...base, ownerPid: "9180" }))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "d.json", noOwner))).toBeUndefined();
+			expect(await readKanbanProjection(writeProjectionFile(dir, "e.json", { ...base, ownerPid: "9180" }))).toBeUndefined();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	test("readKanbanProjection is async and lazily imports the parser — no static pi-tui load at module scope", async () => {
+		const dir = tempDir("pi-web-kanban-lazy-");
+		try {
+			const file = writeProjectionFile(dir, "projection.json", projection());
+			const pending = readKanbanProjection(file);
+			expect(pending instanceof Promise).toBe(true);
+			expect(await pending).toEqual(projection());
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+		const source = readFileSync(join(import.meta.dir, "kanban.ts"), "utf8");
+		expect(source).not.toContain("import { parseProjection");
+		expect(source).toContain('await import("../../agent/extensions/kanban/lib.js")');
+		expect(source).not.toMatch(/^import[^;\n]*@earendil-works\/pi-tui/m);
 	});
 });
 
 describe("createKanbanReader — discover then parse, total on failure", () => {
 	test("returns the parsed projection for the discovered path", async () => {
 		const seen: string[] = [];
-		const reader = createKanbanReader(async () => "p/projection.json", (path) => {
+		const reader = createKanbanReader(async () => "p/projection.json", async (path) => {
 			seen.push(path);
 			return projection();
 		});
@@ -138,15 +155,21 @@ describe("createKanbanReader — discover then parse, total on failure", () => {
 		expect(seen).toEqual(["p/projection.json"]);
 	});
 
-	test("no discovered path or an unparseable one is undefined; a throwing discover is undefined", async () => {
-		const noPath = createKanbanReader(async () => undefined, () => projection());
+	test("no discovered path or an unparseable one is undefined; a throwing discover or parse is undefined", async () => {
+		const noPath = createKanbanReader(async () => undefined, async () => projection());
 		expect(await noPath.read("w5")).toBeUndefined();
-		const unparseable = createKanbanReader(async () => "p/projection.json", () => undefined);
+		const unparseable = createKanbanReader(async () => "p/projection.json", async () => undefined);
 		expect(await unparseable.read("w5")).toBeUndefined();
 		const throwing = createKanbanReader(async () => {
 			throw new Error("scan failed");
-		}, () => projection());
+		}, async () => projection());
 		expect(await throwing.read("w5")).toBeUndefined();
+		// The lazy parser's optional pi-tui dependency failing is a parse failure,
+		// not a daemon-startup failure: the reader degrades to undefined.
+		const parseThrows = createKanbanReader(async () => "p/projection.json", async () => {
+			throw new Error("@earendil-works/pi-tui unavailable");
+		});
+		expect(await parseThrows.read("w5")).toBeUndefined();
 	});
 });
 
@@ -208,7 +231,7 @@ describe("selectKanbanProjection — spike selection rule", () => {
 describe("createKanbanDiscoverer — approved roots, session header, cwd fallback", () => {
 	function discoverer(over: Partial<Parameters<typeof createKanbanDiscoverer>[0]> = {}) {
 		return createKanbanDiscoverer({
-			panes: async () => [{ sessionPath: "s.jsonl", cwd: "C:\\x" }],
+			panes: async () => [{ sessionPath: "s.jsonl", cwd: "C:\\x", kind: "pi" }],
 			header: () => ({ id: "sess-1" }),
 			roots: () => [],
 			isAlive: (pid) => pid !== DEAD_PID,
@@ -276,9 +299,120 @@ describe("createKanbanDiscoverer — approved roots, session header, cwd fallbac
 			const roots = () => [{ root: xdgRoot, entryPrefix: null }];
 			expect(await discoverer({ roots })("w5")).toBeUndefined(); // only dead/malformed candidates
 			expect(await discoverer({ panes: async () => [], roots })("w5")).toBeUndefined(); // no pane, no basis
-			expect(await discoverer({ header: () => undefined, panes: async () => [{ sessionPath: "s.jsonl" }], roots })("w5")).toBeUndefined(); // no id, no cwd
+			expect(await discoverer({ header: () => undefined, panes: async () => [{ sessionPath: "s.jsonl", kind: "pi" }], roots })("w5")).toBeUndefined(); // no id, no cwd
 		} finally {
 			rmSync(base, { recursive: true, force: true });
+		}
+	});
+	test("a terminal/unknown pane preceding Pi panes never supplies the basis; every Pi pane is tried", async () => {
+		const base = tempDir("pi-web-kanban-multipane-");
+		try {
+			const xdgRoot = join(base, "pi-kanban");
+			const terminalFile = writeProjectionFile(join(xdgRoot, `${process.pid}-term`), "projection.json", projection({ sessionId: "terminal-sess", generatedAt: "2026-12-24T03:00:00.000Z", seq: 9 }));
+			const unknownFile = writeProjectionFile(join(xdgRoot, `${process.pid}-unk`), "projection.json", projection({ sessionId: "unknown-sess", generatedAt: "2026-12-24T03:00:00.000Z", seq: 9 }));
+			const piFile = writeProjectionFile(join(xdgRoot, `${process.pid}-pi`), "projection.json", projection({ sessionId: "sess-pi", generatedAt: "2026-12-24T01:00:00.000Z", seq: 1 }));
+			const discover = discoverer({
+				panes: async () => [
+					{ sessionPath: "terminal.jsonl", cwd: "C:\\terminal", kind: "terminal" },
+					{ sessionPath: "unknown.jsonl", cwd: "C:\\unknown", kind: "unknown" },
+					{ sessionPath: "first-pi.jsonl", cwd: "C:\\first", kind: "pi" },
+					{ sessionPath: "second-pi.jsonl", cwd: "C:\\second", kind: "pi" },
+				],
+				header: (path) => path === "terminal.jsonl" ? { id: "terminal-sess" } : path === "unknown.jsonl" ? { id: "unknown-sess" } : path === "first-pi.jsonl" ? { id: "no-match" } : { id: "sess-pi" },
+				roots: () => [{ root: xdgRoot, entryPrefix: null }],
+			});
+			expect(await discover("w5")).toBe(piFile);
+			expect(terminalFile).not.toBe(piFile);
+			expect(unknownFile).not.toBe(piFile);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	test("an unreadable first Pi pane falls through to the next Pi pane", async () => {
+		const base = tempDir("pi-web-kanban-fallthrough-");
+		try {
+			const xdgRoot = join(base, "pi-kanban");
+			const piFile = writeProjectionFile(join(xdgRoot, `${process.pid}-pi`), "projection.json", projection({ sessionId: "sess-second", generatedAt: "2026-12-24T01:00:00.000Z" }));
+			const discover = discoverer({
+				panes: async () => [
+					{ sessionPath: "first.jsonl", kind: "pi" },
+					{ sessionPath: "second.jsonl", kind: "pi" },
+				],
+				header: (path) => path === "first.jsonl" ? undefined : { id: "sess-second" },
+				roots: () => [{ root: xdgRoot, entryPrefix: null }],
+			});
+			expect(await discover("w5")).toBe(piFile);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	test("empty pane cwd falls back to a usable header cwd (logical OR, not ??)", async () => {
+		const base = tempDir("pi-web-kanban-emptycwd-");
+		try {
+			const xdgRoot = join(base, "pi-kanban");
+			const headerFile = writeProjectionFile(join(xdgRoot, `${process.pid}-hdr`), "projection.json", projection({ sessionId: "whoever", cwd: "C:\\header", generatedAt: "2026-12-24T02:00:00.000Z" }));
+			const discover = discoverer({
+				panes: async () => [{ sessionPath: "s.jsonl", cwd: "", kind: "pi" }],
+				header: () => ({ cwd: "C:\\header" }),
+				roots: () => [{ root: xdgRoot, entryPrefix: null }],
+			});
+			expect(await discover("w5")).toBe(headerFile);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	test("a throwing (unavailable pi-tui) projection parse degrades the discoverer to undefined", async () => {
+		const base = tempDir("pi-web-kanban-degrade-");
+		try {
+			const xdgRoot = join(base, "pi-kanban");
+			writeProjectionFile(join(xdgRoot, `${process.pid}-abc`), "projection.json", projection({ sessionId: "sess-1" }));
+			const discover = discoverer({
+				roots: () => [{ root: xdgRoot, entryPrefix: null }],
+				readProjection: async () => { throw new Error("@earendil-works/pi-tui unavailable"); },
+			});
+			expect(await discover("w5")).toBeUndefined();
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("readSessionHeader — bounded first-line read", () => {
+	test("reads only the first line of a large transcript", () => {
+		const dir = tempDir("pi-web-kanban-large-");
+		try {
+			const file = join(dir, "s.jsonl");
+			writeFileSync(file, JSON.stringify({ type: "session", id: "sess-large", cwd: "C:\\large" }) + "\n" + "x".repeat(2 * 1024 * 1024) + "\n" + JSON.stringify({ type: "message", text: "tail" }), "utf8");
+			expect(readSessionHeader(file)).toEqual({ id: "sess-large", cwd: "C:\\large" });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a first line beyond the read bound is not parsed", () => {
+		const dir = tempDir("pi-web-kanban-bound-");
+		try {
+			const file = join(dir, "s.jsonl");
+			const firstLine = '{\"type\":\"session\",\"id\":\"sess-long\",\"cwd\":\"C:\\\\x\",\"pad\":\"' + "x".repeat(SESSION_HEADER_READ_LIMIT) + '\"}';
+			writeFileSync(file, firstLine + "\n", "utf8");
+			expect(readSessionHeader(file)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("missing and non-session first lines are undefined", () => {
+		const dir = tempDir("pi-web-kanban-header-");
+		try {
+			expect(readSessionHeader(join(dir, "missing.jsonl"))).toBeUndefined();
+			const file = join(dir, "s.jsonl");
+			writeFileSync(file, JSON.stringify({ type: "message", text: "hi" }) + "\n", "utf8");
+			expect(readSessionHeader(file)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });
