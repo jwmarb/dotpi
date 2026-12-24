@@ -222,8 +222,12 @@ tree the daemon must hold **one `pane.agent_status_changed` subscription per tra
 pane**, re-subscribed on reconnect, plus the global lifecycle types for discovery.
 
 ⚠ `pane.get` requires **`pane_id`** (not `target`); `pane.read` requires
-**`source`** (`visible` | `recent` | `recent-unwrapped` | `detection`). CLI
+**`source`** — the SOCKET enum is `visible` | `recent` | `recent_unwrapped` | `detection`
+(underscores; live schema `ReadSource`, protocol 22). The CLI spelling differs:
+`herdr pane read <pane> --source recent-unwrapped` (dashes). CLI
 `herdr pane read <pane> --format text` returns **plain text, not JSON**.
+(Correction recorded in the Task 0 fix round: the socket line previously spelled the
+source `recent-unwrapped`, matching the CLI; the live schema measures `recent_unwrapped`.)
 
 ## 5. Push events — confirmed working (D3/D5)
 

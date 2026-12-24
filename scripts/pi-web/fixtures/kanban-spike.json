@@ -1,14 +1,31 @@
 {
-  "_source": "Task 0 spike gate (2026-12-24). Writer/shape facts from agent/extensions/kanban/index.ts (makeRuntimeDir:285, publish:386-413, projectionFile:509) and lib.ts (KanbanProjection:493, parseProjection:640). Live capture: the projection file of the currently-running pi board process, observed on disk this session.",
+  "_source": "Task 0 spike gate (2026-12-24). Writer/shape facts from agent/extensions/kanban/index.ts (makeRuntimeDir:285, publish:386-413, projectionFile:509) and lib.ts (KanbanProjection:493, parseProjection:640). Live capture: the projection file of the currently-running pi board process. Fix round 1: workspace→session mapping and the selection rule measured live by scripts/pi-web/spike-t0/kanban-selection-spike.ts (output .spike-t0/kanban-out.json).",
   "discovery": {
     "writer": "The kanban extension of each live pi process is the SOLE writer: buildProjection → write tmp → rename onto <runtimeDir>/projection.json (atomic, mode 0600). The daemon must only read.",
     "runtimeDir": "makeRuntimeDir() (index.ts:285): $XDG_RUNTIME_DIR/pi-kanban/<pid>-<rand> when XDG is set, else <tmpdir>/pi-kanban-<pid>-<rand>. Dead dirs are swept on creation.",
     "projectionFile": "<runtimeDir>/projection.json (index.ts:509).",
-    "selection": "Scan the runtime-dir roots for projection.json files, parse each with parseProjection (lib.ts:640 — rejects wrong schemaVersion, non-integer seq/ownerPid, missing sessionId/generatedAt), then select by sessionId (the session's JSONL id) or by cwd (the projection carries the session's EFFECTIVE working directory). ownerPid + generatedAt disambiguate stale files.",
+    "workspaceToSessionMapping": {
+      "rule": "KanbanProjection carries NO workspace id. The mapping goes through the session JSONL: workspaceId → the snapshot pane's `agent_session.value` (sessionPath, scripts/pi-web/snapshot.ts) → the JSONL FIRST LINE {\"type\":\"session\",\"id\":\"<uuid>\",\"cwd\":…} → that id IS the projection's `sessionId` (the writer sets it from ctx.sessionManager.getSessionId(), index.ts:394). Select the projection whose sessionId equals it.",
+      "fallback": "When the session JSONL is unreadable, fall back to `cwd`: the projection carries the session's EFFECTIVE working directory (index.ts:404 effectiveCwd), so a projection whose cwd equals the workspace's session cwd is the candidate.",
+      "measured": "Live (fix round): pane w5:p1 in workspace w5 → sessionPath …\\2026-12-24T00-35-53-353Z_01a2a579-cf88-71d9-8737-c5b189d06ca6.jsonl → header id 01a2a579-cf88-71d9-8737-c5b189d06ca6 → the live projection's sessionId is exactly that (mappingCheck: matchesSnapshotSession true).",
+      "subagentNote": "A subagent-run pane's session header id is the run id (e.g. \"sub-f9de\"), not a UUID — the same rule applies; projections for subagent sessions carry that id."
+    },
+    "selectionRule": {
+      "rule": "Deterministic, in order: (1) candidates = projections whose sessionId matches the target session (or, only when no sessionId is known, whose cwd matches); (2) drop candidates whose ownerPid is not alive (process.kill(pid,0) — measured: real owner 9180 alive, pid 2000000000 dead); (3) among survivors pick the newest generatedAt; (4) tie on generatedAt → higher seq wins. A stale owner is excluded EVEN IF its generatedAt is newer. No match → empty (the UI shows its actionable empty state); never fall back to another workspace's board.",
+      "negativeCasesMeasured": [
+        { "name": "staleOwnerExcludedEvenIfNewer", "result": "pass — the dead-owner projection (seq 9, newer generatedAt) was not picked; the alive-owner one (seq 5) was" },
+        { "name": "otherSessionSameCwdExcluded", "result": "pass — same cwd, different sessionId → the target session's projection won" },
+        { "name": "newestGeneratedAtWins", "result": "pass — seq 2 (newer generatedAt) picked over seq 1" },
+        { "name": "generatedAtTieBreaksOnSeq", "result": "pass — equal generatedAt → seq 7 picked over seq 1" },
+        { "name": "cwdFallbackOnlyWhenNoSessionId", "result": "pass — with no sessionId the cwd fallback picked the newest (b)" },
+        { "name": "noMatchIsEmptyNeverAnotherBoard", "result": "pass — no candidate → undefined, never another board" }
+      ],
+      "malformedRejectionMeasured": "parseProjection rejects wrong schemaVersion, missing/non-string sessionId, and non-integer seq (all measured true); a valid synthetic projection is accepted."
+    },
     "noSecondWriter": "Nothing else writes projection.json; the board pane is a pure viewer. The daemon's read-only adapter must never mutate canonical board state."
   },
   "liveCapture": {
-    "path": "%TEMP%/pi-kanban-9180-EWmjxh/projection.json (observed 2026-12-24)",
+    "path": "%TEMP%/pi-kanban-9180-EWmjxh/projection.json (observed 2026-12-24; fix round re-observed it at seq 2404)",
     "keys": ["schemaVersion", "seq", "ownerPid", "sessionId", "leafId", "generatedAt", "state", "cwd", "changedFiles", "hosts"],
     "values": {
       "schemaVersion": 1,
@@ -24,5 +41,5 @@
     },
     "hostsSample": [{ "name": "eagle.lan", "remote": "joseph@eagle.lan", "cwd": "/home/joseph", "state": "ready", "liveSessions": 2, "here": false, "version": "0.3.0" }]
   },
-  "projectionShape": "KanbanProjection (lib.ts:493): {schemaVersion, seq, ownerPid, sessionId, sessionName?, cwd?, leafId, generatedAt, state: KanbanState, changedFiles?: ChangedFileInfo[], hosts?: HostInfo[]}. parseProjection validates and drops malformed optional fields; it never throws."
+  "projectionShape": "KanbanProjection (lib.ts:493): {schemaVersion, seq, ownerPid, sessionId, sessionName?, cwd?, leafId, generatedAt, state: KanbanState, changedFiles?: ChangedFileInfo[], hosts?: HostInfo[]}. parseProjection validates and drops malformed optional fields; it never throws. It carries NO workspace id — discovery must map workspace→session first (above)."
 }

@@ -1,27 +1,46 @@
 {
-  "_source": "Task 0 spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3). Live capture on a disposable tab `pi-web-t0term` (closed in finally; sandbox cwd under %TEMP%). Raw run output: .spike-t0/terminal-out.json. Every value below was observed, not inferred.",
+  "_source": "Task 0 spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3). Live capture on disposable tabs `pi-web-t0term` (original) and `pi-web-t0fix` (fix round 1). Fix-round probes: scripts/pi-web/spike-t0/terminal-revision-spike.ts (revision + raw envelope + try/finally cleanup) and scripts/pi-web/spike-t0/revision-tracker-spike.ts (revision boundary probes). Raw run outputs: .spike-t0/terminal-out.json, .spike-t0/terminal-raw.json, .spike-t0/terminal-revision-out.json. Every value below was observed, not inferred.",
   "paneRead": {
     "request": { "method": "pane.read", "params": { "pane_id": "<pane>", "source": "visible|recent|recent_unwrapped|detection", "lines": "<optional uint32>", "format": "text|ansi (default text)", "strip_ansi": "<default true>" } },
-    "reply": {
-      "type": "pane_read",
-      "read": {
-        "pane_id": "w5:pEK",
-        "workspace_id": "w5",
-        "tab_id": "w5:tCM",
-        "source": "visible",
-        "format": "text",
-        "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0-0rsfbh>\n",
-        "revision": 0,
-        "truncated": false
+    "replyEnvelope": {
+      "_note": "The ACTUAL socket reply, captured raw (fix round, pane w5:pEQ). The reply is an envelope {id, result:{type, read:{…}}}; text is at result.read.text, NOT result.text.",
+      "raw": "{\"id\":\"t0fix-pane.read\",\"result\":{\"type\":\"pane_read\",\"read\":{\"pane_id\":\"w5:pEQ\",\"workspace_id\":\"w5\",\"tab_id\":\"w5:tCR\",\"source\":\"recent\",\"format\":\"text\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn>\\n\",\"revision\":0,\"truncated\":false}}}",
+      "result": {
+        "type": "pane_read",
+        "read": {
+          "pane_id": "w5:pEQ",
+          "workspace_id": "w5",
+          "tab_id": "w5:tCR",
+          "source": "recent",
+          "format": "text",
+          "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn>\n",
+          "revision": 0,
+          "truncated": false
+        }
       }
     },
     "notes": [
-      "The reply wraps the result: {id, result:{type:\"pane_read\", read:{…PaneReadResult…}}} — text is at result.read.text, NOT result.text.",
+      "The reply wraps the result: {id, result:{type:\"pane_read\", read:{…PaneReadResult…}}} — text is at result.read.text, NOT result.text. The raw envelope above is the verbatim captured line.",
       "All four sources return the same read shape. Observed difference: recent_unwrapped strips the trailing newline (54 vs 55 chars on the same pane content).",
       "detection returned the same prompt text as visible/recent on a plain shell pane.",
-      "revision is a monotonic per-pane counter (0 on a fresh pane) — usable for delta detection when polling.",
-      "CLI spelling differs from the socket: CLI --source accepts `recent-unwrapped` (dashes); the socket enum is `recent_unwrapped` (underscores)."
+      "CLI spelling differs from the socket: CLI --source accepts `recent-unwrapped` (dashes); the socket enum is `recent_unwrapped` (underscores, per schema ReadSource)."
     ]
+  },
+  "revision": {
+    "_note": "Fix round 1 measured revision before and after output — the monotonicity claim is NOT carried over from the original run, where every read showed 0.",
+    "measured": {
+      "revBeforeOutput": 0,
+      "revAfterNoOutputReread": 0,
+      "stableWithNoOutput": true,
+      "pushSnapshotRevision": 0,
+      "revAfterRealOutput": 0,
+      "revAfter30LinesOfOutput": 0,
+      "revAfterInputOnlySendText": 0,
+      "snapshotPaneRecordRevision": 0,
+      "tabCreateRootPaneRevision": 0,
+      "monotonicAfterOutput": false
+    },
+    "verdict": "INCONCLUSIVE for output-delta use. revision was 0 at every observation point on a plain shell pane (herdr 0.9.3, protocol 22, Windows): before output, after a no-output reread, after real output, after 30 executed lines, after input-only send_text, inside the pane.output_matched push snapshot, in the session.snapshot pane record, and at tab.create. It never moved. The claim 'revision is a monotonic per-pane counter usable as the delta key for polling' is therefore NOT verified by this evidence — polling designs must not rely on revision moving with output; either diff the read text or mark revision-based delta detection unverified until a pane where revision moves is found."
   },
   "cliPaneRead": {
     "argv": ["herdr", "pane", "read", "<PANE_ID>", "--format", "text"],
@@ -42,22 +61,23 @@
     "paneOutputMatched": {
       "subscription": { "type": "pane.output_matched", "pane_id": "<pane>", "source": "recent", "match": { "type": "substring", "value": "<marker>" }, "lines": "<optional>" },
       "pushObserved": {
+        "raw": "{\"data\":{\"matched_line\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn> echo T0FIX3842\",\"pane_id\":\"w5:pEQ\",\"read\":{\"format\":\"text\",\"pane_id\":\"w5:pEQ\",\"revision\":0,\"source\":\"recent_unwrapped\",\"tab_id\":\"w5:tCR\",\"text\":\"PS C:\\\\Users\\\\diept\\\\AppData\\\\Local\\\\Temp\\\\pi-web-t0fix-gSwCmn> echo T0FIX3842\",\"truncated\":false,\"workspace_id\":\"w5\"}},\"event\":\"pane.output_matched\"}",
         "event": "pane.output_matched",
         "data": {
-          "matched_line": ">> echo T0MARK78952-NL",
-          "pane_id": "w5:pEK",
-          "read": { "format": "text", "pane_id": "w5:pEK", "revision": 0, "source": "recent_unwrapped", "tab_id": "w5:tCM", "text": "PS …>\n>> echo T0MARK78952-NL", "truncated": false, "workspace_id": "w5" }
+          "matched_line": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn> echo T0FIX3842",
+          "pane_id": "w5:pEQ",
+          "read": { "format": "text", "pane_id": "w5:pEQ", "revision": 0, "source": "recent_unwrapped", "tab_id": "w5:tCR", "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0fix-gSwCmn> echo T0FIX3842", "truncated": false, "workspace_id": "w5" }
         }
       },
       "notes": [
         "The ONLY push that carries terminal output, and it is match-driven: it fires when newly arriving output matches the subscribed match, and carries the matched line PLUS a full recent_unwrapped read snapshot (not a delta).",
-        "No replay: only matches arriving after the subscription are pushed (the staged echo line matched; the later executed-output line did not produce a second push in the observed window).",
-        "There is no raw-output firehose: incremental terminal streaming must be built on pane.output_matched subscriptions (one per match pattern) or on pane.read polling against `revision`."
+        "No replay observed in this window: only the match arriving after the subscription was pushed (the staged echo line matched; the later executed-output line produced no second push in the observed window). Full replay behaviour beyond this window is UNVERIFIED.",
+        "There is no raw-output firehose: incremental terminal streaming must be built on pane.output_matched subscriptions (one per match pattern) or on pane.read polling with text diffing — revision-based delta detection is unverified (see `revision`)."
       ]
     },
     "inputEvents": {
       "observed": "NONE. During the whole input+output window the subscription received exactly one push (pane.output_matched). pane.updated, pane.scroll_changed and pane.agent_status_changed never fired for plain shell input or output.",
-      "consequence": "herdr exposes no input-specific event, so the daemon cannot distinguish human input from output via pushes. The queue's observeTerminalActivity (human lease refresh) cannot be driven by a herdr input event; it must be driven by the UI's own keystroke path or by polling. Output must NOT be treated as human activity — and no herdr event conflates the two, because neither fires for input."
+      "consequence": "herdr exposes no input-specific event, so the daemon cannot distinguish human input from output via pushes. The queue's observeTerminalActivity (human lease refresh) cannot be driven by a herdr input event; output must NOT be treated as human activity, and output/revision polling must NOT call observeTerminalActivity. Only an explicit browser keystroke/injection path (Task 5's terminal input) may refresh the lease. Measured: observeTerminalActivity (scripts/pi-web/queue.ts:205) has NO production caller — only queue.test.ts calls it — so the daemon-side wiring does not exist yet. Terminal input is owned by Task 5; the direct-TUI limitation (a daemon cannot see herdr-level keystrokes made outside the UI) is marked for owner approval, not resolved here."
     }
   },
   "shellEnter": {
@@ -74,6 +94,6 @@
   },
   "tabCreateReply": {
     "shape": { "type": "tab_created", "tab": ["tab_id", "workspace_id", "number", "label", "focused", "pane_count", "agent_status"], "root_pane": ["pane_id", "terminal_id", "workspace_id", "tab_id", "focused", "cwd", "agent_status", "scroll{offset_from_bottom, max_offset_from_bottom, viewport_rows}", "revision"] },
-    "note": "The root pane is at result.root_pane.pane_id (not root_pane_id). tab.create with focus:false + cwd + label works as the plan assumes."
+    "note": "The root pane is at result.root_pane.pane_id (not root_pane_id). tab.create with focus:false + cwd + label works as the plan assumes. root_pane.revision observed 0 at creation."
   }
 }

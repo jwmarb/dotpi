@@ -348,30 +348,39 @@ Pre-Tasks-5–8 gate for the React workspace plan. Probes run from the repo root
 re-confirmed), `bun scripts/pi-web-probe-pipe.ts` (PASS 3/3). Fixtures:
 `fixtures/terminal-spike.json` · `fixtures/remote-files-spike.json` ·
 `fixtures/completion-spike.json` · `fixtures/kanban-spike.json`. Disposable tab
-`pi-web-t0term`, closed in finally; no product code touched.
+`pi-web-t0term` (original run) and `pi-web-t0fix` (fix round — cleanup inside a verified
+try/finally: tab closed, temp cwd removed, both observed true); no product code touched.
 
 ### Terminal facts (measured on a live shell pane)
 
 - **`pane.read` reply wraps the result:** `{id, result:{type:"pane_read", read:{pane_id,
   workspace_id, tab_id, source, format, text, revision, truncated}}}` — text is at
   `result.read.text`. All four sources (`visible|recent|recent_unwrapped|detection`) return
-  the same shape; `recent_unwrapped` strips the trailing newline. `revision` is a monotonic
-  per-pane counter — the delta key for polling.
+  the same shape; `recent_unwrapped` strips the trailing newline. **`revision` did not move
+  across output** (fix round measured it at 0 before output, after a no-output reread, after
+  real output, after 30 executed lines, after input-only `send_text`, inside the push
+  snapshot, in the snapshot pane record, and at `tab.create`) — revision-based delta polling
+  is UNVERIFIED; diff the read text instead (fixture `revision` block).
 - **CLI:** `herdr pane read <PANE_ID> [--source visible|recent|recent-unwrapped|detection]
   [--lines N] [--format text|ansi] [--ansi] [--raw]` — default source `recent`, plain text
   output (never JSON). Note the CLI spelling `recent-unwrapped` vs the socket's
   `recent_unwrapped`.
 - **Output pushes:** `pane.output_matched` is the ONLY subscribable event carrying terminal
   output. It is match-driven and carries the matched line plus a full `recent_unwrapped`
-  read snapshot (not a delta); no replay of pre-subscription output. `pane_output_changed`
+  read snapshot (not a delta); no replay OBSERVED IN THIS WINDOW (full replay behaviour
+  unverified). `pane_output_changed`
   exists in the schema's EventData but has **no subscription variant** — `events.subscribe`
   rejects it (`invalid_request: unknown variant`), so it can never be pushed.
 - **Input events: none.** Across a whole input+output window the subscription received
   exactly one push; `pane.updated`/`pane.scroll_changed`/`pane.agent_status_changed` never
   fired for plain shell input or output. Consequence: the queue's `observeTerminalActivity`
   (human lease refresh) cannot be driven by a herdr input event — no event conflates input
-  with output, because neither fires for input. Drive it from the UI's keystroke path or
-  poll `revision`; never treat output as human activity.
+  with output, because neither fires for input. Output/revision polling must NOT call
+  `observeTerminalActivity`; only an explicit browser keystroke/injection path (Task 5's
+  terminal input) may refresh the lease. Measured: `observeTerminalActivity`
+  (scripts/pi-web/queue.ts:205) has NO production caller — only `queue.test.ts` calls it.
+  Terminal input is owned by Task 5; the direct-TUI limitation (a daemon cannot see
+  herdr-level keystrokes made outside the UI) is marked for owner approval.
 - **Shell Enter:** `pane.send_text` with a trailing `\n` does NOT execute (the newline is
   delivered literally; PowerShell shows a `>>` continuation). `pane.send_text` (stage) +
   `pane.send_keys ["enter"]` (submit) DOES execute. Same split as the pi composer headline.
@@ -397,24 +406,43 @@ re-confirmed), `bun scripts/pi-web-probe-pipe.ts` (PASS 3/3). Fixtures:
   `<runtimeDir>/projection.json`, runtimeDir = `$XDG_RUNTIME_DIR/pi-kanban/<pid>-*` or
   `<tmpdir>/pi-kanban-<pid>-*`. Discovery: scan those roots, `parseProjection` each, select
   by `sessionId` or `cwd` (the projection carries the session's effective cwd); `ownerPid`+
-  `generatedAt` disambiguate stale files. Live capture observed this session (schemaVersion
-  1, 14 cards, 3 hosts). The daemon reads only; it never mutates board state.
-- **RemoteOps immediate children:** there is NO readdir/list op. `glob("*", cwd)` maps to
-  the remote `find` op (`rg --files --glob`), which is RECURSIVE — immediate children must be
-  derived by depth-1 filtering or via `exec`. (Source-measured; no ready tunnel existed in
-  the spike process to exercise it over the wire — all three hosts were `idle`.)
+  `generatedAt` disambiguate stale files. **Workspace→session mapping (fix round, measured
+  live):** KanbanProjection carries NO workspace id — map workspaceId → snapshot pane's
+  `agent_session.value` (sessionPath) → the JSONL first line `{"type":"session","id":…}` →
+  that id IS the projection's `sessionId` (writer: `ctx.sessionManager.getSessionId()`,
+  index.ts:394); cwd is the fallback. **Selection rule (measured, 6 negative cases pass):**
+  sessionId match (else cwd) → drop dead `ownerPid` (`process.kill(pid,0)`) → newest
+  `generatedAt` → higher `seq` on tie; no match → empty, never another board. Live capture
+  observed this session (schemaVersion
+- **RemoteOps immediate children (fix round, measured over a LIVE tunnel):** there is NO
+  readdir/list op. `glob("*", cwd)` maps to the remote `find` op (`rg --files --glob`,
+  find(1) fallback with `-type f`) — RECURSIVE and FILES ONLY: depth-1 filtering yields the
+  immediate FILES but misses the immediate SUBDIRECTORIES, so it is NOT a complete listing.
+  The directory-capable operation is `exec` with `find <dir> -maxdepth 1 -mindepth 1`
+  (measured: lists the directory `a` and the file `top1`, omits depth-2 `b`). Windows path
+  policy: every path arg resolves against localCwd — remote absolutes are refused; express
+  targets under the local cwd. `startAll` brought all three hosts to `ready`; `stopAll`
+  returned them to `idle`.
 - **session-env → `opsFor(host)`:** the `pi-session-env` JSONL custom entry is the authority
-  (the `.session-env.json` sidecar is a cache); `SessionEnvTag {env, host?, at?, legacy?}`.
-  `tag.host` → `opsFor(host)` (the single path-policy gate); the session cwd is the root
-  (local `process.cwd()`, or `remoteCwdOf(host)` in remote mode). No second mapper needed.
+  (the `.session-env.json` sidecar is a cache — not the authority reader); last touch wins.
+  Authoritative recovery: `recoverTagFromSessionFile` (session-env.ts:228, 64 KiB tail,
+  last decodable entry; measured live, including last-touch over an earlier host tag).
+  `SessionEnvTag {env, host?, at?, legacy?}` — the ENV-ONLY shape `{env:"local",at}` is
+  valid (measured); a host tag keeps `host`; no-env is rejected; no tag → legacy local.
+  `tag.host` → `opsFor(host)` (the single path-policy gate; measured live with hornet.lan
+  ready); the session cwd is the root (local `process.cwd()`, or `remoteCwdOf(host)` in
+  remote mode). No second mapper needed.
 - **File-read cap:** `MAX_SINGLE_FRAME_BYTES` = 786,336 bytes (confirmed from
   `remote-protocol.ts`: `floor(((1<<20)-128)*3/4)`), matching the plan's stated cap.
 
 ### Inconclusive / not measured
 
-- Remote `glob` recursion was not exercised over a live tunnel (no ready tunnel in the spike
-  process); the fact is source-measured only.
-- `pane.output_matched` replay semantics beyond "no pre-subscription replay" were not
-  probed (only one match window observed).
+- `pane.output_matched` replay semantics beyond "no replay observed in this window" were not
+  probed (only one match window observed); full replay behaviour is unverified.
+- **`revision` behaviour is INCONCLUSIVE for output-delta use:** measured 0 at every
+  observation point across real output (herdr 0.9.3, protocol 22, Windows plain shell pane).
+  The monotonic-counter claim is not carried; polling must diff text or wait for a pane
+  where revision moves.
 - The human-lease refresh path is recorded as a consequence (no herdr input event exists),
-  not as a working daemon integration — that is Task 4/12 territory.
+  not as a working daemon integration — terminal input is owned by Task 5, and the
+  direct-TUI limitation awaits owner approval.
