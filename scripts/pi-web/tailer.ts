@@ -188,6 +188,8 @@ export function createTailer(path: string, onEvent: (event: TailEvent) => void, 
 	/** A held tail has been warned about; re-armed when it completes. */
 	let warnedAboutTail = false;
 	let teardown: (() => void) | null = null;
+	/** Stopped tailers report nothing — a watcher callback already in flight must not resurrect a pruned entry. */
+	let stopped = false;
 
 	/**
 	 * Discard the position. Every path here — a rewrite, a vanished file, a
@@ -220,6 +222,7 @@ export function createTailer(path: string, onEvent: (event: TailEvent) => void, 
 	};
 
 	const poll = (): void => {
+		if (stopped) return; // stopped: a stale watcher callback is inert
 		let info: StatInfo | null;
 		try {
 			info = eff.stat(current);
@@ -288,13 +291,16 @@ export function createTailer(path: string, onEvent: (event: TailEvent) => void, 
 			// The watcher is watching the old path: drop it so `start()` re-arms on
 			// the new one.
 			this.stop();
+			stopped = false; // retarget re-arms manual polls; start() re-arms the watcher
 			onEvent({ kind: "reset", path: next });
 		},
 		start() {
 			if (teardown !== null) return;
+			stopped = false;
 			teardown = eff.watch(current, poll);
 		},
 		stop() {
+			stopped = true;
 			if (teardown === null) return;
 			teardown();
 			teardown = null;

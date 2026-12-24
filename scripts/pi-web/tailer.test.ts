@@ -361,6 +361,25 @@ describe("start/stop", () => {
 			tailer.stop();
 		});
 	});
+
+	test("a watcher callback in flight after stop reports nothing; start re-arms", () => {
+		withTempFile((file) => {
+			writeFileSync(file, line(1), "utf8");
+			const c = collector();
+			const callbacks: (() => void)[] = [];
+			const tailer = createTailer(file, c.on, { watch: (_path, onChange) => { callbacks.push(onChange); return () => {}; } });
+			tailer.start();
+			tailer.poll(); // baseline
+			c.events.length = 0;
+			tailer.stop();
+			appendFileSync(file, line(2), "utf8");
+			callbacks[0]!(); // stale in-flight callback after stop
+			expect(c.events).toEqual([]);
+			tailer.start();
+			callbacks[callbacks.length - 1]!();
+			expect(c.texts()).toEqual([line(2)]);
+		});
+	});
 });
 
 describe("multi-byte content", () => {

@@ -210,4 +210,26 @@ describe("transcript-cache (W7: cached parse, invalidated by growth)", () => {
 			expect(parses).toBe(2);
 		});
 	});
+
+	test("a stale tailer callback after prune does not resurrect the entry or fire growth", () => {
+		withTempFile((file) => {
+			writeFileSync(file, line(0), "utf8");
+			const growth: TranscriptGrowth[] = [];
+			const watchers: (() => void)[] = [];
+			const cache = createTranscriptCache(
+				{
+					parse: (path): readonly TranscriptEntry[] => activeBranch(parseTranscript(path)),
+					tailer: { watch: (_path, onChange) => { watchers.push(onChange); return () => {}; } },
+				},
+				(g) => growth.push(g),
+			);
+			cache.branch(file);
+			expect(watchers).toHaveLength(1);
+			cache.prune([]); // snapshot dropped the path; tailer torn down
+			appendFileSync(file, line(1), "utf8");
+			watchers[0]!(); // a callback already in flight from the stopped tailer
+			expect(growth).toHaveLength(0);
+			expect(cache.prune([])).toBe(0); // no entry was recreated by the stale callback
+		});
+	});
 });

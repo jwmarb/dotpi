@@ -38,7 +38,8 @@ export interface TranscriptDelta {
 /**
  * Diff two active branches by stable identity. Returns the suffix only when
  * `previous` is an exact prefix of `next` by `id` and `parentId`; every
- * other shape (divergence, shortening, missing stable id) is a reset.
+ * other shape (divergence, shortening, missing stable id, or a compaction in
+ * the appended suffix) is a reset.
  */
 export function branchDelta(previous: readonly TranscriptEntry[], next: readonly TranscriptEntry[]): { entries: TranscriptEntry[]; reset: boolean } {
 	if (next.length < previous.length) return { entries: [], reset: true };
@@ -50,43 +51,61 @@ export function branchDelta(previous: readonly TranscriptEntry[], next: readonly
 		}
 	}
 	for (let i = previous.length; i < next.length; i++) {
-		if (next[i]!.id === undefined) return { entries: [], reset: true };
+		if (next[i]!.id === undefined || next[i]!.kind === "compaction") return { entries: [], reset: true };
 	}
 	return { entries: next.slice(previous.length), reset: false };
 }
 
 export interface TranscriptDeltaTracker {
 	/** Record the branch `/api/transcript` just served as the baseline. Emits no delta. */
-	prime(path: string): void;
+	prime(path: string, served: readonly TranscriptEntry[]): void;
 	/** Diff the current branch against the baseline for `path`. `undefined` when unchanged (no duplicate). */
 	onGrowth(growth: TranscriptGrowth): TranscriptDelta | undefined;
+	/** Drop baselines for paths that left the snapshot, so stale baselines cannot diff later growth. */
+	prune(paths: readonly string[]): void;
+}
+
+/**
+ * Whether two branches are the same by stable identity (`id` + `parentId` + `kind`).
+ * Deliberately independent of `branchDelta`'s missing-id rule: an unchanged branch
+ * that happens to contain a missing-id entry is still unchanged, and must not
+ * re-emit a reset on every growth.
+ */
+function sameBranch(previous: readonly TranscriptEntry[], next: readonly TranscriptEntry[]): boolean {
+	if (previous.length !== next.length) return false;
+	for (let i = 0; i < previous.length; i++) {
+		if (previous[i]!.id !== next[i]!.id || previous[i]!.parentId !== next[i]!.parentId || previous[i]!.kind !== next[i]!.kind) return false;
+	}
+	return true;
 }
 
 /**
  * Track one baseline per path. `branchOf` reads the current active branch
- * through the existing cache — never a second parse.
+ * through the existing cache — never a second parse. `prime` stores exactly
+ * what the caller served (the capped payload), without re-reading.
  */
 export function createTranscriptDeltaTracker(branchOf: (path: string) => readonly TranscriptEntry[]): TranscriptDeltaTracker {
 	const baselines = new Map<string, readonly TranscriptEntry[]>();
 
 	return {
-		prime(path: string): void {
-			baselines.set(path, [...branchOf(path)]);
+		prime(path: string, served: readonly TranscriptEntry[]): void {
+			baselines.set(path, [...served]);
+		},
+		prune(paths: readonly string[]): void {
+			const keep = new Set(paths);
+			for (const path of baselines.keys()) {
+				if (!keep.has(path)) baselines.delete(path);
+			}
 		},
 		onGrowth(growth: TranscriptGrowth): TranscriptDelta | undefined {
 			const next = branchOf(growth.path);
-			if (growth.kind === "rewrite") {
-				baselines.set(growth.path, [...next]);
-				return { path: growth.path, kind: "rewrite", entries: [], reset: true };
-			}
 			const previous = baselines.get(growth.path);
-			if (previous === undefined) {
-				// No baseline to diff against: establish one and ask for a refetch.
-				baselines.set(growth.path, [...next]);
+			if (previous !== undefined && sameBranch(previous, next)) return undefined; // unchanged: no duplicate, even for rewrite/missing-ID
+			baselines.set(growth.path, [...next]);
+			if (growth.kind === "rewrite" || previous === undefined) {
 				return { path: growth.path, kind: growth.kind, entries: [], reset: true };
 			}
 			const delta = branchDelta(previous, next);
-			baselines.set(growth.path, [...next]);
 			if (!delta.reset && delta.entries.length === 0) return undefined; // unchanged: no duplicate
 			return { path: growth.path, kind: growth.kind, entries: delta.entries, reset: delta.reset };
 		},

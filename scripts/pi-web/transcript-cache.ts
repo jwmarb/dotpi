@@ -89,6 +89,10 @@ export function createTranscriptCache(effects: TranscriptCacheEffects, onGrowth?
 		entry.tailer = createTailer(
 			path,
 			(event) => {
+				// A callback from a pruned entry must not resurrect it or fire
+				// growth for a path the snapshot dropped: only the live entry
+				// for this path may report.
+				if (entries.get(path) !== entry) return;
 				switch (event.kind) {
 					case "append":
 					case "rewrite": {

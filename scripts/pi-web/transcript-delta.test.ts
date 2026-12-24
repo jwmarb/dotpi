@@ -90,7 +90,7 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 		const a = entry("a", null);
 		const b = entry("b", "a");
 		const { tracker } = harness([a, b]);
-		expect(tracker.prime("s.jsonl")).toBeUndefined();
+		expect(tracker.prime("s.jsonl", [a, b])).toBeUndefined();
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
 	});
@@ -100,7 +100,7 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 		const b = entry("b", "a");
 		const c = entry("c", "b");
 		const { tracker, set } = harness([a, b]);
-		tracker.prime("s.jsonl");
+		tracker.prime("s.jsonl", [a, b]);
 		set([a, b, c]);
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [c], reset: false });
 		// The baseline moved: the same growth again is a duplicate, not a second delta.
@@ -112,9 +112,9 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 		const b = entry("b", "a");
 		const c = entry("c", "b");
 		const { tracker, set } = harness([a, b]);
-		tracker.prime("s.jsonl");
+		tracker.prime("s.jsonl", [a, b]);
 		set([a, b, c]);
-		tracker.prime("s.jsonl"); // /api/transcript served [a, b, c]
+		tracker.prime("s.jsonl", [a, b, c]); // /api/transcript served [a, b, c]
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
 	});
 
@@ -124,7 +124,7 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 		const x = entry("x", null);
 		const y = entry("y", "x");
 		const { tracker, set } = harness([a, b]);
-		tracker.prime("s.jsonl");
+		tracker.prime("s.jsonl", [a, b]);
 		set([x]);
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toEqual({ path: "s.jsonl", kind: "rewrite", entries: [], reset: true });
 		set([x, y]);
@@ -134,7 +134,7 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 	test("a divergent append resets with no suffix entries", () => {
 		const a = entry("a", null);
 		const { tracker, set } = harness([a, entry("b", "a")]);
-		tracker.prime("s.jsonl");
+		tracker.prime("s.jsonl", [a, entry("b", "a")]);
 		set([a, entry("c", "a")]);
 		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
 	});
@@ -153,9 +153,72 @@ describe("createTranscriptDeltaTracker — one baseline per path", () => {
 		const b = entry("b", "a");
 		let currentByPath: Record<string, readonly TranscriptEntry[]> = { "one.jsonl": [a], "two.jsonl": [a] };
 		const tracker = createTranscriptDeltaTracker((path) => currentByPath[path] ?? []);
-		tracker.prime("one.jsonl");
+		tracker.prime("one.jsonl", [a]);
 		currentByPath = { "one.jsonl": [a, b], "two.jsonl": [a] };
 		expect(tracker.onGrowth({ path: "one.jsonl", kind: "append" })).toEqual({ path: "one.jsonl", kind: "append", entries: [b], reset: false });
 		expect(tracker.onGrowth({ path: "two.jsonl", kind: "append" })).toEqual({ path: "two.jsonl", kind: "append", entries: [], reset: true });
+	});
+});
+
+describe("review edge cases — compaction, identical growth, prune, capped prime", () => {
+	function harness(initial: readonly TranscriptEntry[]) {
+		let current: readonly TranscriptEntry[] = initial;
+		const tracker = createTranscriptDeltaTracker(() => current);
+		return { tracker, set(next: readonly TranscriptEntry[]): void { current = next; } };
+	}
+	test("an appended compaction resets even when the prefix is intact", () => {
+		const compaction: TranscriptEntry = { kind: "compaction", ts: "t", id: "c1", parentId: "b" };
+		expect(branchDelta([entry("a", null), entry("b", "a")], [entry("a", null), entry("b", "a"), compaction])).toEqual({ entries: [], reset: true });
+	});
+
+	test("identical rewrite growth emits nothing, repeatedly, and a later append still diffs", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl", [a, b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toBeUndefined();
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toBeUndefined();
+		set([a, b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [c], reset: false });
+	});
+
+	test("identical missing-ID growth emits nothing, and a missing-ID reset is not repeated", () => {
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([noId(null), b]);
+		tracker.prime("s.jsonl", [noId(null), b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		set([noId(null), b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+	});
+
+	test("prime records the exact served (capped) branch, not a re-read of the full branch", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([a, b, c]); // branchOf would return the full branch
+		tracker.prime("s.jsonl", [b, c]); // /api/transcript served only the capped tail
+		set([a, b, c, entry("d", "c")]);
+		// The capped baseline is not a prefix of the full branch: reset, never a
+		// suffix computed against a full branch the client never received.
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+	});
+
+	test("prune drops baselines for paths that left the snapshot, keeping live ones", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const { tracker, set } = harness([a]);
+		tracker.prime("s.jsonl", [a]);
+		tracker.prune([]);
+		set([a, b]);
+		// No baseline survived the prune: reset, not an append against the stale one.
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+		tracker.prime("s.jsonl", [a, b]);
+		tracker.prune(["s.jsonl"]);
+		set([a, b, entry("c", "b")]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [entry("c", "b")], reset: false });
 	});
 });

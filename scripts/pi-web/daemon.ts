@@ -579,6 +579,8 @@ export interface ServeSeams {
 	 * Default: none — production branch reads are not deferred.
 	 */
 	branchRead?(paneId: string, path: string | undefined): Promise<void> | void;
+	/** Test seam: the branch read `transcript.delta` diffs against. Default: the transcript cache. */
+	deltaBranchOf?(path: string): readonly TranscriptEntry[];
 }
 
 /**
@@ -677,19 +679,27 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	// served (see transcript-delta.ts). Defined before the cache so the
 	// growth callback can consult it; it only reads through the cache once
 	// growth fires, after both exist.
-	const deltaTracker = createTranscriptDeltaTracker((path) => transcripts.branch(path));
+	const deltaTracker = createTranscriptDeltaTracker((path) => seams.deltaBranchOf ? seams.deltaBranchOf(path) : transcripts.branch(path));
 	const transcripts = createTranscriptCache(
 		{
 			parse: (path) => activeBranch(parseTranscript(path)),
 			log,
 		},
 		(growth) => {
-			// Delta first (against the served baseline), then the legacy
-			// metadata-only `append` — both on the existing authenticated bus.
-			const delta = deltaTracker.onGrowth(growth);
+			// Establish a live pane FIRST: unmapped growth must not advance a
+			// client-invisible baseline (and must not re-read a pruned path).
 			const pane = snapshot.panes.find((p) => p.sessionPath === growth.path);
 			if (!pane) return; // not a tracked pane (yet): nothing to fan out to
-			if (delta) publish("transcript.delta", JSON.stringify({ pane: pane.paneId, kind: delta.kind, entries: delta.entries, reset: delta.reset }));
+			try {
+				// Delta first (against the served baseline), then the legacy
+				// metadata-only `append` — both on the existing authenticated bus.
+				const delta = deltaTracker.onGrowth(growth);
+				if (delta) publish("transcript.delta", JSON.stringify({ pane: pane.paneId, kind: delta.kind, entries: delta.entries, reset: delta.reset }));
+			} catch (err) {
+				// Delta tracking is additive: a failure here must not suppress
+				// the legacy `append` below.
+				log(`transcript delta failed: ${err instanceof Error ? err.name : "error"}`);
+			}
 			publish("append", JSON.stringify({ pane: pane.paneId, kind: growth.kind }));
 		},
 	);
@@ -749,9 +759,11 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// W7: memory follows the snapshot — a transcript whose pane left the tree is
 		// dropped (tailer stopped), so a long-lived daemon does not hold every
 		// session it ever listed.
-		transcripts.prune(
-			next.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== ""),
-		);
+		const livePaths = next.panes.map((pane) => pane.sessionPath).filter((path): path is string => typeof path === "string" && path !== "");
+		transcripts.prune(livePaths);
+		// Task 4: delta baselines follow the snapshot too — a pruned path must
+		// not keep a client-invisible baseline for a later remap to diff against.
+		deltaTracker.prune(livePaths);
 		// ALERT follow-up: the bridges follow the snapshot too — a pane that left
 		// the tree is never consulted again (registerBridge is keyed by live panes
 		// only), so keeping its bridge was unbounded per-pane memory for the
@@ -1024,10 +1036,13 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			if (!pane?.sessionPath) return { error: "not-found", session };
 			// W7: the cached branch — a 32 MB transcript is not re-parsed per request.
 			const branch = transcripts.branch(pane.sessionPath);
-			// Task 4: record what was just served as the delta baseline, so the
-			// next growth diffs against this payload instead of resetting.
-			deltaTracker.prime(pane.sessionPath);
-			return transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, await pendingOf(pane.paneId));
+			// Capture the payload from this branch, then prime from exactly the
+			// capped entries served — before awaiting `pendingOf`, so a snapshot
+			// change or growth during that await cannot move the baseline away
+			// from the response. No re-read: the served slice is the baseline.
+			const payload = transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, false);
+			deltaTracker.prime(pane.sessionPath, payload.entries);
+			return { ...payload, pending: await pendingOf(pane.paneId) };
 		},
 		paneState: async (pane) => {
 			// #4: refresh BEFORE consulting — the D10 gate must see herdr's live

@@ -437,7 +437,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void; deltaBranchOf?(path: string): readonly TranscriptEntry[] },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -1030,6 +1030,157 @@ describe("transcript.delta — incremental deltas, legacy append preserved", () 
 					expect(deltas).toHaveLength(1);
 					expect(JSON.parse(deltas[0]!.data)).toEqual({ pane: "w5:p1", kind: "rewrite", entries: [], reset: true });
 				},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+	});
+
+	test("an appended compaction resets (kind append, reset: true, no entries)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-compaction-"));
+		const jsonl = join(dir, "session.jsonl");
+		const compactionLine = JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id: "c1", parentId: "e0", type: "compaction" });
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions();
+						await app.transcript("w5:p1"); // prime [e0]
+						appendFileSync(jsonl, `${compactionLine}\n`, "utf8");
+						await app.sessions(); // growth: append of a compaction
+						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
+						expect(deltas).toHaveLength(1);
+						expect(JSON.parse(deltas[0]!.data)).toEqual({ pane: "w5:p1", kind: "append", entries: [], reset: true });
+						// Legacy append still fires for the same growth.
+						expect(ringItems(app).filter((item) => item.event === "append").map((item) => JSON.parse(item.data))).toContainEqual({ pane: "w5:p1", kind: "append" });
+					},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	test("prime uses the capped branch served (201 entries, cap 200): next growth resets, never a full-branch suffix", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-capped-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			let content = "";
+			for (let i = 0; i <= 200; i++) content += `${transcriptLine(`e${i}`, i === 0 ? null : `e${i - 1}`)}\n`;
+			writeFileSync(jsonl, content, "utf8");
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions();
+						const served = (await app.transcript("w5:p1")) as { entries: { id?: string }[] };
+						expect(served.entries).toHaveLength(200);
+						expect(served.entries[0]?.id).toBe("e1"); // capped tail, head cut
+						appendFileSync(jsonl, `${transcriptLine("e201", "e200")}\n`, "utf8");
+						await app.sessions();
+						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
+						expect(deltas).toHaveLength(1);
+						expect(JSON.parse(deltas[0]!.data)).toEqual({ pane: "w5:p1", kind: "append", entries: [], reset: true });
+					},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	test("prime is tied to the captured branch: growth during pendingOf does not change the served payload or the baseline", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-prime-race-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
+			let gateArmed = false;
+			const blocked = deferred();
+			const release = deferred();
+			const branchRead = async (): Promise<void> => {
+				if (!gateArmed) return;
+				gateArmed = false;
+				blocked.resolve();
+				await release.promise;
+			};
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions(); // settle boot reads
+						gateArmed = true;
+						const pending = app.transcript("w5:p1");
+						await blocked.promise; // pendingOf is gated; branch was already captured
+						appendFileSync(jsonl, `${transcriptLine("e1", "e0")}\n`, "utf8");
+						release.resolve();
+						const served = (await pending) as { entries: { id?: string }[] };
+						expect(served.entries.map((e) => e.id)).toEqual(["e0"]); // captured, not re-read
+						await app.sessions(); // poll sees the growth against the primed [e0]
+						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
+						expect(deltas).toHaveLength(1);
+						const delta = JSON.parse(deltas[0]!.data) as { kind: string; entries: { id?: string }[]; reset: boolean };
+						expect(delta.kind).toBe("append");
+						expect(delta.reset).toBe(false);
+						expect(delta.entries.map((e) => e.id)).toEqual(["e1"]);
+					},
+					{ branchRead },
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	test("unmapped snapshot prunes the baseline; remapped growth resets instead of diffing a stale baseline", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-prune-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
+			const paneSnap = snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }]);
+			const emptySnap = snapshotReply([]);
+			await withDaemon(
+					{ snapshots: [paneSnap] },
+					async (app, { setSnapshots }) => {
+						await app.sessions();
+						await app.transcript("w5:p1"); // prime [e0]
+						appendFileSync(jsonl, `${transcriptLine("e1", "e0")}\n`, "utf8");
+						setSnapshots([emptySnap]);
+						await app.sessions(); // unmapped: prune, no growth event for the pruned path
+						expect(ringItems(app).filter((item) => item.event === "transcript.delta")).toHaveLength(0);
+						expect(ringItems(app).filter((item) => item.event === "append")).toHaveLength(0);
+						setSnapshots([paneSnap]);
+						await app.sessions(); // remapped: entry re-baselined silently
+						expect(ringItems(app).filter((item) => item.event === "transcript.delta")).toHaveLength(0);
+						appendFileSync(jsonl, `${transcriptLine("e2", "e1")}\n`, "utf8");
+						await app.sessions();
+						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
+						expect(deltas).toHaveLength(1);
+						// Baseline was pruned, not advanced by the unmapped growth: reset, not [e1, e2].
+						expect(JSON.parse(deltas[0]!.data)).toEqual({ pane: "w5:p1", kind: "append", entries: [], reset: true });
+					},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	test("a delta-tracking failure still publishes the legacy append", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-failure-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
+			let failOnce = true;
+			const deltaBranchOf = (): readonly TranscriptEntry[] => {
+				if (failOnce) { failOnce = false; throw new Error("delta branch read failed"); }
+				return [];
+			};
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions();
+						await app.transcript("w5:p1"); // prime (served branch; no delta read)
+						appendFileSync(jsonl, `${transcriptLine("e1", "e0")}\n`, "utf8");
+						await app.sessions(); // growth: delta read throws, legacy append must still fire
+						expect(ringItems(app).filter((item) => item.event === "transcript.delta")).toHaveLength(0);
+						expect(ringItems(app).filter((item) => item.event === "append").map((item) => JSON.parse(item.data))).toContainEqual({ pane: "w5:p1", kind: "append" });
+					},
+					{ deltaBranchOf },
 				);
 			} finally {
 				rmSync(dir, { recursive: true, force: true });
