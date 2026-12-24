@@ -1,0 +1,28 @@
+{
+  "_source": "Task 0 spike gate (2026-12-24). Writer/shape facts from agent/extensions/kanban/index.ts (makeRuntimeDir:285, publish:386-413, projectionFile:509) and lib.ts (KanbanProjection:493, parseProjection:640). Live capture: the projection file of the currently-running pi board process, observed on disk this session.",
+  "discovery": {
+    "writer": "The kanban extension of each live pi process is the SOLE writer: buildProjection → write tmp → rename onto <runtimeDir>/projection.json (atomic, mode 0600). The daemon must only read.",
+    "runtimeDir": "makeRuntimeDir() (index.ts:285): $XDG_RUNTIME_DIR/pi-kanban/<pid>-<rand> when XDG is set, else <tmpdir>/pi-kanban-<pid>-<rand>. Dead dirs are swept on creation.",
+    "projectionFile": "<runtimeDir>/projection.json (index.ts:509).",
+    "selection": "Scan the runtime-dir roots for projection.json files, parse each with parseProjection (lib.ts:640 — rejects wrong schemaVersion, non-integer seq/ownerPid, missing sessionId/generatedAt), then select by sessionId (the session's JSONL id) or by cwd (the projection carries the session's EFFECTIVE working directory). ownerPid + generatedAt disambiguate stale files.",
+    "noSecondWriter": "Nothing else writes projection.json; the board pane is a pure viewer. The daemon's read-only adapter must never mutate canonical board state."
+  },
+  "liveCapture": {
+    "path": "%TEMP%/pi-kanban-9180-EWmjxh/projection.json (observed 2026-12-24)",
+    "keys": ["schemaVersion", "seq", "ownerPid", "sessionId", "leafId", "generatedAt", "state", "cwd", "changedFiles", "hosts"],
+    "values": {
+      "schemaVersion": 1,
+      "seq": 2377,
+      "ownerPid": 9180,
+      "sessionId": "01a2a579-cf88-71d9-8737-c5b189d06ca6",
+      "leafId": "7d96aaa6",
+      "generatedAt": "2026-12-24T02:30:06.877Z",
+      "cwd": "C:\\Users\\diept\\.pi",
+      "state": { "keys": ["schemaVersion", "cards", "nextId", "revision"], "cards": 14 },
+      "hosts": 3,
+      "changedFiles": 3
+    },
+    "hostsSample": [{ "name": "eagle.lan", "remote": "joseph@eagle.lan", "cwd": "/home/joseph", "state": "ready", "liveSessions": 2, "here": false, "version": "0.3.0" }]
+  },
+  "projectionShape": "KanbanProjection (lib.ts:493): {schemaVersion, seq, ownerPid, sessionId, sessionName?, cwd?, leafId, generatedAt, state: KanbanState, changedFiles?: ChangedFileInfo[], hosts?: HostInfo[]}. parseProjection validates and drops malformed optional fields; it never throws."
+}

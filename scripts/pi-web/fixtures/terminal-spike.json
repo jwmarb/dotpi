@@ -1,0 +1,79 @@
+{
+  "_source": "Task 0 spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3). Live capture on a disposable tab `pi-web-t0term` (closed in finally; sandbox cwd under %TEMP%). Raw run output: .spike-t0/terminal-out.json. Every value below was observed, not inferred.",
+  "paneRead": {
+    "request": { "method": "pane.read", "params": { "pane_id": "<pane>", "source": "visible|recent|recent_unwrapped|detection", "lines": "<optional uint32>", "format": "text|ansi (default text)", "strip_ansi": "<default true>" } },
+    "reply": {
+      "type": "pane_read",
+      "read": {
+        "pane_id": "w5:pEK",
+        "workspace_id": "w5",
+        "tab_id": "w5:tCM",
+        "source": "visible",
+        "format": "text",
+        "text": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0-0rsfbh>\n",
+        "revision": 0,
+        "truncated": false
+      }
+    },
+    "notes": [
+      "The reply wraps the result: {id, result:{type:\"pane_read\", read:{…PaneReadResult…}}} — text is at result.read.text, NOT result.text.",
+      "All four sources return the same read shape. Observed difference: recent_unwrapped strips the trailing newline (54 vs 55 chars on the same pane content).",
+      "detection returned the same prompt text as visible/recent on a plain shell pane.",
+      "revision is a monotonic per-pane counter (0 on a fresh pane) — usable for delta detection when polling.",
+      "CLI spelling differs from the socket: CLI --source accepts `recent-unwrapped` (dashes); the socket enum is `recent_unwrapped` (underscores)."
+    ]
+  },
+  "cliPaneRead": {
+    "argv": ["herdr", "pane", "read", "<PANE_ID>", "--format", "text"],
+    "help": "Read pane terminal output\n\nUsage: herdr pane read [OPTIONS] <PANE_ID>\n\nOptions: --source <visible|recent|recent-unwrapped|detection> (default recent), --lines <N>, --format <text|ansi>, --ansi, --raw",
+    "output": "PS C:\\Users\\diept\\AppData\\Local\\Temp\\pi-web-t0-0rsfbh>\n",
+    "notes": [
+      "Plain text, not JSON — even without --format the CLI prints plain text (observed: `herdr pane read <pane>` and `… --format text` returned identical plain text).",
+      "Default --source is `recent`."
+    ]
+  },
+  "outputEvents": {
+    "subscribableOutputTypes": ["pane.output_matched"],
+    "paneOutputChanged": {
+      "subscribable": false,
+      "observedError": { "code": "invalid_request", "message": "invalid request: unknown variant `pane.output_changed`, expected one of `workspace.created`, …, `pane.output_matched`, `pane.agent_status_changed`, `pane.scroll_changed`, `layout.updated`" },
+      "note": "pane_output_changed EXISTS in the schema's EventData (26 event types: {pane_id, workspace_id, revision}) but has NO subscription variant — events.subscribe rejects it. It can therefore never be pushed to a subscriber."
+    },
+    "paneOutputMatched": {
+      "subscription": { "type": "pane.output_matched", "pane_id": "<pane>", "source": "recent", "match": { "type": "substring", "value": "<marker>" }, "lines": "<optional>" },
+      "pushObserved": {
+        "event": "pane.output_matched",
+        "data": {
+          "matched_line": ">> echo T0MARK78952-NL",
+          "pane_id": "w5:pEK",
+          "read": { "format": "text", "pane_id": "w5:pEK", "revision": 0, "source": "recent_unwrapped", "tab_id": "w5:tCM", "text": "PS …>\n>> echo T0MARK78952-NL", "truncated": false, "workspace_id": "w5" }
+        }
+      },
+      "notes": [
+        "The ONLY push that carries terminal output, and it is match-driven: it fires when newly arriving output matches the subscribed match, and carries the matched line PLUS a full recent_unwrapped read snapshot (not a delta).",
+        "No replay: only matches arriving after the subscription are pushed (the staged echo line matched; the later executed-output line did not produce a second push in the observed window).",
+        "There is no raw-output firehose: incremental terminal streaming must be built on pane.output_matched subscriptions (one per match pattern) or on pane.read polling against `revision`."
+      ]
+    },
+    "inputEvents": {
+      "observed": "NONE. During the whole input+output window the subscription received exactly one push (pane.output_matched). pane.updated, pane.scroll_changed and pane.agent_status_changed never fired for plain shell input or output.",
+      "consequence": "herdr exposes no input-specific event, so the daemon cannot distinguish human input from output via pushes. The queue's observeTerminalActivity (human lease refresh) cannot be driven by a herdr input event; it must be driven by the UI's own keystroke path or by polling. Output must NOT be treated as human activity — and no herdr event conflates the two, because neither fires for input."
+    }
+  },
+  "shellEnter": {
+    "sendTextWithTrailingNewline": {
+      "input": "pane.send_text {pane_id, text: \"echo MARKER-NL\\n\"}",
+      "observed": "NOT executed. The pane showed the staged line with a PowerShell continuation prompt: \"PS …>\\n>> echo MARKER-NL\". The trailing \\n was delivered as a literal newline inside the line, not as Enter.",
+      "verdict": "send_text never submits — consistent with the Phase A headline (composer-bound), now confirmed on a plain shell pane too."
+    },
+    "sendTextThenSendKeysEnter": {
+      "input": "pane.send_text {text: \"echo MARKER-KEYS\"} then pane.send_keys {keys: [\"enter\"]}",
+      "observed": "EXECUTED. Final pane text: \"PS …> echo MARKER-KEYS\\n>> echo MARKER-NL\\nMARKER-KEYS\\nMARKER-NL\\nPS …>\" — the enter ran the staged -KEYS command (and the previously staged -NL continuation line too).",
+      "verdict": "The working shell recipe is send_text (stage) + send_keys [\"enter\"] (submit), exactly the pane.send_text → Enter split the headline documented for pi."
+    }
+  },
+  "tabCreateReply": {
+    "shape": { "type": "tab_created", "tab": ["tab_id", "workspace_id", "number", "label", "focused", "pane_count", "agent_status"], "root_pane": ["pane_id", "terminal_id", "workspace_id", "tab_id", "focused", "cwd", "agent_status", "scroll{offset_from_bottom, max_offset_from_bottom, viewport_rows}", "revision"] },
+    "note": "The root pane is at result.root_pane.pane_id (not root_pane_id). tab.create with focus:false + cwd + label works as the plan assumes."
+  }
+}

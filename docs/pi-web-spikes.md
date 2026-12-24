@@ -337,3 +337,84 @@ toolResult is only readable if the case sends the one the drop stole).
 - `pane.run` / `pane.wait-output` are **CLI-only** (`pane.run` is not a socket
   variant — `unknown variant`), so the design's "atomically sends text and Enter"
   arm is a CLI arm.
+
+---
+
+## Task 0 — React workspace spike gate (2026-12-24, herdr 0.9.3 / protocol 22, Windows 11, bun 1.4.3)
+
+Pre-Tasks-5–8 gate for the React workspace plan. Probes run from the repo root:
+`herdr api schema --json` (protocol 22, 102 methods, 26 event types), `herdr --skill`
+(214-line skill doc), `bun scripts/pi-web-probe-events.ts` (9 pushes, push model
+re-confirmed), `bun scripts/pi-web-probe-pipe.ts` (PASS 3/3). Fixtures:
+`fixtures/terminal-spike.json` · `fixtures/remote-files-spike.json` ·
+`fixtures/completion-spike.json` · `fixtures/kanban-spike.json`. Disposable tab
+`pi-web-t0term`, closed in finally; no product code touched.
+
+### Terminal facts (measured on a live shell pane)
+
+- **`pane.read` reply wraps the result:** `{id, result:{type:"pane_read", read:{pane_id,
+  workspace_id, tab_id, source, format, text, revision, truncated}}}` — text is at
+  `result.read.text`. All four sources (`visible|recent|recent_unwrapped|detection`) return
+  the same shape; `recent_unwrapped` strips the trailing newline. `revision` is a monotonic
+  per-pane counter — the delta key for polling.
+- **CLI:** `herdr pane read <PANE_ID> [--source visible|recent|recent-unwrapped|detection]
+  [--lines N] [--format text|ansi] [--ansi] [--raw]` — default source `recent`, plain text
+  output (never JSON). Note the CLI spelling `recent-unwrapped` vs the socket's
+  `recent_unwrapped`.
+- **Output pushes:** `pane.output_matched` is the ONLY subscribable event carrying terminal
+  output. It is match-driven and carries the matched line plus a full `recent_unwrapped`
+  read snapshot (not a delta); no replay of pre-subscription output. `pane_output_changed`
+  exists in the schema's EventData but has **no subscription variant** — `events.subscribe`
+  rejects it (`invalid_request: unknown variant`), so it can never be pushed.
+- **Input events: none.** Across a whole input+output window the subscription received
+  exactly one push; `pane.updated`/`pane.scroll_changed`/`pane.agent_status_changed` never
+  fired for plain shell input or output. Consequence: the queue's `observeTerminalActivity`
+  (human lease refresh) cannot be driven by a herdr input event — no event conflates input
+  with output, because neither fires for input. Drive it from the UI's keystroke path or
+  poll `revision`; never treat output as human activity.
+- **Shell Enter:** `pane.send_text` with a trailing `\n` does NOT execute (the newline is
+  delivered literally; PowerShell shows a `>>` continuation). `pane.send_text` (stage) +
+  `pane.send_keys ["enter"]` (submit) DOES execute. Same split as the pi composer headline.
+- **`tab.create` reply:** root pane is at `result.root_pane.pane_id` (not `root_pane_id`);
+  `focus:false` + `cwd` + `label` work as the plan assumes.
+
+### Integration facts (measured from source + live captures)
+
+- **Command metadata source:** `BUILTIN_SLASH_COMMANDS` in the installed pi's
+  `@earendil-works/pi-coding-agent/dist/core/slash-commands.js` — 24 commands
+  `{name, description, argumentHint?}`. The TUI autocomplete also adds prompt-template,
+  extension-command (`invocationName`), and `skill:<name>` sources; none of those three are
+  visible to the daemon over the socket (protocol 22 has no command/skill methods).
+- **Skill insertion grammar:** `/skill:<name> [args]`; pi expands it at submit to
+  `<skill name="…" location="…">\nReferences are relative to <baseDir>.\n\n<body>\n</skill>`
+  (+ `\n\n<args>`). Unknown skill passes through unchanged. The UI inserts the plain text;
+  it must not re-implement the expansion.
+- **Skill visibility boundary:** the daemon sees only `discoverSkills(roots)` (a directory
+  scan); pi's resolved/package set lives in-process (`resourceLoader.getSkills()`, surfaced
+  to extensions as `systemPromptOptions.skills`). No wire contract exists for it — recorded
+  as the boundary, not invented.
+- **Kanban projection:** the kanban extension is the sole writer — atomic tmp+rename onto
+  `<runtimeDir>/projection.json`, runtimeDir = `$XDG_RUNTIME_DIR/pi-kanban/<pid>-*` or
+  `<tmpdir>/pi-kanban-<pid>-*`. Discovery: scan those roots, `parseProjection` each, select
+  by `sessionId` or `cwd` (the projection carries the session's effective cwd); `ownerPid`+
+  `generatedAt` disambiguate stale files. Live capture observed this session (schemaVersion
+  1, 14 cards, 3 hosts). The daemon reads only; it never mutates board state.
+- **RemoteOps immediate children:** there is NO readdir/list op. `glob("*", cwd)` maps to
+  the remote `find` op (`rg --files --glob`), which is RECURSIVE — immediate children must be
+  derived by depth-1 filtering or via `exec`. (Source-measured; no ready tunnel existed in
+  the spike process to exercise it over the wire — all three hosts were `idle`.)
+- **session-env → `opsFor(host)`:** the `pi-session-env` JSONL custom entry is the authority
+  (the `.session-env.json` sidecar is a cache); `SessionEnvTag {env, host?, at?, legacy?}`.
+  `tag.host` → `opsFor(host)` (the single path-policy gate); the session cwd is the root
+  (local `process.cwd()`, or `remoteCwdOf(host)` in remote mode). No second mapper needed.
+- **File-read cap:** `MAX_SINGLE_FRAME_BYTES` = 786,336 bytes (confirmed from
+  `remote-protocol.ts`: `floor(((1<<20)-128)*3/4)`), matching the plan's stated cap.
+
+### Inconclusive / not measured
+
+- Remote `glob` recursion was not exercised over a live tunnel (no ready tunnel in the spike
+  process); the fact is source-measured only.
+- `pane.output_matched` replay semantics beyond "no pre-subscription replay" were not
+  probed (only one match window observed).
+- The human-lease refresh path is recorded as a consequence (no herdr input event exists),
+  not as a working daemon integration — that is Task 4/12 territory.

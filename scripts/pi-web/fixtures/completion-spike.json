@@ -1,0 +1,43 @@
+{
+  "_source": "Task 0 spike gate (2026-12-24). Command metadata and insertion grammar read from the installed pi's own dist: @earendil-works/pi-coding-agent (bun global install, C:\\Users\\diept\\.bun\\install\\global\\node_modules) — dist/core/slash-commands.js (BUILTIN_SLASH_COMMANDS), dist/modes/interactive/interactive-mode.js:563-630 (autocomplete composition), dist/core/agent-session.js:3650-3680 (_expandSkillCommand). Skill-visibility facts from agent/extensions/subagent-herdr/lib.ts (discoverSkills:567, skillEntriesFromPi:590+).",
+  "commandMetadataSource": {
+    "builtin": "BUILTIN_SLASH_COMMANDS in @earendil-works/pi-coding-agent/dist/core/slash-commands.js — 24 commands, each {name, description, argumentHint?}. This is the concrete metadata source; do not hand-maintain a divergent list.",
+    "commands": [
+      { "name": "settings", "description": "Open settings menu" },
+      { "name": "model", "description": "Select model (opens selector UI)", "argumentHint": "<provider/model>" },
+      { "name": "tree", "description": "Navigate session tree (switch branches)" },
+      { "name": "thinking", "description": "Set thinking level", "argumentHint": "<level>" },
+      { "name": "scoped-models", "description": "Enable/disable models for Ctrl+P cycling" },
+      { "name": "export", "description": "Export session (HTML default, or specify path: .html/.jsonl)" },
+      { "name": "import", "description": "Import a JSONL session, preserving its ID and working directory" },
+      { "name": "share", "description": "Share session via a Radius artifact or a GitHub gist" },
+      { "name": "bug", "description": "Report a bug to the Pi developers", "argumentHint": "<description>" },
+      { "name": "copy", "description": "Copy last agent message to clipboard" },
+      { "name": "name", "description": "Set session display name" },
+      { "name": "session", "description": "Show session info and stats" },
+      { "name": "changelog", "description": "Show changelog entries" },
+      { "name": "hotkeys", "description": "Show all keyboard shortcuts" },
+      { "name": "fork", "description": "Create a new fork from a previous user message" },
+      { "name": "clone", "description": "Duplicate the current session at the current position" },
+      { "name": "trust", "description": "Save project trust decision for future sessions" },
+      { "name": "login", "description": "Configure provider authentication", "argumentHint": "<provider>" },
+      { "name": "logout", "description": "Remove provider authentication" },
+      { "name": "new", "description": "Start a new session" },
+      { "name": "compact", "description": "Manually compact the session context" },
+      { "name": "resume", "description": "Resume another session" },
+      { "name": "reload", "description": "Reload keybindings, extensions, skills, prompts, themes, and context files" },
+      { "name": "quit", "description": "Quit pi" }
+    ],
+    "runtimeAdditions": "The TUI's autocomplete combines four sources (interactive-mode.js:602-630): builtin slashCommands + templateCommands (session.promptTemplates: {name, description, argumentHint?}) + extensionCommands (extensionRunner.getRegisteredCommands(), keyed by invocationName, minus builtin names) + skillCommandList. The daemon sees none of the three runtime sources over the socket — herdr protocol 22 has no skill/command methods (102 methods, none command-related)."
+  },
+  "skillInsertionGrammar": {
+    "commandForm": "/skill:<name> [args] — the autocomplete entry is literally `skill:${skill.name}` (interactive-mode.js:622), gated by the settings flag enableSkillCommands (settings-schema.js:226: \"Register skills as /skill:name commands.\").",
+    "expansion": "_expandSkillCommand (agent-session.js:3655): text starting with \"/skill:\" → skillName = text after the colon up to the first space, args = the remainder trimmed. The skill is looked up in resourceLoader.getSkills().skills by name; on hit the message becomes:\n<skill name=\"<name>\" location=\"<filePath>\">\nReferences are relative to <baseDir>.\n\n<frontmatter-stripped body>\n</skill>\nplus \"\\n\\n<args>\" when args are present. Unknown skill → the text passes through unchanged. Read failure → original text + an extension-runner error.",
+    "consequence": "The web composer's slash/skill completion must insert `/skill:<name> ` (and optionally args) as plain text; pi expands it at submit time. The expansion block above is pi's own — the UI must not re-implement it."
+  },
+  "skillVisibility": {
+    "daemonCanSee": "discoverSkills(dirs) (subagent-herdr/lib.ts:567) — a directory scan of the skills roots (agent/skills/, package skills dirs, project .pi/skills) returning {dir, name, description, path}. This is ALL the daemon can see from outside pi.",
+    "piResolvedSet": "Pi's RESOLVED set (resourceLoader.getSkills().skills — every source merged, human resource filters applied) lives inside the pi process. It reaches extensions only as systemPromptOptions.skills on before_agent_start; skillEntriesFromPi (lib.ts:590+) converts that list. There is no socket/CLI surface exposing it to the daemon.",
+    "verdict": "The daemon's completion catalog can only be built from discoverSkills over the roots; the resolved/package set is visible only in-process to an extension. Recording this as the boundary — do not invent a wire contract for it."
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "_source": "Task 0 spike gate (2026-12-24). RemoteOps surface and glob semantics read from source (agent/extensions/lib/remote-protocol.ts:303-337, remote-tunnel.ts:1527-1533, pi-remote/rust/src/search.rs:278-290); session-env mapping from agent/extensions/lib/session-env.ts and remote-tunnel.ts remoteCwdOf/remoteCwds. Live tunnel probe (.spike-t0/remote-spike.ts) ran but ALL three configured hosts (hornet/eagle/litellm) were in state `idle` in the spike process — no ready tunnel, so glob was NOT exercised over the wire; the recursion fact below is from the find-op implementation, not a live capture.",
+  "remoteOpsSurface": {
+    "ops": ["exec", "readFile", "access", "writeFile", "mkdir", "detectImageMimeType", "stat", "isDirectory", "glob", "grep", "find", "cwd", "setCwd", "host"],
+    "hasReaddirOrListDir": false,
+    "note": "RemoteOps (remote-protocol.ts:303) has NO immediate-children/directory-listing op. The nearest operations are glob(pattern, cwd, opts) and find(req), both of which map to the remote `find` op."
+  },
+  "immediateChildren": {
+    "mechanism": "glob(\"*\", cwd, {ignore, limit}) sends {op:\"find\", pattern:\"*\", path, limit:limit*4} over the tunnel; the server runs `rg --files --glob <pattern>` (find(1) fallback). rg --files is RECURSIVE — it returns every file under cwd at any depth, not just immediate children.",
+    "consequence": "Immediate children of a remote directory must be derived: filter glob results to paths at depth 1 relative to the root (one separator), or use exec with `ls`. There is no dedicated op; do not invent one.",
+    "status": "MEASURED FROM SOURCE — not exercised over a live tunnel (all hosts idle in the spike process). The projection's own hosts poll showed eagle/hornet `ready` inside the live pi process, so the tunnel exists per-pi-process, not per-daemon."
+  },
+  "sessionEnvToOpsFor": {
+    "tagSource": "AUTHORITY: the JSONL custom entry `pi-session-env` (customType), appended by pi. CACHE: the `.session-env.json` sidecar index in the session dir ({version, sessions:{<file>:{env, host?, at?}}}) — invisible to pi's listSessionsFromDir.",
+    "tagShape": "SessionEnvTag {env, host?, at?, legacy?} (session-env.ts:67). A session with no tag is local (legacy).",
+    "mapping": "tag.host → opsFor(tag.host) (remote-tunnel.ts:1096 — the single path-policy gate; throws Refused/TunnelDown when the tunnel is not ready). The session's cwd is the root: local process.cwd() when env is local; in remote mode the projection's cwd is the default host's remoteCwd, mirrored by remoteCwdOf(host)/remoteCwds() (remote-tunnel.ts:238-247).",
+    "noSecondMapper": "opsFor maps every path argument through mapPath at call time; the daemon reads the tag with decodeSessionEnvTag/readSessionEnvIndex and calls opsFor(host) — no second parser, no second write path.",
+    "liveCapture": "agent/sessions/--C--Users-diept-.pi--/.session-env.json observed: {\"version\":1,\"sessions\":{\"2026-12-15T05-45-21-271Z_….jsonl\":{\"env\":\"local\",\"at\":\"2026-12-15T05:54:25.369Z\"},…}} — local sessions carry env only; a remote session carries host."
+  },
+  "fileReadCap": "MAX_SINGLE_FRAME_BYTES (remote-protocol.ts) = 786,336 bytes — the plan's file-read response cap. A file over the cap must come back truncated:true (plan decision, not re-measured here)."
+}
