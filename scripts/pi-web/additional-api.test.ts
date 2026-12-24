@@ -424,6 +424,28 @@ describe("file routes — authenticated, read-only", () => {
 		}
 	});
 
+	test("error-ordering: structured containment/coded errors and specific permission/directory messages beat generic no-such-file", async () => {
+		const cases: Array<{ fault: Error; status: number; error: string }> = [
+			{ fault: coded("path-outside-root", '"../no such file" resolves outside the session cwd'), status: 403, error: "path-outside-root" },
+			{ fault: coded("not-pi-pane", "pane no such file is not a Pi pane"), status: 404, error: "not-pi-pane" },
+			{ fault: coded("permission-denied", "cannot read no such file"), status: 403, error: "permission-denied" },
+			{ fault: coded("is-a-directory", "no such file is a directory"), status: 422, error: "is-a-directory" },
+			{ fault: coded("not-a-directory", "no such file is not a directory"), status: 422, error: "not-a-directory" },
+			{ fault: coded("listing-too-large", "listing for no such file exceeds limit"), status: 422, error: "listing-too-large" },
+			{ fault: new Error('remote host "eagle": path "C:\\x\\no such file" is outside the roots this session can reach'), status: 403, error: "path-outside-root" },
+			{ fault: new Error("head: no such file: Permission denied"), status: 403, error: "permission-denied" },
+			{ fault: new Error("head: no such file: Is a directory"), status: 422, error: "is-a-directory" },
+			{ fault: new Error("head: no such file: Not a directory"), status: 422, error: "not-a-directory" },
+		];
+		for (const c of cases) {
+			const calls = { list: [] as unknown[], read: [] as unknown[] };
+			const app = createApp(makeFilesDeps(calls, { throwOnRead: c.fault }));
+			const res = await app(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
+			expect(res.status).toBe(c.status);
+			expect(await res.json()).toMatchObject({ error: c.error });
+		}
+	});
+
 	test("no write route exists: POST /api/files/* and write paths are 404", async () => {
 		const calls = { list: [] as unknown[], read: [] as unknown[] };
 		const app = createApp(makeFilesDeps(calls));

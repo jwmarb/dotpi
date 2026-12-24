@@ -58,6 +58,7 @@ function fakeOps(opts: {
 	findFailure?: { exitCode: number; stdout?: string; stderr?: string };
 	headStderr?: string;
 	findStderr?: string;
+	findRawStdout?: Buffer | string;
 }): Fake {
 	const calls: Fake["calls"] = { opsFor: [], exec: [], readFile: [], isDirectory: [], glob: [], cwd: 0 };
 	const inside = (p: string): boolean => p === ROOT || p.startsWith(ROOT + "\\") || p.startsWith(ROOT + "/");
@@ -98,8 +99,12 @@ function fakeOps(opts: {
 					return { exitCode: opts.findFailure.exitCode, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 				}
 				// Keyed by the gated local-mapped cwd (the candidate), not a second remote path.
-				const children = opts.remoteChildren?.get(req.cwd) ?? [];
-				req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
+				if (opts.findRawStdout !== undefined) {
+					req.onData(typeof opts.findRawStdout === "string" ? Buffer.from(opts.findRawStdout) : opts.findRawStdout);
+				} else {
+					const children = opts.remoteChildren?.get(req.cwd) ?? [];
+					req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
+				}
 				if (opts.findStderr) deliverStderr(opts.findStderr);
 				return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 			},
@@ -302,6 +307,30 @@ describe("remote file adapter — read", () => {
 		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: . Permission denied\n", stdout: "junk\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "permission-denied" });
 		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: .: No such file or directory\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "not-found" });
 		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: .: Is a directory\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "is-a-directory" });
+	});
+
+	test("stderr and gate error ordering: permission, directory, and containment beat generic no-such-file", async () => {
+		const dirs = new Set([ROOT]);
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: no such file: Permission denied\n" } }).ops).read(pane(ROOT), "no such file")).rejects.toMatchObject({ code: "permission-denied" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: no such file: Is a directory\n" } }).ops).read(pane(ROOT), "no such file")).rejects.toMatchObject({ code: "is-a-directory" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: no such file: Not a directory\n" } }).ops).read(pane(ROOT), "no such file")).rejects.toMatchObject({ code: "not-a-directory" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: 'no such file': Permission denied\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "permission-denied" });
+		const gateErr = new Error('remote host "eagle": path "C:\\remote-root\\no such file" is outside the roots this session can reach');
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ execError: gateErr }).ops).read(pane(ROOT), "no such file")).rejects.toMatchObject({ code: "path-outside-root" });
+		const codedPerm = Object.assign(new Error("no such file"), { code: "permission" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ execError: codedPerm }).ops).read(pane(ROOT), "no such file")).rejects.toMatchObject({ code: "permission-denied" });
+	});
+
+	test("large listing exceeding MAX_SINGLE_FRAME_BYTES refuses overflow instead of returning a truncated or partial NUL entry", async () => {
+		const entry = `./${"a".repeat(95)}\0`;
+		const count = Math.ceil(MAX_SINGLE_FRAME_BYTES / entry.length) + 5;
+		// Over the cap with a trailing partial NUL entry that is never NUL-terminated.
+		const oversized = entry.repeat(count) + "./partial-entry-without-nul";
+		expect(Buffer.byteLength(oversized, "utf8")).toBeGreaterThan(MAX_SINGLE_FRAME_BYTES + 1);
+		const fake = fakeOps({ localDirs: new Set([ROOT]), findRawStdout: oversized });
+		await expect(createRemoteFileAdapter("eagle", () => fake.ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "listing-too-large" });
+		// Only the initial directory check ran; no child entries (including the partial one) were probed.
+		expect(fake.calls.isDirectory).toEqual([ROOT]);
 	});
 
 

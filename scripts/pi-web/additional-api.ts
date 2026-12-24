@@ -59,12 +59,17 @@ function filesError(err: unknown): Response {
 	const rawCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
 	const reason = err instanceof Error ? err.message : "file operation failed";
 	let code = rawCode || "files-failed";
-	if (code === "ENOENT" || code === "not_found" || /no such file/i.test(reason)) code = "not-found";
-	else if (code === "EACCES" || code === "EPERM" || code === "permission" || /permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(reason)) code = "permission-denied";
-	else if (code === "ENOTDIR" || code === "not_a_directory" || /not a directory/i.test(reason)) code = "not-a-directory";
-	else if (code === "EISDIR" || code === "is_a_directory" || /is a directory/i.test(reason)) code = "is-a-directory";
-	else if (!rawCode && /outside the roots/.test(reason)) code = "path-outside-root";
-	else if (!rawCode && /^not found/i.test(reason)) code = "not-found";
+	if (rawCode === "EACCES" || rawCode === "EPERM" || rawCode === "permission") code = "permission-denied";
+	else if (rawCode === "ENOTDIR" || rawCode === "not_a_directory") code = "not-a-directory";
+	else if (rawCode === "EISDIR" || rawCode === "is_a_directory") code = "is-a-directory";
+	else if (rawCode === "ENOENT" || rawCode === "not_found") code = "not-found";
+	else if (!rawCode) {
+		if (/outside the roots/.test(reason)) code = "path-outside-root";
+		else if (/permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(reason)) code = "permission-denied";
+		else if (/not a directory/i.test(reason)) code = "not-a-directory";
+		else if (/is a directory/i.test(reason)) code = "is-a-directory";
+		else if (/no such file/i.test(reason) || /^not found/i.test(reason)) code = "not-found";
+	}
 	if (code === "path-outside-root" || code === "permission-denied") return json(403, { error: code, reason });
 	if (code === "not-pi-pane" || code === "not-found") return json(404, { error: code, reason });
 	return json(422, { error: code, reason });

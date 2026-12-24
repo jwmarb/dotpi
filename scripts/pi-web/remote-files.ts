@@ -54,23 +54,30 @@ function candidateFor(pane: WorkspacePane, relativePath: string): string {
 function normalizeOpsError(err: unknown, fallback: string): Error & { code: string } {
 	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
 	const message = err instanceof Error ? err.message : fallback;
-	if (code === "not_found" || code === "ENOENT" || /no such file/i.test(message)) return fileError("not-found", fallback);
-	if (code === "permission" || code === "EACCES" || code === "EPERM" || /permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
-	if (code === "not_a_directory" || code === "ENOTDIR" || /not a directory/i.test(message)) return fileError("not-a-directory", fallback);
-	if (code === "is_a_directory" || code === "EISDIR" || /is a directory/i.test(message)) return fileError("is-a-directory", fallback);
+	if (code === "path-outside-root") return fileError("path-outside-root", message);
+	if (code === "not-pi-pane") return fileError("not-pi-pane", message);
+	if (code === "listing-too-large") return fileError("listing-too-large", message);
+	if (code === "permission" || code === "EACCES" || code === "EPERM" || code === "permission-denied") return fileError("permission-denied", fallback);
+	if (code === "not_a_directory" || code === "ENOTDIR" || code === "not-a-directory") return fileError("not-a-directory", fallback);
+	if (code === "is_a_directory" || code === "EISDIR" || code === "is-a-directory") return fileError("is-a-directory", fallback);
+	if (code === "not_found" || code === "ENOENT" || code === "not-found") return fileError("not-found", fallback);
 	if (/outside the roots/.test(message)) return fileError("path-outside-root", message);
-	if (/^not found/i.test(message)) return fileError("not-found", fallback);
-	if (message.includes("not found")) return fileError("not-found", fallback);
+	if (/permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
+	if (/not a directory/i.test(message)) return fileError("not-a-directory", fallback);
+	if (/is a directory/i.test(message)) return fileError("is-a-directory", fallback);
+	if (/no such file/i.test(message) || /^not found/i.test(message) || message.includes("not found")) return fileError("not-found", fallback);
 	return fileError("remote-failed", message);
 }
 
 /** Collect exec output, bounding both stdout and stderr at cap+1 bytes. */
-function boundedCollector(cap: number): { chunks: Buffer[]; stderr: Buffer[]; pushStdout: (b: Buffer) => void; pushStderr: (b: Buffer) => void } {
+function boundedCollector(cap: number): { chunks: Buffer[]; stderr: Buffer[]; pushStdout: (b: Buffer) => void; pushStderr: (b: Buffer) => void; stdoutOverflow: () => boolean } {
 	const chunks: Buffer[] = [];
 	const stderr: Buffer[] = [];
 	let stdoutBytes = 0;
 	let stderrBytes = 0;
+	let overflow = false;
 	const pushStdout = (b: Buffer): void => {
+		if (stdoutBytes + b.length > cap) overflow = true;
 		const room = cap + 1 - stdoutBytes;
 		if (room <= 0) return;
 		const slice = b.subarray(0, Math.min(b.length, room));
@@ -84,7 +91,7 @@ function boundedCollector(cap: number): { chunks: Buffer[]; stderr: Buffer[]; pu
 		stderrBytes += slice.length;
 		stderr.push(slice);
 	};
-	return { chunks, stderr, pushStdout, pushStderr };
+	return { chunks, stderr, pushStdout, pushStderr, stdoutOverflow: () => overflow };
 }
 
 function capped(buf: Buffer, path: string): { path: string; text: string; truncated: boolean } {
@@ -115,8 +122,13 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 					const detail = Buffer.concat(collector.stderr).toString("utf8").trim();
 					throw new Error(detail || `find failed with exit code ${result.exitCode}`);
 				}
-				const chunks = collector.chunks;
-				const raw = Buffer.concat(chunks).toString("utf8");
+				if (collector.stdoutOverflow()) {
+					throw fileError("listing-too-large", `directory listing for ${JSON.stringify(relativePath ?? "")} exceeds ${MAX_SINGLE_FRAME_BYTES} bytes`);
+				}
+				const raw = Buffer.concat(collector.chunks).toString("utf8");
+				if (raw.length > 0 && !raw.endsWith("\0")) {
+					throw fileError("remote-failed", `truncated find output for ${JSON.stringify(relativePath ?? "")}`);
+				}
 				const entries: FileEntry[] = [];
 				for (const segment of raw.split("\0")) {
 					if (!segment) continue;
@@ -136,7 +148,7 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 				entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 				return { root: candidate, entries };
 			} catch (err) {
-				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "not-a-directory") throw err;
+				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "not-a-directory" || (err as { code?: unknown })?.code === "listing-too-large") throw err;
 				throw normalizeOpsError(err, `cannot list: ${JSON.stringify(relativePath ?? "")}`);
 			}
 		},
