@@ -135,7 +135,6 @@ async function main(): Promise<void> {
 			anyEventOnStagedInputAlone: (out.pushesAfterStagedInput as string[]).length > 0,
 			eventsAfterEnter: out.pushKinds,
 			inputEventKindExists: false, // schema: SubscriptionEventKind enum has no input variant
-			inputEventKindExists: false, // schema: SubscriptionEventKind enum has no input variant
 			leaseSignalExists: false,   // observeTerminalActivity has no production caller outside tests — grep matches are definition, doc comment, queue.test.ts callers, and spike comments (recorded in the report)
 		};
 	} finally {

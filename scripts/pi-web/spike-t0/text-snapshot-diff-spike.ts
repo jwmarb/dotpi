@@ -6,18 +6,21 @@
  * snapshots instead of trusting `revision` (which never moved). This probe
  * tests the diff rule itself, pure, with no wire involved:
  *
- *   rule: keep the accumulated text; when a new snapshot arrives —
- *     - if it STARTS WITH the accumulated text → append the remainder
- *       (prefix append: the normal growth case);
- *     - if it overlaps the accumulated text's tail (the snapshot window
- *       slid: new text shares a suffix/prefix overlap with what we have) →
- *       append only the non-overlapping remainder;
- *     - if it is SHORTER than the accumulated text and is a STRICT SUFFIX of
- *       it (truncation: the buffer window moved off the front and nothing new
- *       arrived) → the accumulated text is REPLACED by the snapshot (front
- *       truncation); this is the exact rule implemented below —
+ *   rule (checked in this exact order):
+ *     - prefix append: the snapshot STARTS WITH the accumulated text →
+ *       append the remainder (the normal growth case);
+ *     - strict-suffix truncation replacement: the snapshot is SHORTER than
+ *       the accumulated text and is a STRICT SUFFIX of it (the buffer
+ *       window moved off the front and nothing new arrived) → the
+ *       accumulated text is REPLACED by the snapshot — checked BEFORE the
+ *       overlap rule, because a strict suffix also satisfies the overlap
+ *       test (longest k = snapshot length) and would otherwise wrongly
+ *       produce `overlap-append` with unchanged text. Exact rule:
  *       accumulated.endsWith(snapshot) && snapshot.length < accumulated.length;
- *     - if neither holds (non-prefix reset: the pane was cleared / a new
+ *     - otherwise, longest suffix/prefix overlap append: the largest k
+ *       whose snapshot HEAD equals the accumulated TAIL (the window slid
+ *       forward) → append only the non-overlapping remainder;
+ *     - non-overlap reset: neither holds (the pane was cleared / a new
  *       program took over) → reset the accumulator to the snapshot.
  *
  * This is the rule the daemon adapter must implement; it is NOT a claim that
