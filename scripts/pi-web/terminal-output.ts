@@ -41,6 +41,14 @@ export interface TerminalOutputSource {
 	readRecent(paneId: string): Promise<TerminalRead>;
 }
 
+/** Pane identity beyond the id: a same-ID remap (new workspace/tab/cwd) is a different pane for streaming purposes. */
+export interface TerminalPaneIdentity {
+	paneId: string;
+	workspaceId?: string;
+	tabId?: string;
+	cwd?: string;
+}
+
 /** Poll cadence per attached pane (the proof-loop cadence the daemon already uses). */
 /** Poll cadence per attached pane (the proof-loop cadence the daemon already uses). */
 export const TERMINAL_OUTPUT_POLL_MS = 500;
@@ -63,6 +71,10 @@ interface PaneState {
 	timer: unknown | null;
 	/** The last raw snapshot seen, for idempotence: a repeat of it publishes nothing even when the accumulated text has grown past it. */
 	lastSnapshot: string | undefined;
+	/** Identity captured at attach, for remap-aware prune. */
+	identity?: { workspaceId?: string; tabId?: string; cwd?: string };
+	/** Set on reattach after a detach/eviction: the first snapshot must publish `reset: true` so a client that already applied earlier deltas reconciles instead of appending a duplicate. */
+	resetNext?: boolean;
 }
 
 /** Diff one snapshot against the accumulated text. `delta` is undefined when nothing changed. `lastSnapshot` makes a repeated raw snapshot idempotent even after an overlap append grew the accumulator past it. */
@@ -84,13 +96,22 @@ function diffSnapshot(accumulated: string, snapshot: string, lastSnapshot?: stri
 	}
 	return { accumulated: snapshot, delta: { text: snapshot, reset: true } };
 }
+function identityMismatch(captured: { workspaceId?: string; tabId?: string; cwd?: string }, live: TerminalPaneIdentity): boolean {
+	return ["workspaceId", "tabId", "cwd"].some((key) => {
+		const a = captured[key as "workspaceId" | "tabId" | "cwd"];
+		const b = live[key as "workspaceId" | "tabId" | "cwd"];
+		return a !== undefined && b !== undefined && a !== b;
+	});
+}
+
 
 export function createTerminalOutputTracker(
 	source: TerminalOutputSource,
 	publish: (delta: TerminalOutputDelta) => void,
 	timers: TerminalTimers = realTimers,
-): { attach(paneId: string): Promise<void>; detach(paneId: string): void; prune(livePaneIds: ReadonlySet<string> | readonly string[]): void } {
+): { attach(paneId: string, identity?: TerminalPaneIdentity): Promise<void>; detach(paneId: string): void; prune(live: ReadonlySet<string> | readonly string[] | readonly TerminalPaneIdentity[]): void } {
 	const states = new Map<string, PaneState>();
+	const seen = new Set<string>();
 
 	const pollOnce = async (paneId: string, state: PaneState): Promise<void> => {
 		try {
@@ -98,6 +119,13 @@ export function createTerminalOutputTracker(
 			// State identity after the await: a detach (or detach+reattach) during
 			// the read must not let this generation publish or mutate the new one.
 			if (states.get(paneId) !== state) return;
+			if (state.resetNext) {
+				state.resetNext = false;
+				state.accumulated = read.text;
+				state.lastSnapshot = read.text;
+				publish({ pane: paneId, text: read.text, reset: true });
+				return;
+			}
 			const diff = diffSnapshot(state.accumulated, read.text, state.lastSnapshot);
 			state.accumulated = diff.accumulated;
 			state.lastSnapshot = read.text;
@@ -126,14 +154,20 @@ export function createTerminalOutputTracker(
 	};
 
 	return {
-		async attach(paneId: string): Promise<void> {
+		async attach(paneId: string, identity?: TerminalPaneIdentity): Promise<void> {
 			if (states.has(paneId)) return; // idempotent: no reset, no double poll
 			while (states.size >= TERMINAL_OUTPUT_MAX_PANES) {
 				const oldest = states.keys().next().value;
 				if (oldest === undefined || oldest === paneId) break;
 				detachState(oldest);
 			}
-			const state: PaneState = { accumulated: "", timer: null, lastSnapshot: undefined };
+			const reattach = seen.has(paneId);
+			seen.add(paneId);
+			const state: PaneState = {
+				accumulated: "", timer: null, lastSnapshot: undefined,
+				...(identity ? { identity: { workspaceId: identity.workspaceId, tabId: identity.tabId, cwd: identity.cwd } } : {}),
+				...(reattach ? { resetNext: true } : {}),
+			};
 			states.set(paneId, state);
 			await pollOnce(paneId, state);
 			if (states.get(paneId) === state) schedule(paneId, state);
@@ -141,10 +175,19 @@ export function createTerminalOutputTracker(
 		detach(paneId: string): void {
 			detachState(paneId);
 		},
-		prune(livePaneIds: ReadonlySet<string> | readonly string[]): void {
-			const live = livePaneIds instanceof Set ? livePaneIds : new Set(livePaneIds);
-			for (const paneId of [...states.keys()]) {
-				if (!live.has(paneId)) detachState(paneId);
+		prune(live: ReadonlySet<string> | readonly string[] | readonly TerminalPaneIdentity[]): void {
+			if (live instanceof Set || !Array.isArray(live) || live.length === 0 || typeof live[0] === "string") {
+				const ids = live instanceof Set ? live : new Set(live as readonly string[]);
+				for (const paneId of [...states.keys()]) {
+					if (!ids.has(paneId)) detachState(paneId);
+				}
+				return;
+			}
+			const byId = new Map((live as readonly TerminalPaneIdentity[]).map((entry) => [entry.paneId, entry]));
+			for (const [paneId, state] of [...states]) {
+				const entry = byId.get(paneId);
+				if (!entry) { detachState(paneId); continue; }
+				if (state.identity && identityMismatch(state.identity, entry)) detachState(paneId);
 			}
 		},
 	};

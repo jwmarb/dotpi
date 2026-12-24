@@ -285,6 +285,11 @@ interface FakeSocketScript {
 	snapshots?: SocketReply[];
 	/** Per-method replies: a single value repeats; an array queues them (last repeats). */
 	replies?: Record<string, SocketReply | SocketReply[]>;
+	/** Synthesize a pane.read reply echoing the requested pane/source (for multi-pane attach tests). */
+	paneReadDynamic?: boolean;
+	/** Block the Nth (1-indexed) session.snapshot call on this promise, to hold a fetch in flight. */
+	deferredSnapshotFrom?: number;
+	deferredSnapshot?: Promise<void>;
 }
 
 function fakeSocket(script: FakeSocketScript = {}) {
@@ -299,6 +304,7 @@ function fakeSocket(script: FakeSocketScript = {}) {
 		starts: 0,
 	};
 	const handlers = new Set<(event: HerdrEvent) => void>();
+	let snapshotCalls = 0;
 	const snapshotQueue = [...(script.snapshots ?? [])];
 	const replyQueues = new Map<string, SocketReply[]>();
 	for (const [method, reply] of Object.entries(script.replies ?? {})) {
@@ -308,7 +314,10 @@ function fakeSocket(script: FakeSocketScript = {}) {
 		snapshotQueue.length = 0;
 		snapshotQueue.push(...replies);
 	};
-	const nextReply = (method: string): SocketReply => {
+	const nextReply = (method: string, params: Record<string, unknown> = {}): SocketReply => {
+		if (method === "pane.read" && script.paneReadDynamic) {
+			return { ok: true, result: { type: "pane_read", read: { pane_id: params.pane_id, source: params.source, text: "x\n", revision: 0, truncated: false } } };
+		}
 		if (method === "session.snapshot") {
 			if (snapshotQueue.length > 1) return snapshotQueue.shift()!;
 			return snapshotQueue[0] ?? { ok: false, code: "no_snapshot_scripted" };
@@ -331,7 +340,11 @@ function fakeSocket(script: FakeSocketScript = {}) {
 		async call(method, params = {}) {
 			rec.ops.push(`call:${method}`);
 			rec.calls.push({ method, params });
-			return nextReply(method);
+			if (method === "session.snapshot") {
+				snapshotCalls++;
+				if (script.deferredSnapshotFrom === snapshotCalls && script.deferredSnapshot) await script.deferredSnapshot;
+			}
+			return nextReply(method, params);
 		},
 		subscribe(specs) {
 			rec.ops.push("subscribe");
@@ -1945,6 +1958,54 @@ describe("serve() wires the terminal transport (Task 5)", () => {
 			expect(res.status).toBe(422);
 			expect(await res.json()).toMatchObject({ error: "not-terminal-pane" });
 			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("pane.send_text");
+		});
+	});
+
+	test("same-ID remap detaches the old terminal attachment (workspace/tab/cwd identity, not just pane id)", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent_status: "idle" }])],
+			paneReadDynamic: true,
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/read?pane=w5:p61", { headers: { authorization: `Bearer ${app.token()!}` } }), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			ctx.setSnapshots([snapshotReply([{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t2", cwd: "C:\\other", agent_status: "idle" }])]);
+			await app.sessions(); // fetch adopts the remapped pane
+			const readsAtDetach = ctx.rec.calls.filter((c) => c.method === "pane.read" && c.params.pane_id === "w5:p61").length;
+			await new Promise<void>((resolve) => setTimeout(resolve, 650));
+			expect(ctx.rec.calls.filter((c) => c.method === "pane.read" && c.params.pane_id === "w5:p61").length).toBe(readsAtDetach);
+		});
+	});
+
+	test("evict + reattach during an in-flight snapshot does not let the stale fetch detach the new generation", async () => {
+		const gate = deferred();
+		const allPanes = ["w5:p61", "w5:p62", "w5:p63", "w5:p64", "w5:p65"].map((pane_id) => ({ pane_id, workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent_status: "idle" }));
+		const withoutP61 = allPanes.filter((p) => p.pane_id !== "w5:p61");
+		await withDaemon({
+			snapshots: [snapshotReply(allPanes)],
+			paneReadDynamic: true,
+			replies: { "pane.send_text": { ok: true, result: { type: "ok" } } },
+			deferredSnapshotFrom: 10, // boot refresh is #1; each input fetches twice (route check + daemon lookup), so four inputs are #2-9; the sessions() fetch below is #10
+			deferredSnapshot: gate.promise,
+		}, async (app, ctx) => {
+			const input = async (pane: string) => {
+				const res = await createApp(app)(new Request("http://h/api/terminal/input", {
+					method: "POST",
+					headers: { authorization: `Bearer ${app.token()!}` },
+					body: JSON.stringify({ pane, text: "echo hi" }),
+				}), { timeout: () => undefined });
+				expect(res.status).toBe(200);
+			};
+			for (const pane of ["w5:p61", "w5:p62", "w5:p63", "w5:p64"]) await input(pane); // four attachments, at the bound
+			ctx.setSnapshots([snapshotReply(withoutP61), snapshotReply(allPanes)]);
+			const inFlight = app.sessions(); // captures attachedAtEntry, then blocks on the deferred snapshot
+			await waitFor(() => ctx.rec.calls.filter((c) => c.method === "session.snapshot").length >= 10, "in-flight snapshot fetch reached the gate");
+			await input("w5:p65"); // evicts w5:p61
+			await input("w5:p61"); // reattaches w5:p61 as a new generation
+			gate.resolve();
+			await inFlight;
+			const readsBeforeWait = ctx.rec.calls.filter((c) => c.method === "pane.read" && c.params.pane_id === "w5:p61").length;
+			await new Promise<void>((resolve) => setTimeout(resolve, 650));
+			expect(ctx.rec.calls.filter((c) => c.method === "pane.read" && c.params.pane_id === "w5:p61").length).toBeGreaterThan(readsBeforeWait);
 		});
 	});
 });

@@ -117,7 +117,8 @@ export interface PaneInjectQueue {
 	/** A keystroke reached the pane through herdr's own events: the human takes (or refreshes) the lease. */
 	observeTerminalActivity(paneId: string): Lease;
 	/** Like {@link observeTerminalActivity}, but under a per-request owner: a distinct owner is lease-held while another request holds the observed lease, so concurrent terminal inputs serialise instead of sharing `TERMINAL_OWNER`. */
-	observeTerminalActivityFor(paneId: string, owner: string): AcquireResult;
+	/** Like {@link observeTerminalActivity}, but under a per-request owner: a distinct owner is lease-held while another request holds the observed lease, so concurrent terminal inputs serialise instead of sharing `TERMINAL_OWNER`. `opts.ttlMs` overrides the short observed TTL so an awaited send can outlive it. */
+	observeTerminalActivityFor(paneId: string, owner: string, opts?: { ttlMs?: number }): AcquireResult;
 	/** The chip's state: who holds the pane, how deep the queue is. */
 	busyInfo(paneId: string): BusyInfo;
 	/** Drop commands older than `STALE_CMD_TTL_MS`; returns how many were dropped. */
@@ -211,8 +212,8 @@ export function createInjectQueue(effects: QueueEffects): PaneInjectQueue {
 			if (!acquired.ok) throw new Error(`observed acquire refused on ${paneId}: ${acquired.holder}`);
 			return acquired.lease;
 		},
-		observeTerminalActivityFor(paneId, owner) {
-			return acquire(paneId, owner, { observed: true });
+		observeTerminalActivityFor(paneId, owner, opts) {
+			return acquire(paneId, owner, { observed: true, ...(opts?.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}) });
 		},
 		busyInfo(paneId) {
 			evictStale(paneId);

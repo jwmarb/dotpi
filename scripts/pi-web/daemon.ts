@@ -665,7 +665,11 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		{ readRecent: (paneId: string) => readTerminalPane(terminalCall, paneId, "recent_unwrapped") },
 		(delta) => { publish("terminal.output", JSON.stringify(delta)); },
 	);
-	const attachedTerminalPanes = new Set<string>();
+	// Identity + generation per attachment: a same-ID remap (new workspace/tab/cwd)
+	// must detach the old generation, and a pane evicted + reattached while a
+	// fetch is in flight must not be detached by that fetch's entry snapshot.
+	const attachedTerminalPanes = new Map<string, { workspaceId?: string; tabId?: string; cwd?: string; generation: number }>();
+	let terminalAttachGeneration = 0;
 
 	const webhook = seams.webhook ?? createWebhook(config.webhook, {
 		fetch: (url, init) => fetch(url, init),
@@ -769,7 +773,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// Capture attachments at entry: a pane attached while this fetch is
 		// in flight (e.g. just created) gets one observation grace and is
 		// pruned only by the NEXT fetch if it is still absent.
-		const attachedAtEntry = new Set(attachedTerminalPanes);
+		const attachedAtEntry = new Map(attachedTerminalPanes);
 		const next = snapshotFromReply(await socket.call("session.snapshot", {}));
 		if (!next) return false;
 		snapshot = next;
@@ -794,10 +798,30 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// Task 5: terminal attachments follow the snapshot too — a pane that
 		// left the tree stops polling (its tracker state is pruned here, not
 		// kept until server close).
-		for (const paneId of attachedAtEntry) {
-			if (!livePaneIds.has(paneId)) {
+		for (const [paneId, record] of attachedAtEntry) {
+			// A newer generation (evicted + reattached during this fetch) is
+			// protected: the entry record is stale, the live record is not.
+			if (attachedTerminalPanes.get(paneId)?.generation !== record.generation) continue;
+			const live = next.panes.find((pane) => pane.paneId === paneId);
+			if (!live) {
 				attachedTerminalPanes.delete(paneId);
 				terminalOutputTracker.detach(paneId);
+				continue;
+			}
+			const remapped = ["workspaceId", "tabId", "cwd"].some((key) => {
+				const captured = record[key as "workspaceId" | "tabId" | "cwd"];
+				const current = live[key as "workspaceId" | "tabId" | "cwd"];
+				return captured !== undefined && current !== undefined && captured !== current;
+			});
+			if (remapped) {
+				attachedTerminalPanes.delete(paneId);
+				terminalOutputTracker.detach(paneId);
+				continue;
+			}
+			// Adopt a fuller identity when the attach predated the pane's
+			// first snapshot, so a later remap is detectable.
+			if ((record.workspaceId === undefined || record.tabId === undefined || record.cwd === undefined) && (live.workspaceId !== undefined || live.tabId !== undefined || live.cwd !== undefined)) {
+				attachedTerminalPanes.set(paneId, { workspaceId: live.workspaceId, tabId: live.tabId, cwd: live.cwd, generation: record.generation });
 			}
 		}
 		return true;
@@ -1065,18 +1089,19 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	};
 
 	const attachTerminalOutput = (paneId: string): void => {
+		const live = paneById(paneId);
 		if (!attachedTerminalPanes.has(paneId)) {
 			// LRU bound: evict the oldest attachment (never the just-attached
 			// pane) so the set cannot grow without bound.
 			while (attachedTerminalPanes.size >= TERMINAL_OUTPUT_MAX_PANES) {
-				const oldest = attachedTerminalPanes.values().next().value;
+				const oldest = attachedTerminalPanes.keys().next().value;
 				if (oldest === undefined || oldest === paneId) break;
 				attachedTerminalPanes.delete(oldest);
 				terminalOutputTracker.detach(oldest);
 			}
-			attachedTerminalPanes.add(paneId);
+			attachedTerminalPanes.set(paneId, { workspaceId: live?.workspaceId, tabId: live?.tabId, cwd: live?.cwd, generation: ++terminalAttachGeneration });
 		}
-		void terminalOutputTracker.attach(paneId).catch((err: unknown) => log(`terminal output attach failed for ${paneId}: ${err instanceof Error ? err.name : "error"}`));
+		void terminalOutputTracker.attach(paneId, live ? { paneId, workspaceId: live.workspaceId, tabId: live.tabId, cwd: live.cwd } : undefined).catch((err: unknown) => log(`terminal output attach failed for ${paneId}: ${err instanceof Error ? err.name : "error"}`));
 	};
 
 	const terminalInput = async (pane: string, body: TerminalInputBody) => {
@@ -1198,7 +1223,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				socket.close();
 				// W7: drop the tailers (watchers/poll timers) with the server.
 				transcripts.stop();
-				for (const paneId of attachedTerminalPanes) terminalOutputTracker.detach(paneId);
+				for (const paneId of attachedTerminalPanes.keys()) terminalOutputTracker.detach(paneId);
 			},
 		},
 	};

@@ -200,6 +200,38 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1" }, async () => ({ ok: false, data: null, stdout: "", error: "herdr exited 1", stderr: "" }));
 		expect(r).toEqual({ ok: false, code: "herdr exited 1" });
 	});
+
+	test("defaultCliCall pane.read preserves JSON-looking stdout verbatim (exit 0, no result arm)", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1", source: "recent_unwrapped" }, async () => ({
+			ok: true, data: { foo: "bar" }, stdout: '{ "foo": "bar" }\n', error: null, stderr: "", exitOk: true,
+		}));
+		expect(r.ok).toBe(true);
+		if (!r.ok) throw new Error("unreachable");
+		expect(r.result.read).toEqual({ pane_id: "w5:p1", source: "recent_unwrapped", text: '{ "foo": "bar" }\n', truncated: true });
+	});
+
+	test("defaultCliCall pane.read preserves error-shaped stdout as terminal text when the process exited 0", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1", source: "recent" }, async () => ({
+			ok: false, data: { error: { code: "pane_not_found", message: "gone" }, id: "cli:pane:read" }, stdout: '{ "error": { "code": "pane_not_found", "message": "gone" } }\n', error: "pane_not_found", stderr: "", exitOk: true,
+		}));
+		expect(r.ok).toBe(true);
+		if (!r.ok) throw new Error("unreachable");
+		expect(r.result.read).toEqual({ pane_id: "w5:p1", source: "recent", text: '{ "error": { "code": "pane_not_found", "message": "gone" } }\n', truncated: true });
+	});
+
+	test("defaultCliCall pane.read still refuses a genuine structured CLI failure (non-zero exit)", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1", source: "recent" }, async () => ({
+			ok: false, data: { error: { code: "pane_not_found", message: "gone" }, id: "cli:pane:read" }, stdout: '', error: "pane_not_found", stderr: '{ "error": { "code": "pane_not_found", "message": "gone" } }\n', exitOk: false,
+		}));
+		expect(r).toEqual({ ok: false, code: "pane_not_found" });
+	});
+
+	test("defaultCliCall pane.read still prefers a structured result arm over raw stdout", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1", source: "recent" }, async () => ({
+			ok: true, data: { id: "cli:pane:read", result: { type: "pane_read", read: { pane_id: "w5:p1", source: "recent", text: "structured\n", truncated: false } } }, stdout: '{ "id": "cli:pane:read", "result": { "type": "pane_read" } }\n', error: null, stderr: "", exitOk: true,
+		}));
+		expect(r.ok && r.result.read).toEqual({ type: "pane_read", read: { pane_id: "w5:p1", source: "recent", text: "structured\n", truncated: false } }.read);
+	});
 });
 
 // ---------------------------------------------------------------------------

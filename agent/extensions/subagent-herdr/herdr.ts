@@ -128,6 +128,8 @@ export interface HerdrCall {
   stderr: string;
   /** Raw stdout, verbatim — preserved when stdout is not a JSON document (e.g. `pane read` plain text). */
   stdout: string;
+  /** Whether `execFile` resolved (exit 0) rather than rejected. Set on every path `herdr()`/`classifyExecFailure` produce; hand-built fixtures may omit it, in which case callers fall back to `ok`. For `pane read`, an exit-0 process whose stdout happens to look like a JSON/error document is terminal text, not a refusal — only a rejected process is a genuine CLI failure. */
+  exitOk?: boolean;
 }
 
 /**
@@ -179,12 +181,13 @@ export function errorPayload(
 export function classifyExecFailure(e: unknown): HerdrCall {
   const ex = e as { code?: number | string; message?: string; stderr?: string; stdout?: string };
   const payload = errorPayload(ex.stdout) ?? errorPayload(ex.stderr);
-  if (payload) return { ok: false, data: payload.data, error: payload.code, stderr: ex.stderr ?? "", stdout: ex.stdout ?? "" };
+  if (payload) return { ok: false, data: payload.data, error: payload.code, stderr: ex.stderr ?? "", stdout: ex.stdout ?? "", exitOk: false };
   return {
     ok: false,
     data: null,
     error: ex.code ? `herdr exited ${ex.code}` : ex.message ?? String(e),
     stderr: ex.stderr ?? "",
+    exitOk: false,
     stdout: ex.stdout ?? "",
   };
 }
@@ -227,6 +230,7 @@ export async function herdr(args: string[], timeoutMs = HERDR_TIMEOUT_MS): Promi
     error: err ? String(err.code ?? err.message ?? "herdr_error") : null,
     stderr,
     stdout,
+    exitOk: true,
   };
 }
 

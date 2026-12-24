@@ -206,6 +206,14 @@ describe("observed terminal activity (the human wins)", () => {
 		h.advance(1_000);
 		expect(h.q.observeTerminalActivityFor("w1:p1", "req-1")).toMatchObject({ ok: true, lease: { owner: "req-1" } });
 	});
+
+	test("observeTerminalActivityFor honours an explicit ttlMs so an awaited send outlives the 3000 ms default", () => {
+		const h = harness();
+		const got = h.q.observeTerminalActivityFor("w1:p1", "req-1", { ttlMs: 45_000 });
+		expect(got).toMatchObject({ ok: true, lease: { owner: "req-1", observed: true, expiresAt: h.now() + 45_000 } });
+		h.advance(5_000);
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-2")).toMatchObject({ ok: false, reason: "lease-held", holder: "req-1" });
+	});
 });
 
 describe("busyInfo (the UI's 'in use at the terminal' chip)", () => {

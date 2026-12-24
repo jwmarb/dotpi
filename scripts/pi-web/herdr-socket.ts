@@ -329,17 +329,23 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 export type HerdrCallFn = (args: string[], timeoutMs?: number) => Promise<HerdrCall>;
 
 /**
- * Normalise a successful plain-text `pane read` CLI reply. The measured CLI
- * prints raw terminal text, not JSON, so `herdr()` leaves `data` null and
- * preserves the verbatim stdout on `call.stdout`. No second parser is
- * introduced: the raw stdout becomes `result.read.text` exactly as printed,
- * with the requested (socket-spelled) source and a conservative
- * `truncated: true` — the CLI supplies no truncation metadata, so claiming
- * `false` would be inventing evidence. Returns `undefined` for JSON replies
- * and failures, which keep the existing `result`-arm handling.
+ * Normalise a `pane read` CLI reply. The measured CLI prints raw terminal
+ * text, not JSON, so `herdr()` preserves the verbatim stdout on `call.stdout`.
+ * No second parser is introduced: the raw stdout becomes `result.read.text`
+ * exactly as printed, with the requested (socket-spelled) source and a
+ * conservative `truncated: true` — the CLI supplies no truncation metadata,
+ * so claiming `false` would be inventing evidence. An exit-0 process whose
+ * stdout happens to look like JSON (or like an `{"error": …}` document) is
+ * terminal text, not a herdr reply, so `exitOk` — not `ok`/`data` — decides
+ * failure: a rejected (non-zero) process still refuses via the caller's
+ * `call.error`. A parsed `result` arm is a genuine structured reply and
+ * keeps the existing `result`-arm handling. Hand-built fixtures without
+ * `exitOk` keep the legacy `!ok` gate.
  */
 export function paneReadCliReply(call: HerdrCall, params: Record<string, unknown>): SocketReply | undefined {
-	if (!call.ok || call.data !== null) return undefined;
+	if (call.exitOk === false) return undefined;
+	if (asRecord(call.data?.result)) return undefined;
+	if (call.exitOk === undefined && !call.ok) return undefined;
 	const paneId = str(params, "pane_id");
 	if (!paneId) return undefined;
 	const source = str(params, "source");

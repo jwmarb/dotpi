@@ -98,6 +98,27 @@ describe("selectTerminalTarget", () => {
 		expect(selectTerminalTarget([remote], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
 		expect(selectTerminalTarget([remote], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
 	});
+
+	test("remote.kind takes precedence over remote.host: unknown kind with host local fails closed", () => {
+		const unknownKind = pane({ pane: "w5:p1", remote: { kind: "unknown", host: "local" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([unknownKind], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		expect(selectTerminalTarget([unknownKind], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
+		const invalidKind = pane({ pane: "w5:p2", remote: { kind: "bogus", host: "local" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([invalidKind], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
+		const missingKind = pane({ pane: "w5:p3", remote: { host: "local" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([missingKind], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
+	});
+
+	test("remote.kind local wins over a remote-looking host; kind remote requires its host", () => {
+		const localKind = pane({ pane: "w5:p1", remote: { kind: "local", host: "hornet.lan" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([localKind], { workspaceId: "w5", cwd: "C:\\x" })?.pane).toBe("w5:p1");
+		expect(selectTerminalTarget([localKind], { workspaceId: "w5", cwd: "C:\\x", host: "hornet.lan" })).toBeUndefined();
+		const remoteKind = pane({ pane: "w5:p2", remote: { kind: "remote", host: "hornet.lan" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([remoteKind], { workspaceId: "w5", cwd: "C:\\x", host: "hornet.lan" })?.pane).toBe("w5:p2");
+		expect(selectTerminalTarget([remoteKind], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		const remoteKindLocalHost = pane({ pane: "w5:p3", remote: { kind: "remote", host: "local" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([remoteKindLocalHost], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
+	});
 });
 
 describe("createTerminalPane", () => {
@@ -256,6 +277,29 @@ describe("injectTerminalInput", () => {
 		expect(calls).toHaveLength(1);
 		releaseFirst();
 		expect(await first).toEqual({ ok: true });
+	});
+
+	test("deferred send: a second request stays lease-held after fake time passes the 3000 ms observed TTL", async () => {
+		let now = 0;
+		const queue = createInjectQueue({ now: () => now, send: () => {} });
+		let releaseFirst!: () => void;
+		const firstSend = new Promise<SocketReply>((resolve) => { releaseFirst = () => resolve({ ok: true, result: { type: "ok" } }); });
+		const calls: { method: string; params: Record<string, unknown> }[] = [];
+		const call: Call = async (method, params) => {
+			calls.push({ method, params });
+			return method === "pane.send_text" && calls.length === 1 ? firstSend : { ok: true, result: { type: "ok" } };
+		};
+		const first = injectTerminalInput("w5:p1", { pane: "w5:p1", text: "first" }, { call, queue, now: () => now, id: () => "req-1" });
+		for (let i = 0; i < 10; i++) await Promise.resolve(); // first acquires and blocks in send
+		now = 5_000; // past OBSERVED_LEASE_TTL_MS (3000), still inside the send lease
+		const second = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "second" }, { call, queue, now: () => now, id: () => "req-2" });
+		expect(second).toMatchObject({ ok: false, code: "lease-held" });
+		expect(calls).toHaveLength(1);
+		releaseFirst();
+		expect(await first).toEqual({ ok: true });
+		// After the first send releases, the second request can proceed.
+		const third = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "third" }, { call, queue, now: () => now, id: () => "req-3" });
+		expect(third).toEqual({ ok: true });
 	});
 
 	test("validatePane refusal happens before observe, with zero socket calls", async () => {

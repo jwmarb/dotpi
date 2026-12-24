@@ -209,7 +209,7 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 		resolveOld({ text: "old\n", source: "recent_unwrapped", revision: 0, truncated: false });
 		await firstAttach;
 		for (let i = 0; i < 5; i++) await Promise.resolve();
-		expect(published).toEqual([{ pane: "w5:p1", text: "new\n", reset: false }]);
+		expect(published).toEqual([{ pane: "w5:p1", text: "new\n", reset: true }]); // reattach resets the client buffer
 	});
 
 	test("retention is bounded to four panes: attaching a fifth evicts the oldest", async () => {
@@ -244,5 +244,81 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 		await tick();
 		expect(reads.filter((r) => r === "w5:p1")).toHaveLength(2);
 		expect(reads.filter((r) => r === "w5:p2")).toHaveLength(1);
+	});
+
+	test("LRU eviction + reattach resets the client buffer instead of appending a duplicate snapshot", async () => {
+		const { timers, tick } = fakeTimers();
+		const p1Snapshots = ["a\n", "a\nb\n"];
+		let p1Index = 0;
+		const source: TerminalOutputSource = {
+			async readRecent(paneId: string): Promise<TerminalRead> {
+				if (paneId === "w5:p1") {
+					const text = p1Snapshots[Math.min(p1Index, p1Snapshots.length - 1)]!;
+					p1Index++;
+					return { text, source: "recent_unwrapped", revision: 0, truncated: false };
+				}
+				return { text: `${paneId}\n`, source: "recent_unwrapped", revision: 0, truncated: false };
+			},
+		};
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		for (const paneId of ["w5:p1", "w5:p2", "w5:p3", "w5:p4", "w5:p5"]) await tracker.attach(paneId); // p5 evicts p1
+		const before = published.filter((d) => d.pane === "w5:p1");
+		expect(before).toEqual([{ pane: "w5:p1", text: "a\n", reset: false }]);
+		await tracker.attach("w5:p1");
+		const p1Deltas = published.filter((d) => d.pane === "w5:p1");
+		expect(p1Deltas.at(-1)).toEqual({ pane: "w5:p1", text: "a\nb\n", reset: true });
+		expect(applyAll(p1Deltas)).toBe("a\nb\n");
+		await tick();
+	});
+
+	test("prune with a same-ID remapped identity detaches; reattach resets", async () => {
+		const { timers, tick } = fakeTimers();
+		const snapshots = ["a\n", "a\nb\n", "a\nb\nc\n"];
+		let index = 0;
+		const source: TerminalOutputSource = {
+			async readRecent(): Promise<TerminalRead> {
+				const text = snapshots[Math.min(index, snapshots.length - 1)]!;
+				index++;
+				return { text, source: "recent_unwrapped", revision: 0, truncated: false };
+			},
+		};
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		await tracker.attach("w5:p1", { workspaceId: "w5", tabId: "w5:t1", cwd: "C:\\x" });
+		await tick(); // second snapshot appends
+		expect(published).toEqual([
+			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "b\n", reset: false },
+		]);
+		tracker.prune([{ paneId: "w5:p1", workspaceId: "w5", tabId: "w5:t2", cwd: "C:\\x" }]); // same ID, new tab: remapped
+		const readsBefore = index;
+		await tick();
+		expect(index).toBe(readsBefore); // detached: no further polls
+		await tracker.attach("w5:p1", { workspaceId: "w5", tabId: "w5:t2", cwd: "C:\\x" });
+		expect(published.at(-1)).toEqual({ pane: "w5:p1", text: "a\nb\nc\n", reset: true });
+		expect(applyAll(published)).toBe("a\nb\nc\n");
+	});
+
+	test("eviction during an in-flight poll, then reattach, publishes only the new generation with a reset", async () => {
+		const { timers } = fakeTimers();
+		let resolveOld!: (read: TerminalRead) => void;
+		let calls = 0;
+		const source: TerminalOutputSource = {
+			readRecent: (paneId: string) => {
+				calls++;
+				if (calls === 1) return new Promise<TerminalRead>((resolve) => { resolveOld = resolve; });
+				return Promise.resolve({ text: paneId === "w5:p1" ? "new\n" : `${paneId}\n`, source: "recent_unwrapped", revision: 0, truncated: false });
+			},
+		};
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		const firstAttach = tracker.attach("w5:p1"); // poll in flight
+		for (const paneId of ["w5:p2", "w5:p3", "w5:p4", "w5:p5"]) await tracker.attach(paneId); // p5 evicts p1
+		await tracker.attach("w5:p1"); // reattach
+		resolveOld({ text: "old\n", source: "recent_unwrapped", revision: 0, truncated: false });
+		await firstAttach;
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(published.filter((d) => d.pane === "w5:p1")).toEqual([{ pane: "w5:p1", text: "new\n", reset: true }]);
 	});
 });

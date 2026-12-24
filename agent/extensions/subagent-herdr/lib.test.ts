@@ -2738,6 +2738,11 @@ describe("classifyExecFailure", () => {
     expect(classifyExecFailure({ code: 137, stdout: "partial output\n", stderr: "Killed" }).stdout).toBe("partial output\n");
     expect(classifyExecFailure({ code: 1 }).stdout).toBe("");
   });
+
+  test("marks every failure as exitOk: false, so pane.read can tell a rejected process from exit-0 terminal text", () => {
+    expect(classifyExecFailure({ code: 1, stderr: JSON.stringify({ error: { code: "pane_not_found" } }) }).exitOk).toBe(false);
+    expect(classifyExecFailure({ code: 137, stderr: "Killed" }).exitOk).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

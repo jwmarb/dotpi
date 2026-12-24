@@ -73,24 +73,27 @@ function terminalError(code: string, message: string): Error & { code: string } 
  * explicitly local or carries no host evidence at all (the legacy local
  * shape), a named host when one is resolvable, and `unknown` when host
  * evidence is present but unresolvable — an unknown remote shape must never
- * be treated as local.
+ * be treated as local. When a `remote` object is present, its `kind` takes
+ * precedence over every `host` field (direct or `remote.host`): `local`
+ * means local, `remote` requires a non-`local` named host, and
+ * `unknown`/invalid/missing kinds fail closed even with `host: "local"`.
  */
 type PaneHostState = { kind: "local" } | { kind: "host"; host: string } | { kind: "unknown" };
 
 function paneHostState(pane: WorkspacePane): PaneHostState {
 	const loose = pane as unknown as { host?: unknown; remote?: unknown };
+	if ("remote" in loose) {
+		const remote = asRecord(loose.remote);
+		if (remote?.kind === "local") return { kind: "local" };
+		if (remote?.kind === "remote" && typeof remote.host === "string" && remote.host.length > 0 && remote.host !== "local") {
+			return { kind: "host", host: remote.host };
+		}
+		return { kind: "unknown" };
+	}
 	if ("host" in loose) {
 		if (typeof loose.host === "string" && loose.host.length > 0) {
 			return loose.host === "local" ? { kind: "local" } : { kind: "host", host: loose.host };
 		}
-		return { kind: "unknown" };
-	}
-	if ("remote" in loose) {
-		const remote = asRecord(loose.remote);
-		if (remote && typeof remote.host === "string" && remote.host.length > 0) {
-			return remote.host === "local" ? { kind: "local" } : { kind: "host", host: remote.host };
-		}
-		if (remote?.kind === "local") return { kind: "local" };
 		return { kind: "unknown" };
 	}
 	return { kind: "local" };
@@ -172,15 +175,21 @@ export async function createTerminalPane(
  * Order is load-bearing and explicit: `observeTerminalActivityFor` runs
  * FIRST under a per-request owner (`deps.id()`), because an explicit
  * browser keystroke is the only human-activity signal protocol 22 exposes
- * (no input event exists). The lease is then taken with the same owner
- * and `observed: true`, so the queue's own refresh arm applies and a
- * second request is `lease-held` while the first send is in flight. A
- * held lease returns `lease-held` with zero socket calls. The lease is
- * released in `finally`, even when the send fails. `validatePane`, when
- * supplied, runs before any lease is touched and refuses non-pure panes.
- * `now` is part of the deps seam for parity with the other control
+ * (no input event exists). Both observe and acquire take
+ * `TERMINAL_SEND_LEASE_TTL_MS` — the short 3 s observed TTL would expire
+ * while the awaited send is still in flight, letting another owner reclaim
+ * the pane and overlap sends; the send lease must cover the await. The
+ * lease is then taken with the same owner and `observed: true`, so the
+ * queue's own refresh arm applies and a second request is `lease-held`
+ * while the first send is in flight. A held lease returns `lease-held`
+ * with zero socket calls. The lease is released in `finally`, even when
+ * the send fails. `validatePane`, when supplied, runs before any lease
+ * is touched and refuses non-pure panes.
  * modules; the observed lease needs neither.
  */
+/** Lease TTL for an awaited terminal send: covers the socket request bound (10 s) and the CLI herdr round-trip (30 s) with slack, so the observed lease cannot expire mid-send. */
+export const TERMINAL_SEND_LEASE_TTL_MS = 45_000;
+
 export async function injectTerminalInput(
 	pane: string,
 	body: TerminalInputBody,
@@ -203,11 +212,11 @@ export async function injectTerminalInput(
 		return { ok: false, code: "not-terminal-pane", reason: `pane ${pane} is not a pure terminal pane` };
 	}
 	const owner = deps.id() || TERMINAL_OWNER;
-	const observed = deps.queue.observeTerminalActivityFor(pane, owner);
+	const observed = deps.queue.observeTerminalActivityFor(pane, owner, { ttlMs: TERMINAL_SEND_LEASE_TTL_MS });
 	if (!observed.ok) {
 		return { ok: false, code: "lease-held", reason: `pane ${pane} is leased to ${observed.holder} (D7 arbitration)` };
 	}
-	const acquired = deps.queue.acquire(pane, owner, { observed: true });
+	const acquired = deps.queue.acquire(pane, owner, { observed: true, ttlMs: TERMINAL_SEND_LEASE_TTL_MS });
 	if (!acquired.ok) {
 		return { ok: false, code: "lease-held", reason: `pane ${pane} is leased to ${acquired.holder} (D7 arbitration)` };
 	}
