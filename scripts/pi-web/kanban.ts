@@ -109,24 +109,44 @@ export const SESSION_HEADER_READ_LIMIT = 8192;
 
 /**
  * The session JSONL first line only — the header that carries the session
- * id. Reads at most {@link SESSION_HEADER_READ_LIMIT} bytes through a
+ * id. Reads at most {@link SESSION_HEADER_READ_LIMIT} + 1 bytes through a
  * file descriptor and stops at the first `\n`, never materialising the
- * whole transcript.
+ * whole transcript. The extra byte proves an overlong first line: parse
+ * only when a terminator is seen within the bound or EOF is proven with
+ * at most the bound read; a first line longer than the bound is unreadable,
+ * even when its truncated prefix is valid JSON followed by whitespace.
  */
 export function readSessionHeader(sessionPath: string): KanbanSessionHeader | undefined {
 	try {
 		const fd = openSync(sessionPath, "r");
 		try {
-			const buf = Buffer.allocUnsafe(SESSION_HEADER_READ_LIMIT);
+			// One byte past the bound distinguishes a line of exactly the bound
+			// (terminator/EOF proven) from an overlong one (extra byte, no terminator).
+			const buf = Buffer.allocUnsafe(SESSION_HEADER_READ_LIMIT + 1);
 			let filled = 0;
+			let newline = -1;
+			let sawEof = false;
 			while (filled < buf.length) {
 				const n = readSync(fd, buf, filled, buf.length - filled, filled);
-				if (n === 0) break;
+				if (n === 0) {
+					sawEof = true;
+					break;
+				}
 				filled += n;
-				const newline = buf.subarray(0, filled).indexOf(0x0a);
-				if (newline !== -1) break;
+				const found = buf.subarray(0, filled).indexOf(0x0a);
+				if (found !== -1) {
+					newline = found;
+					break;
+				}
 			}
-			const first = buf.subarray(0, filled).toString("utf8").split("\n")[0];
+			if (newline === -1) {
+				// No terminator: only EOF with at most the bound read proves a
+				// complete first line. Hitting the LIMIT+1 cap proves it is overlong.
+				if (!sawEof || filled > SESSION_HEADER_READ_LIMIT) return undefined;
+			} else if (newline > SESSION_HEADER_READ_LIMIT) {
+				return undefined;
+			}
+			const first = buf.subarray(0, newline === -1 ? filled : newline).toString("utf8");
 			const parsed = JSON.parse(first) as Record<string, unknown>;
 			if (parsed.type !== "session") return undefined;
 			const header: KanbanSessionHeader = {};
@@ -179,8 +199,8 @@ export function selectKanbanProjection(
  * reads each Pi pane's JSONL first-line id, and falls back to the pane cwd
  * only when no id is known — an empty-string pane cwd falls through to the
  * header cwd (logical OR, never `??` on an empty string). A pane that
- * yields no target, or no matching projection, falls through to the next
- * Pi pane. It scans only the approved roots, parses each candidate through
+ * yields no target, no matching projection, or throws, falls through to the next
+ * Pi pane (caught per pane, so one bad pane never aborts later panes). It scans only the approved roots, parses each candidate through
  * {@link readKanbanProjection}, and selects by {@link selectKanbanProjection}.
  * Any failure is `undefined`.
  */
@@ -214,21 +234,27 @@ export function createKanbanDiscoverer(effects: KanbanDiscoveryEffects): (worksp
 		try {
 			const panes = await effects.panes(workspaceId);
 			for (const pane of panes) {
-				if (pane.kind !== undefined && pane.kind !== "pi") continue;
-				let target: KanbanTarget | undefined;
-				if (pane.sessionPath) {
-					const h = header(pane.sessionPath);
-					if (h?.id) target = { sessionId: h.id };
-					else {
-						const cwd = pane.cwd || h?.cwd;
-						if (cwd) target = { cwd };
+				try {
+					if (pane.kind !== undefined && pane.kind !== "pi") continue;
+					let target: KanbanTarget | undefined;
+					if (pane.sessionPath) {
+						const h = header(pane.sessionPath);
+						if (h?.id) target = { sessionId: h.id };
+						else {
+							const cwd = pane.cwd || h?.cwd;
+							if (cwd) target = { cwd };
+						}
+					} else if (pane.cwd) {
+						target = { cwd: pane.cwd };
 					}
-				} else if (pane.cwd) {
-					target = { cwd: pane.cwd };
+					if (!target) continue;
+					const foundPath = await findForTarget(target);
+					if (foundPath) return foundPath;
+				} catch {
+					// A throwing pane (unreadable header, failed scan/parse) must
+					// not abort discovery: fall through to the next Pi pane.
+					continue;
 				}
-				if (!target) continue;
-				const foundPath = await findForTarget(target);
-				if (foundPath) return foundPath;
 			}
 			return undefined;
 		} catch {

@@ -348,6 +348,28 @@ describe("createKanbanDiscoverer — approved roots, session header, cwd fallbac
 		}
 	});
 
+	test("a throwing first Pi pane falls through to a valid later Pi pane", async () => {
+		const base = tempDir("pi-web-kanban-throwing-first-");
+		try {
+			const xdgRoot = join(base, "pi-kanban");
+			const piFile = writeProjectionFile(join(xdgRoot, `${process.pid}-pi`), "projection.json", projection({ sessionId: "sess-second", generatedAt: "2026-12-24T01:00:00.000Z" }));
+			const discover = discoverer({
+				panes: async () => [
+					{ sessionPath: "first.jsonl", kind: "pi" },
+					{ sessionPath: "second.jsonl", kind: "pi" },
+				],
+				header: (path) => {
+					if (path === "first.jsonl") throw new Error("first pane header read failed");
+					return { id: "sess-second" };
+				},
+				roots: () => [{ root: xdgRoot, entryPrefix: null }],
+			});
+			expect(await discover("w5")).toBe(piFile);
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
 	test("empty pane cwd falls back to a usable header cwd (logical OR, not ??)", async () => {
 		const base = tempDir("pi-web-kanban-emptycwd-");
 		try {
@@ -399,6 +421,27 @@ describe("readSessionHeader — bounded first-line read", () => {
 			const firstLine = '{\"type\":\"session\",\"id\":\"sess-long\",\"cwd\":\"C:\\\\x\",\"pad\":\"' + "x".repeat(SESSION_HEADER_READ_LIMIT) + '\"}';
 			writeFileSync(file, firstLine + "\n", "utf8");
 			expect(readSessionHeader(file)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("valid JSON plus padding that pushes the first line past the bound is rejected; within-bound padding and EOF lines parse", () => {
+		const dir = tempDir("pi-web-kanban-padding-");
+		try {
+			const headerJson = JSON.stringify({ type: "session", id: "sess-pad", cwd: "C:\\pad" });
+			const overlongFile = join(dir, "overlong.jsonl");
+			writeFileSync(overlongFile, headerJson + " ".repeat(SESSION_HEADER_READ_LIMIT) + "\n", "utf8");
+			expect(readSessionHeader(overlongFile)).toBeUndefined();
+			const overlongEofFile = join(dir, "overlong-eof.jsonl");
+			writeFileSync(overlongEofFile, headerJson + " ".repeat(SESSION_HEADER_READ_LIMIT), "utf8");
+			expect(readSessionHeader(overlongEofFile)).toBeUndefined();
+			const withinFile = join(dir, "within.jsonl");
+			writeFileSync(withinFile, headerJson + " ".repeat(100) + "\n", "utf8");
+			expect(readSessionHeader(withinFile)).toEqual({ id: "sess-pad", cwd: "C:\\pad" });
+			const eofFile = join(dir, "eof.jsonl");
+			writeFileSync(eofFile, headerJson, "utf8");
+			expect(readSessionHeader(eofFile)).toEqual({ id: "sess-pad", cwd: "C:\\pad" });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
