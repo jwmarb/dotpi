@@ -965,6 +965,78 @@ describe("W7: the transcript is parsed once per growth, and growth streams", () 
 	});
 });
 
+// ---------------------------------------------------------------------------
+// Task 4 — incremental transcript deltas over the existing SSE channel
+// ---------------------------------------------------------------------------
+describe("transcript.delta — incremental deltas, legacy append preserved", () => {
+	const transcriptLine = (id: string, parentId: string | null): string =>
+		JSON.stringify({ timestamp: "2026-12-17T00:00:00.000Z", id, parentId, type: "message", message: { role: "user", content: [{ type: "text", text: `m${id}` }] } });
+	const ringItems = (app: AppDeps): { event: string; data: string }[] =>
+		(app.events as unknown as { ring: { since(id: number): { event: string; data: string }[] } }).ring.since(0);
+
+	test("growth after /api/transcript publishes transcript.delta with the suffix, and the legacy append still fires", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n`, "utf8");
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions(); // populate the snapshot
+						const served = (await app.transcript("w5:p1")) as { entries: { id?: string }[] };
+					expect(served.entries.map((e) => e.id)).toEqual(["e0"]); // prime: baseline is what was served
+
+					appendFileSync(jsonl, `${transcriptLine("e1", "e0")}\n`, "utf8");
+					await app.sessions(); // refresh polls the tailer → growth
+
+						const items = ringItems(app);
+						const deltas = items.filter((item) => item.event === "transcript.delta");
+					expect(deltas).toHaveLength(1);
+						const delta = JSON.parse(deltas[0]!.data) as { pane: string; kind: string; entries: { id?: string; kind: string; text?: string }[]; reset: boolean };
+					expect(delta.pane).toBe("w5:p1");
+					expect(delta.kind).toBe("append");
+					expect(delta.reset).toBe(false);
+					expect(delta.entries).toHaveLength(1);
+					expect(delta.entries[0]).toMatchObject({ id: "e1", kind: "message", text: "me1" });
+
+						// Legacy `append` metadata event still fires, after the delta.
+						const appends = items.filter((item) => item.event === "append");
+					expect(appends.map((item) => JSON.parse(item.data))).toContainEqual({ pane: "w5:p1", kind: "append" });
+					expect(items.findIndex((item) => item.event === "transcript.delta")).toBeLessThan(items.findIndex((item) => item.event === "append"));
+
+						// A quiet re-read emits no duplicate delta.
+						await app.sessions();
+					expect(ringItems(app).filter((item) => item.event === "transcript.delta")).toHaveLength(1);
+					},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+
+	test("a rewrite publishes transcript.delta with reset: true and no entries", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-delta-rewrite-"));
+		const jsonl = join(dir, "session.jsonl");
+		try {
+			writeFileSync(jsonl, `${transcriptLine("e0", null)}\n${transcriptLine("e1", "e0")}\n${transcriptLine("e2", "e1")}\n`, "utf8");
+			await withDaemon(
+					{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle", agent_session: { value: jsonl } }])] },
+					async (app) => {
+						await app.sessions();
+						await app.transcript("w5:p1"); // prime
+						writeFileSync(jsonl, `${transcriptLine("e9", null)}\n`, "utf8"); // compaction: smaller file → rewrite
+						await app.sessions();
+						const deltas = ringItems(app).filter((item) => item.event === "transcript.delta");
+					expect(deltas).toHaveLength(1);
+					expect(JSON.parse(deltas[0]!.data)).toEqual({ pane: "w5:p1", kind: "rewrite", entries: [], reset: true });
+				},
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		});
+});
+
 describe("W13: a model/thinking switch is proven from the transcript (D10)", () => {
 	/** The CLI arm lands the pane's Enters; `lines` are what the transcript gains. */
 	const cliWriting = (jsonl: string, lines: readonly string[]): typeof defaultCliCall => {

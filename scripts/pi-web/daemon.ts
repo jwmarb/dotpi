@@ -70,6 +70,7 @@ import { classify } from "./sessions.js";
 import type { SessionRole } from "./sessions.js";
 import { startServer } from "./server.js";
 import { createTranscriptCache } from "./transcript-cache.js";
+import { createTranscriptDeltaTracker } from "./transcript-delta.js";
 import { allowedControls } from "./state.js";
 import type { ControlMatrix } from "./state.js";
 import { createWebhook } from "./webhook.js";
@@ -672,15 +673,23 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 * the cached branch and fans an `append` SSE event out, so a growing transcript
 	 * streams instead of appearing on the next reload.
 	 */
+	// Task 4: incremental deltas, diffed against what /api/transcript last
+	// served (see transcript-delta.ts). Defined before the cache so the
+	// growth callback can consult it; it only reads through the cache once
+	// growth fires, after both exist.
+	const deltaTracker = createTranscriptDeltaTracker((path) => transcripts.branch(path));
 	const transcripts = createTranscriptCache(
 		{
 			parse: (path) => activeBranch(parseTranscript(path)),
 			log,
 		},
 		(growth) => {
-			// Metadata only: the pane the transcript belongs to, never its text.
+			// Delta first (against the served baseline), then the legacy
+			// metadata-only `append` — both on the existing authenticated bus.
+			const delta = deltaTracker.onGrowth(growth);
 			const pane = snapshot.panes.find((p) => p.sessionPath === growth.path);
 			if (!pane) return; // not a tracked pane (yet): nothing to fan out to
+			if (delta) publish("transcript.delta", JSON.stringify({ pane: pane.paneId, kind: delta.kind, entries: delta.entries, reset: delta.reset }));
 			publish("append", JSON.stringify({ pane: pane.paneId, kind: growth.kind }));
 		},
 	);
@@ -1015,6 +1024,9 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			if (!pane?.sessionPath) return { error: "not-found", session };
 			// W7: the cached branch — a 32 MB transcript is not re-parsed per request.
 			const branch = transcripts.branch(pane.sessionPath);
+			// Task 4: record what was just served as the delta baseline, so the
+			// next growth diffs against this payload instead of resetting.
+			deltaTracker.prime(pane.sessionPath);
 			return transcriptPayload(pane.sessionPath, branch, config.maxInitialEntries, await pendingOf(pane.paneId));
 		},
 		paneState: async (pane) => {

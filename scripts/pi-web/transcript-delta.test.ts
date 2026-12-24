@@ -1,0 +1,161 @@
+/**
+ * Tests for scripts/pi-web/transcript-delta.ts — incremental transcript deltas
+ * over the existing authenticated SSE channel (Task 4).
+ *
+ * The contract these pin:
+ *
+ *   - a pure prefix extension is an append suffix (`reset: false`);
+ *   - any non-prefix change, a missing stable `id`, or a rewrite is a reset
+ *     with no suffix entries (the client refetches instead of merging);
+ *   - `prime` records what `/api/transcript` just served and emits nothing;
+ *   - a repeated growth with an unchanged branch emits no duplicate;
+ *   - baselines are tracked per path.
+ *
+ * Run from the repo root: `bun test scripts/pi-web/transcript-delta.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+
+import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
+import { branchDelta, createTranscriptDeltaTracker } from "./transcript-delta.js";
+import type { TranscriptGrowth } from "./transcript-cache.js";
+
+const entry = (id: string, parentId: string | null, text = id): TranscriptEntry =>
+	({ kind: "message", ts: "t", role: "user", text, id, parentId }) as TranscriptEntry;
+
+const noId = (parentId: string | null): TranscriptEntry =>
+	({ kind: "message", ts: "t", role: "user", text: "no-id" }) as TranscriptEntry;
+
+describe("branchDelta — common-prefix comparison by stable id and parentId", () => {
+	test("a pure prefix extension returns only the suffix, reset: false", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		expect(branchDelta([a, b], [a, b, c])).toEqual({ entries: [c], reset: false });
+	});
+
+	test("an identical branch returns no entries and no reset", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		expect(branchDelta([a, b], [a, b])).toEqual({ entries: [], reset: false });
+	});
+
+	test("an empty previous branch appends the whole next branch", () => {
+		const a = entry("a", null);
+		expect(branchDelta([], [a])).toEqual({ entries: [a], reset: false });
+	});
+
+	test("a divergent entry resets with no suffix entries", () => {
+		expect(branchDelta([entry("a", null), entry("b", "a")], [entry("a", null), entry("c", "a")])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a shortened branch resets", () => {
+		expect(branchDelta([entry("a", null), entry("b", "a")], [entry("a", null)])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a branch switch (different root) resets", () => {
+		expect(branchDelta([entry("a", null), entry("b", "a")], [entry("x", null), entry("y", "x")])).toEqual({ entries: [], reset: true });
+	});
+
+	test("the same id with a different parentId is not a prefix match", () => {
+		expect(branchDelta([entry("a", null)], [entry("a", "other")])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a compaction that replaces earlier entries resets", () => {
+		const compaction: TranscriptEntry = { kind: "compaction", ts: "t", id: "c1", parentId: "a" };
+		expect(branchDelta([entry("a", null), entry("b", "a"), entry("d", "b")], [entry("a", null), compaction])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a missing stable id in the prefix resets", () => {
+		expect(branchDelta([noId(null), entry("b", null)], [noId(null), entry("b", null), entry("c", "b")])).toEqual({ entries: [], reset: true });
+	});
+
+	test("a missing stable id in the suffix resets", () => {
+		expect(branchDelta([entry("a", null)], [entry("a", null), noId("a")])).toEqual({ entries: [], reset: true });
+	});
+});
+
+describe("createTranscriptDeltaTracker — one baseline per path", () => {
+	function harness(initial: readonly TranscriptEntry[]) {
+		let current: readonly TranscriptEntry[] = initial;
+		const tracker = createTranscriptDeltaTracker(() => current);
+		return {
+			tracker,
+			set(next: readonly TranscriptEntry[]): void {
+				current = next;
+			},
+		};
+	}
+
+	test("prime emits no delta; a repeated growth with an unchanged branch emits no duplicate", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const { tracker } = harness([a, b]);
+		expect(tracker.prime("s.jsonl")).toBeUndefined();
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+	});
+
+	test("growth after prime returns the append suffix and updates the baseline", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl");
+		set([a, b, c]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [c], reset: false });
+		// The baseline moved: the same growth again is a duplicate, not a second delta.
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+	});
+
+	test("prime re-baselines to what was just served", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const c = entry("c", "b");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl");
+		set([a, b, c]);
+		tracker.prime("s.jsonl"); // /api/transcript served [a, b, c]
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toBeUndefined();
+	});
+
+	test("a rewrite emits reset: true with no entries, then appends diff against the rewritten branch", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const x = entry("x", null);
+		const y = entry("y", "x");
+		const { tracker, set } = harness([a, b]);
+		tracker.prime("s.jsonl");
+		set([x]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "rewrite" })).toEqual({ path: "s.jsonl", kind: "rewrite", entries: [], reset: true });
+		set([x, y]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [y], reset: false });
+	});
+
+	test("a divergent append resets with no suffix entries", () => {
+		const a = entry("a", null);
+		const { tracker, set } = harness([a, entry("b", "a")]);
+		tracker.prime("s.jsonl");
+		set([a, entry("c", "a")]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+	});
+
+	test("growth before any prime resets (no baseline to diff against) and establishes one", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		const { tracker, set } = harness([a]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [], reset: true });
+		set([a, b]);
+		expect(tracker.onGrowth({ path: "s.jsonl", kind: "append" })).toEqual({ path: "s.jsonl", kind: "append", entries: [b], reset: false });
+	});
+
+	test("baselines are independent per path", () => {
+		const a = entry("a", null);
+		const b = entry("b", "a");
+		let currentByPath: Record<string, readonly TranscriptEntry[]> = { "one.jsonl": [a], "two.jsonl": [a] };
+		const tracker = createTranscriptDeltaTracker((path) => currentByPath[path] ?? []);
+		tracker.prime("one.jsonl");
+		currentByPath = { "one.jsonl": [a, b], "two.jsonl": [a] };
+		expect(tracker.onGrowth({ path: "one.jsonl", kind: "append" })).toEqual({ path: "one.jsonl", kind: "append", entries: [b], reset: false });
+		expect(tracker.onGrowth({ path: "two.jsonl", kind: "append" })).toEqual({ path: "two.jsonl", kind: "append", entries: [], reset: true });
+	});
+});

@@ -426,6 +426,26 @@ describe("the replay ring (Last-Event-ID resume)", () => {
 		expect(text).toContain('data: {"a":2}');
 		expect(text).toContain("id: 1");
 	});
+
+	test("a reconnect with Last-Event-ID replays a transcript.delta event unchanged", async () => {
+		const { deps } = makeDeps();
+		const app = createApp(deps);
+		const delta = JSON.stringify({ pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", role: "user", text: "hi", id: "e1", parentId: "e0" }], reset: false });
+		deps.events.ring.push("transcript.delta", delta);
+		const res = await app(new Request("http://h/api/events", { headers: { ...bearer(TOKEN), "last-event-id": "0" } }), fakeServer());
+		const reader = res.body!.getReader();
+		const dec = new TextDecoder();
+		let text = "";
+		for (let i = 0; i < 5 && !text.includes("event: transcript.delta"); i++) {
+			const chunk = await reader.read();
+			if (chunk.done) break;
+			text += dec.decode(chunk.value);
+		}
+		await reader.cancel();
+		expect(text).toContain("event: transcript.delta");
+		expect(text).toContain(`data: ${delta}`);
+		expect(text).toContain("id: 1");
+	});
 });
 
 describe("sseFrame serialization", () => {
