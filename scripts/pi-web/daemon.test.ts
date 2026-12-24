@@ -470,7 +470,25 @@ const questionnaireCall = (id: string, callId: string, parentId: string | null):
 			],
 		},
 	});
-
+/** One assistant JSONL line carrying a `questionnaire` toolCall with TWO questions (same toolCallId shape, different shape — a one-answer payload is valid for the one-question file and bad-answers for this one). */
+const questionnaireCallTwoQuestions = (id: string, callId: string, parentId: string | null): string =>
+	JSON.stringify({
+		timestamp: "2026-12-17T00:00:00.000Z",
+		id,
+		parentId,
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: callId,
+					name: "questionnaire",
+					arguments: { questions: [{ id: "Q1", label: "Q1", options: [{ label: "A" }, { label: "B" }], allowOther: true }, { id: "Q2", label: "Q2", options: [{ label: "C" }, { label: "D" }], allowOther: true }] },
+				},
+			],
+		},
+	});
 /** One toolResult JSONL line answering `callId` (the delivery proof's other half). */
 const toolResultLine = (id: string, callId: string, parentId: string): string =>
 	JSON.stringify({
@@ -1364,5 +1382,87 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 				expect("kind" in row).toBe(false);
 			}
 		});
+	});
+	test("Step 3c: an old-generation read after a prune does not resurrect its transcript (distinct session paths, deferred on the observe-pass signal)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-stale-"));
+		const fileA = join(dir, "a.jsonl");
+		const fileB = join(dir, "b.jsonl");
+		try {
+			// Generation A: two panes, both reading the A-only file, both pending.
+			// Generation B: one pane reading a different, questionnaire-free file.
+			writeFileSync(fileA, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+			writeFileSync(fileB, "", "utf8");
+			const genA = snapshotReply(Array.from({ length: 10 }, (_, i) => ({ pane_id: `w5:p${i + 1}`, agent_status: "working", agent_session: { value: fileA } })));
+			const genB = snapshotReply([{ pane_id: "w9:p1", agent_status: "idle", agent_session: { value: fileB } }], "w9");
+			const observations: PaneObservation[] = [];
+			const fakeWebhook: Webhook = {
+				observe: async (observation) => { observations.push(observation); },
+				fired: () => observations.length,
+				failures: () => 0,
+				activeKeys: () => observations.map((o) => o.pane),
+			};
+			await withDaemon({ snapshots: [genA] }, async (app, { fire, setSnapshots }) => {
+				// Settle the boot refresh, then queue A for the request and B for the push.
+				await new Promise((r) => setTimeout(r, 0));
+				observations.length = 0; // boot's observe pass is done; only the request's counts now
+				setSnapshots([genA, genB]);
+				const pending = app.sessions();
+				// Deferred read, condition-based: wait until the request's refresh
+				// observe pass has recorded an observation, then yield twice more
+				// so the refresh and sessionsPayload continuations run and capture
+				// generation A. The push fired below then adopts B and prunes while
+				// the awaited row build is still running — a deferred old-generation
+				// read, not a fixed 25-microtask window.
+				while (observations.length === 0) await Promise.resolve();
+				await Promise.resolve();
+				await Promise.resolve();
+				fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w9:p1" } });
+				const payload = (await pending) as { panes: { pane: string; pending: boolean }[] };
+				// Generation consistency is kept (all rows are A panes)…
+				expect(payload.panes.map((r) => r.pane)).toEqual(Array.from({ length: 10 }, (_, i) => `w5:p${i + 1}`));
+				// …but B pruned the A-only path while the row build was running, so
+				// the later old-generation reads must not resurrect it: the last
+				// pane's pending stays false instead of being re-parsed from fileA.
+				expect(payload.panes.at(-1)?.pending).toBe(false);
+			}, { webhook: fakeWebhook });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("Step 3c: a persistent bridge rebinds when the same toolCallId moves to a new session path", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-bridge-"));
+		const fileA = join(dir, "a.jsonl");
+		const fileB = join(dir, "b.jsonl");
+		try {
+			// Same pane, same toolCallId t1, distinct paths: A has ONE question
+			// (one answer is valid); B has TWO (one answer is bad-answers).
+			writeFileSync(fileA, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+			writeFileSync(fileB, `${questionnaireCallTwoQuestions("e1", "t1", null)}\n`, "utf8");
+			await withDaemon(
+				{
+					snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileA } }])],
+					replies: { "pane.send_keys": { ok: true, result: { type: "ok" } } },
+				},
+				async (app, { fire, setSnapshots, rec }) => {
+					await app.sessions(); // registers the bridge against fileA
+					const sends = () => rec.calls.filter((c) => c.method === "pane.send_keys");
+					// Deferred read: adopt B (same pane/toolCallId, new path) via a push,
+					// then answer. The bridge must read fileB, not the pruned fileA.
+					setSnapshots([snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileB } }])]);
+					fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w5:p1" } });
+					await new Promise((r) => setTimeout(r, 0)); // push refresh adopts B and prunes fileA
+					const outcome = await app.controls.answer("w5:p1", [{ option: 0 }]);
+					// Reading fileB: two questions, one answer → bad-answers, no send.
+					// (Reading stale fileA would send the one-question program and go unproven.)
+					expect(outcome.ok).toBe(false);
+					expect(outcome.code).toBe("bad-answers");
+					expect(sends()).toHaveLength(0);
+				},
+				makeClocks(),
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
