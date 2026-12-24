@@ -65,6 +65,7 @@ function filesError(err: unknown): Response {
 	else if (code === "is_a_directory") code = "is-a-directory";
 	else if (!rawCode && /outside the roots/.test(reason)) code = "path-outside-root";
 	else if (!rawCode && /^not found/i.test(reason)) code = "not-found";
+	else if (!rawCode && /permission denied|access denied|EACCES|EPERM/i.test(reason)) code = "permission-denied";
 	if (code === "path-outside-root" || code === "permission-denied") return json(403, { error: code, reason });
 	if (code === "not-pi-pane" || code === "not-found") return json(404, { error: code, reason });
 	return json(422, { error: code, reason });

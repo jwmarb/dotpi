@@ -753,8 +753,31 @@ describe("request pump", () => {
 				const r = await p;
 				expect(r.timedOut || r.aborted, `${code} resolves as a terminal result`).toBe(true);
 			} else {
-				await expect(p, code).rejects.toThrow(`boom ${code}`);
+				try {
+					await p;
+					expect.unreachable(`${code} should reject`);
+				} catch (err) {
+					expect(err instanceof Error && err.message).toContain(`boom ${code}`);
+					expect((err as { code?: unknown }).code, `${code} must ride the rejection`).toBe(code);
+				}
 			}
+		}
+	});
+
+	test("exec error frames preserve the wire code: permission rejects with code permission", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const p = opsFor("dev").exec({ command: "head -c 10 -- 'secret.txt'", cwd: env.projDir, onData: () => {} });
+		await tick();
+		const frame = writtenFrames(serve).filter((f) => f.op === "exec").at(-1)! as { id: number };
+		reply(serve, { id: frame.id, type: "error", code: "permission", message: "head: secret.txt: Permission denied" });
+		try {
+			await p;
+			expect.unreachable("permission exec error should reject");
+		} catch (err) {
+			expect((err as { code?: unknown }).code).toBe("permission");
+			expect(err instanceof Error && err.message).toContain("Permission denied");
 		}
 	});
 

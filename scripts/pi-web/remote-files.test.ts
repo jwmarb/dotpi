@@ -49,23 +49,43 @@ interface Fake {
  * local-mapped paths the adapter passes through `opsFor`.
  */
 function fakeOps(opts: {
-	remoteChildren?: ReadonlyMap<string, readonly string[]>;
-	localDirs?: ReadonlySet<string>;
-	files?: ReadonlyMap<string, Buffer>;
-	readError?: Error;
+		remoteChildren?: ReadonlyMap<string, readonly string[]>;
+		localDirs?: ReadonlySet<string>;
+		files?: ReadonlyMap<string, Buffer>;
+		readError?: Error;
+		execError?: Error;
+		headFailure?: { exitCode: number; output: string };
 }): Fake {
 	const calls: Fake["calls"] = { opsFor: [], exec: [], readFile: [], isDirectory: [], glob: [], cwd: 0 };
 	const inside = (p: string): boolean => p === ROOT || p.startsWith(ROOT + "\\") || p.startsWith(ROOT + "/");
 	const ops: RemoteOps = {
 		host: "eagle",
 		exec: async (req) => {
-			calls.exec.push(req);
-			if (req.command !== "find . -maxdepth 1 -mindepth 1 -print0") throw new Error(`unexpected exec command: ${req.command}`);
-			// Keyed by the gated local-mapped cwd (the candidate), not a second remote path.
-			const children = opts.remoteChildren?.get(req.cwd) ?? [];
-			req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
-			return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
-		},
+				calls.exec.push(req);
+				if (req.command.startsWith("head -c ")) {
+					if (opts.execError) throw opts.execError;
+					if (opts.headFailure) {
+						req.onData(Buffer.from(opts.headFailure.output));
+						return { exitCode: opts.headFailure.exitCode, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
+					}
+					const cap = Number(req.command.split(" ")[2]);
+					const quoted = req.command.slice(req.command.indexOf("-- ") + 3);
+					const base = quoted.startsWith("'") && quoted.endsWith("'") ? quoted.slice(1, -1).replace(/'\\''/g, "'") : quoted;
+					const buf = opts.files?.get(join(req.cwd, base));
+					if (!buf) {
+						req.onData(Buffer.from(`head: ${base}: No such file or directory\n`));
+						return { exitCode: 1, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
+					}
+					// `head -c cap+1` bounds the transfer: never deliver more than cap+1.
+					req.onData(buf.subarray(0, cap + 1));
+					return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
+				}
+				if (req.command !== "find . -maxdepth 1 -mindepth 1 -print0") throw new Error(`unexpected exec command: ${req.command}`);
+				// Keyed by the gated local-mapped cwd (the candidate), not a second remote path.
+				const children = opts.remoteChildren?.get(req.cwd) ?? [];
+				req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
+				return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
+			},
 		readFile: async (p) => {
 			calls.readFile.push(p);
 			if (opts.readError) throw opts.readError;
@@ -163,17 +183,50 @@ describe("remote file adapter — list", () => {
 });
 
 describe("remote file adapter — read", () => {
-	test("reads through opsFor readFile and caps at MAX_SINGLE_FRAME_BYTES", async () => {
+	test("reads via bounded head -c cap+1 exec from the candidate directory, never readFile", async () => {
 		const fake = fakeOps({ files: new Map([[join(ROOT, "hello.txt"), Buffer.from("hello\n")]]) });
 		const adapter = createRemoteFileAdapter("eagle", (host) => { fake.calls.opsFor.push(host); return fake.ops; });
 		expect(await adapter.read(pane(ROOT), "hello.txt")).toEqual({ path: join(ROOT, "hello.txt"), text: "hello\n", truncated: false });
-		expect(fake.calls.readFile).toEqual([join(ROOT, "hello.txt")]);
+		expect(fake.calls.readFile).toEqual([]);
+		expect(fake.calls.exec).toHaveLength(1);
+		const execReq = fake.calls.exec[0] as { command: string; cwd: string };
+		expect(execReq.cwd).toBe(ROOT);
+		expect(execReq.command).toBe(`head -c ${MAX_SINGLE_FRAME_BYTES + 1} -- 'hello.txt'`);
+		expect(execReq.command).not.toContain(join(ROOT, "hello.txt"));
 
 		const big = fakeOps({ files: new Map([[join(ROOT, "big.txt"), Buffer.alloc(MAX_SINGLE_FRAME_BYTES + 5, 97)]]) });
 		const bigAdapter = createRemoteFileAdapter("eagle", () => big.ops);
 		const res = await bigAdapter.read(pane(ROOT), "big.txt");
 		expect(res.truncated).toBe(true);
 		expect(res.text.length).toBe(MAX_SINGLE_FRAME_BYTES);
+		expect(big.calls.readFile).toEqual([]);
+	});
+
+	test("a subdir read uses the subdir as exec cwd and only the basename in the command", async () => {
+		const fake = fakeOps({ files: new Map([[join(ROOT, "sub", "hello.txt"), Buffer.from("sub hello")]]) });
+		const res = await createRemoteFileAdapter("eagle", () => fake.ops).read(pane(ROOT), "sub/hello.txt");
+		expect(res).toEqual({ path: join(ROOT, "sub", "hello.txt"), text: "sub hello", truncated: false });
+		const execReq = fake.calls.exec[0] as { command: string; cwd: string };
+		expect(execReq.cwd).toBe(join(ROOT, "sub"));
+		expect(execReq.command).toBe(`head -c ${MAX_SINGLE_FRAME_BYTES + 1} -- 'hello.txt'`);
+	});
+	test("a directory read refuses is-a-directory without a head exec", async () => {
+		const fake = fakeOps({ localDirs: new Set([ROOT]) });
+		const adapter = createRemoteFileAdapter("eagle", () => fake.ops);
+		await expect(adapter.read(pane(ROOT), "")).rejects.toMatchObject({ code: "is-a-directory" });
+		expect(fake.calls.exec).toEqual([]);
+	});
+
+	test("a missing file via head exit 1 normalizes to not-found", async () => {
+		const fake = fakeOps({});
+		const adapter = createRemoteFileAdapter("eagle", () => fake.ops);
+		await expect(adapter.read(pane(ROOT), "missing.txt")).rejects.toMatchObject({ code: "not-found" });
+	});
+
+	test("an uncoded Permission denied head failure normalizes to permission-denied", async () => {
+		const fake = fakeOps({ headFailure: { exitCode: 1, output: "head: secret.txt: Permission denied\n" } });
+		const adapter = createRemoteFileAdapter("eagle", () => fake.ops);
+		await expect(adapter.read(pane(ROOT), "secret.txt")).rejects.toMatchObject({ code: "permission-denied" });
 	});
 
 	test("out-of-root read propagates the ops gate error", async () => {
@@ -193,10 +246,10 @@ describe("remote file adapter — read", () => {
 
 	test("remote wire codes normalize: not_found and permission", async () => {
 		const notFound = Object.assign(new Error("no such file"), { code: "not_found" });
-		const adapter = createRemoteFileAdapter("eagle", () => fakeOps({ readError: notFound }).ops);
+		const adapter = createRemoteFileAdapter("eagle", () => fakeOps({ execError: notFound }).ops);
 		await expect(adapter.read(pane(ROOT), "missing.txt")).rejects.toMatchObject({ code: "not-found" });
 		const perm = Object.assign(new Error("access denied"), { code: "permission" });
-		const permAdapter = createRemoteFileAdapter("eagle", () => fakeOps({ readError: perm }).ops);
+		const permAdapter = createRemoteFileAdapter("eagle", () => fakeOps({ execError: perm }).ops);
 		await expect(permAdapter.read(pane(ROOT), "secret.txt")).rejects.toMatchObject({ code: "permission-denied" });
 	});
 

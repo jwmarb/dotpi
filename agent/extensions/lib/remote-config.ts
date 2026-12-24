@@ -273,7 +273,10 @@ export type PathDecision = { kind: "remote"; path: string } | { kind: "local" } 
 /** `p` is `root` itself or strictly under it — a path-separator boundary, so `/home/joe/pi` never matches `/home/joe/pi-other`. */
 function isWithin(root: string, p: string): boolean {
 	const relative = path.relative(root, p);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	if (relative === "") return true;
+	if (path.isAbsolute(relative)) return false;
+	// Only a `..` *segment* is an escape — `..data` is a valid in-root name.
+	return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !relative.startsWith("../") && !relative.startsWith("..\\");
 }
 
 /**

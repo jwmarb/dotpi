@@ -217,6 +217,14 @@ describe("path policy over the live cwd (Review Focus 1 + 2)", () => {
 		expect(mapPath(cfg(), DEVBOX, ".", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a" });
 	});
 
+	test("a child named ..data is in-root, not an escape: production mapPath maps it", () => {
+		const c = cfg();
+		expect(mapPath(c, DEVBOX, "..data", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/..data" });
+		expect(mapPath(c, DEVBOX, "..data-dir", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/..data-dir" });
+		// A real `..` segment still escapes.
+		expect(mapPath(c, DEVBOX, "../outside", "/srv/a").kind).toBe("error");
+	});
+
 	test("the out-of-root message names the live cwd and the cd remedy", () => {
 		// A POSIX absolute ("/etc/hosts") is not out-of-root on Windows:
 		// path.resolve drive-relativizes it to C:\etc\hosts. A native

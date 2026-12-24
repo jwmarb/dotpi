@@ -394,6 +394,7 @@ describe("file routes — authenticated, read-only", () => {
 			{ fault: Object.assign(new Error("no such file"), { code: "not_found" }), status: 404, error: "not-found" },
 			{ fault: Object.assign(new Error("access denied"), { code: "permission" }), status: 403, error: "permission-denied" },
 			{ fault: new Error('remote host "eagle": path "C:\\x" is outside the roots this session can reach'), status: 403, error: "path-outside-root" },
+			{ fault: new Error("head: secret.txt: Permission denied"), status: 403, error: "permission-denied" },
 		];
 		for (const c of cases) {
 			const calls = { list: [] as unknown[], read: [] as unknown[] };

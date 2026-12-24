@@ -1169,7 +1169,9 @@ async function tunnelExec(
 		// throws on; every other code is a hard failure.
 		if (ef.code === "timeout") return { exitCode: 1, signal: null, timedOut: true, aborted: false, stdoutBytes: 0 };
 		if (ef.code === "aborted") return { exitCode: 1, signal: null, timedOut: false, aborted: true, stdoutBytes: 0 };
-		throw new Error(ef.message);
+		const error = new Error(ef.message) as Error & { code?: string };
+		error.code = ef.code;
+		throw error;
 	}
 	throw new Error(`unexpected terminal frame for exec: ${frame.type}`);
 }

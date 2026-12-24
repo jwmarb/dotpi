@@ -11,17 +11,25 @@
  * with a relative `find . -maxdepth 1 -mindepth 1 -print0` command —
  * never `ops.cwd()` joined with a second, un-gated remote path. Output is
  * NUL-delimited so names with whitespace or newlines survive intact.
- * Reads are capped at `MAX_SINGLE_FRAME_BYTES`, decoded on a codepoint
- * boundary. Remote wire codes (`not_found`, `permission`, …) and
- * uncoded gate errors are normalized to structured `fileError` codes.
+ * Reads are capped at `MAX_SINGLE_FRAME_BYTES` by a bounded gated
+ * `exec` (`head -c cap+1` from the candidate directory, relative
+ * basename only) — never `ops.readFile`, which materializes the whole
+ * file in the tunnel. Remote wire codes (`not_found`, `permission`, …)
+ * and uncoded gate/permission errors are normalized to structured
+ * `fileError` codes.
  *
  * @module scripts/pi-web/remote-files
  */
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { MAX_SINGLE_FRAME_BYTES, type RemoteOps } from "../../agent/extensions/lib/remote-protocol.js";
 import { decodeUtf8Capped, fileError, type FileAdapter, type FileEntry } from "./files.js";
 import type { WorkspacePane } from "./workspace.js";
+
+/** Quote one basename for a remote `bash -c` (single-quote style, same as remote-tunnel's shellQuote). */
+function shellQuote(p: string): string {
+	return `'${p.replace(/'/g, `'\\''`)}'`;
+}
 
 /** Only a `..` *segment* is an escape — `..data` is a valid in-root name. */
 function isWithin(root: string, target: string): boolean {
@@ -53,6 +61,7 @@ function normalizeOpsError(err: unknown, fallback: string): Error & { code: stri
 	if (code === "ENOENT") return fileError("not-found", fallback);
 	if (code === "EACCES" || code === "EPERM") return fileError("permission-denied", fallback);
 	if (/outside the roots/.test(message)) return fileError("path-outside-root", message);
+	if (/permission denied|access denied|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
 	if (/^not found/i.test(message)) return fileError("not-found", fallback);
 	if (message.includes("not found") || message.includes("No such file")) return fileError("not-found", fallback);
 	return fileError("remote-failed", message);
@@ -110,9 +119,31 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 			const candidate = candidateFor(pane, relativePath);
 			const ops = opsForHost(host);
 			try {
-				return capped(await ops.readFile(candidate), candidate);
+				if (await ops.isDirectory(candidate)) {
+					throw fileError("is-a-directory", `${JSON.stringify(relativePath ?? "")} is a directory`);
+				}
+				const dir = dirname(candidate);
+				const base = basename(candidate);
+				if (base === "" || base === "." || base === "..") {
+					throw fileError("path-outside-root", `${JSON.stringify(relativePath ?? "")} resolves outside the session cwd`);
+				}
+				// Bounded gated read: the candidate directory is the exec
+				// cwd (the one mapPath gate), and only the relative basename
+				// is named, so at most cap+1 bytes ever cross the tunnel.
+				const chunks: Buffer[] = [];
+				const result = await ops.exec({
+					command: `head -c ${MAX_SINGLE_FRAME_BYTES + 1} -- ${shellQuote(base)}`,
+					cwd: dir,
+					timeoutSec: 20,
+					onData: (b) => chunks.push(b),
+				});
+				if (result.exitCode !== 0) {
+					const detail = Buffer.concat(chunks).toString("utf8").trim();
+					throw new Error(detail || `head failed with exit code ${result.exitCode}`);
+				}
+				return capped(Buffer.concat(chunks), candidate);
 			} catch (err) {
-				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root") throw err;
+				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "is-a-directory") throw err;
 				throw normalizeOpsError(err, `cannot read: ${JSON.stringify(relativePath ?? "")}`);
 			}
 		},

@@ -9,13 +9,15 @@
  * Run from the repo root: `bun test scripts/pi-web/files.test.ts`
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, opendirSync, openSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { MAX_SINGLE_FRAME_BYTES } from "../../agent/extensions/lib/remote-protocol.js";
 import type { WorkspacePane } from "./workspace.js";
-import { createLocalFileAdapter } from "./files.js";
+import { createLocalFileAdapter, type LocalFs } from "./files.js";
+
+const baseFs: LocalFs = { realpathSync, statSync, openSync, fstatSync, closeSync, readSync, opendirSync };
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -207,5 +209,109 @@ describe("local file adapter — containment", () => {
 		const adapter = createLocalFileAdapter();
 		expect(await codeOf(adapter.read(pane(root, "terminal"), "hello.txt"))).toBe("not-pi-pane");
 		expect(await codeOf(adapter.list(pane(root, "terminal"), ""))).toBe("not-pi-pane");
+	});
+});
+
+/**
+ * Swap the canonical target on the next stat/open after a realpath of a
+ * `link` path — i.e. between `realpathSync` and `statSync`/`openSync`
+ * *within one adapter call*. The adapter's fs calls are synchronous, so
+ * an external actor cannot interleave; the injected LocalFs is the
+ * deterministic seam (production uses the real node:fs).
+ */
+function swapAfterRealpathFs(swap: () => void): LocalFs {
+	let armed = false;
+	let fired = false;
+	const fire = () => {
+		if (armed && !fired) {
+			fired = true;
+			armed = false;
+			swap();
+		}
+	};
+	return {
+		...baseFs,
+		realpathSync: (p: string, ...rest: unknown[]) => {
+			const result = (realpathSync as (...args: unknown[]) => string)(p, ...rest);
+			if (p.includes("link")) armed = true;
+			return result;
+		},
+		statSync: (...args: unknown[]) => {
+			fire();
+			return (statSync as (...a: unknown[]) => unknown)(...args);
+		},
+		openSync: (...args: unknown[]) => {
+			fire();
+			return (openSync as (...a: unknown[]) => number)(...args);
+		},
+	};
+}
+
+/** Swap the canonical directory on the next opendir after openSync — between the verified open and enumeration within one `list` call. */
+function swapAfterOpenFs(swap: () => void): LocalFs {
+	let armed = false;
+	let fired = false;
+	return {
+		...baseFs,
+		openSync: (...args: unknown[]) => {
+			const fd = (openSync as (...a: unknown[]) => number)(...args);
+			armed = true;
+			return fd;
+		},
+		opendirSync: (...args: unknown[]) => {
+			if (armed && !fired) {
+				fired = true;
+				armed = false;
+				swap();
+			}
+			return (opendirSync as (...a: unknown[]) => unknown)(...args);
+		},
+	};
+}
+
+describe("local file adapter — single-call swaps", () => {
+	symlinkTest("a canonical file swapped between realpath and stat refuses within one read call", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		writeFileSync(join(outside, "inner.txt"), "secret");
+		symlinkSync(join(root, "realdir"), join(root, "link"), "junction");
+		const swap = () => {
+			rmSync(join(root, "realdir"), { recursive: true, force: true });
+			symlinkSync(outside, join(root, "realdir"), "junction");
+		};
+		const adapter = createLocalFileAdapter(swapAfterRealpathFs(swap));
+		expect(await codeOf(adapter.read(pane(root), join("link", "inner.txt")))).toBe("path-outside-root");
+	});
+
+	symlinkTest("a directory swapped between open and enumeration refuses within one list call", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		symlinkSync(join(root, "realdir"), join(root, "link"), "junction");
+		const swap = () => {
+			rmSync(join(root, "realdir"), { recursive: true, force: true });
+			symlinkSync(outside, join(root, "realdir"), "junction");
+		};
+		const adapter = createLocalFileAdapter(swapAfterOpenFs(swap));
+		expect(await codeOf(adapter.list(pane(root), "link"))).toBe("path-outside-root");
+	});
+
+	symlinkTest("an entry whose canonical target is swapped between realpath and open refuses within one list call", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		symlinkSync(join(root, "realdir"), join(root, "link"), "junction");
+		const swap = () => {
+			rmSync(join(root, "realdir"), { recursive: true, force: true });
+			symlinkSync(outside, join(root, "realdir"), "junction");
+		};
+		const adapter = createLocalFileAdapter(swapAfterRealpathFs(swap));
+		expect(await codeOf(adapter.list(pane(root), ""))).toBe("path-outside-root");
 	});
 });
