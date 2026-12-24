@@ -54,17 +54,37 @@ function candidateFor(pane: WorkspacePane, relativePath: string): string {
 function normalizeOpsError(err: unknown, fallback: string): Error & { code: string } {
 	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
 	const message = err instanceof Error ? err.message : fallback;
-	if (code === "not_found") return fileError("not-found", fallback);
-	if (code === "permission") return fileError("permission-denied", fallback);
-	if (code === "not_a_directory") return fileError("not-a-directory", fallback);
-	if (code === "is_a_directory") return fileError("is-a-directory", fallback);
-	if (code === "ENOENT") return fileError("not-found", fallback);
-	if (code === "EACCES" || code === "EPERM") return fileError("permission-denied", fallback);
+	if (code === "not_found" || code === "ENOENT" || /no such file/i.test(message)) return fileError("not-found", fallback);
+	if (code === "permission" || code === "EACCES" || code === "EPERM" || /permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
+	if (code === "not_a_directory" || code === "ENOTDIR" || /not a directory/i.test(message)) return fileError("not-a-directory", fallback);
+	if (code === "is_a_directory" || code === "EISDIR" || /is a directory/i.test(message)) return fileError("is-a-directory", fallback);
 	if (/outside the roots/.test(message)) return fileError("path-outside-root", message);
-	if (/permission denied|access denied|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
 	if (/^not found/i.test(message)) return fileError("not-found", fallback);
-	if (message.includes("not found") || message.includes("No such file")) return fileError("not-found", fallback);
+	if (message.includes("not found")) return fileError("not-found", fallback);
 	return fileError("remote-failed", message);
+}
+
+/** Collect exec output, bounding both stdout and stderr at cap+1 bytes. */
+function boundedCollector(cap: number): { chunks: Buffer[]; stderr: Buffer[]; pushStdout: (b: Buffer) => void; pushStderr: (b: Buffer) => void } {
+	const chunks: Buffer[] = [];
+	const stderr: Buffer[] = [];
+	let stdoutBytes = 0;
+	let stderrBytes = 0;
+	const pushStdout = (b: Buffer): void => {
+		const room = cap + 1 - stdoutBytes;
+		if (room <= 0) return;
+		const slice = b.subarray(0, Math.min(b.length, room));
+		stdoutBytes += slice.length;
+		chunks.push(slice);
+	};
+	const pushStderr = (b: Buffer): void => {
+		const room = cap + 1 - stderrBytes;
+		if (room <= 0) return;
+		const slice = b.subarray(0, Math.min(b.length, room));
+		stderrBytes += slice.length;
+		stderr.push(slice);
+	};
+	return { chunks, stderr, pushStdout, pushStderr };
 }
 
 function capped(buf: Buffer, path: string): { path: string; text: string; truncated: boolean } {
@@ -83,14 +103,19 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 				if (!(await ops.isDirectory(candidate))) {
 					throw fileError("not-a-directory", `${JSON.stringify(relativePath ?? "")} is not a directory`);
 				}
-				const chunks: Buffer[] = [];
+				const collector = boundedCollector(MAX_SINGLE_FRAME_BYTES);
 				const result = await ops.exec({
 					command: "find . -maxdepth 1 -mindepth 1 -print0",
 					cwd: candidate,
 					timeoutSec: 20,
-					onData: (b) => chunks.push(b),
+					onData: (b) => collector.pushStdout(b),
+					onStderr: (b) => collector.pushStderr(b),
 				});
-				if (result.exitCode !== 0) throw fileError("remote-list-failed", `find failed with exit code ${result.exitCode}`);
+				if (result.exitCode !== 0) {
+					const detail = Buffer.concat(collector.stderr).toString("utf8").trim();
+					throw new Error(detail || `find failed with exit code ${result.exitCode}`);
+				}
+				const chunks = collector.chunks;
 				const raw = Buffer.concat(chunks).toString("utf8");
 				const entries: FileEntry[] = [];
 				for (const segment of raw.split("\0")) {
@@ -99,7 +124,7 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 					// `find . -maxdepth 1` yields only `./<name>`; anything else
 					// is unsupported and refused rather than misparsed.
 					if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
-						throw fileError("remote-list-failed", `unsupported find entry: ${JSON.stringify(segment)}`);
+						throw fileError("remote-failed", `unsupported find entry: ${JSON.stringify(segment)}`);
 					}
 					const entryPath = relativePath ? join(relativePath, name) : name;
 					const entryCandidate = resolve(pane.cwd!, entryPath);
@@ -111,7 +136,7 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 				entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 				return { root: candidate, entries };
 			} catch (err) {
-				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "not-a-directory" || (err as { code?: unknown })?.code === "remote-list-failed") throw err;
+				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "not-a-directory") throw err;
 				throw normalizeOpsError(err, `cannot list: ${JSON.stringify(relativePath ?? "")}`);
 			}
 		},
@@ -130,18 +155,19 @@ export function createRemoteFileAdapter(host: string, opsForHost: (host: string)
 				// Bounded gated read: the candidate directory is the exec
 				// cwd (the one mapPath gate), and only the relative basename
 				// is named, so at most cap+1 bytes ever cross the tunnel.
-				const chunks: Buffer[] = [];
+				const collector = boundedCollector(MAX_SINGLE_FRAME_BYTES);
 				const result = await ops.exec({
 					command: `head -c ${MAX_SINGLE_FRAME_BYTES + 1} -- ${shellQuote(base)}`,
 					cwd: dir,
 					timeoutSec: 20,
-					onData: (b) => chunks.push(b),
+					onData: (b) => collector.pushStdout(b),
+					onStderr: (b) => collector.pushStderr(b),
 				});
 				if (result.exitCode !== 0) {
-					const detail = Buffer.concat(chunks).toString("utf8").trim();
+					const detail = Buffer.concat(collector.stderr).toString("utf8").trim();
 					throw new Error(detail || `head failed with exit code ${result.exitCode}`);
 				}
-				return capped(Buffer.concat(chunks), candidate);
+				return capped(Buffer.concat(collector.chunks), candidate);
 			} catch (err) {
 				if ((err as { code?: unknown })?.code === "not-pi-pane" || (err as { code?: unknown })?.code === "path-outside-root" || (err as { code?: unknown })?.code === "is-a-directory") throw err;
 				throw normalizeOpsError(err, `cannot read: ${JSON.stringify(relativePath ?? "")}`);

@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 
 import { MAX_SINGLE_FRAME_BYTES } from "../../agent/extensions/lib/remote-protocol.js";
 import type { WorkspacePane } from "./workspace.js";
-import { createLocalFileAdapter, type LocalFs } from "./files.js";
+import { createLocalFileAdapter, fsError, type LocalFs } from "./files.js";
 
 const baseFs: LocalFs = { realpathSync, statSync, openSync, fstatSync, closeSync, readSync, opendirSync };
 
@@ -150,17 +150,17 @@ describe("local file adapter — containment", () => {
 		expect(read.text).toBe("data");
 	});
 
-	symlinkTest("an in-root symlink to a directory is listed as a directory", async () => {
+	symlinkTest("a symlink entry is reported as isDirectory:false and is not followed during list", async () => {
 		const root = freshRoot();
 		mkdirSync(join(root, "realdir"));
 		writeFileSync(join(root, "realdir", "inner.txt"), "inner");
 		symlinkSync(join(root, "realdir"), join(root, "linkdir"), "junction");
 		const res = await createLocalFileAdapter().list(pane(root), "");
-		expect(res.entries.find((e) => e.name === "linkdir")?.isDirectory).toBe(true);
+		expect(res.entries.find((e) => e.name === "linkdir")?.isDirectory).toBe(false);
+		// Traversal goes through the contained list/read call, not the entry flag.
 		const sub = await createLocalFileAdapter().list(pane(root), "linkdir");
 		expect(sub.entries.map((e) => e.name)).toEqual(["inner.txt"]);
 	});
-
 	symlinkTest("an escaping symlink to a directory is not flagged as a directory", async () => {
 		const root = freshRoot();
 		const outside = freshRoot();
@@ -247,27 +247,85 @@ function swapAfterRealpathFs(swap: () => void): LocalFs {
 	};
 }
 
-/** Swap the canonical directory on the next opendir after openSync — between the verified open and enumeration within one `list` call. */
+/** Swap the canonical directory on the first opendirSync — before enumeration within one `list` call. */
 function swapAfterOpenFs(swap: () => void): LocalFs {
-	let armed = false;
 	let fired = false;
 	return {
 		...baseFs,
-		openSync: (...args: unknown[]) => {
-			const fd = (openSync as (...a: unknown[]) => number)(...args);
-			armed = true;
-			return fd;
-		},
 		opendirSync: (...args: unknown[]) => {
-			if (armed && !fired) {
+			if (!fired) {
 				fired = true;
-				armed = false;
 				swap();
 			}
 			return (opendirSync as (...a: unknown[]) => unknown)(...args);
 		},
 	};
 }
+
+/** Zero the inode on every stat/fstat (bigint or number) — a filesystem that reports ino 0 must fail closed. */
+function zeroInoFs(): LocalFs {
+	const zero = (st: unknown): unknown => {
+		if (st && typeof st === "object") (st as { ino: unknown }).ino = typeof (st as { ino: unknown }).ino === "bigint" ? 0n : 0;
+		return st;
+	};
+	return {
+		...baseFs,
+		statSync: (...args: unknown[]) => zero((statSync as (...a: unknown[]) => unknown)(...args)),
+		fstatSync: (...args: unknown[]) => zero((fstatSync as (...a: unknown[]) => unknown)(...args)),
+	};
+}
+
+/** Swap the file's content on the first readSync (during the read loop), persistently. */
+function swapDuringReadFs(file: string, content: string): LocalFs {
+	let fired = false;
+	return {
+		...baseFs,
+		readSync: (...args: unknown[]) => {
+			if (!fired) { fired = true; rmSync(file, { force: true }); writeFileSync(file, content); }
+			return (readSync as (...a: unknown[]) => unknown)(...args);
+		},
+	};
+}
+
+/** Swap on the first stat (so stat/open see the outside inode), restore on the first fstat. */
+function swapAndRestoreFs(swap: () => void, restore: () => void): LocalFs {
+	let swapped = false;
+	let restored = false;
+	return {
+		...baseFs,
+		statSync: (...args: unknown[]) => {
+			if (!swapped) { swapped = true; swap(); }
+			return (statSync as (...a: unknown[]) => unknown)(...args);
+		},
+		fstatSync: (...args: unknown[]) => {
+			const st = (fstatSync as (...a: unknown[]) => unknown)(...args);
+			if (!restored) { restored = true; restore(); }
+			return st;
+		},
+	};
+}
+
+/** Count realpath/open/stat calls made by the adapter. */
+function countingFs(counts: { realpath: number; open: number; stat: number }): LocalFs {
+	return {
+		...baseFs,
+		realpathSync: (...args: unknown[]) => { counts.realpath++; return (realpathSync as (...a: unknown[]) => unknown)(...args); },
+		openSync: (...args: unknown[]) => { counts.open++; return (openSync as (...a: unknown[]) => unknown)(...args); },
+		statSync: (...args: unknown[]) => { counts.stat++; return (statSync as (...a: unknown[]) => unknown)(...args); },
+	};
+}
+
+/** A Dir whose readSync throws a raw EIO error. */
+function eioDirFs(): LocalFs {
+	return {
+		...baseFs,
+		opendirSync: (...args: unknown[]) => {
+			const dir = (opendirSync as (...a: unknown[]) => { readSync: () => unknown; closeSync: () => void })(...args);
+			return { readSync: () => { throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" }); }, closeSync: () => dir.closeSync() };
+		},
+	};
+}
+
 
 describe("local file adapter — single-call swaps", () => {
 	symlinkTest("a canonical file swapped between realpath and stat refuses within one read call", async () => {
@@ -300,7 +358,8 @@ describe("local file adapter — single-call swaps", () => {
 		expect(await codeOf(adapter.list(pane(root), "link"))).toBe("path-outside-root");
 	});
 
-	symlinkTest("an entry whose canonical target is swapped between realpath and open refuses within one list call", async () => {
+	symlinkTest("a directory swapped between realpath and enumeration (persistent) refuses within one list call", async () => {
+		// The post-enumeration recheck must refuse a directory that stays swapped.
 		const root = freshRoot();
 		const outside = freshRoot();
 		mkdirSync(join(root, "realdir"));
@@ -311,7 +370,91 @@ describe("local file adapter — single-call swaps", () => {
 			rmSync(join(root, "realdir"), { recursive: true, force: true });
 			symlinkSync(outside, join(root, "realdir"), "junction");
 		};
-		const adapter = createLocalFileAdapter(swapAfterRealpathFs(swap));
+		const adapter = createLocalFileAdapter(swapAfterOpenFs(swap));
+		expect(await codeOf(adapter.list(pane(root), "link"))).toBe("path-outside-root");
+	});
+
+	test("a file swapped during the read loop refuses after reading (post-read recheck)", async () => {
+		const root = freshRoot();
+		writeFileSync(join(root, "hello.txt"), "inside");
+		const adapter = createLocalFileAdapter(swapDuringReadFs(join(root, "hello.txt"), "outside"));
+		expect(await codeOf(adapter.read(pane(root), "hello.txt"))).toBe("path-outside-root");
+	});
+
+	test("a stat/fstat with ino === 0 fails closed instead of trusting a zero identity", async () => {
+		const root = freshRoot();
+		writeFileSync(join(root, "hello.txt"), "hello");
+		const adapter = createLocalFileAdapter(zeroInoFs());
+		expect(await codeOf(adapter.read(pane(root), "hello.txt"))).toBe("path-outside-root");
 		expect(await codeOf(adapter.list(pane(root), ""))).toBe("path-outside-root");
+	});
+
+	test("a swap-and-restore between the first stat/open and the recheck refuses (fd pins the outside inode)", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		writeFileSync(join(outside, "inner.txt"), "secret");
+		symlinkSync(join(root, "realdir"), join(root, "link"), "junction");
+		const swap = () => {
+			rmSync(join(root, "realdir"), { recursive: true, force: true });
+			symlinkSync(outside, join(root, "realdir"), "junction");
+		};
+		const restore = () => {
+			rmSync(join(root, "realdir"), { recursive: true, force: true });
+			mkdirSync(join(root, "realdir"));
+			writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		};
+		const adapter = createLocalFileAdapter(swapAndRestoreFs(swap, restore));
+		expect(await codeOf(adapter.read(pane(root), join("link", "inner.txt")))).toBe("path-outside-root");
+	});
+
+	symlinkTest("list does not call realpath/open on symlink entries", async () => {
+		const root = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inner");
+		writeFileSync(join(root, "plain.txt"), "plain");
+		symlinkSync(join(root, "realdir"), join(root, "linkdir"), "junction");
+		const counts = { realpath: 0, open: 0, stat: 0 };
+		const adapter = createLocalFileAdapter(countingFs(counts));
+		const res = await adapter.list(pane(root), "");
+		expect(res.entries.find((e) => e.name === "linkdir")?.isDirectory).toBe(false);
+		expect(res.entries.find((e) => e.name === "plain.txt")?.isDirectory).toBe(false);
+		// Only the target resolution (2 realpath + 1 stat) plus the
+		// post-enumeration recheck (2 realpath + 1 stat) — no entry opens.
+		expect(counts.open).toBe(0);
+		expect(counts.realpath).toBe(4);
+		expect(counts.stat).toBe(2);
+	});
+
+	test("a raw Dir.readSync EIO error is wrapped by fsError, not leaked", async () => {
+		const root = freshRoot();
+		writeFileSync(join(root, "hello.txt"), "hello");
+		const adapter = createLocalFileAdapter(eioDirFs());
+		const code = await codeOf(adapter.list(pane(root), ""));
+		expect(code).toBe("files-failed");
+		expect(code).not.toBe("EIO");
+	});
+});
+
+describe("local file adapter — fsError normalization", () => {
+	const cases: Array<[string, string, string]> = [
+		["EISDIR", "EISDIR: is a directory", "is-a-directory"],
+		["ENOTDIR", "ENOTDIR: not a directory", "not-a-directory"],
+		["EACCES", "EACCES: permission denied", "permission-denied"],
+		["EPERM", "EPERM: operation not permitted", "permission-denied"],
+		["ENOENT", "ENOENT: no such file or directory", "not-found"],
+	];
+	for (const [raw, message, expected] of cases) {
+		test(`fsError maps ${raw} to ${expected}`, () => {
+			expect(fsError(Object.assign(new Error(message), { code: raw }), "fallback").code).toBe(expected);
+		});
+	}
+	test("fsError maps uncoded directory/permission/not-found messages", () => {
+		expect(fsError(new Error("head: sub: Is a directory"), "fallback").code).toBe("is-a-directory");
+		expect(fsError(new Error("head: x: Not a directory"), "fallback").code).toBe("not-a-directory");
+		expect(fsError(new Error("head: secret: Permission denied"), "fallback").code).toBe("permission-denied");
+		expect(fsError(new Error("head: x: operation not permitted"), "fallback").code).toBe("permission-denied");
+		expect(fsError(new Error("head: x: No such file or directory"), "fallback").code).toBe("not-found");
 	});
 });

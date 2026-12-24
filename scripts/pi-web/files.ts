@@ -5,19 +5,31 @@
  * immediate children only (sorted by name), `read` returns text capped at
  * `MAX_SINGLE_FRAME_BYTES` (`truncated: true` past the cap). Containment is
  * enforced on the canonical target: `path.resolve` first, then `realpath`,
- * and every later filesystem touch operates on the verified real path via a
- * descriptor, re-verified by device/inode identity — so a symlink swapped
- * after the check cannot redirect the read or listing outside the root.
- * `list` enumerates through a verified `opendirSync`/`Dir` handle and then
- * re-proves canonical containment and descriptor identity *after*
- * enumeration before returning; entry `isDirectory` flags are race-safe too
- * (non-symlink entries read the `Dirent` from the verified handle, symlink
- * entries are opened and re-checked). A non-Pi pane (`kind !== "pi"`) is
- * refused before the filesystem is touched.
+ * and every later filesystem touch operates on the verified real path with
+ * bigint device/inode identity — fail closed when `ino` is 0 or when the
+ * identity differs. `read` re-proves canonical containment and identity
+ * after opening and again after reading, through the descriptor. `list`
+ * enumerates through `opendirSync`/`Dir.readSync` and then re-proves
+ * canonical containment and bigint identity after enumeration; a persistent
+ * swap refuses the result.
+ *
+ * Residual risk (documented, not hidden): `node:fs` cannot guarantee full
+ * Windows ABA race freedom. A same-user writer that swaps and restores a
+ * path between a check and the post-enumeration recheck can still leave a
+ * `Dir` handle (which has no public `fd`/`fstat` in Node/Bun, so its
+ * identity cannot be proved from the handle) enumerating the restored
+ * directory, and `Dirent` flags are point-in-time observations of the
+ * enumeration, not race-free proofs. Entry flags therefore never follow
+ * symlinks during `list`: symlink and unknown-type entries are reported
+ * as `isDirectory: false`, and actual traversal is left to the contained
+ * `list`/`read` calls. A Windows FFI or native helper is required only
+ * for an untrusted local writer threat model.
+ *
+ * A non-Pi pane (`kind !== "pi"`) is refused before the filesystem is touched.
  *
  * @module scripts/pi-web/files
  */
-import { closeSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync, type Dir, type Dirent, type Stats } from "node:fs";
+import { closeSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync, type BigIntStats, type Dir, type Dirent } from "node:fs";
 import { join, isAbsolute, relative, resolve, sep } from "node:path";
 
 import { MAX_SINGLE_FRAME_BYTES } from "../../agent/extensions/lib/remote-protocol.js";
@@ -72,17 +84,22 @@ export function fileError(code: string, message: string): Error & { code: string
 
 /**
  * Normalize a raw fs error (`ENOENT`, `EACCES`, …) into a structured
- * fileError. Unknown codes become `not-found` only for ENOENT; other
- * unexpected failures become `files-failed`.
+ * fileError. Directory and permission errors are normalized consistently
+ * whether they arrive as a code or as an uncoded message: `EISDIR` /
+ * "is a directory" → `is-a-directory`, `ENOTDIR` / "not a directory" →
+ * `not-a-directory`, `EACCES`/`EPERM` / permission / "operation not
+ * permitted" → `permission-denied`, `ENOENT` / "no such file" →
+ * `not-found`. Other unexpected failures become `files-failed`.
  */
 export function fsError(err: unknown, fallback: string): Error & { code: string } {
 	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
 	const message = err instanceof Error ? err.message : fallback;
-	if (code === "ENOENT") return fileError("not-found", fallback);
-	if (code === "EACCES" || code === "EPERM") return fileError("permission-denied", fallback);
+	if (code === "EISDIR" || code === "is_a_directory" || /is a directory/i.test(message)) return fileError("is-a-directory", fallback);
+	if (code === "ENOTDIR" || code === "not_a_directory" || /not a directory/i.test(message)) return fileError("not-a-directory", fallback);
+	if (code === "EACCES" || code === "EPERM" || code === "permission" || /permission denied|access denied|operation not permitted|EACCES|EPERM/i.test(message)) return fileError("permission-denied", fallback);
+	if (code === "ENOENT" || code === "not_found" || /no such file/i.test(message)) return fileError("not-found", fallback);
 	return fileError("files-failed", message);
 }
-
 /** Only a `..` *segment* is an escape — `..data` is a valid in-root name. */
 function isWithin(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -90,6 +107,15 @@ function isWithin(root: string, target: string): boolean {
 	if (isAbsolute(rel)) return false;
 	return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../") && !rel.startsWith("..\\");
 }
+/** Bigint device/inode identity: fail closed when `ino` is 0 or differs. */
+function assertUsableIdentity(st: BigIntStats, label: string): void {
+	if (st.ino === 0n) throw fileError("path-outside-root", `${label} has inode 0 — identity cannot be verified`);
+}
+function sameIdentity(a: BigIntStats, b: BigIntStats): boolean {
+	return a.ino !== 0n && b.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+}
+
+
 
 /** Decode `buf` as UTF-8, backing off a codepoint split by the byte cap. */
 export function decodeUtf8Capped(buf: Buffer, truncated: boolean): string {
@@ -120,7 +146,7 @@ interface ResolvedTarget {
 	/** Canonical target (realpath of the resolved lexical path). */
 	realTarget: string;
 	/** Stat of the canonical target, captured at verification time. */
-	stat: Stats;
+	stat: BigIntStats;
 }
 
 function resolveTarget(pane: WorkspacePane, relativePath: string, fs: LocalFs): ResolvedTarget {
@@ -142,12 +168,13 @@ function resolveTarget(pane: WorkspacePane, relativePath: string, fs: LocalFs): 
 	if (!isWithin(realRoot, realTarget)) {
 		throw fileError("path-outside-root", `${JSON.stringify(relativePath ?? "")} resolves (via symlink) outside the session cwd`);
 	}
-	let stat: Stats;
+	let stat: BigIntStats;
 	try {
-		stat = fs.statSync(realTarget);
+		stat = fs.statSync(realTarget, { bigint: true });
 	} catch (err) {
 		throw fsError(err, `no such path: ${JSON.stringify(relativePath ?? "")}`);
 	}
+	assertUsableIdentity(stat, JSON.stringify(realTarget));
 	return { root, target, realRoot, realTarget, stat };
 }
 
@@ -165,15 +192,16 @@ function openVerified(resolved: ResolvedTarget, fs: LocalFs): number {
 		throw fsError(err, `cannot open: ${JSON.stringify(resolved.realTarget)}`);
 	}
 	try {
-		const st = fs.fstatSync(fd);
-		if (st.dev !== resolved.stat.dev || st.ino !== resolved.stat.ino) {
+		const st = fs.fstatSync(fd, { bigint: true });
+		assertUsableIdentity(st, JSON.stringify(resolved.realTarget));
+		if (!sameIdentity(st, resolved.stat)) {
 			fs.closeSync(fd);
 			throw fileError("path-outside-root", `${JSON.stringify(resolved.realTarget)} changed after containment verification`);
 		}
 		return fd;
 	} catch (err) {
-		if ((err as { code?: unknown }).code === "path-outside-root") throw err;
 		try { fs.closeSync(fd); } catch { /* already closed */ }
+		if ((err as { code?: unknown }).code === "path-outside-root") throw err;
 		throw fsError(err, `cannot open: ${JSON.stringify(resolved.realTarget)}`);
 	}
 }
@@ -201,76 +229,73 @@ function recheckAfterOpen(resolved: ResolvedTarget, fd: number, fs: LocalFs): vo
 	if (realRoot !== resolved.realRoot || realTarget !== resolved.realTarget) {
 		throw fileError("path-outside-root", `${JSON.stringify(resolved.target)} changed after containment verification`);
 	}
-	let fresh: Stats;
+	let fresh: BigIntStats;
 	try {
-		fresh = fs.statSync(realTarget);
+		fresh = fs.statSync(realTarget, { bigint: true });
 	} catch (err) {
 		throw fsError(err, `no such path: ${JSON.stringify(resolved.target)}`);
 	}
-	const st = fs.fstatSync(fd);
-	if (st.dev !== fresh.dev || st.ino !== fresh.ino) {
+	assertUsableIdentity(fresh, JSON.stringify(realTarget));
+	if (!sameIdentity(fresh, resolved.stat)) {
+		throw fileError("path-outside-root", `${JSON.stringify(resolved.target)} changed after containment verification`);
+	}
+	let st: BigIntStats;
+	try {
+		st = fs.fstatSync(fd, { bigint: true });
+	} catch (err) {
+		throw fsError(err, `cannot open: ${JSON.stringify(resolved.realTarget)}`);
+	}
+	assertUsableIdentity(st, JSON.stringify(resolved.realTarget));
+	if (!sameIdentity(st, fresh)) {
 		throw fileError("path-outside-root", `${JSON.stringify(resolved.realTarget)} changed after containment verification`);
 	}
 }
 
 /**
- * Race-safe `isDirectory` for a symlink entry: resolve it, open the
- * canonical target, then re-prove the entry still canonicalizes to
- * that path (identity-checked against the descriptor). A target
- * replaced between the first `realpath` and the open/`stat` refuses
- * the whole listing rather than reporting the replacement's type.
- * Escaping symlinks are reported as files, never followed.
+ * Re-prove canonical containment and bigint identity after enumeration.
+ * `Dir` has no public `fd`/`fstat`, so the directory stream's identity
+ * cannot be proved from the handle; this path-based recheck refuses a
+ * persistent swap (the fresh stat differs from the verified stat or the
+ * canonical path moved). A swap-and-restore before this recheck is the
+ * documented residual ABA risk.
  */
-function symlinkEntryIsDirectory(resolved: ResolvedTarget, entryPath: string, fs: LocalFs): boolean {
-	let realEntry: string;
+function recheckAfterEnumeration(resolved: ResolvedTarget, fs: LocalFs): void {
+	let realRoot: string;
+	let realTarget: string;
 	try {
-		realEntry = fs.realpathSync(entryPath);
-	} catch {
-		return false;
+		realRoot = fs.realpathSync(resolved.root);
+		realTarget = fs.realpathSync(resolved.target);
+	} catch (err) {
+		throw fsError(err, `no such path: ${JSON.stringify(resolved.target)}`);
 	}
-	if (!isWithin(resolved.realRoot, realEntry)) return false;
-	let fd: number;
-	try {
-		fd = fs.openSync(realEntry, "r");
-	} catch {
-		return false;
+	if (!isWithin(realRoot, realTarget)) {
+		throw fileError("path-outside-root", `${JSON.stringify(resolved.target)} resolves (via symlink) outside the session cwd after enumeration`);
 	}
+	if (realRoot !== resolved.realRoot || realTarget !== resolved.realTarget) {
+		throw fileError("path-outside-root", `${JSON.stringify(resolved.target)} changed after containment verification`);
+	}
+	let fresh: BigIntStats;
 	try {
-		let realEntry2: string;
-		try {
-			realEntry2 = fs.realpathSync(entryPath);
-		} catch (err) {
-			throw fsError(err, `no such path: ${JSON.stringify(entryPath)}`);
-		}
-		if (!isWithin(resolved.realRoot, realEntry2) || realEntry2 !== realEntry) {
-			throw fileError("path-outside-root", `${JSON.stringify(entryPath)} changed after containment verification`);
-		}
-		let fresh: Stats;
-		try {
-			fresh = fs.statSync(realEntry2);
-		} catch (err) {
-			throw fsError(err, `no such path: ${JSON.stringify(entryPath)}`);
-		}
-		const st = fs.fstatSync(fd);
-		if (st.dev !== fresh.dev || st.ino !== fresh.ino) {
-			throw fileError("path-outside-root", `${JSON.stringify(realEntry)} changed after containment verification`);
-		}
-		return st.isDirectory();
-	} finally {
-		try { fs.closeSync(fd); } catch { /* already closed */ }
+		fresh = fs.statSync(realTarget, { bigint: true });
+	} catch (err) {
+		throw fsError(err, `no such path: ${JSON.stringify(resolved.target)}`);
+	}
+	assertUsableIdentity(fresh, JSON.stringify(realTarget));
+	if (!sameIdentity(fresh, resolved.stat)) {
+		throw fileError("path-outside-root", `${JSON.stringify(resolved.target)} changed after containment verification`);
 	}
 }
+
 
 export function createLocalFileAdapter(fs: LocalFs = nodeFs): FileAdapter {
 	return {
 		async list(pane, relativePath) {
 			const resolved = resolveTarget(pane, relativePath, fs);
 			if (!resolved.stat.isDirectory()) throw fileError("not-a-directory", `${JSON.stringify(relativePath ?? "")} is not a directory`);
-			// Enumerate through a verified directory handle, then re-prove
-			// canonical containment + descriptor identity after enumeration:
-			// a directory swapped between the verified open and the
-			// enumeration refuses the result.
-			const fd = openVerified(resolved, fs);
+			// Enumerate through `opendirSync`/`Dir.readSync`, then re-prove
+			// canonical containment + bigint identity after enumeration. No
+			// separate fd is opened: `Dir` has no public `fd`/`fstat`, so an
+			// fd would not prove the directory stream's identity.
 			let dirents: Dirent[];
 			try {
 				let dir: Dir;
@@ -282,31 +307,32 @@ export function createLocalFileAdapter(fs: LocalFs = nodeFs): FileAdapter {
 				try {
 					dirents = [];
 					for (;;) {
-						const entry = dir.readSync();
+						let entry: Dirent | null;
+						try {
+							entry = dir.readSync();
+						} catch (err) {
+							throw fsError(err, `cannot list: ${JSON.stringify(relativePath ?? "")}`);
+						}
 						if (entry === null) break;
 						dirents.push(entry);
 					}
 				} finally {
 					try { dir.closeSync(); } catch { /* already closed */ }
 				}
-				recheckAfterOpen(resolved, fd, fs);
-			} finally {
-				fs.closeSync(fd);
+				recheckAfterEnumeration(resolved, fs);
+			} catch (err) {
+				// fsError results and structured refusals pass through;
+				// anything else is a raw enumeration failure.
+				if ((err as { code?: unknown }).code === "path-outside-root" || (err as { code?: unknown }).code === "is-a-directory" || (err as { code?: unknown }).code === "not-a-directory" || (err as { code?: unknown }).code === "permission-denied" || (err as { code?: unknown }).code === "not-found" || (err as { code?: unknown }).code === "files-failed") throw err;
+				throw fsError(err, `cannot list: ${JSON.stringify(relativePath ?? "")}`);
 			}
 			const entries: FileEntry[] = [];
 			for (const dirent of dirents) {
 				const entryPath = relativePath ? join(relativePath, dirent.name) : dirent.name;
-				let isDirectory: boolean;
-				if (dirent.isSymbolicLink()) {
-					isDirectory = symlinkEntryIsDirectory(resolved, join(resolved.realTarget, dirent.name), fs);
-				} else if (dirent.isDirectory() || dirent.isFile()) {
-					// The Dirent comes from the verified handle: no path
-					// lookup, so no TOCTOU between enumeration and flag.
-					isDirectory = dirent.isDirectory();
-				} else {
-					// Unknown d_type: fall back to the race-safe open/recheck.
-					isDirectory = symlinkEntryIsDirectory(resolved, join(resolved.realTarget, dirent.name), fs);
-				}
+				// Point-in-time `Dirent` flags: never follow symlink or
+				// unknown-type entries; report them as non-directories and
+				// leave traversal to the contained list/read calls.
+				const isDirectory = !dirent.isSymbolicLink() && dirent.isDirectory();
 				entries.push({ name: dirent.name, path: entryPath, isDirectory });
 			}
 			entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -321,7 +347,13 @@ export function createLocalFileAdapter(fs: LocalFs = nodeFs): FileAdapter {
 				// reading through the descriptor: a swap between the first
 				// realpath/stat and the open is caught here.
 				recheckAfterOpen(resolved, fd, fs);
-				const st = fs.fstatSync(fd);
+				let st: BigIntStats;
+				try {
+					st = fs.fstatSync(fd, { bigint: true });
+				} catch (err) {
+					throw fsError(err, `cannot open: ${JSON.stringify(resolved.realTarget)}`);
+				}
+				assertUsableIdentity(st, JSON.stringify(resolved.realTarget));
 				if (st.isDirectory()) throw fileError("is-a-directory", `${JSON.stringify(relativePath ?? "")} is a directory`);
 				// Bounded read: fetch at most cap + 1 bytes so truncation is
 				// detected without materializing the whole file.
@@ -336,6 +368,9 @@ export function createLocalFileAdapter(fs: LocalFs = nodeFs): FileAdapter {
 					total += n;
 					if (total > MAX_SINGLE_FRAME_BYTES) break;
 				}
+				// Re-prove containment + identity after reading, through the
+				// descriptor: a swap during the read loop refuses the result.
+				recheckAfterOpen(resolved, fd, fs);
 				const buf = Buffer.concat(chunks);
 				if (buf.length > MAX_SINGLE_FRAME_BYTES) {
 					return { path: resolved.realTarget, text: decodeUtf8Capped(buf.subarray(0, MAX_SINGLE_FRAME_BYTES), true), truncated: true };

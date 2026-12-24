@@ -660,6 +660,53 @@ describe("request pump", () => {
 	});
 
 
+	test("exec routes stderr data frames to onStderr and stdout to onData", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		const p = opsFor("dev").exec({ command: "echo hi", cwd: join(env.projDir, "sub"), onData: (b) => stdout.push(b), onStderr: (b) => stderr.push(b) });
+		await tick();
+		const execFrame = writtenFrames(serve).find((f) => f.op === "exec") as { id: number };
+		reply(serve, { id: execFrame.id, type: "data", stream: "stderr", data: encodeB64("warn\n") });
+		reply(serve, { id: execFrame.id, type: "data", stream: "stdout", data: encodeB64("hi\n") });
+		reply(serve, { id: execFrame.id, type: "done", exitCode: 0, signal: null, pid: 9, timedOut: false, stdoutBytes: 3 });
+		const r = await p;
+		expect(Buffer.concat(stdout).toString("utf8")).toBe("hi\n");
+		expect(Buffer.concat(stderr).toString("utf8")).toBe("warn\n");
+		expect(r.exitCode).toBe(0);
+	});
+
+	test("exec without onStderr still delivers stderr frames to onData (backwards compatible)", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const chunks: Buffer[] = [];
+		const p = opsFor("dev").exec({ command: "echo hi", cwd: env.projDir, onData: (b) => chunks.push(b) });
+		await tick();
+		const execFrame = writtenFrames(serve).find((f) => f.op === "exec") as { id: number };
+		reply(serve, { id: execFrame.id, type: "data", stream: "stderr", data: encodeB64("warn\n") });
+		reply(serve, { id: execFrame.id, type: "done", exitCode: 0, signal: null, pid: 9, timedOut: false, stdoutBytes: 0 });
+		await p;
+		expect(Buffer.concat(chunks).toString("utf8")).toBe("warn\n");
+	});
+
+	test("localExec routes local stderr to onStderr and falls back to onData without it", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const stdout: Buffer[] = [];
+		const stderr: Buffer[] = [];
+		const p = opsFor("dev").exec({ command: "echo hi", cwd: env.agentDir, onData: (b) => stdout.push(b), onStderr: (b) => stderr.push(b) });
+		// The fake bash child is spawned synchronously; emit stderr before its timer fires.
+		env.bash.at(-1)!.stderr.emit("data", Buffer.from("local warn\n"));
+		await tick();
+		await p;
+		expect(Buffer.concat(stdout).toString("utf8")).toBe("hi\n");
+		expect(Buffer.concat(stderr).toString("utf8")).toBe("local warn\n");
+	});
+
+
 	test("a >786 KiB write rides data frames; the result resolves the op (C1)", async () => {
 		env = makeEnv();
 		await startReady(env);

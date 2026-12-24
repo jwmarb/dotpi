@@ -28,6 +28,7 @@ import {
 	encodeB64,
 	encodeFrame,
 	exitCodeForSignal,
+	type RemoteOps,
 	signalNameFromNumber,
 	type Frame,
 } from "./remote-protocol.js";
@@ -225,3 +226,10 @@ describe("shared constants", () => {
 		}
 	});
 });
+
+	test("RemoteOps.exec accepts optional onStderr without changing the wire shape", () => {
+		const req: Parameters<RemoteOps["exec"]>[0] = { command: "x", cwd: "/x", onData: () => {}, onStderr: (b) => { expect(b).toBeInstanceOf(Buffer); } };
+		expect(typeof req.onStderr).toBe("function");
+		const without: Parameters<RemoteOps["exec"]>[0] = { command: "x", cwd: "/x", onData: () => {} };
+		expect(without.onStderr).toBeUndefined();
+	});

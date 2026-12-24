@@ -405,6 +405,25 @@ describe("file routes — authenticated, read-only", () => {
 		}
 	});
 
+	test("directory/permission/not-found normalization: EISDIR/ENOTDIR codes and uncoded messages", async () => {
+		const cases: Array<{ fault: Error; status: number; error: string }> = [
+			{ fault: Object.assign(new Error("EISDIR: is a directory"), { code: "EISDIR" }), status: 422, error: "is-a-directory" },
+			{ fault: Object.assign(new Error("ENOTDIR: not a directory"), { code: "ENOTDIR" }), status: 422, error: "not-a-directory" },
+			{ fault: Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" }), status: 403, error: "permission-denied" },
+			{ fault: new Error("head: sub: Is a directory"), status: 422, error: "is-a-directory" },
+			{ fault: new Error("head: x: Not a directory"), status: 422, error: "not-a-directory" },
+			{ fault: new Error("head: x: operation not permitted"), status: 403, error: "permission-denied" },
+			{ fault: new Error("head: x: No such file or directory"), status: 404, error: "not-found" },
+		];
+		for (const c of cases) {
+			const calls = { list: [] as unknown[], read: [] as unknown[] };
+			const app = createApp(makeFilesDeps(calls, { throwOnRead: c.fault }));
+			const res = await app(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
+			expect(res.status).toBe(c.status);
+			expect(await res.json()).toMatchObject({ error: c.error });
+		}
+	});
+
 	test("no write route exists: POST /api/files/* and write paths are 404", async () => {
 		const calls = { list: [] as unknown[], read: [] as unknown[] };
 		const app = createApp(makeFilesDeps(calls));

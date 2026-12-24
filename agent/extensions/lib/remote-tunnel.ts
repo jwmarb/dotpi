@@ -168,6 +168,7 @@ interface Pending {
 	resolve: (frame: ResponseFrame) => void;
 	reject: (err: Error) => void;
 	onData?: (b: Buffer) => void;
+	onStderr?: (b: Buffer) => void;
 }
 
 interface HostTunnel {
@@ -748,7 +749,7 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
  * `afterWrite` runs after the request frame is written — the chunked-write
  * payload rides `data` frames there (C1).
  */
-function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?: (b: Buffer) => void, afterWrite?: (id: number) => void): Promise<ResponseFrame> {
+function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?: (b: Buffer) => void, afterWrite?: (id: number) => void, onStderr?: (b: Buffer) => void): Promise<ResponseFrame> {
 	return new Promise<ResponseFrame>((resolve, reject) => {
 		const id = ++t.nextId; // monotonic per tunnel
 		const timer =
@@ -768,6 +769,7 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 				reject(e);
 			},
 			onData,
+			onStderr,
 		});
 		try {
 			// The id rides FIRST: an over-cap line's id is recovered by the
@@ -787,7 +789,11 @@ function dispatch(t: HostTunnel, frame: Frame): void {
 	const pending = t.pending.get(frame.id);
 	if (!pending) return; // a late frame for a settled/timed-out request
 	if (frame.type === "data") {
-		pending.onData?.(decodeB64(frame.data));
+		if (frame.stream === "stderr") {
+			(pending.onStderr ?? pending.onData)?.(decodeB64(frame.data));
+		} else {
+			pending.onData?.(decodeB64(frame.data));
+		}
 		return;
 	}
 	if (frame.type === "result" || frame.type === "done" || frame.type === "error") {
@@ -1121,11 +1127,11 @@ function shellQuote(p: string): string {
 
 async function tunnelExec(
 	t: HostTunnel,
-	req: { command: string; cwd: string; timeoutSec?: number; signal?: AbortSignal; onData: (b: Buffer) => void },
+	req: { command: string; cwd: string; timeoutSec?: number; signal?: AbortSignal; onData: (b: Buffer) => void; onStderr?: (b: Buffer) => void },
 ): Promise<RemoteExecResult> {
 	const id = ++t.nextId;
 	const terminal = new Promise<ResponseFrame>((resolve, reject) => {
-		t.pending.set(id, { resolve, reject, onData: req.onData });
+		t.pending.set(id, { resolve, reject, onData: req.onData, onStderr: req.onStderr });
 	});
 	try {
 		t.child!.stdin!.write(
@@ -1235,6 +1241,7 @@ function localExec(req: {
 	timeoutSec?: number;
 	signal?: AbortSignal;
 	onData: (b: Buffer) => void;
+	onStderr?: (b: Buffer) => void;
 }): Promise<RemoteExecResult> {
 	return new Promise<RemoteExecResult>((resolve, reject) => {
 		let child: ChildProcess;
@@ -1270,7 +1277,7 @@ function localExec(req: {
 			stdoutBytes += d.length;
 			req.onData(d);
 		});
-		child.stderr?.on("data", (d: Buffer) => req.onData(d));
+		child.stderr?.on("data", (d: Buffer) => (req.onStderr ?? req.onData)(d));
 		child.on("error", reject);
 		child.on("exit", (code, signal) => {
 			if (termTimer) clearTimeout(termTimer);

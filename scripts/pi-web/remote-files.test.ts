@@ -49,12 +49,15 @@ interface Fake {
  * local-mapped paths the adapter passes through `opsFor`.
  */
 function fakeOps(opts: {
-		remoteChildren?: ReadonlyMap<string, readonly string[]>;
-		localDirs?: ReadonlySet<string>;
-		files?: ReadonlyMap<string, Buffer>;
-		readError?: Error;
-		execError?: Error;
-		headFailure?: { exitCode: number; output: string };
+	remoteChildren?: ReadonlyMap<string, readonly string[]>;
+	localDirs?: ReadonlySet<string>;
+	files?: ReadonlyMap<string, Buffer>;
+	readError?: Error;
+	execError?: Error;
+	headFailure?: { exitCode: number; output: string; stdout?: string };
+	findFailure?: { exitCode: number; stdout?: string; stderr?: string };
+	headStderr?: string;
+	findStderr?: string;
 }): Fake {
 	const calls: Fake["calls"] = { opsFor: [], exec: [], readFile: [], isDirectory: [], glob: [], cwd: 0 };
 	const inside = (p: string): boolean => p === ROOT || p.startsWith(ROOT + "\\") || p.startsWith(ROOT + "/");
@@ -62,10 +65,17 @@ function fakeOps(opts: {
 		host: "eagle",
 		exec: async (req) => {
 				calls.exec.push(req);
+				// Simulate the tunnel: stderr goes to onStderr when supplied,
+				// otherwise it mixes into onData (the pre-fix behaviour).
+				const deliverStderr = (text: string): void => {
+					if (req.onStderr) req.onStderr(Buffer.from(text));
+					else req.onData(Buffer.from(text));
+				};
 				if (req.command.startsWith("head -c ")) {
 					if (opts.execError) throw opts.execError;
 					if (opts.headFailure) {
-						req.onData(Buffer.from(opts.headFailure.output));
+						if (opts.headFailure.stdout) req.onData(Buffer.from(opts.headFailure.stdout));
+						deliverStderr(opts.headFailure.output);
 						return { exitCode: opts.headFailure.exitCode, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 					}
 					const cap = Number(req.command.split(" ")[2]);
@@ -73,17 +83,24 @@ function fakeOps(opts: {
 					const base = quoted.startsWith("'") && quoted.endsWith("'") ? quoted.slice(1, -1).replace(/'\\''/g, "'") : quoted;
 					const buf = opts.files?.get(join(req.cwd, base));
 					if (!buf) {
-						req.onData(Buffer.from(`head: ${base}: No such file or directory\n`));
+						deliverStderr(`head: ${base}: No such file or directory\n`);
 						return { exitCode: 1, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 					}
 					// `head -c cap+1` bounds the transfer: never deliver more than cap+1.
 					req.onData(buf.subarray(0, cap + 1));
+					if (opts.headStderr) deliverStderr(opts.headStderr);
 					return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 				}
 				if (req.command !== "find . -maxdepth 1 -mindepth 1 -print0") throw new Error(`unexpected exec command: ${req.command}`);
+				if (opts.findFailure) {
+					if (opts.findFailure.stdout) req.onData(Buffer.from(opts.findFailure.stdout));
+					if (opts.findFailure.stderr) deliverStderr(opts.findFailure.stderr);
+					return { exitCode: opts.findFailure.exitCode, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
+				}
 				// Keyed by the gated local-mapped cwd (the candidate), not a second remote path.
 				const children = opts.remoteChildren?.get(req.cwd) ?? [];
 				req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
+				if (opts.findStderr) deliverStderr(opts.findStderr);
 				return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 			},
 		readFile: async (p) => {
@@ -252,6 +269,41 @@ describe("remote file adapter — read", () => {
 		const permAdapter = createRemoteFileAdapter("eagle", () => fakeOps({ execError: perm }).ops);
 		await expect(permAdapter.read(pane(ROOT), "secret.txt")).rejects.toMatchObject({ code: "permission-denied" });
 	});
+
+	test("read separates stdout from stderr on exit 0 and bounds stderr", async () => {
+		const fake = fakeOps({ files: new Map([[join(ROOT, "hello.txt"), Buffer.from("hello\n")]]), headStderr: "warning: noisy stderr\n" + "x".repeat(MAX_SINGLE_FRAME_BYTES + 10) });
+		const res = await createRemoteFileAdapter("eagle", () => fake.ops).read(pane(ROOT), "hello.txt");
+		expect(res).toEqual({ path: join(ROOT, "hello.txt"), text: "hello\n", truncated: false });
+	});
+
+	test("list separates stdout from stderr on exit 0 and bounds stderr", async () => {
+		const fake = fakeOps({
+			remoteChildren: new Map([[ROOT, ["a.txt"]]]),
+			localDirs: new Set([ROOT]),
+			findStderr: "find: warning\n" + "x".repeat(MAX_SINGLE_FRAME_BYTES + 10),
+		});
+		const res = await createRemoteFileAdapter("eagle", () => fake.ops).list(pane(ROOT), "");
+		expect(res.entries).toEqual([{ name: "a.txt", path: "a.txt", isDirectory: false }]);
+	});
+
+	test("a nonzero head exit uses stderr detail, not stdout, for error mapping", async () => {
+		const fake = fakeOps({ headFailure: { exitCode: 1, output: "head: secret.txt: Permission denied\n", stdout: "junk stdout\n" } });
+		await expect(createRemoteFileAdapter("eagle", () => fake.ops).read(pane(ROOT), "secret.txt")).rejects.toMatchObject({ code: "permission-denied" });
+	});
+
+	test("nonzero head exits map EISDIR/ENOTDIR stderr to directory codes", async () => {
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: sub: Is a directory\n" } }).ops).read(pane(ROOT), "sub")).rejects.toMatchObject({ code: "is-a-directory" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: x: Not a directory\n" } }).ops).read(pane(ROOT), "x")).rejects.toMatchObject({ code: "not-a-directory" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ headFailure: { exitCode: 1, output: "head: x: operation not permitted\n" } }).ops).read(pane(ROOT), "x")).rejects.toMatchObject({ code: "permission-denied" });
+	});
+
+	test("find failures go through normalizeOpsError from stderr, not remote-list-failed", async () => {
+		const dirs = new Set([ROOT]);
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: . Permission denied\n", stdout: "junk\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "permission-denied" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: .: No such file or directory\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "not-found" });
+		await expect(createRemoteFileAdapter("eagle", () => fakeOps({ localDirs: dirs, findFailure: { exitCode: 1, stderr: "find: .: Is a directory\n" } }).ops).list(pane(ROOT), "")).rejects.toMatchObject({ code: "is-a-directory" });
+	});
+
 
 	test("a non-Pi pane refuses before opsFor runs", async () => {
 		const fake = fakeOps({});

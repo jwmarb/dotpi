@@ -308,6 +308,8 @@ export interface RemoteOps {
 		timeoutSec?: number;
 		signal?: AbortSignal;
 		onData: (b: Buffer) => void;
+		/** Optional stderr sink: when supplied, stderr data frames go here instead of `onData`. */
+		onStderr?: (b: Buffer) => void;
 	}): Promise<RemoteExecResult>;
 	readFile(p: string): Promise<Buffer>;
 	access(p: string): Promise<void>;
