@@ -306,16 +306,20 @@ function coded(code: string, message: string): Error & { code: string } {
 	return Object.assign(new Error(`${code}: ${message}`), { code });
 }
 
-function makeFilesDeps(calls: { list: unknown[]; read: unknown[] }, faults: { throwOnList?: string; throwOnRead?: string } = {}): AppDeps {
+function makeFilesDeps(calls: { list: unknown[]; read: unknown[] }, faults: { throwOnList?: string | Error; throwOnRead?: string | Error } = {}): AppDeps {
+	const throwFault = (fault: string | Error | undefined): never => {
+		if (fault instanceof Error) throw fault;
+		throw coded(fault, "refused");
+	};
 	const files: FileAdapter = {
 		list: async (pane, relative) => {
 			calls.list.push({ pane, relative });
-			if (faults.throwOnList) throw coded(faults.throwOnList, "refused");
+			if (faults.throwOnList) throwFault(faults.throwOnList);
 			return { root: pane.cwd, entries: [{ name: "hello.txt", path: "hello.txt", isDirectory: false }] };
 		},
 		read: async (pane, relative) => {
 			calls.read.push({ pane, relative });
-			if (faults.throwOnRead) throw coded(faults.throwOnRead, "refused");
+			if (faults.throwOnRead) throwFault(faults.throwOnRead);
 			return { path: relative, text: "hello\n", truncated: false };
 		},
 	};
@@ -381,6 +385,23 @@ describe("file routes — authenticated, read-only", () => {
 		const pi = await piApp(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
 		expect(pi.status).toBe(404);
 		expect(await pi.json()).toMatchObject({ error: "not-pi-pane" });
+	});
+
+	test("raw and remote-wire errors normalize: ENOENT 404, EACCES 403, not_found 404, uncoded outside-roots 403", async () => {
+		const cases: Array<{ fault: Error; status: number; error: string }> = [
+			{ fault: Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }), status: 404, error: "not-found" },
+			{ fault: Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }), status: 403, error: "permission-denied" },
+			{ fault: Object.assign(new Error("no such file"), { code: "not_found" }), status: 404, error: "not-found" },
+			{ fault: Object.assign(new Error("access denied"), { code: "permission" }), status: 403, error: "permission-denied" },
+			{ fault: new Error('remote host "eagle": path "C:\\x" is outside the roots this session can reach'), status: 403, error: "path-outside-root" },
+		];
+		for (const c of cases) {
+			const calls = { list: [] as unknown[], read: [] as unknown[] };
+			const app = createApp(makeFilesDeps(calls, { throwOnRead: c.fault }));
+			const res = await app(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
+			expect(res.status).toBe(c.status);
+			expect(await res.json()).toMatchObject({ error: c.error });
+		}
 	});
 
 	test("no write route exists: POST /api/files/* and write paths are 404", async () => {

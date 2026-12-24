@@ -137,6 +137,70 @@ describe("local file adapter — containment", () => {
 		expect(await codeOf(adapter.list(pane(root), "escape"))).toBe("path-outside-root");
 	});
 
+	test("a child named ..data is in-root, not an escape", async () => {
+		const root = freshRoot();
+		writeFileSync(join(root, "..data"), "data");
+		mkdirSync(join(root, "..data-dir"));
+		const adapter = createLocalFileAdapter();
+		const res = await adapter.list(pane(root), "");
+		expect(res.entries.map((e) => e.name)).toContain("..data");
+		const read = await adapter.read(pane(root), "..data");
+		expect(read.text).toBe("data");
+	});
+
+	symlinkTest("an in-root symlink to a directory is listed as a directory", async () => {
+		const root = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inner");
+		symlinkSync(join(root, "realdir"), join(root, "linkdir"), "junction");
+		const res = await createLocalFileAdapter().list(pane(root), "");
+		expect(res.entries.find((e) => e.name === "linkdir")?.isDirectory).toBe(true);
+		const sub = await createLocalFileAdapter().list(pane(root), "linkdir");
+		expect(sub.entries.map((e) => e.name)).toEqual(["inner.txt"]);
+	});
+
+	symlinkTest("an escaping symlink to a directory is not flagged as a directory", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		symlinkSync(outside, join(root, "escape-dir"), "junction");
+		const res = await createLocalFileAdapter().list(pane(root), "");
+		expect(res.entries.find((e) => e.name === "escape-dir")?.isDirectory).toBe(false);
+	});
+
+	symlinkTest("a directory symlink swapped to an escape after a successful read refuses on the next read", async () => {
+		const root = freshRoot();
+		const outside = freshRoot();
+		mkdirSync(join(root, "realdir"));
+		writeFileSync(join(root, "realdir", "inner.txt"), "inside");
+		writeFileSync(join(outside, "secret.txt"), "secret");
+		symlinkSync(join(root, "realdir"), join(root, "link"), "junction");
+		const adapter = createLocalFileAdapter();
+		expect((await adapter.read(pane(root), join("link", "inner.txt"))).text).toBe("inside");
+		rmSync(join(root, "link"), { recursive: true, force: true });
+		symlinkSync(outside, join(root, "link"), "junction");
+		expect(await codeOf(adapter.read(pane(root), join("link", "secret.txt")))).toBe("path-outside-root");
+	});
+
+	test("a missing path reports not-found, not a raw ENOENT", async () => {
+		const root = freshRoot();
+		const adapter = createLocalFileAdapter();
+		expect(await codeOf(adapter.read(pane(root), "missing.txt"))).toBe("not-found");
+		expect(await codeOf(adapter.list(pane(root), "missing-dir"))).toBe("not-found");
+	});
+
+	test("a multibyte file over the cap truncates on a codepoint boundary", async () => {
+		const root = freshRoot();
+		// é is two UTF-8 bytes; the cap is odd/even-sensitive so a byte slice
+		// would split a codepoint and emit U+FFFD.
+		writeFileSync(join(root, "multi.txt"), "é".repeat(Math.ceil(MAX_SINGLE_FRAME_BYTES / 2) + 10));
+		const res = await createLocalFileAdapter().read(pane(root), "multi.txt");
+		expect(res.truncated).toBe(true);
+		expect(res.text.includes("\uFFFD")).toBe(false);
+		expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(MAX_SINGLE_FRAME_BYTES);
+		expect(res.text.endsWith("é")).toBe(true);
+	});
+
 	test("a non-Pi pane refuses with not-pi-pane before any read", async () => {
 		const root = freshRoot();
 		writeFileSync(join(root, "hello.txt"), "hello");

@@ -52,21 +52,23 @@ function fakeOps(opts: {
 	remoteChildren?: ReadonlyMap<string, readonly string[]>;
 	localDirs?: ReadonlySet<string>;
 	files?: ReadonlyMap<string, Buffer>;
+	readError?: Error;
 }): Fake {
 	const calls: Fake["calls"] = { opsFor: [], exec: [], readFile: [], isDirectory: [], glob: [], cwd: 0 };
-	const inside = (p: string): boolean => p === ROOT || p.startsWith(`${ROOT}\\`) || p.startsWith(`${ROOT}/`);
+	const inside = (p: string): boolean => p === ROOT || p.startsWith(ROOT + "\\") || p.startsWith(ROOT + "/");
 	const ops: RemoteOps = {
 		host: "eagle",
 		exec: async (req) => {
 			calls.exec.push(req);
-			const m = /^find '([^']+)' -maxdepth 1 -mindepth 1 \| sort$/.exec(req.command);
-			if (!m) throw new Error(`unexpected exec command: ${req.command}`);
-			const children = opts.remoteChildren?.get(m[1]!) ?? [];
-			req.onData(Buffer.from([...children].sort().join("\n")));
+			if (req.command !== "find . -maxdepth 1 -mindepth 1 -print0") throw new Error(`unexpected exec command: ${req.command}`);
+			// Keyed by the gated local-mapped cwd (the candidate), not a second remote path.
+			const children = opts.remoteChildren?.get(req.cwd) ?? [];
+			req.onData(Buffer.from(children.map((c) => `./${c}`).join("\0") + (children.length ? "\0" : "")));
 			return { exitCode: 0, signal: null, timedOut: false, aborted: false, stdoutBytes: 0 };
 		},
 		readFile: async (p) => {
 			calls.readFile.push(p);
+			if (opts.readError) throw opts.readError;
 			if (!inside(p)) throw new Error(`remote host "eagle": path ${JSON.stringify(p)} is outside the roots this session can reach`);
 			const buf = opts.files?.get(p);
 			if (!buf) throw new Error(`not found: ${p}`);
@@ -95,9 +97,9 @@ function fakeOps(opts: {
 }
 
 describe("remote file adapter — list", () => {
-	test("lists immediate children via exec find -maxdepth 1, never glob", async () => {
+	test("lists immediate children via exec find . -print0 from the gated candidate cwd, never glob", async () => {
 		const fake = fakeOps({
-			remoteChildren: new Map([[`${LIVE_CWD}/sub`, [`${LIVE_CWD}/sub/a.txt`, `${LIVE_CWD}/sub/dir2`]]]),
+			remoteChildren: new Map([[join(ROOT, "sub"), ["a.txt", "dir2"]]]),
 			localDirs: new Set([join(ROOT, "sub"), join(ROOT, "sub", "dir2")]),
 		});
 		const adapter = createRemoteFileAdapter("eagle", (host) => { fake.calls.opsFor.push(host); return fake.ops; });
@@ -106,8 +108,9 @@ describe("remote file adapter — list", () => {
 		expect(fake.calls.glob).toEqual([]);
 		expect(fake.calls.exec).toHaveLength(1);
 		const execReq = fake.calls.exec[0] as { command: string; cwd: string };
-		expect(execReq.command).toBe(`find '${LIVE_CWD}/sub' -maxdepth 1 -mindepth 1 | sort`);
-		expect(execReq.cwd).toBe(ROOT);
+		expect(execReq.command).toBe("find . -maxdepth 1 -mindepth 1 -print0");
+		expect(execReq.cwd).toBe(join(ROOT, "sub"));
+		expect(fake.calls.cwd).toBe(0);
 		expect(res.entries).toEqual([
 			{ name: "a.txt", path: join("sub", "a.txt"), isDirectory: false },
 			{ name: "dir2", path: join("sub", "dir2"), isDirectory: true },
@@ -115,10 +118,46 @@ describe("remote file adapter — list", () => {
 		expect(res.root).toBe(join(ROOT, "sub"));
 	});
 
+	test("nested pane cwd lists from the pane cwd, not the live cwd", async () => {
+		const nested = join(ROOT, "project");
+		const fake = fakeOps({
+			remoteChildren: new Map([[nested, ["hello.txt"]], [join(nested, "sub"), ["inner.txt"]]]),
+			localDirs: new Set([nested, join(nested, "sub")]),
+		});
+		const adapter = createRemoteFileAdapter("eagle", (host) => { fake.calls.opsFor.push(host); return fake.ops; });
+		const rootList = await adapter.list(pane(nested), "");
+		expect((fake.calls.exec[0] as { cwd: string }).cwd).toBe(nested);
+		expect(rootList.entries).toEqual([{ name: "hello.txt", path: "hello.txt", isDirectory: false }]);
+		const subList = await adapter.list(pane(nested), "sub");
+		expect((fake.calls.exec[1] as { cwd: string }).cwd).toBe(join(nested, "sub"));
+		expect(subList.entries).toEqual([{ name: "inner.txt", path: join("sub", "inner.txt"), isDirectory: false }]);
+	});
+
+	test("nested pane cwd refuses .. escapes that stay inside localCwd", async () => {
+		const nested = join(ROOT, "project");
+		const fake = fakeOps({ files: new Map([[join(ROOT, "sibling.txt"), Buffer.from("secret")]]) });
+		const adapter = createRemoteFileAdapter("eagle", (host) => { fake.calls.opsFor.push(host); return fake.ops; });
+		await expect(adapter.read(pane(nested), "../sibling.txt")).rejects.toMatchObject({ code: "path-outside-root" });
+		expect(fake.calls.readFile).toEqual([]);
+		await expect(adapter.list(pane(nested), "../sibling.txt")).rejects.toMatchObject({ code: "path-outside-root" });
+		expect(fake.calls.exec).toEqual([]);
+	});
+
+	test("names with whitespace and newlines survive NUL-delimited parsing", async () => {
+		const fake = fakeOps({
+			remoteChildren: new Map([[ROOT, ["a b.txt", "line\nbreak.txt", "..data"]]]),
+			localDirs: new Set([ROOT]),
+		});
+		const adapter = createRemoteFileAdapter("eagle", () => fake.ops);
+		const res = await adapter.list(pane(ROOT), "");
+		expect(res.entries.map((e) => e.name)).toEqual(["..data", "a b.txt", "line\nbreak.txt"]);
+		expect([...fake.calls.isDirectory].sort()).toEqual([ROOT, join(ROOT, "..data"), join(ROOT, "a b.txt"), join(ROOT, "line\nbreak.txt")].sort());
+	});
+
 	test("out-of-root list propagates the ops gate error without a local read", async () => {
 		const fake = fakeOps({});
 		const adapter = createRemoteFileAdapter("eagle", (host) => { fake.calls.opsFor.push(host); return fake.ops; });
-		await expect(adapter.list(pane(ROOT), "../outside")).rejects.toThrow("outside the roots");
+		await expect(adapter.list(pane(ROOT), "../outside")).rejects.toMatchObject({ code: "path-outside-root" });
 		expect(fake.calls.exec).toEqual([]);
 	});
 });
@@ -140,7 +179,25 @@ describe("remote file adapter — read", () => {
 	test("out-of-root read propagates the ops gate error", async () => {
 		const fake = fakeOps({});
 		const adapter = createRemoteFileAdapter("eagle", () => fake.ops);
-		await expect(adapter.read(pane(ROOT), "../outside")).rejects.toThrow("outside the roots");
+		await expect(adapter.read(pane(ROOT), "../outside")).rejects.toMatchObject({ code: "path-outside-root" });
+	});
+
+	test("a multibyte file over the cap truncates on a codepoint boundary", async () => {
+		const fake = fakeOps({ files: new Map([[join(ROOT, "multi.txt"), Buffer.from("é".repeat(Math.ceil(MAX_SINGLE_FRAME_BYTES / 2) + 10), "utf8")]]) });
+		const res = await createRemoteFileAdapter("eagle", () => fake.ops).read(pane(ROOT), "multi.txt");
+		expect(res.truncated).toBe(true);
+		expect(res.text.includes("\uFFFD")).toBe(false);
+		expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(MAX_SINGLE_FRAME_BYTES);
+		expect(res.text.endsWith("é")).toBe(true);
+	});
+
+	test("remote wire codes normalize: not_found and permission", async () => {
+		const notFound = Object.assign(new Error("no such file"), { code: "not_found" });
+		const adapter = createRemoteFileAdapter("eagle", () => fakeOps({ readError: notFound }).ops);
+		await expect(adapter.read(pane(ROOT), "missing.txt")).rejects.toMatchObject({ code: "not-found" });
+		const perm = Object.assign(new Error("access denied"), { code: "permission" });
+		const permAdapter = createRemoteFileAdapter("eagle", () => fakeOps({ readError: perm }).ops);
+		await expect(permAdapter.read(pane(ROOT), "secret.txt")).rejects.toMatchObject({ code: "permission-denied" });
 	});
 
 	test("a non-Pi pane refuses before opsFor runs", async () => {

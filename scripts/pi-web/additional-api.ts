@@ -54,10 +54,18 @@ function thrownError(err: unknown): Response {
 }
 
 /** A thrown file-adapter error maps by code: containment 403, non-Pi 404, missing 404, the rest 422. */
+/** A thrown file-adapter error maps by code: containment 403, non-Pi 404, missing 404, the rest 422. Raw fs codes (ENOENT/EACCES) and remote wire codes (not_found/permission) are normalized first, as is an uncoded `mapPath` gate message. */
 function filesError(err: unknown): Response {
-	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "files-failed";
+	const rawCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "";
 	const reason = err instanceof Error ? err.message : "file operation failed";
-	if (code === "path-outside-root") return json(403, { error: code, reason });
+	let code = rawCode || "files-failed";
+	if (code === "ENOENT" || code === "not_found") code = "not-found";
+	else if (code === "EACCES" || code === "EPERM" || code === "permission") code = "permission-denied";
+	else if (code === "not_a_directory") code = "not-a-directory";
+	else if (code === "is_a_directory") code = "is-a-directory";
+	else if (!rawCode && /outside the roots/.test(reason)) code = "path-outside-root";
+	else if (!rawCode && /^not found/i.test(reason)) code = "not-found";
+	if (code === "path-outside-root" || code === "permission-denied") return json(403, { error: code, reason });
 	if (code === "not-pi-pane" || code === "not-found") return json(404, { error: code, reason });
 	return json(422, { error: code, reason });
 }
