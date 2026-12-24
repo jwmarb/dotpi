@@ -21,6 +21,7 @@ import type { TerminalInputBody, TerminalRead, TerminalReadSource } from "./term
 import type { FileAdapter } from "./files.js";
 import type { ModelCatalogResponse } from "./catalog.js";
 import type { CompletionCatalogResponse } from "./completion-catalog.js";
+import type { KanbanProjection } from "../../agent/extensions/kanban/lib.js";
 import type { WorkspacePayload } from "./workspace.js";
 
 export interface AdditionalApiDeps {
@@ -42,6 +43,8 @@ export interface AdditionalApiDeps {
 	models?: () => Promise<ModelCatalogResponse>;
 	/** Slash/skill completion catalog (completion-catalog.ts). */
 	completions?: () => Promise<CompletionCatalogResponse>;
+	/** Read-only Kanban projection for a workspace (kanban.ts). Returns `undefined` when nothing matches; no write route exists. */
+	kanban?(workspaceId: string): Promise<KanbanProjection | undefined>;
 }
 const READ_SOURCES: ReadonlySet<string> = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
 
@@ -169,6 +172,18 @@ export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 			if (path === "/api/catalog/completions" && req.method === "GET") {
 				if (!deps.completions) return undefined;
 				return json(200, await deps.completions());
+			}
+			if (path === "/api/kanban" && req.method === "GET") {
+				if (!deps.kanban) return undefined;
+				const workspaceId = url.searchParams.get("workspace") ?? "";
+				if (!workspaceId) return badRequest("missing ?workspace=");
+				let projection: KanbanProjection | undefined;
+				try {
+					projection = await deps.kanban(workspaceId);
+				} catch {
+					projection = undefined; // read-only: no match is an empty 200, never a 500
+				}
+				return json(200, projection ?? null);
 			}
 			return undefined;
 		},

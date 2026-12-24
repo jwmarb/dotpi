@@ -47,6 +47,8 @@ import { LEASE_TTL_MS } from "./queue.js";
 import type { PaneObservation, Webhook } from "./webhook.js";
 import { boundaryFor, groupSessions } from "./web/assets/view-model.js";
 
+import { buildProjection } from "../../agent/extensions/kanban/lib.js";
+import type { KanbanReader } from "./kanban.js";
 const fixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "snapshot.json"), "utf8"));
 const snapshot = snapshotFromReply({ ok: true, result: fixture.reply.result })!;
 
@@ -450,7 +452,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void; deltaBranchOf?(path: string): readonly TranscriptEntry[]; catalogEffects?: CatalogEffects; completionSources?: CompletionSources },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void; deltaBranchOf?(path: string): readonly TranscriptEntry[]; catalogEffects?: CatalogEffects; completionSources?: CompletionSources; kanbanReader?: KanbanReader },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -2127,5 +2129,63 @@ describe("catalog routes — daemon wiring", () => {
 			},
 			{ catalogEffects, completionSources },
 		);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Kanban wiring (Task 8) — serve() wires the read-only reader through the
+// additional-API extension, behind the same auth gate.
+// ---------------------------------------------------------------------------
+describe("kanban routes — daemon wiring", () => {
+	test("an injected reader serves GET /api/kanban behind auth; POST and missing workspace refuse", async () => {
+		const calls: string[] = [];
+		const projection = buildProjection({ seq: 5, ownerPid: process.pid, sessionId: "sess-1", leafId: null, generatedAt: "2026-12-24T03:39:32.895Z", state: { schemaVersion: 1, cards: [{ id: "k1", title: "Do it", column: "in_progress" }], nextId: 2, revision: 1 } });
+		const kanbanReader: KanbanReader = { read: async (workspaceId) => { calls.push(workspaceId); return workspaceId === "w5" ? projection : undefined; } };
+		await withDaemon(
+			{ snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent_status: "idle" }])] },
+			async (app) => {
+				const token = app.token()!;
+				const fakeServer = { timeout: () => undefined };
+				expect((await createApp(app)(new Request("http://h/api/kanban?workspace=w5"), fakeServer)).status).toBe(401);
+				expect(calls).toEqual([]);
+				const res = await createApp(app)(new Request("http://h/api/kanban?workspace=w5", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
+				expect(res.status).toBe(200);
+				expect(await res.json()).toEqual(projection);
+				expect(calls).toEqual(["w5"]);
+				const unknown = await createApp(app)(new Request("http://h/api/kanban?workspace=w9", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
+				expect(unknown.status).toBe(200);
+				expect(await unknown.json()).toBeNull();
+				expect((await createApp(app)(new Request("http://h/api/kanban", { headers: { authorization: `Bearer ${token}` } }), fakeServer)).status).toBe(400);
+				expect((await createApp(app)(new Request("http://h/api/kanban?workspace=w5", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" }), fakeServer)).status).toBe(404);
+			},
+			{ kanbanReader },
+		);
+	});
+
+	test("the default reader discovers a live-owner projection by the session JSONL first-line id", async () => {
+		const savedXdg = process.env.XDG_RUNTIME_DIR;
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-kanban-daemon-"));
+		const xdg = join(dir, "xdg");
+		try {
+			const sessionFile = join(dir, "s.jsonl");
+			writeFileSync(sessionFile, JSON.stringify({ type: "session", id: "sess-kanban-daemon", cwd: dir }) + "\n", "utf8");
+			const runtimeDir = join(xdg, "pi-kanban", `${process.pid}-abc`);
+			mkdirSync(runtimeDir, { recursive: true });
+			const expected = buildProjection({ seq: 3, ownerPid: process.pid, sessionId: "sess-kanban-daemon", cwd: dir, leafId: null, generatedAt: "2026-12-24T03:39:32.895Z", state: { schemaVersion: 1, cards: [{ id: "k1", title: "From disk", column: "backlog" }], nextId: 2, revision: 0 } });
+			writeFileSync(join(runtimeDir, "projection.json"), JSON.stringify(expected), "utf8");
+			process.env.XDG_RUNTIME_DIR = xdg;
+			await withDaemon(
+				{ snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent: "pi", agent_status: "idle", cwd: dir, agent_session: { value: sessionFile } }])] },
+				async (app) => {
+					const token = app.token()!;
+					const res = await createApp(app)(new Request("http://h/api/kanban?workspace=w5", { headers: { authorization: `Bearer ${token}` } }), { timeout: () => undefined });
+					expect(res.status).toBe(200);
+					expect(await res.json()).toEqual(expected);
+				},
+			);
+		} finally {
+			if (savedXdg === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = savedXdg;
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

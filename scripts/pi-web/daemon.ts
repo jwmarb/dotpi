@@ -54,6 +54,8 @@ import { createLocalFileAdapter, fileError, type FileAdapter } from "./files.js"
 import { createRemoteFileAdapter } from "./remote-files.js";
 import { remoteStatusFor } from "./remote-status.js";
 import { opsFor } from "../../agent/extensions/lib/remote-tunnel.js";
+import { createKanbanDiscoverer, createKanbanReader, readKanbanProjection } from "./kanban.js";
+import type { KanbanReader } from "./kanban.js";
 import { createTerminalPane, injectTerminalInput, isPureTerminalPane, readTerminalPane, selectTerminalTarget } from "./terminal.js";
 import type { TerminalInputBody, TerminalReadSource } from "./terminal.js";
 import { createTerminalOutputTracker, TERMINAL_OUTPUT_MAX_PANES } from "./terminal-output.js";
@@ -595,6 +597,8 @@ export interface ServeSeams {
 	catalogEffects?: CatalogEffects;
 	/** Test seam: completion catalog sources (completion-catalog.ts). Default: the approved spike fixture + `discoverSkills`. */
 	completionSources?: CompletionSources;
+	/** Test seam: Kanban reader (kanban.ts). Default: the real discoverer over `sessionsPayload` + `readKanbanProjection`. */
+	kanbanReader?: KanbanReader;
 }
 
 /**
@@ -1181,6 +1185,21 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		},
 	};
 
+
+	// Task 8: read-only Kanban. The discoverer maps a workspace to its first
+	// session-bearing pane (snapshot order) through `sessionsPayload`, then
+	// selects among the approved runtime roots only.
+	const kanbanReader: KanbanReader = seams.kanbanReader ?? createKanbanReader(
+		createKanbanDiscoverer({
+			panes: async (workspaceId) => {
+				const { snapshot: generation } = await sessionsPayload();
+				return generation.panes
+					.filter((pane) => pane.workspaceId === workspaceId)
+					.map((pane) => ({ sessionPath: pane.sessionPath, cwd: pane.cwd }));
+			},
+		}),
+		readKanbanProjection,
+	);
 	const app: AppDeps = {
 		// W4: re-read per request, so `pi-web token --rotate` revokes the old token
 		// against a RUNNING daemon instead of waiting for a restart.
@@ -1239,6 +1258,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				files: filesAdapter,
 				models: () => readModelCatalog(seams.catalogEffects ?? createCatalogEffects()),
 				completions: () => readCompletionCatalog(seams.completionSources ?? createCompletionSources()),
+				kanban: (workspaceId) => kanbanReader.read(workspaceId),
 			}),
 		],
 	};

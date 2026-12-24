@@ -540,3 +540,95 @@ describe("catalog routes — authenticated, credential-free", () => {
 		expect(await res.json()).toEqual({ items: [], error: "catalog-unavailable" });
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Kanban route (Task 8) — authenticated, read-only
+// ---------------------------------------------------------------------------
+import type { KanbanProjection } from "../../agent/extensions/kanban/lib.js";
+
+const kanbanProjection: KanbanProjection = {
+	schemaVersion: 1,
+	seq: 5,
+	ownerPid: 9180,
+	sessionId: "01a2a579-cf88-71d9-8737-c5b189d06ca6",
+	cwd: "C:\\x",
+	leafId: null,
+	generatedAt: "2026-12-24T03:39:32.895Z",
+	state: { schemaVersion: 1, cards: [{ id: "k1", title: "Do it", column: "in_progress" }], nextId: 2, revision: 1 },
+};
+
+function makeKanbanDeps(calls: { kanban: string[] }, overrides: Partial<AdditionalApiDeps> = {}): AppDeps {
+	return {
+		token: () => TOKEN,
+		trust: "mesh",
+		sessions: async () => ({ panes: [] }),
+		transcript: async (session: string) => ({ session, entries: [] }),
+		paneState: async () => ({ status: "idle", pending: false }),
+		controls,
+		events: { subscribe: () => () => {}, ring: new ReplayRing(200) },
+		exchangeCode: () => ({ ok: false, reason: "invalid code" }),
+		health: () => ({ daemonVersion: "1.2.3", webhookFailures: 0 }),
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => payload,
+				kanban: async (workspaceId) => { calls.kanban.push(workspaceId); return kanbanProjection; },
+				...overrides,
+			}),
+		],
+	};
+}
+
+describe("GET /api/kanban — authenticated, read-only", () => {
+	test("no token ⇒ 401 and the kanban dep never runs", async () => {
+		const calls = { kanban: [] as string[] };
+		const res = await createApp(makeKanbanDeps(calls))(new Request("http://h/api/kanban?workspace=w5"), fakeServer());
+		expect(res.status).toBe(401);
+		expect(calls.kanban).toEqual([]);
+	});
+
+	test("bearer ⇒ 200 with the projection for ?workspace=w5", async () => {
+		const calls = { kanban: [] as string[] };
+		const res = await createApp(makeKanbanDeps(calls))(new Request("http://h/api/kanban?workspace=w5", { headers: bearer(TOKEN) }), fakeServer());
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual(kanbanProjection);
+		expect(calls.kanban).toEqual(["w5"]);
+	});
+
+	test("missing ?workspace= is 400 and never runs the dep", async () => {
+		const calls = { kanban: [] as string[] };
+		const res = await createApp(makeKanbanDeps(calls))(new Request("http://h/api/kanban", { headers: bearer(TOKEN) }), fakeServer());
+		expect(res.status).toBe(400);
+		expect(calls.kanban).toEqual([]);
+	});
+
+	test("no projection is an empty 200 (null), not a 500; a throwing dep degrades the same way", async () => {
+		const empty = await createApp(makeKanbanDeps({ kanban: [] }, { kanban: async () => undefined }))(new Request("http://h/api/kanban?workspace=w5", { headers: bearer(TOKEN) }), fakeServer());
+		expect(empty.status).toBe(200);
+		expect(await empty.json()).toBeNull();
+		const throwing = await createApp(makeKanbanDeps({ kanban: [] }, { kanban: async () => { throw new Error("boom"); } }))(new Request("http://h/api/kanban?workspace=w5", { headers: bearer(TOKEN) }), fakeServer());
+		expect(throwing.status).toBe(200);
+		expect(await throwing.json()).toBeNull();
+	});
+
+	test("no write/mutation route exists: POST, PATCH, DELETE and write paths are 404", async () => {
+		const calls = { kanban: [] as string[] };
+		const app = createApp(makeKanbanDeps(calls));
+		for (const req of [
+			new Request("http://h/api/kanban?workspace=w5", { method: "POST", headers: bearer(TOKEN), body: "{}" }),
+			new Request("http://h/api/kanban?workspace=w5", { method: "PATCH", headers: bearer(TOKEN), body: "{}" }),
+			new Request("http://h/api/kanban?workspace=w5", { method: "DELETE", headers: bearer(TOKEN) }),
+			new Request("http://h/api/kanban/write?workspace=w5", { method: "POST", headers: bearer(TOKEN), body: "{}" }),
+		]) {
+			expect((await app(req, fakeServer())).status).toBe(404);
+		}
+		expect(calls.kanban).toEqual([]);
+	});
+
+	test("without a kanban dep the route falls through to 404", async () => {
+		const app = createApp({
+			...makeKanbanDeps({ kanban: [] }),
+			extensions: [createAdditionalApi({ workspace: async () => payload })],
+		});
+		expect((await app(new Request("http://h/api/kanban?workspace=w5", { headers: bearer(TOKEN) }), fakeServer())).status).toBe(404);
+	});
+});
