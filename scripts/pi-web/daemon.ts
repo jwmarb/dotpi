@@ -48,6 +48,8 @@ import { agentDir } from "../../agent/extensions/lib/layout.js";
 import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { createAdditionalApi } from "./additional-api.js";
+import { createCatalogEffects, readModelCatalog, type CatalogEffects } from "./catalog.js";
+import { createCompletionSources, readCompletionCatalog, type CompletionSources } from "./completion-catalog.js";
 import { createLocalFileAdapter, fileError, type FileAdapter } from "./files.js";
 import { createRemoteFileAdapter } from "./remote-files.js";
 import { remoteStatusFor } from "./remote-status.js";
@@ -587,7 +589,12 @@ export interface ServeSeams {
 	 */
 	branchRead?(paneId: string, path: string | undefined): Promise<void> | void;
 	/** Test seam: the branch read `transcript.delta` diffs against. Default: the transcript cache. */
+	/** Test seam: the branch read `transcript.delta` diffs against. Default: the transcript cache. */
 	deltaBranchOf?(path: string): readonly TranscriptEntry[];
+	/** Test seam: LiteLLM catalog effects (catalog.ts). Default: the real dotenv-parser config + fetch + `buildModels`. */
+	catalogEffects?: CatalogEffects;
+	/** Test seam: completion catalog sources (completion-catalog.ts). Default: the approved spike fixture + `discoverSkills`. */
+	completionSources?: CompletionSources;
 }
 
 /**
@@ -1230,6 +1237,8 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				attachTerminalOutput,
 				isPureTerminalPane: lookupPureTerminalPane,
 				files: filesAdapter,
+				models: () => readModelCatalog(seams.catalogEffects ?? createCatalogEffects()),
+				completions: () => readCompletionCatalog(seams.completionSources ?? createCompletionSources()),
 			}),
 		],
 	};

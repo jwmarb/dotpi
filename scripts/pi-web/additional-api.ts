@@ -19,6 +19,8 @@ import { badRequest, json } from "./http.js";
 import type { ApiExtension, ControlResult } from "./http.js";
 import type { TerminalInputBody, TerminalRead, TerminalReadSource } from "./terminal.js";
 import type { FileAdapter } from "./files.js";
+import type { ModelCatalogResponse } from "./catalog.js";
+import type { CompletionCatalogResponse } from "./completion-catalog.js";
 import type { WorkspacePayload } from "./workspace.js";
 
 export interface AdditionalApiDeps {
@@ -34,7 +36,12 @@ export interface AdditionalApiDeps {
 	/** Whether a pane is a pure terminal pane (role `none`, session-less, non-Pi). When supplied, input/read refuse non-pure panes before their deps run. */
 	isPureTerminalPane?(paneId: string): Promise<boolean>;
 	/** Read-only file adapter (files.ts). Resolves the pane through `workspace()`; no write route exists. */
+	/** Read-only file adapter (files.ts). Resolves the pane through `workspace()`; no write route exists. */
 	files?: FileAdapter;
+	/** LiteLLM model catalog (catalog.ts). Returns `{items: [], error: "catalog-unavailable"}` when unavailable; never credentials. */
+	models?: () => Promise<ModelCatalogResponse>;
+	/** Slash/skill completion catalog (completion-catalog.ts). */
+	completions?: () => Promise<CompletionCatalogResponse>;
 }
 const READ_SOURCES: ReadonlySet<string> = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
 
@@ -154,6 +161,14 @@ export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 				} catch (err) {
 					return filesError(err);
 				}
+			}
+			if (path === "/api/catalog/models" && req.method === "GET") {
+				if (!deps.models) return undefined;
+				return json(200, await deps.models());
+			}
+			if (path === "/api/catalog/completions" && req.method === "GET") {
+				if (!deps.completions) return undefined;
+				return json(200, await deps.completions());
 			}
 			return undefined;
 		},

@@ -459,3 +459,84 @@ describe("file routes — authenticated, read-only", () => {
 		expect(calls).toEqual({ list: [], read: [] });
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Catalog routes (Task 7) — authenticated, credential-free
+// ---------------------------------------------------------------------------
+
+import type { ModelCatalogResponse } from "./catalog.js";
+import type { CompletionCatalogResponse } from "./completion-catalog.js";
+
+function makeCatalogDeps(calls: { models: number; completions: number }): AppDeps {
+	return {
+		token: () => TOKEN,
+		trust: "mesh",
+		sessions: async () => ({ panes: [] }),
+		transcript: async (session: string) => ({ session, entries: [] }),
+		paneState: async () => ({ status: "idle", pending: false }),
+		controls,
+		events: { subscribe: () => () => {}, ring: new ReplayRing(200) },
+		exchangeCode: () => ({ ok: false, reason: "invalid code" }),
+		health: () => ({ daemonVersion: "1.2.3", webhookFailures: 0 }),
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => payload,
+				models: async (): Promise<ModelCatalogResponse> => {
+					calls.models++;
+					return { items: [{ id: "qwen/x", name: "qwen/x", reasoning: true, input: ["text"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, contextWindow: 262_144 }] };
+				},
+				completions: async (): Promise<CompletionCatalogResponse> => {
+					calls.completions++;
+					return {
+						commands: [{ kind: "command", name: "model", description: "Select model (opens selector UI)", parameterHint: "<provider/model>", insertText: "/model " }],
+						skills: [{ kind: "skill", name: "brainstorming", description: "You MUST use this before any creative work", insertText: "/skill:brainstorming " }],
+					};
+				},
+			}),
+		],
+	};
+}
+
+describe("catalog routes — authenticated, credential-free", () => {
+	test("both routes return 401 without a token and never run their deps", async () => {
+		const calls = { models: 0, completions: 0 };
+		const app = createApp(makeCatalogDeps(calls));
+		expect((await app(new Request("http://h/api/catalog/models"), fakeServer())).status).toBe(401);
+		expect((await app(new Request("http://h/api/catalog/completions"), fakeServer())).status).toBe(401);
+		expect(calls).toEqual({ models: 0, completions: 0 });
+	});
+
+	test("bearer ⇒ 200 with the catalog payloads; POST is 404", async () => {
+		const calls = { models: 0, completions: 0 };
+		const app = createApp(makeCatalogDeps(calls));
+		const models = await app(new Request("http://h/api/catalog/models", { headers: bearer(TOKEN) }), fakeServer());
+		expect(models.status).toBe(200);
+		expect(await models.json()).toEqual({
+			items: [{ id: "qwen/x", name: "qwen/x", reasoning: true, input: ["text"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, contextWindow: 262_144 }],
+		});
+		const completions = await app(new Request("http://h/api/catalog/completions", { headers: bearer(TOKEN) }), fakeServer());
+		expect(completions.status).toBe(200);
+		expect(await completions.json()).toEqual({
+			commands: [{ kind: "command", name: "model", description: "Select model (opens selector UI)", parameterHint: "<provider/model>", insertText: "/model " }],
+			skills: [{ kind: "skill", name: "brainstorming", description: "You MUST use this before any creative work", insertText: "/skill:brainstorming " }],
+		});
+		expect(calls).toEqual({ models: 1, completions: 1 });
+		const post = await app(new Request("http://h/api/catalog/models", { method: "POST", headers: bearer(TOKEN), body: "{}" }), fakeServer());
+		expect(post.status).toBe(404);
+	});
+
+	test("an unavailable model catalog still serves 200 with the error marker", async () => {
+		const app = createApp({
+			...makeCatalogDeps({ models: 0, completions: 0 }),
+			extensions: [
+				createAdditionalApi({
+					workspace: async () => payload,
+					models: async () => ({ items: [], error: "catalog-unavailable" }),
+				}),
+			],
+		});
+		const res = await app(new Request("http://h/api/catalog/models", { headers: bearer(TOKEN) }), fakeServer());
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ items: [], error: "catalog-unavailable" });
+	});
+});

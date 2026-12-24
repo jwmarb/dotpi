@@ -450,7 +450,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void; deltaBranchOf?(path: string): readonly TranscriptEntry[] },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void; deltaBranchOf?(path: string): readonly TranscriptEntry[]; catalogEffects?: CatalogEffects; completionSources?: CompletionSources },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -2072,5 +2072,60 @@ describe("serve() wires read-only files and remote status (Task 6)", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Catalog wiring (Task 7) — serve() wires models/completions through the
+// additional-API extension, behind the same auth gate.
+// ---------------------------------------------------------------------------
+
+import type { CatalogEffects } from "./catalog.js";
+import type { CompletionSources } from "./completion-catalog.js";
+
+describe("catalog routes — daemon wiring", () => {
+	test("GET /api/catalog/models and /completions serve the injected catalogs behind auth", async () => {
+		const catalogEffects: CatalogEffects = {
+			config: () => ({ baseUrl: "http://litellm.local:4000/v1", apiKey: "sk-daemon-test" }),
+			fetchJson: async (url) => (url.endsWith("/model_group/info") ? { data: [] } : { data: [] }),
+			buildModels: () => [
+				{
+					id: "qwen/x",
+					name: "qwen/x",
+					reasoning: true,
+					input: ["text", "image"],
+					cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 262_144,
+					maxTokens: 32_768,
+				},
+			] as never,
+		};
+		const completionSources: CompletionSources = {
+			commands: async () => [{ kind: "command", name: "model", description: "Select model (opens selector UI)", parameterHint: "<provider/model>", insertText: "/model " }],
+			skills: async () => [{ kind: "skill", name: "brainstorming", description: "You MUST use this before any creative work", insertText: "/skill:brainstorming " }],
+		};
+		await withDaemon(
+			{ snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "idle" }])] },
+			async (app) => {
+				const token = app.token()!;
+				const fakeServer = { timeout: () => undefined };
+				const unauth = await createApp(app)(new Request("http://h/api/catalog/models"), fakeServer);
+				expect(unauth.status).toBe(401);
+				const models = await createApp(app)(new Request("http://h/api/catalog/models", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
+				expect(models.status).toBe(200);
+				expect(await models.json()).toEqual({
+					items: [
+						{ id: "qwen/x", name: "qwen/x", reasoning: true, input: ["text", "image"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, contextWindow: 262_144, maxTokens: 32_768 },
+					],
+				});
+				const completions = await createApp(app)(new Request("http://h/api/catalog/completions", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
+				expect(completions.status).toBe(200);
+				expect(await completions.json()).toEqual({
+					commands: [{ kind: "command", name: "model", description: "Select model (opens selector UI)", parameterHint: "<provider/model>", insertText: "/model " }],
+					skills: [{ kind: "skill", name: "brainstorming", description: "You MUST use this before any creative work", insertText: "/skill:brainstorming " }],
+				});
+			},
+			{ catalogEffects, completionSources },
+		);
 	});
 });
