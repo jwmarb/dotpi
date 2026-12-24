@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BrowserRouter, Link, Navigate, Route, Routes, useParams } from "react-router-dom";
 import { ApiError, api } from "./api";
 import { EnrollmentGate } from "./components/EnrollmentGate";
 import { WorkspaceShell } from "./components/WorkspaceShell";
+import { enrollFromHash } from "./enrollment";
+import { initTheme } from "./theme";
 import type { WorkspacePayload } from "./types";
 import { routeState, selectInitialRoute } from "./workspace";
 
@@ -12,7 +14,28 @@ type LoadState =
   | { status: "unauthorized" }
   | { status: "error"; message: string };
 
-function useWorkspaces() {
+/**
+ * The `#enroll=` exchange runs BEFORE any `/api/workspaces` fetch — on every
+ * route and on every failure path (legacy boot: `await enrollFromHash()` then
+ * `fetchSessions()`). A valid cookie still gets the exchange; a 500 still
+ * gets it first. Only a failed exchange shows the gate instead of loading.
+ */
+type EnrollmentState = "pending" | "done" | "failed";
+
+function useEnrollmentBootstrap(): [EnrollmentState, (next: EnrollmentState) => void] {
+  const [state, setState] = useState<EnrollmentState>(() =>
+    window.location.hash.startsWith("#enroll=") ? "pending" : "done",
+  );
+  const started = useRef(false);
+  useEffect(() => {
+    if (!window.location.hash.startsWith("#enroll=") || started.current) return;
+    started.current = true;
+    void enrollFromHash().then((outcome) => setState(outcome === "failed" ? "failed" : "done"));
+  }, []);
+  return [state, setState];
+}
+
+function useWorkspaces(enabled: boolean) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const load = useCallback(async () => {
     setState({ status: "loading" });
@@ -25,44 +48,58 @@ function useWorkspaces() {
     }
   }, []);
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (enabled) void load();
+  }, [enabled, load]);
   return { state, reload: load };
 }
 
-function HomeRoute() {
-  const { state, reload } = useWorkspaces();
-  if (state.status === "loading") return <p role="status">Loading workspaces…</p>;
+function Main({ children }: { children: React.ReactNode }) {
+  return <main id="main-content" tabIndex={-1}>{children}</main>;
+}
+
+function HomeRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
+  const { state, reload } = useWorkspaces(enrollment === "done");
+  if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;
+  if (enrollment === "failed") {
+    return <EnrollmentGate onEnrolled={() => setEnrollment("done")} />;
+  }
+  if (state.status === "loading") return <Main><p role="status">Loading workspaces…</p></Main>;
   if (state.status === "unauthorized") return <EnrollmentGate onEnrolled={() => void reload()} />;
-  if (state.status === "error") return <p role="alert">{state.message}</p>;
+  if (state.status === "error") return <Main><p role="alert">{state.message}</p></Main>;
   const target = selectInitialRoute(state.payload);
   if (!target) {
     return (
-      <main>
+      <Main>
         <h1>No workspace available</h1>
         <p>There is no pane to open yet. Try again shortly.</p>
         <button type="button" onClick={() => void reload()}>
           Reload workspaces
         </button>
-      </main>
+      </Main>
     );
   }
   return <Navigate to={target} replace />;
 }
 
-function PaneRoute() {
+function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
   const { workspaceId, tabId, paneId } = useParams();
-  const { state, reload } = useWorkspaces();
-  if (state.status === "loading") return <p role="status">Loading workspaces…</p>;
+  const { state, reload } = useWorkspaces(enrollment === "done");
+  if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;
+  if (enrollment === "failed") {
+    return <EnrollmentGate onEnrolled={() => setEnrollment("done")} />;
+  }
+  if (state.status === "loading") return <Main><p role="status">Loading workspaces…</p></Main>;
   if (state.status === "unauthorized") return <EnrollmentGate onEnrolled={() => void reload()} />;
-  if (state.status === "error") return <p role="alert">{state.message}</p>;
-  if (!workspaceId || !tabId || !paneId) return <p role="alert">Incomplete route.</p>;
+  if (state.status === "error") return <Main><p role="alert">{state.message}</p></Main>;
+  if (!workspaceId || !tabId || !paneId) return <Main><p role="alert">Incomplete route.</p></Main>;
 
+  // useParams already decodes each segment (react-router decodes per segment);
+  // routeState matches on the raw herdr ids, unchanged.
   const result = routeState(state.payload, { workspaceId, tabId, paneId });
   if (result.error) {
     const first = selectInitialRoute(state.payload);
     return (
-      <main>
+      <Main>
         <h1>{result.error}</h1>
         <p>
           The workspace, tab, or pane in this link no longer exists. Nothing was selected for you — pick a pane
@@ -74,28 +111,28 @@ function PaneRoute() {
         <button type="button" onClick={() => void reload()}>
           Reload workspaces
         </button>
-      </main>
+      </Main>
     );
   }
   return <WorkspaceShell payload={state.payload} pane={result.pane} />;
 }
 
 export default function App() {
+  const [enrollment, setEnrollment] = useEnrollmentBootstrap();
+  // Theme init runs before enrollment/workspace loading, like legacy boot.
+  useEffect(() => initTheme(), []);
   return (
     <BrowserRouter>
-      <a href="#main-content" className="skip-link">
-        Skip to main content
-      </a>
       <Routes>
-        <Route path="/" element={<HomeRoute />} />
-        <Route path="/w/:workspaceId/t/:tabId/p/:paneId" element={<PaneRoute />} />
+        <Route path="/" element={<HomeRoute enrollment={enrollment} setEnrollment={setEnrollment} />} />
+        <Route path="/w/:workspaceId/t/:tabId/p/:paneId" element={<PaneRoute enrollment={enrollment} setEnrollment={setEnrollment} />} />
         <Route
           path="*"
           element={
-            <main>
+            <Main>
               <h1>Page not found</h1>
               <Link to="/">Go to the first available pane</Link>
-            </main>
+            </Main>
           }
         />
       </Routes>

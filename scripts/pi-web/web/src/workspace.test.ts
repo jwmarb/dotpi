@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { WorkspacePayload, WorkspacePane } from "./types";
-import { cwdBasename, groupRail, paneRoute, routeState, selectInitialRoute } from "./workspace";
+import { attentionEntries, cwdBasename, decodeRouteSegment, firstPaneInTab, groupRail, paneRoute, parsePaneRoute, routeState, selectInitialRoute } from "./workspace";
 
 const controls = {
   prompt: { allowed: true, reason: "" },
@@ -54,13 +54,12 @@ const payload: WorkspacePayload = {
 
 describe("paneRoute / selectInitialRoute", () => {
   test("paneRoute builds the /w/:workspaceId/t/:tabId/p/:paneId form", () => {
-    expect(paneRoute({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" })).toBe("/w/w5/t/w5:t1/p/w5:p1");
+    expect(paneRoute({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" })).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1");
   });
 
   test("/ selects the first available pane", () => {
-    expect(selectInitialRoute(payload)).toBe("/w/w5/t/w5:t1/p/w5:p1");
+    expect(selectInitialRoute(payload)).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1");
   });
-
   test("selectInitialRoute returns undefined when there is no pane", () => {
     expect(selectInitialRoute({ panes: [] })).toBeUndefined();
   });
@@ -116,5 +115,60 @@ describe("cwdBasename / groupRail", () => {
     const t57 = rail.tabs.find((t) => t.tab.tabId === "w5:t57")!;
     expect(t57.pi.map((p) => p.pane)).toEqual(["w5:p65"]);
     expect(groupRail(payload, "w9")).toEqual({ tabs: [], orphans: [] });
+  });
+
+  test("kind is authoritative: role none + kind pi is Pi-only, kind unknown is neither Pi nor terminal", () => {
+    const kindPayload: WorkspacePayload = {
+      panes: [
+        pane({ pane: "w5:p10", tabId: "w5:t1", role: "none", kind: "pi", agentKind: "pi", label: "role-none pi" }),
+        pane({ pane: "w5:p11", tabId: "w5:t1", role: "parent", kind: "unknown", label: "unknown" }),
+        pane({ pane: "w5:p12", tabId: "w5:t1", role: "none", kind: "terminal", label: "term" }),
+      ],
+      tabs: [{ tabId: "w5:t1", workspaceId: "w5", focused: true }],
+    };
+    const rail = groupRail(kindPayload, "w5");
+    expect(rail.tabs[0]!.pi.map((p) => p.pane)).toEqual(["w5:p10"]);
+    expect(rail.tabs[0]!.terminals.map((p) => p.pane)).toEqual(["w5:p12"]);
+    expect(rail.tabs[0]!.unknown.map((p) => p.pane)).toEqual(["w5:p11"]);
+  });
+
+  test("attentionEntries rolls pending children up to their parent with a reason", () => {
+    const entries = attentionEntries({
+      panes: [
+        pane({ pane: "w5:p1", pending: false }),
+        pane({ pane: "w5:p65", tabId: "w5:t57", role: "child", ownerPane: "w5:p1", pending: true }),
+        pane({ pane: "w5:p2", tabId: "w5:t1", role: "parent", pending: true }),
+      ],
+    });
+    expect(entries).toEqual([
+      { pane: expect.objectContaining({ pane: "w5:p1" }), via: "child", pendingChildren: 1 },
+      { pane: expect.objectContaining({ pane: "w5:p2" }), via: "self", pendingChildren: 0 },
+    ]);
+  });
+});
+
+describe("route encoding and workspace-aware first pane", () => {
+  test("paneRoute percent-encodes each segment and round-trips through parsePaneRoute", () => {
+    const route = { workspaceId: "w 5", tabId: "w5:t/1", paneId: "w5:p 1" };
+    expect(paneRoute(route)).toBe("/w/w%205/t/w5%3At%2F1/p/w5%3Ap%201");
+    expect(parsePaneRoute(paneRoute(route))).toEqual(route);
+    expect(parsePaneRoute("/w/w5/t/w5:t1/p/w5:p1")).toEqual({ workspaceId: "w5", tabId: "w5:t1", paneId: "w5:p1" });
+    expect(parsePaneRoute("/nope")).toBeUndefined();
+  });
+
+  test("decodeRouteSegment decodes and falls back to raw on malformed input", () => {
+    expect(decodeRouteSegment("w5%3At1")).toBe("w5:t1");
+    expect(decodeRouteSegment("%bad")).toBe("%bad");
+  });
+
+  test("firstPaneInTab is workspace-aware when tabIds collide", () => {
+    const two: WorkspacePayload = {
+      panes: [
+        pane({ pane: "w5:p1", workspaceId: "w5", tabId: "shared" }),
+        pane({ pane: "w6:p1", workspaceId: "w6", tabId: "shared" }),
+      ],
+    };
+    expect(firstPaneInTab(two, "w6", "shared")?.pane).toBe("w6:p1");
+    expect(firstPaneInTab(two, "w5", "shared")?.pane).toBe("w5:p1");
   });
 });

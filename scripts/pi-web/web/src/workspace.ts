@@ -6,14 +6,27 @@
  */
 import type { SnapshotTab, WorkspacePayload, WorkspacePane, WorkspaceRoute } from "./types";
 
+export function decodeRouteSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+export function parsePaneRoute(path: string): WorkspaceRoute | undefined {
+  const m = /^\/w\/([^/]+)\/t\/([^/]+)\/p\/([^/]+)$/.exec(path);
+  if (!m) return undefined;
+  return { workspaceId: decodeRouteSegment(m[1]!), tabId: decodeRouteSegment(m[2]!), paneId: decodeRouteSegment(m[3]!) };
+}
+
 export function paneRoute(route: WorkspaceRoute): string {
-  return `/w/${route.workspaceId}/t/${route.tabId}/p/${route.paneId}`;
+  return `/w/${encodeURIComponent(route.workspaceId)}/t/${encodeURIComponent(route.tabId)}/p/${encodeURIComponent(route.paneId)}`;
 }
 
 export function paneRouteFor(pane: WorkspacePane): string {
   return paneRoute({ workspaceId: pane.workspaceId, tabId: pane.tabId, paneId: pane.pane });
 }
-
 export function selectInitialRoute(payload: WorkspacePayload): string | undefined {
   const first = payload.panes[0];
   return first ? paneRouteFor(first) : undefined;
@@ -51,8 +64,8 @@ export function tabsForWorkspace(payload: WorkspacePayload, workspaceId: string)
   return [...seen.values()];
 }
 
-export function firstPaneInTab(payload: WorkspacePayload, tabId: string): WorkspacePane | undefined {
-  return payload.panes.find((p) => p.tabId === tabId);
+export function firstPaneInTab(payload: WorkspacePayload, workspaceId: string, tabId: string): WorkspacePane | undefined {
+  return payload.panes.find((p) => p.workspaceId === workspaceId && p.tabId === tabId);
 }
 
 export function firstPaneInWorkspace(payload: WorkspacePayload, workspaceId: string): WorkspacePane | undefined {
@@ -76,6 +89,7 @@ export interface RailTabSection {
   tab: SnapshotTab;
   pi: WorkspacePane[];
   terminals: WorkspacePane[];
+  unknown: WorkspacePane[];
 }
 
 export interface RailGroups {
@@ -90,21 +104,36 @@ export function groupRail(payload: WorkspacePayload, workspaceId: string): RailG
     const inTab = scoped.filter((p) => p.tabId === tab.tabId && !orphanIds.has(p.pane));
     return {
       tab,
-      pi: inTab.filter((p) => p.kind === "pi" || (p.kind === "unknown" && p.role !== "none")),
-      terminals: inTab.filter((p) => p.kind === "terminal" || p.role === "none"),
+      pi: inTab.filter((p) => p.kind === "pi"),
+      terminals: inTab.filter((p) => p.kind === "terminal"),
+      unknown: inTab.filter((p) => p.kind === "unknown"),
     };
   });
   return { tabs, orphans: scoped.filter((p) => orphanIds.has(p.pane)) };
 }
 
+export interface AttentionEntry {
+  pane: WorkspacePane;
+  via: "self" | "child";
+  pendingChildren: number;
+}
+
+/** Parents awaiting attention, children rolled up — mirrors the legacy bell. */
+export function attentionEntries(payload: WorkspacePayload): AttentionEntry[] {
+  const entries: AttentionEntry[] = [];
+  for (const parent of payload.panes.filter((p) => p.role === "parent")) {
+    const pendingChildren = payload.panes.filter((c) => c.pending && c.role === "child" && c.ownerPane === parent.pane).length;
+    if (parent.pending) entries.push({ pane: parent, via: "self", pendingChildren });
+    else if (pendingChildren > 0) entries.push({ pane: parent, via: "child", pendingChildren });
+  }
+  return entries;
+}
+
 /** Parents only, children rolled up — mirrors the legacy bell count. */
 export function attentionCount(payload: WorkspacePayload): number {
-  return pendingParents(payload).length;
+  return attentionEntries(payload).length;
 }
 
 export function pendingParents(payload: WorkspacePayload): WorkspacePane[] {
-  const parents = payload.panes.filter((p) => p.role === "parent");
-  return parents.filter(
-    (p) => p.pending || payload.panes.some((c) => c.pending && c.role === "child" && c.ownerPane === p.pane),
-  );
+  return attentionEntries(payload).map((entry) => entry.pane);
 }

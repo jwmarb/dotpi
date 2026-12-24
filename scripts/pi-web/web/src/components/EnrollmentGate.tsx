@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { extractEnrollCode, stripEnrollHash } from "../enrollment";
 
 export interface EnrollmentGateProps {
   onEnrolled: () => void;
@@ -17,15 +18,15 @@ export function EnrollmentGate({ onEnrolled }: EnrollmentGateProps) {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const hash = window.location.hash;
-    if (!hash.startsWith("#enroll=")) {
+    const code = extractEnrollCode(window.location.hash);
+    if (code === undefined) {
       setOpen(true);
       return;
     }
-    const code = decodeURIComponent(hash.slice("#enroll=".length));
     // Strip first: the code must not remain visible in the address bar
-    // while the exchange is in flight.
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    // while the exchange is in flight. Decode and strip are both protected
+    // in enrollment.ts, so a malformed hash still strips and opens the gate.
+    stripEnrollHash();
     void attempt(code);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -54,9 +55,10 @@ export function EnrollmentGate({ onEnrolled }: EnrollmentGateProps) {
     void attempt(code);
   }
 
-  if (!open) return <p role="status">Enrolling this browser…</p>;
+  if (!open) return <main id="main-content" tabIndex={-1}><p role="status">Enrolling this browser…</p></main>;
   return (
-    <section aria-labelledby="gate-title" className="gate">
+    <main id="main-content" tabIndex={-1}>
+      <section aria-labelledby="gate-title" className="gate">
       <h1 id="gate-title">Enroll this browser</h1>
       <p>Paste the one-time enrollment code from the pi-web daemon:</p>
       <form onSubmit={submit}>
@@ -79,5 +81,6 @@ export function EnrollmentGate({ onEnrolled }: EnrollmentGateProps) {
         </button>
       </form>
     </section>
+    </main>
   );
 }

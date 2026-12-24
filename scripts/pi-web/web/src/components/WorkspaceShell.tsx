@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import type { WorkspacePayload, WorkspacePane } from "../types";
-import { attentionCount, cwdBasename, firstPaneInTab, firstPaneInWorkspace, groupRail, paneRouteFor, pendingParents, tabsForWorkspace } from "../workspace";
+import { attentionCount, attentionEntries, cwdBasename, firstPaneInTab, firstPaneInWorkspace, groupRail, isOrphan, paneRouteFor, tabsForWorkspace } from "../workspace";
 import { PaneStage } from "./PaneStage";
+import { ThemePicker } from "./ThemePicker";
 import { Sheet } from "./ui/sheet";
 
 export interface WorkspaceShellProps {
@@ -15,9 +16,10 @@ function PaneRow({ pane, active }: { pane: WorkspacePane; active: boolean }) {
   return (
     <li>
       <Link to={paneRouteFor(pane)} aria-current={active ? "page" : undefined}>
-        <span className={`status-dot status-${pane.status}`} aria-hidden="true" />
+        <span className={`status-dot status-${pane.status}${pane.pending ? " pending" : ""}`} aria-hidden="true" />
         <span>{pane.label || pane.name || pane.pane}</span>
         <span className="pane-status">{pane.status}</span>
+        {pane.pending && <span className="chip-wait">waiting for your answer</span>}
         {base && <span className="pane-cwd">{base}</span>}
         {pane.remote?.kind === "remote" && <span className="remote-chip">{pane.remote.host}</span>}
       </Link>
@@ -28,6 +30,7 @@ function PaneRow({ pane, active }: { pane: WorkspacePane; active: boolean }) {
 export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+
   const activeWorkspaceId = pane?.workspaceId ?? payload.focusedWorkspaceId ?? payload.panes[0]?.workspaceId ?? "";
   const workspaces: import("../types").SnapshotWorkspace[] = payload.workspaces?.length
     ? payload.workspaces
@@ -35,7 +38,24 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
   const tabs = tabsForWorkspace(payload, activeWorkspaceId);
   const rail = groupRail(payload, activeWorkspaceId);
   const count = attentionCount(payload);
-  const pending = pendingParents(payload);
+  const entries = attentionEntries(payload);
+
+  // Bell menu: Escape and outside clicks close it, like the legacy bell.
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setBellOpen(false);
+    };
+    const onClick = (event: MouseEvent) => {
+      if (!(event.target as Element).closest?.(".bell-wrap")) setBellOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onClick);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onClick);
+    };
+  }, [bellOpen]);
 
   return (
     <div className="workspace-shell">
@@ -62,8 +82,17 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
             })}
           </ul>
         </nav>
+        <ThemePicker />
         <div className="bell-wrap">
-          <button type="button" aria-haspopup="true" aria-expanded={bellOpen} aria-controls="bell-menu" aria-label="Sessions waiting for you" onClick={() => setBellOpen((v) => !v)}>
+          <button
+            type="button"
+            className={`bell${count > 0 ? " urgent" : ""}`}
+            aria-haspopup="true"
+            aria-expanded={bellOpen}
+            aria-controls="bell-menu"
+            aria-label={count > 0 ? `${count} session${count > 1 ? "s" : ""} waiting for you` : "No sessions waiting"}
+            onClick={() => setBellOpen((v) => !v)}
+          >
             🔔
             {count > 0 && (
               <span aria-label="Attention count" className="bell-count">
@@ -73,15 +102,23 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
           </button>
           {bellOpen && (
             <div id="bell-menu" role="menu" aria-label="Sessions waiting for you" className="bell-menu">
-              {pending.length === 0 ? (
+              {entries.length === 0 ? (
                 <p>No sessions are waiting.</p>
               ) : (
                 <ul>
-                  {pending.map((p) => (
-                    <li key={p.pane}>
-                      <Link to={paneRouteFor(p)}>{p.label || p.name || p.pane}</Link>
-                    </li>
-                  ))}
+                  {entries.map((entry) => {
+                    const via = entry.via === "self"
+                      ? "a questionnaire is open"
+                      : `${entry.pendingChildren} subagent${entry.pendingChildren > 1 ? "s" : ""} waiting`;
+                    return (
+                      <li key={entry.pane.pane}>
+                        <Link role="menuitem" to={paneRouteFor(entry.pane)} onClick={() => setBellOpen(false)}>
+                          <span className="name">{entry.pane.label || entry.pane.name || entry.pane.pane}</span>
+                          <span className="via">{via}</span>
+                        </Link>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -93,7 +130,7 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
         <nav aria-label="Tabs" className="tab-strip">
           <ul>
             {tabs.map((tab) => {
-              const target = firstPaneInTab(payload, tab.tabId);
+              const target = firstPaneInTab(payload, activeWorkspaceId, tab.tabId);
               return (
                 <li key={tab.tabId}>
                   {target ? (
@@ -135,6 +172,16 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
                   </ul>
                 </>
               )}
+              {section.unknown.length > 0 && (
+                <>
+                  <h3>Unknown</h3>
+                  <ul>
+                    {section.unknown.map((p) => (
+                      <PaneRow key={p.pane} pane={p} active={pane?.pane === p.pane} />
+                    ))}
+                  </ul>
+                </>
+              )}
             </section>
           ))}
           {rail.orphans.length > 0 && (
@@ -149,34 +196,52 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
           )}
         </aside>
 
-        <main id="main-content">
+        <main id="main-content" tabIndex={-1}>
           <PaneStage pane={pane} />
         </main>
       </div>
 
       <Sheet open={switcherOpen} onClose={() => setSwitcherOpen(false)} title="Switch workspace or tab">
         <nav aria-label="Workspace and tab switcher">
-          {workspaces.map((w) => (
-            <section key={w.workspaceId}>
-              <h3>{w.label ?? w.workspaceId}</h3>
-              <ul>
+          {workspaces.map((w) => {
+            const orphans = payload.panes.filter((p) => p.workspaceId === w.workspaceId && isOrphan(p, payload.panes));
+            return (
+              <section key={w.workspaceId}>
+                <h3>{w.label ?? w.workspaceId}</h3>
                 {tabsForWorkspace(payload, w.workspaceId).map((tab) => {
-                  const target = firstPaneInTab(payload, tab.tabId);
+                  const panesInTab = payload.panes.filter((p) => p.workspaceId === w.workspaceId && p.tabId === tab.tabId);
                   return (
-                    <li key={tab.tabId}>
-                      {target ? (
-                        <Link to={paneRouteFor(target)} onClick={() => setSwitcherOpen(false)}>
-                          {tab.tabId} — {tab.label ?? tab.tabId}
-                        </Link>
-                      ) : (
-                        <span>{tab.tabId}</span>
-                      )}
-                    </li>
+                    <div key={tab.tabId}>
+                      <h4>{tab.tabId} — {tab.label ?? tab.tabId}</h4>
+                      <ul>
+                        {panesInTab.map((p) => (
+                          <li key={p.pane}>
+                            <Link to={paneRouteFor(p)} onClick={() => setSwitcherOpen(false)}>
+                              {p.label || p.name || p.pane} ({tab.tabId} / {p.pane})
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   );
                 })}
-              </ul>
-            </section>
-          ))}
+                {orphans.length > 0 && (
+                  <>
+                    <h4>Orphans</h4>
+                    <ul>
+                      {orphans.map((p) => (
+                        <li key={p.pane}>
+                          <Link to={paneRouteFor(p)} onClick={() => setSwitcherOpen(false)}>
+                            {p.label || p.name || p.pane} ({p.pane})
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </section>
+            );
+          })}
         </nav>
       </Sheet>
     </div>

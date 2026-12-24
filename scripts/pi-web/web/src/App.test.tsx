@@ -106,7 +106,7 @@ describe("App routing and shell", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByRole("heading", { name: /stale-workspace/ })).toBeInTheDocument());
     expect(window.location.pathname).toBe("/w/w9/t/w9:t1/p/w9:p1");
-    expect(screen.getByRole("link", { name: /first available pane/i })).toHaveAttribute("href", "/w/w5/t/w5:t1/p/w5:p1");
+    expect(screen.getByRole("link", { name: /first available pane/i })).toHaveAttribute("href", "/w/w5/t/w5%3At1/p/w5%3Ap1");
   });
 
   test("non-Pi panes render only a minimal terminal placeholder", async () => {
@@ -125,7 +125,7 @@ describe("App routing and shell", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /switch workspace or tab/i })).toBeInTheDocument());
     await userEvent.click(screen.getByRole("button", { name: /switch workspace or tab/i }));
     expect(screen.getByRole("dialog", { name: /switch workspace or tab/i })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /w5:t57/ })).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /w5:t57/ }).length).toBeGreaterThan(0);
   });
 
   test("attention badge hides zero and appears for pending work", async () => {
@@ -188,5 +188,141 @@ describe("EnrollmentGate", () => {
     render(<EnrollmentGate onEnrolled={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/enrollment failed/i));
     expect(screen.getByLabelText(/one-time enrollment code/i)).toBeInTheDocument();
+  });
+  test("malformed #enroll=% strips the hash and opens the gate without throwing", async () => {
+    const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({ error: "bad" }) }));
+    window.history.pushState(null, "", "/#enroll=%");
+    render(<EnrollmentGate onEnrolled={vi.fn()} />);
+    await waitFor(() => expect(screen.getByLabelText(/one-time enrollment code/i)).toBeInTheDocument());
+    expect(replaceState).toHaveBeenCalled();
+    replaceState.mockRestore();
+  });
+});
+
+describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
+  test("#enroll exchange runs before /api/workspaces even on a child route with a valid cookie", async () => {
+    const order: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      order.push(url);
+      if (url === "/api/enroll") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => payload };
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1#enroll=CODE");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument());
+    expect(order).toEqual(["/api/enroll", "/api/workspaces"]);
+    expect(window.location.hash).toBe("");
+  });
+
+  test("enrollment is attempted even when /api/workspaces then fails with 500", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      seen.push(url);
+      if (url === "/api/enroll") return { ok: true, status: 200, json: async () => ({}) };
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }));
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1#enroll=CODE");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(seen).toEqual(["/api/enroll", "/api/workspaces"]);
+  });
+
+  test("kind pi with role none renders chat, kind unknown renders an explicit unknown state", async () => {
+    const kindPayload: WorkspacePayload = {
+      panes: [
+        pane({ pane: "w5:p10", role: "none", kind: "pi", agentKind: "pi", label: "role-none pi" }),
+        pane({ pane: "w5:p11", tabId: "w5:t1", role: "parent", kind: "unknown", label: "mystery" }),
+      ],
+      workspaces: [{ workspaceId: "w5", label: ".pi", focused: true }],
+      tabs: [{ tabId: "w5:t1", workspaceId: "w5", focused: true }],
+    };
+    mockWorkspaces(kindPayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p10");
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    cleanup();
+    mockWorkspaces(kindPayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p11");
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText("Unknown pane")).toBeInTheDocument());
+    expect(screen.queryByText(/Chat placeholder/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Terminal canvas")).not.toBeInTheDocument();
+  });
+
+  test("mobile sheet lists every pane, including non-first child, orphan, and terminal panes", async () => {
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /switch workspace or tab/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /switch workspace or tab/i }));
+    expect(screen.getAllByRole("link", { name: /worker sub-b545/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: /orphan/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: /Kanban/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: /w5:p65/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: /w5:p99/ }).length).toBeGreaterThan(0);
+  });
+
+  test("pending orphans show a waiting state and the bell lists menuitems with reasons", async () => {
+    const pendingOrphan: WorkspacePayload = {
+      ...payload,
+      panes: payload.panes.map((p) => (p.pane === "w5:p99" || p.pane === "w5:p65") ? { ...p, pending: true } : p),
+    };
+    mockWorkspaces(pendingOrphan);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("complementary", { name: "Workspace panes" })).toBeInTheDocument());
+    expect(screen.getAllByText(/waiting for your answer/i).length).toBeGreaterThan(0);
+    const bell = screen.getByRole("button", { name: /session.*waiting/i });
+    await userEvent.click(bell);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getAllByRole("menuitem").length).toBeGreaterThan(0);
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  test("bell aria-label reports the count, and zero is reported as none waiting", async () => {
+    mockWorkspaces({ ...singleTabPayload, panes: [pane({ pane: "w5:p1", pending: true })] });
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /1 session waiting/i })).toBeInTheDocument());
+  });
+
+  test("exactly one skip link and every main is id=main-content with tabIndex -1", async () => {
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument());
+    // App renders no skip link of its own: index.html owns the single one.
+    expect(screen.queryAllByRole("link", { name: /skip to main content/i })).toHaveLength(0);
+    const main = document.getElementById("main-content")!;
+    expect(main.tagName).toBe("MAIN");
+    expect(main.getAttribute("tabindex")).toBe("-1");
+  });
+
+  test("loading and stale mains also carry id=main-content", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    window.history.pushState(null, "", "/w/w9/t/w9:t1/p/w9:p1");
+    render(<App />);
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
+    cleanup();
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w9/t/w9:t1/p/w9:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: /stale-workspace/ })).toBeInTheDocument());
+    expect(document.getElementById("main-content")?.tagName).toBe("MAIN");
+  });
+
+  test("theme picker lists auto plus all 13 themes and persists a choice", async () => {
+    mockWorkspaces(singleTabPayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /color theme/i })).toBeInTheDocument());
+    const select = screen.getByRole("combobox", { name: /color theme/i }) as HTMLSelectElement;
+    expect(select.options).toHaveLength(14);
+    await userEvent.selectOptions(select, "pine");
+    expect(localStorage.getItem("pi-web.theme")).toBe("pine");
+    expect(document.documentElement.dataset.theme).toBe("pine");
   });
 });
