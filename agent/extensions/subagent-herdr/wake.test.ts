@@ -76,6 +76,8 @@ afterAll(() => {
 });
 
 import * as realHerdr from "./herdr.js";
+import * as realRunLifecycle from "./run-lifecycle.js";
+import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
 import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, type RunRecord } from "./rundir.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
@@ -151,6 +153,33 @@ mock.module("./prompt-readiness.js", () => ({
   }),
 }));
 
+
+// Invocation-order spy for `lifecycle.cancel`: the real lifecycle defers its
+// effect through `serialize`, so durable metadata lands after an abort even
+// when `lifecycle.cancel(rec)` is dispatched first. This transparent wrapper
+// records the *call itself*, in the same timeline as the abort signal, so a
+// test can prove dispatch order rather than completion order.
+const lifecycleState = {
+  order: [] as string[],
+};
+
+// Snapshot the real exports before registering the mock: `import * as`
+// namespaces are live, so `realRunLifecycle` itself resolves to the mock
+// once it is registered, and calling it from the factory would recurse.
+const realRunLifecycleExports = { ...realRunLifecycle };
+mock.module("./run-lifecycle.js", () => ({
+  ...realRunLifecycleExports,
+  createRunLifecycle: (effects: RunLifecycleEffects): RunLifecycle => {
+    const lifecycle = realRunLifecycleExports.createRunLifecycle(effects);
+    return {
+      ...lifecycle,
+      cancel: (rec: RunRecord) => {
+        lifecycleState.order.push(`lifecycle.cancel:${rec.runId}`);
+        return lifecycle.cancel(rec);
+      },
+    };
+  },
+}));
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -444,6 +473,7 @@ beforeEach(() => {
   readinessState.attach = async () => ({ ok: true });
   readinessState.wait = async () => ({ status: "ready" });
   readinessState.close = async () => undefined;
+  lifecycleState.order.length = 0;
 });
 
 afterEach(() => {
@@ -4748,6 +4778,7 @@ describe("the launch window (registered, pane not yet attached)", () => {
           "abort",
           () => {
             events.push(`abort:${paneId}:meta=${metaStatus()}`);
+            lifecycleState.order.push(`abort:${paneId}`);
             // Even if readiness races to resolve "ready" on the same tick as abort,
             // launchRegisteredRun must still cancel durably and never prompt.
             ready.open({ status: "ready" });
@@ -4778,6 +4809,17 @@ describe("the launch window (registered, pane not yet attached)", () => {
         expect(events).toContain("closePane:w9:pHC:meta=cancelled");
         expect(events).toContain("cancelDone:meta=cancelled");
         expect(events).toContain("spawnDone:meta=cancelled");
+        // Invocation order, not completion: `lifecycle.cancel` is
+        // serialize-deferred, so its durable effect lands after the abort
+        // regardless of dispatch order. The spy records the call itself, so
+        // reversing the two dispatch lines (abort first, then
+        // `lifecycle.cancel`) puts `abort:` before the first
+        // `lifecycle.cancel:` here and fails.
+        const cancelIdx = lifecycleState.order.indexOf(`lifecycle.cancel:${runId}`);
+        const abortIdx = lifecycleState.order.indexOf("abort:w9:pHC");
+        expect(cancelIdx).toBeGreaterThanOrEqual(0);
+        expect(abortIdx).toBeGreaterThanOrEqual(0);
+        expect(cancelIdx).toBeLessThan(abortIdx);
 
         const meta = readMetaOf(runId);
         expect(meta.status).toBe("cancelled");
