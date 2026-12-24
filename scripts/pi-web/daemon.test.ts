@@ -1259,3 +1259,60 @@ describe("ALERT (W6): the D1 webhook fires on herdr pushes — not only on GET /
 		}
 	});
 });
+
+describe("serve() wires the additive workspace API (Task 2)", () => {
+	const workspaceReply = (): SocketReply => ({
+		ok: true,
+		result: {
+			type: "session_snapshot",
+			snapshot: {
+				version: "0.9.3",
+				protocol: 22,
+				focused_workspace_id: "w5",
+				focused_tab_id: "w5:t57",
+				focused_pane_id: "w5:p65",
+				workspaces: [{ workspace_id: "w5", number: 1, label: ".pi", focused: true, pane_count: 3, active_tab_id: "w5:t57" }],
+				tabs: [
+					{ tab_id: "w5:t1", workspace_id: "w5", number: 1, label: "1", focused: false, pane_count: 2 },
+					{ tab_id: "w5:t57", workspace_id: "w5", number: 167, label: "worker sub-b545", focused: true, pane_count: 1 },
+				],
+				panes: [
+					{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent: "pi", agent_status: "idle", agent_session: { value: "C:\\x\\agent\\sessions\\s.jsonl" } },
+					{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", label: "Kanban", agent_status: "unknown" },
+					{ pane_id: "w5:p65", workspace_id: "w5", tab_id: "w5:t57", label: "worker sub-b545", agent: "pi", agent_status: "working", agent_session: { value: "C:\\x\\agent\\subagent-runs\\sub-b545\\s.jsonl" } },
+				],
+			},
+		},
+	});
+
+	test("GET /api/workspaces projects workspaces/tabs/panes; POST is 404; /api/sessions keeps its row keys", async () => {
+		await withDaemon({ snapshots: [workspaceReply()] }, async (app) => {
+			expect(app.extensions).toHaveLength(1);
+			const token = app.token()!;
+			const bearer = { authorization: `Bearer ${token}` };
+			const fakeServer = { timeout: () => undefined };
+
+			const res = await createApp(app)(new Request("http://h/api/workspaces", { headers: bearer }), fakeServer);
+			expect(res.status).toBe(200);
+			const body = await res.json() as { workspaces: unknown[]; tabs: { tabId: string; label?: string }[]; panes: { pane: string; workspaceId: string; tabId: string; kind: string }[] };
+			expect(body.workspaces).toEqual([{ workspaceId: "w5", number: 1, label: ".pi", focused: true, paneCount: 3, activeTabId: "w5:t57" }]);
+			expect(body.tabs.find((t) => t.tabId === "w5:t57")?.label).toBe("worker sub-b545");
+			expect(body.panes.map((p) => [p.pane, p.workspaceId, p.tabId, p.kind])).toEqual([
+				["w5:p1", "w5", "w5:t1", "pi"],
+				["w5:p61", "w5", "w5:t1", "terminal"],
+				["w5:p65", "w5", "w5:t57", "pi"],
+			]);
+
+			const post = await createApp(app)(new Request("http://h/api/workspaces", { method: "POST", headers: bearer, body: "{}" }), fakeServer);
+			expect(post.status).toBe(404);
+
+			const sessions = (await app.sessions()) as { panes: Record<string, unknown>[] };
+			expect(sessions.panes.map((r) => r.pane)).toEqual(["w5:p1", "w5:p61", "w5:p65"]);
+			for (const row of sessions.panes) {
+				expect("workspaceId" in row).toBe(false);
+				expect("tabId" in row).toBe(false);
+				expect("kind" in row).toBe(false);
+			}
+		});
+	});
+});

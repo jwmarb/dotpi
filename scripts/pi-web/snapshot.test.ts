@@ -17,7 +17,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { normalizeAgentStatus, readPane, readSnapshot, snapshotFromReply } from "./snapshot.js";
+import { normalizeAgentStatus, readPane, readSnapshot, readTab, readWorkspace, snapshotFromReply } from "./snapshot.js";
 
 const fixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "snapshot.json"), "utf8"));
 
@@ -85,6 +85,59 @@ describe("readPane / readSnapshot — the captured wire shape", () => {
 	test("a status outside the enum normalises on read", () => {
 		const p = readPane({ pane_id: "w5:p1", agent_status: "waiting" });
 		expect(p!.status).toBe("unknown");
+	});
+});
+
+
+describe("readWorkspace / readTab — the captured workspaces and tabs", () => {
+	test("the capture parses the workspace and tabs", () => {
+		const snapshot = readSnapshot(fixture.reply.result.snapshot)!;
+		expect(snapshot.workspaces).toEqual([
+			{ workspaceId: "w5", number: 1, label: ".pi", focused: true, paneCount: 3, activeTabId: "w5:t57" },
+		]);
+		const tab = snapshot.tabs!.find((t) => t.tabId === "w5:t57")!;
+		expect(tab).toEqual({ tabId: "w5:t57", workspaceId: "w5", number: 167, label: "worker sub-b545", focused: true, paneCount: 1 });
+		expect(snapshot.tabs!.find((t) => t.tabId === "w5:t1")!.label).toBe("1");
+	});
+
+	test("readWorkspace / readTab parse one entry each", () => {
+		expect(readWorkspace({ workspace_id: "w5", number: 1, label: ".pi", focused: true, pane_count: 3, active_tab_id: "w5:t57" })).toEqual({
+			workspaceId: "w5",
+			number: 1,
+			label: ".pi",
+			focused: true,
+			paneCount: 3,
+			activeTabId: "w5:t57",
+		});
+		expect(readTab({ tab_id: "w5:t57", workspace_id: "w5", number: 167, label: "worker sub-b545", focused: true, pane_count: 1 })).toEqual({
+			tabId: "w5:t57",
+			workspaceId: "w5",
+			number: 167,
+			label: "worker sub-b545",
+			focused: true,
+			paneCount: 1,
+		});
+	});
+
+	test("malformed workspace/tab entries are skipped, never thrown", () => {
+		expect(readWorkspace(null)).toBeUndefined();
+		expect(readWorkspace("w5")).toBeUndefined();
+		expect(readWorkspace({ number: 1 })).toBeUndefined(); // no workspace_id
+		expect(readTab(null)).toBeUndefined();
+		expect(readTab({ workspace_id: "w5" })).toBeUndefined(); // no tab_id
+		const snapshot = readSnapshot({
+			panes: [],
+			workspaces: [null, 1, "x", { workspace_id: "w5", focused: true }, { number: 2 }],
+			tabs: [null, { tab_id: "w5:t1", workspace_id: "w5", focused: false }, { workspace_id: "w5" }],
+		});
+		expect(snapshot!.workspaces).toEqual([{ workspaceId: "w5", focused: true }]);
+		expect(snapshot!.tabs).toEqual([{ tabId: "w5:t1", workspaceId: "w5", focused: false }]);
+	});
+
+	test("absent workspaces/tabs stay undefined, not empty", () => {
+		const snapshot = readSnapshot({ panes: [] });
+		expect(snapshot!.workspaces).toBeUndefined();
+		expect(snapshot!.tabs).toBeUndefined();
 	});
 });
 

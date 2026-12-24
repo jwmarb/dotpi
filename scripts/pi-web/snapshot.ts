@@ -86,7 +86,29 @@ export interface Snapshot {
 	focusedTabId?: string;
 	focusedPaneId?: string;
 	panes: SnapshotPane[];
+	workspaces?: SnapshotWorkspace[];
+	tabs?: SnapshotTab[];
 }
+/** A workspace, as the daemon's tree needs it. */
+export interface SnapshotWorkspace {
+	workspaceId: string;
+	number?: number;
+	label?: string;
+	focused: boolean;
+	paneCount?: number;
+	activeTabId?: string;
+}
+
+/** A tab, as the daemon's tree needs it. */
+export interface SnapshotTab {
+	tabId: string;
+	workspaceId: string;
+	number?: number;
+	label?: string;
+	focused: boolean;
+	paneCount?: number;
+}
+
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value)
@@ -123,6 +145,38 @@ export function readPane(value: unknown): SnapshotPane | undefined {
 	};
 }
 
+/** One workspace record; `undefined` when it has no usable `workspace_id`. */
+export function readWorkspace(value: unknown): SnapshotWorkspace | undefined {
+	const rec = asRecord(value);
+	if (!rec) return undefined;
+	const workspaceId = str(rec, "workspace_id");
+	if (!workspaceId) return undefined;
+	return {
+		workspaceId,
+		number: num(rec, "number"),
+		label: str(rec, "label"),
+		focused: rec.focused === true,
+		paneCount: num(rec, "pane_count"),
+		activeTabId: str(rec, "active_tab_id"),
+	};
+}
+
+/** One tab record; `undefined` when it has no usable `tab_id` or `workspace_id`. */
+export function readTab(value: unknown): SnapshotTab | undefined {
+	const rec = asRecord(value);
+	if (!rec) return undefined;
+	const tabId = str(rec, "tab_id");
+	const workspaceId = str(rec, "workspace_id");
+	if (!tabId || !workspaceId) return undefined;
+	return {
+		tabId,
+		workspaceId,
+		number: num(rec, "number"),
+		label: str(rec, "label"),
+		focused: rec.focused === true,
+		paneCount: num(rec, "pane_count"),
+	};
+}
 /**
  * The snapshot object herdr sends as `result.snapshot` (protocol §4.1).
  * `undefined` for anything that is not one — callers treat that as "no
@@ -136,6 +190,12 @@ export function readSnapshot(value: unknown): Snapshot | undefined {
 		const pane = readPane(p);
 		if (pane) panes.push(pane);
 	}
+	const workspaces = Array.isArray(rec.workspaces)
+		? rec.workspaces.flatMap((w) => { const parsed = readWorkspace(w); return parsed ? [parsed] : []; })
+		: undefined;
+	const tabs = Array.isArray(rec.tabs)
+		? rec.tabs.flatMap((t) => { const parsed = readTab(t); return parsed ? [parsed] : []; })
+		: undefined;
 	return {
 		version: str(rec, "version"),
 		protocol: num(rec, "protocol"),
@@ -143,6 +203,8 @@ export function readSnapshot(value: unknown): Snapshot | undefined {
 		focusedTabId: str(rec, "focused_tab_id"),
 		focusedPaneId: str(rec, "focused_pane_id"),
 		panes,
+		...(workspaces === undefined ? {} : { workspaces }),
+		...(tabs === undefined ? {} : { tabs }),
 	};
 }
 

@@ -1,0 +1,139 @@
+/**
+ * Tests for scripts/pi-web/additional-api.ts — the additive workspace API.
+ *
+ * The extension runs only after the auth gate and after the built-in routes
+ * (http.ts's seam), so: no token ⇒ 401 without the dep running, bearer ⇒ 200,
+ * POST ⇒ 404 (only GET is implemented), and `/api/sessions` keeps its exact
+ * old row key set.
+ *
+ * Run from the repo root: `bun test scripts/pi-web/additional-api.test.ts`
+ */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { createApp, ReplayRing } from "./http.js";
+import type { AppDeps, BunServerLike, Controls } from "./http.js";
+import { buildSessionsPayload } from "./daemon.js";
+import type { SessionRow } from "./daemon.js";
+import { snapshotFromReply } from "./snapshot.js";
+import { createAdditionalApi } from "./additional-api.js";
+import type { WorkspacePayload } from "./workspace.js";
+
+const TOKEN = "0123456789abcdef0123456789abcdef";
+
+const fakeServer = (): BunServerLike => ({ timeout: () => undefined });
+const bearer = (t: string): HeadersInit => ({ authorization: `Bearer ${t}` });
+
+const controls: Controls = {
+	prompt: async () => ({ ok: true }),
+	answer: async () => ({ ok: true }),
+	cancel: async () => ({ ok: true }),
+	abort: async () => ({ ok: true }),
+	setModel: async () => ({ ok: true }),
+	setThinking: async () => ({ ok: true }),
+	startSession: async () => ({ ok: true }),
+	stopSession: async () => ({ ok: true }),
+};
+
+function makeDeps(workspace: WorkspacePayload, calls: { workspace: number }): AppDeps {
+	return {
+		token: () => TOKEN,
+		trust: "mesh",
+		sessions: async () => ({ panes: [{ pane: "w1:p1" }] }),
+		transcript: async (session: string) => ({ session, entries: [] }),
+		paneState: async () => ({ status: "idle", pending: false }),
+		controls,
+		events: {
+			subscribe: () => () => {},
+			ring: new ReplayRing(200),
+		},
+		exchangeCode: () => ({ ok: false, reason: "invalid code" }),
+		health: () => ({ daemonVersion: "1.2.3", webhookFailures: 0 }),
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => {
+					calls.workspace++;
+					return workspace;
+				},
+			}),
+		],
+	};
+}
+
+const payload: WorkspacePayload = {
+	version: "0.9.3",
+	protocol: 22,
+	focusedWorkspaceId: "w5",
+	workspaces: [{ workspaceId: "w5", number: 1, label: ".pi", focused: true, paneCount: 3, activeTabId: "w5:t57" }],
+	tabs: [{ tabId: "w5:t57", workspaceId: "w5", number: 167, label: "worker sub-b545", focused: true, paneCount: 1 }],
+	panes: [
+		{
+			pane: "w5:p1",
+			status: "idle",
+			role: "parent",
+			label: "",
+			name: "",
+			cwd: "C:\\x",
+			sessionPath: "s.jsonl",
+			pending: false,
+			modalDisabled: false,
+			busy: { busy: false, reason: "idle", queueDepth: 0 },
+			controls: {} as SessionRow["controls"],
+			workspaceId: "w5",
+			tabId: "w5:t1",
+			kind: "pi",
+		},
+	],
+};
+
+describe("GET /api/workspaces — additive, authenticated", () => {
+	test("no token ⇒ 401 and the workspace dep never runs", async () => {
+		const calls = { workspace: 0 };
+		const res = await createApp(makeDeps(payload, calls))(new Request("http://h/api/workspaces"), fakeServer());
+		expect(res.status).toBe(401);
+		expect(calls.workspace).toBe(0);
+	});
+
+	test("bearer ⇒ 200 with the workspace payload", async () => {
+		const calls = { workspace: 0 };
+		const res = await createApp(makeDeps(payload, calls))(new Request("http://h/api/workspaces", { headers: bearer(TOKEN) }), fakeServer());
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual(payload);
+		expect(calls.workspace).toBe(1);
+	});
+
+	test("POST /api/workspaces ⇒ 404 (only GET is implemented)", async () => {
+		const calls = { workspace: 0 };
+		const res = await createApp(makeDeps(payload, calls))(
+			new Request("http://h/api/workspaces", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({}) }),
+			fakeServer(),
+		);
+		expect(res.status).toBe(404);
+		expect(calls.workspace).toBe(0);
+	});
+});
+
+describe("/api/sessions — unchanged by the workspace API", () => {
+	test("the old row key set is exact: parent/kanban have no ownerPane, child adds only ownerPane", async () => {
+		const fixture = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "snapshot.json"), "utf8"));
+		const snapshot = snapshotFromReply({ ok: true, result: fixture.reply.result })!;
+		const built = await buildSessionsPayload(snapshot.panes, {
+			metaFor: (runId) =>
+				runId === "sub-b545"
+					? ({ runId, agent: "worker", task: "t", cwd: "C:\\x", status: "running", startedAt: 0, ownerPane: "w5:p1" } as never)
+					: undefined,
+			questionnaireOf: async () => ({ pending: false, modalDisabled: false }),
+			busyInfo: () => ({ busy: false, reason: "idle", queueDepth: 0 }),
+			observe: () => {},
+		});
+		const CONTRACT_FIELDS = ["pane", "status", "role", "label", "name", "cwd", "sessionPath", "pending", "modalDisabled", "busy", "controls"];
+		const parent = built.panes.find((r) => r.pane === "w5:p1")!;
+		const kanban = built.panes.find((r) => r.pane === "w5:p61")!;
+		const child = built.panes.find((r) => r.pane === "w5:p65")!;
+		expect(Object.keys(parent).sort()).toEqual([...CONTRACT_FIELDS].sort());
+		expect(Object.keys(kanban).sort()).toEqual([...CONTRACT_FIELDS].sort());
+		expect(Object.keys(child).sort()).toEqual([...CONTRACT_FIELDS, "ownerPane"].sort());
+		expect(built.panes.map((r) => r.pane)).toEqual(["w5:p1", "w5:p61", "w5:p65"]);
+	});
+});

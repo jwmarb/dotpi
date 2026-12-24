@@ -47,6 +47,9 @@ import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 import { agentDir } from "../../agent/extensions/lib/layout.js";
 import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
+import { createAdditionalApi } from "./additional-api.js";
+import { projectWorkspace } from "./workspace.js";
+
 import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
 import { activeBranch, capTail, compactionBoundaryIndex } from "./branch.js";
 import { loadConfig, resolveBind } from "./config.js";
@@ -910,33 +913,36 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		void refresh();
 	});
 
+	/** The sessions payload build, shared by /api/sessions and /api/workspaces so the two cannot drift. */
+	const sessionsPayload = async (): Promise<{ panes: SessionRow[] }> => {
+		await refresh();
+		// D3's attribution rides the payload: a child pane carries `ownerPane`
+		// (the live parent's pane id) when its run record names one — read
+		// through the run-dir's ONE parser, the seam sessions.ts expects.
+		return buildSessionsPayload(snapshot.panes, {
+			metaFor: runMetaFor,
+			questionnaireOf: async (paneId) => {
+				// ONE branch read per pane feeds both D6 signals (#6):
+				// pending, and the bridge's unproven latch — registerBridge
+				// evicts spent latches on the same read.
+				const pending = await pendingQuestionnaireOf(paneId);
+				const bridge = registerBridge(paneId, pending);
+				return { pending: pending !== null, modalDisabled: bridge?.modalDisabled() ?? false };
+			},
+			busyInfo: (paneId) => queue.busyInfo(paneId),
+			observe: (observation) => {
+				// D1's alert: the observation the webhook keys on, parent-rolled-up.
+				void webhook.observe(observation);
+			},
+		});
+	};
+
 	const app: AppDeps = {
 		// W4: re-read per request, so `pi-web token --rotate` revokes the old token
 		// against a RUNNING daemon instead of waiting for a restart.
 		token: currentToken,
 		trust: config.trust,
-		sessions: async () => {
-			await refresh();
-			// D3's attribution rides the payload: a child pane carries `ownerPane`
-			// (the live parent's pane id) when its run record names one — read
-			// through the run-dir's ONE parser, the seam sessions.ts expects.
-			return buildSessionsPayload(snapshot.panes, {
-				metaFor: runMetaFor,
-				questionnaireOf: async (paneId) => {
-					// ONE branch read per pane feeds both D6 signals (#6):
-					// pending, and the bridge's unproven latch — registerBridge
-					// evicts spent latches on the same read.
-					const pending = await pendingQuestionnaireOf(paneId);
-					const bridge = registerBridge(paneId, pending);
-					return { pending: pending !== null, modalDisabled: bridge?.modalDisabled() ?? false };
-				},
-				busyInfo: (paneId) => queue.busyInfo(paneId),
-				observe: (observation) => {
-					// D1's alert: the observation the webhook keys on, parent-rolled-up.
-					void webhook.observe(observation);
-				},
-			});
-		},
+		sessions: async () => sessionsPayload(),
 		transcript: async (session) => {
 			const pane = snapshot.panes.find((p) => p.paneId === session || p.name === session || p.sessionPath === session);
 			if (!pane?.sessionPath) return { error: "not-found", session };
@@ -962,6 +968,14 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		},
 		health: () => ({ daemonVersion: DAEMON_VERSION, webhookFailures: webhook.failures() }),
 		log,
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => {
+					const { panes } = await sessionsPayload();
+					return projectWorkspace(snapshot, panes);
+				},
+			}),
+		],
 	};
 
 	const running = (seams.startServer ?? startServer)({ config, app, webRoot: webDistDir(), log });
