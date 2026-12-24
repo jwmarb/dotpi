@@ -196,3 +196,27 @@ describe("classifyWorkspacePane — pi / terminal / unknown", () => {
 		expect(classifyWorkspacePane(pane({ agentKind: "pi" }), row({ role: "parent" }))).toBe("unknown");
 	});
 });
+
+describe("projectWorkspace — remoteStatusFor seam (Task 6)", () => {
+	test("attaches remote only for session-bearing panes, and only when the seam returns a status", async () => {
+		const payload = projectWorkspace(snapshot, await fixtureRows(), (pane) =>
+			pane.paneId === "w5:p1" ? { kind: "remote", host: "eagle", state: "ready", liveSessions: 1, here: true } : undefined,
+		);
+		const parent = payload.panes.find((p) => p.pane === "w5:p1")!;
+		expect(parent.remote).toEqual({ kind: "remote", host: "eagle", state: "ready", liveSessions: 1, here: true });
+		for (const p of payload.panes.filter((x) => x.pane !== "w5:p1")) {
+			expect("remote" in p).toBe(false);
+		}
+	});
+
+	test("an unknown status is attached for a session-bearing pane; without the seam no pane carries remote", async () => {
+		const withSeam = projectWorkspace(snapshot, await fixtureRows(), () => ({ kind: "unknown", reason: "unrecoverable" }));
+		const parent = withSeam.panes.find((p) => p.pane === "w5:p1")!;
+		expect(parent.remote).toEqual({ kind: "unknown", reason: "unrecoverable" });
+		const side = withSeam.panes.find((p) => p.pane === "w5:p61")!;
+		expect("remote" in side).toBe(false);
+
+		const without = projectWorkspace(snapshot, await fixtureRows());
+		for (const p of without.panes) expect("remote" in p).toBe(false);
+	});
+});

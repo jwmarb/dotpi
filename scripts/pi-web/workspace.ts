@@ -12,6 +12,7 @@
  * @module scripts/pi-web/workspace
  */
 import type { SessionRow } from "./daemon.js";
+import type { RemoteStatus } from "./remote-status.js";
 import type { Snapshot, SnapshotPane } from "./snapshot.js";
 
 export type WorkspaceKind = "pi" | "terminal" | "unknown";
@@ -22,6 +23,8 @@ export interface WorkspacePane extends SessionRow {
 	terminalId?: string;
 	agentKind?: string;
 	kind: WorkspaceKind;
+	/** Remote status, when the optional seam supplies one for a session-bearing pane. */
+	remote?: RemoteStatus;
 }
 
 export type WorkspacePayload = Omit<Snapshot, "panes"> & { panes: WorkspacePane[] };
@@ -48,13 +51,14 @@ export function classifyWorkspacePane(pane: SnapshotPane, row: SessionRow): Work
  * router can resolve, so unroutable rows are dropped rather than faked.
  * Routable rows keep their order and every existing `SessionRow` field.
  */
-export function projectWorkspace(snapshot: Snapshot, rows: readonly SessionRow[]): WorkspacePayload {
+export function projectWorkspace(snapshot: Snapshot, rows: readonly SessionRow[], remoteStatusFor?: (pane: SnapshotPane) => RemoteStatus | undefined): WorkspacePayload {
 	const { panes: _panes, ...meta } = snapshot;
 	const byId = new Map(snapshot.panes.map((pane) => [pane.paneId, pane]));
 	const panes: WorkspacePane[] = [];
 	for (const row of rows) {
 		const pane = byId.get(row.pane);
 		if (!pane || !pane.workspaceId || !pane.tabId) continue;
+		const remote = remoteStatusFor && pane.sessionPath ? remoteStatusFor(pane) : undefined;
 		panes.push({
 			...row,
 			workspaceId: pane.workspaceId,
@@ -62,6 +66,7 @@ export function projectWorkspace(snapshot: Snapshot, rows: readonly SessionRow[]
 			...(pane.terminalId === undefined ? {} : { terminalId: pane.terminalId }),
 			...(pane.agentKind === undefined ? {} : { agentKind: pane.agentKind }),
 			kind: classifyWorkspacePane(pane, row),
+			...(remote === undefined ? {} : { remote }),
 		});
 	}
 	return { ...meta, panes };

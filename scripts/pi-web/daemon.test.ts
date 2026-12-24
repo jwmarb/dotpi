@@ -2009,3 +2009,68 @@ describe("serve() wires the terminal transport (Task 5)", () => {
 		});
 	});
 });
+
+describe("serve() wires read-only files and remote status (Task 6)", () => {
+	const tagLine = (tag: Record<string, unknown>): string =>
+		JSON.stringify({ type: "custom", customType: "pi-session-env", data: tag }) + "\n";
+
+	test("a local-tagged session shows remote local and files list/read work; unauthenticated is 401", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-files-daemon-"));
+		try {
+			const sessionFile = join(dir, "s.jsonl");
+			writeFileSync(sessionFile, tagLine({ env: "local", at: "2026-12-24T00:00:00.000Z" }), "utf8");
+			writeFileSync(join(dir, "hello.txt"), "hello\n", "utf8");
+			const reply = snapshotReply([
+				{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent: "pi", agent_status: "idle", cwd: dir, agent_session: { value: sessionFile } },
+			]);
+			await withDaemon({ snapshots: [reply] }, async (app) => {
+				const token = app.token()!;
+				const bearer = { authorization: `Bearer ${token}` };
+				const fakeServer = { timeout: () => undefined };
+
+				const ws = await createApp(app)(new Request("http://h/api/workspaces", { headers: bearer }), fakeServer);
+				expect(ws.status).toBe(200);
+				const wsBody = await ws.json() as { panes: { pane: string; remote?: unknown }[] };
+				expect(wsBody.panes.find((p) => p.pane === "w5:p1")?.remote).toEqual({ kind: "local" });
+
+				const list = await createApp(app)(new Request("http://h/api/files/list?pane=w5:p1", { headers: bearer }), fakeServer);
+				expect(list.status).toBe(200);
+				expect((await list.json() as { entries: { name: string }[] }).entries.map((e) => e.name)).toContain("hello.txt");
+
+				const read = await createApp(app)(new Request(`http://h/api/files/read?pane=w5:p1&path=hello.txt`, { headers: bearer }), fakeServer);
+				expect(read.status).toBe(200);
+				expect((await read.json() as { text: string }).text).toBe("hello\n");
+
+				expect((await createApp(app)(new Request("http://h/api/files/list?pane=w5:p1"), fakeServer)).status).toBe(401);
+				expect((await createApp(app)(new Request("http://h/api/files/list?pane=w5:p1", { method: "POST", headers: bearer, body: "{}" }), fakeServer)).status).toBe(404);
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("an untagged session shows unknown/unrecoverable and files refuse without a local fallback", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-files-daemon-"));
+		try {
+			const sessionFile = join(dir, "s.jsonl");
+			writeFileSync(sessionFile, "", "utf8");
+			writeFileSync(join(dir, "hello.txt"), "hello\n", "utf8");
+			const reply = snapshotReply([
+				{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", agent: "pi", agent_status: "idle", cwd: dir, agent_session: { value: sessionFile } },
+			]);
+			await withDaemon({ snapshots: [reply] }, async (app) => {
+				const token = app.token()!;
+				const bearer = { authorization: `Bearer ${token}` };
+				const fakeServer = { timeout: () => undefined };
+				const ws = await createApp(app)(new Request("http://h/api/workspaces", { headers: bearer }), fakeServer);
+				const wsBody = await ws.json() as { panes: { pane: string; remote?: unknown }[] };
+				expect(wsBody.panes.find((p) => p.pane === "w5:p1")?.remote).toEqual({ kind: "unknown", reason: "unrecoverable" });
+				const list = await createApp(app)(new Request("http://h/api/files/list?pane=w5:p1", { headers: bearer }), fakeServer);
+				expect(list.status).toBe(422);
+				expect(await list.json()).toMatchObject({ error: "remote-unknown" });
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

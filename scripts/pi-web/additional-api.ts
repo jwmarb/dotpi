@@ -5,7 +5,9 @@
  * routes (`http.ts`'s `ApiExtension` seam), so it can never shadow an
  * existing endpoint. This module owns `GET /api/workspaces` plus the
  * Task 5 terminal transport (`POST /api/terminal/input`,
- * `POST /api/terminal/create`, `GET /api/terminal/read`). Terminal
+ * `POST /api/terminal/create`, `GET /api/terminal/read`) and the Task 6
+ * read-only file routes (`GET /api/files/list`, `GET /api/files/read`).
+ * Terminal
  * routes deliberately bypass the Pi D10 matrix: they are not in
  * `http.ts`'s `CONTROL_ROUTES`, and non-Pi input must never be gated
  * by a Pi pane's state. Anything else returns `undefined` and falls
@@ -16,6 +18,7 @@
 import { badRequest, json } from "./http.js";
 import type { ApiExtension, ControlResult } from "./http.js";
 import type { TerminalInputBody, TerminalRead, TerminalReadSource } from "./terminal.js";
+import type { FileAdapter } from "./files.js";
 import type { WorkspacePayload } from "./workspace.js";
 
 export interface AdditionalApiDeps {
@@ -30,7 +33,8 @@ export interface AdditionalApiDeps {
 	attachTerminalOutput?(paneId: string): void;
 	/** Whether a pane is a pure terminal pane (role `none`, session-less, non-Pi). When supplied, input/read refuse non-pure panes before their deps run. */
 	isPureTerminalPane?(paneId: string): Promise<boolean>;
-
+	/** Read-only file adapter (files.ts). Resolves the pane through `workspace()`; no write route exists. */
+	files?: FileAdapter;
 }
 const READ_SOURCES: ReadonlySet<string> = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
 
@@ -47,6 +51,15 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 function thrownError(err: unknown): Response {
 	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "terminal-failed";
 	return json(422, { error: code, reason: err instanceof Error ? err.message : "terminal operation failed" });
+}
+
+/** A thrown file-adapter error maps by code: containment 403, non-Pi 404, missing 404, the rest 422. */
+function filesError(err: unknown): Response {
+	const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "files-failed";
+	const reason = err instanceof Error ? err.message : "file operation failed";
+	if (code === "path-outside-root") return json(403, { error: code, reason });
+	if (code === "not-pi-pane" || code === "not-found") return json(404, { error: code, reason });
+	return json(422, { error: code, reason });
 }
 
 export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
@@ -116,7 +129,19 @@ export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 				if (source === "recent_unwrapped") deps.attachTerminalOutput?.(paneId);
 				return json(200, read);
 			}
-
+			if ((path === "/api/files/list" || path === "/api/files/read") && req.method === "GET") {
+				if (!deps.files) return undefined;
+				const paneId = url.searchParams.get("pane") ?? "";
+				if (!paneId) return badRequest("missing ?pane=");
+				const relative = url.searchParams.get("path") ?? url.searchParams.get("relative") ?? "";
+				const pane = (await deps.workspace()).panes.find((p) => p.pane === paneId);
+				if (!pane) return json(404, { error: "pane-not-found", reason: `pane ${paneId} not found` });
+				try {
+					return json(200, path === "/api/files/list" ? await deps.files.list(pane, relative) : await deps.files.read(pane, relative));
+				} catch (err) {
+					return filesError(err);
+				}
+			}
 			return undefined;
 		},
 	};

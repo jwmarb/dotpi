@@ -295,3 +295,104 @@ describe("terminal routes — authenticated, bypass the Pi D10 matrix", () => {
 		expect(await res.json()).toMatchObject({ error: "pane_not_found" });
 	});
 });
+
+// ---------------------------------------------------------------------------
+// File routes (Task 6) — authenticated, read-only
+// ---------------------------------------------------------------------------
+
+import type { FileAdapter } from "./files.js";
+
+function coded(code: string, message: string): Error & { code: string } {
+	return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+
+function makeFilesDeps(calls: { list: unknown[]; read: unknown[] }, faults: { throwOnList?: string; throwOnRead?: string } = {}): AppDeps {
+	const files: FileAdapter = {
+		list: async (pane, relative) => {
+			calls.list.push({ pane, relative });
+			if (faults.throwOnList) throw coded(faults.throwOnList, "refused");
+			return { root: pane.cwd, entries: [{ name: "hello.txt", path: "hello.txt", isDirectory: false }] };
+		},
+		read: async (pane, relative) => {
+			calls.read.push({ pane, relative });
+			if (faults.throwOnRead) throw coded(faults.throwOnRead, "refused");
+			return { path: relative, text: "hello\n", truncated: false };
+		},
+	};
+	return {
+		token: () => TOKEN,
+		trust: "mesh",
+		sessions: async () => ({ panes: [] }),
+		transcript: async (session: string) => ({ session, entries: [] }),
+		paneState: async () => ({ status: "idle", pending: false }),
+		controls,
+		events: { subscribe: () => () => {}, ring: new ReplayRing(200) },
+		exchangeCode: () => ({ ok: false, reason: "invalid code" }),
+		health: () => ({ daemonVersion: "1.2.3", webhookFailures: 0 }),
+		extensions: [
+			createAdditionalApi({
+				workspace: async () => payload,
+				files,
+			}),
+		],
+	};
+}
+
+describe("file routes — authenticated, read-only", () => {
+	test("list and read require auth and never run the adapter without a token", async () => {
+		const calls = { list: [] as unknown[], read: [] as unknown[] };
+		const app = createApp(makeFilesDeps(calls));
+		expect((await app(new Request("http://h/api/files/list?pane=w5:p1"), fakeServer())).status).toBe(401);
+		expect((await app(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt"), fakeServer())).status).toBe(401);
+		expect(calls).toEqual({ list: [], read: [] });
+	});
+
+	test("GET /api/files/list and /api/files/read forward pane and relative path", async () => {
+		const calls = { list: [] as unknown[], read: [] as unknown[] };
+		const app = createApp(makeFilesDeps(calls));
+		const list = await app(new Request("http://h/api/files/list?pane=w5:p1&path=sub", { headers: bearer(TOKEN) }), fakeServer());
+		expect(list.status).toBe(200);
+		expect(await list.json()).toEqual({ root: "C:\\x", entries: [{ name: "hello.txt", path: "hello.txt", isDirectory: false }] });
+		const read = await app(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
+		expect(read.status).toBe(200);
+		expect(await read.json()).toEqual({ path: "hello.txt", text: "hello\n", truncated: false });
+		expect(calls.read).toHaveLength(1);
+	});
+
+	test("missing pane is 400; unknown pane is 404", async () => {
+		const calls = { list: [] as unknown[], read: [] as unknown[] };
+		const app = createApp(makeFilesDeps(calls));
+		expect((await app(new Request("http://h/api/files/list", { headers: bearer(TOKEN) }), fakeServer())).status).toBe(400);
+		const missing = await app(new Request("http://h/api/files/list?pane=w9:p9", { headers: bearer(TOKEN) }), fakeServer());
+		expect(missing.status).toBe(404);
+		expect(await missing.json()).toMatchObject({ error: "pane-not-found" });
+		expect(calls.list).toEqual([]);
+	});
+
+	test("adapter refusals map: path-outside-root to 403, not-pi-pane to 404", async () => {
+		const outCalls = { list: [] as unknown[], read: [] as unknown[] };
+		const outApp = createApp(makeFilesDeps(outCalls, { throwOnList: "path-outside-root" }));
+		const out = await outApp(new Request("http://h/api/files/list?pane=w5:p1&path=../outside", { headers: bearer(TOKEN) }), fakeServer());
+		expect(out.status).toBe(403);
+		expect(await out.json()).toMatchObject({ error: "path-outside-root" });
+
+		const piCalls = { list: [] as unknown[], read: [] as unknown[] };
+		const piApp = createApp(makeFilesDeps(piCalls, { throwOnRead: "not-pi-pane" }));
+		const pi = await piApp(new Request("http://h/api/files/read?pane=w5:p1&path=hello.txt", { headers: bearer(TOKEN) }), fakeServer());
+		expect(pi.status).toBe(404);
+		expect(await pi.json()).toMatchObject({ error: "not-pi-pane" });
+	});
+
+	test("no write route exists: POST /api/files/* and write paths are 404", async () => {
+		const calls = { list: [] as unknown[], read: [] as unknown[] };
+		const app = createApp(makeFilesDeps(calls));
+		for (const req of [
+			new Request("http://h/api/files/list?pane=w5:p1", { method: "POST", headers: bearer(TOKEN), body: "{}" }),
+			new Request("http://h/api/files/read?pane=w5:p1", { method: "POST", headers: bearer(TOKEN), body: "{}" }),
+			new Request("http://h/api/files/write?pane=w5:p1", { method: "POST", headers: bearer(TOKEN), body: "{}" }),
+		]) {
+			expect((await app(req, fakeServer())).status).toBe(404);
+		}
+		expect(calls).toEqual({ list: [], read: [] });
+	});
+});

@@ -48,6 +48,10 @@ import { agentDir } from "../../agent/extensions/lib/layout.js";
 import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { createAdditionalApi } from "./additional-api.js";
+import { createLocalFileAdapter, fileError, type FileAdapter } from "./files.js";
+import { createRemoteFileAdapter } from "./remote-files.js";
+import { remoteStatusFor } from "./remote-status.js";
+import { opsFor } from "../../agent/extensions/lib/remote-tunnel.js";
 import { createTerminalPane, injectTerminalInput, isPureTerminalPane, readTerminalPane, selectTerminalTarget } from "./terminal.js";
 import type { TerminalInputBody, TerminalReadSource } from "./terminal.js";
 import { createTerminalOutputTracker, TERMINAL_OUTPUT_MAX_PANES } from "./terminal-output.js";
@@ -1150,6 +1154,26 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		});
 	};
 
+	// Task 6: dispatch files by the session's remote status, recomputed from
+	// the authoritative tag. Unknown status refuses — never a local fallback.
+	const localFiles = createLocalFileAdapter();
+	const filesAdapter: FileAdapter = {
+		list: async (pane, relative) => {
+			if (pane.kind !== "pi") return localFiles.list(pane, relative);
+			const status = pane.sessionPath ? remoteStatusFor(pane.sessionPath) : undefined;
+			if (status?.kind === "remote") return createRemoteFileAdapter(status.host, opsFor).list(pane, relative);
+			if (status?.kind === "local") return localFiles.list(pane, relative);
+			throw fileError("remote-unknown", `remote status is unknown for pane ${pane.pane}; refusing file operations`);
+		},
+		read: async (pane, relative) => {
+			if (pane.kind !== "pi") return localFiles.read(pane, relative);
+			const status = pane.sessionPath ? remoteStatusFor(pane.sessionPath) : undefined;
+			if (status?.kind === "remote") return createRemoteFileAdapter(status.host, opsFor).read(pane, relative);
+			if (status?.kind === "local") return localFiles.read(pane, relative);
+			throw fileError("remote-unknown", `remote status is unknown for pane ${pane.pane}; refusing file operations`);
+		},
+	};
+
 	const app: AppDeps = {
 		// W4: re-read per request, so `pi-web token --rotate` revokes the old token
 		// against a RUNNING daemon instead of waiting for a restart.
@@ -1198,13 +1222,14 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			createAdditionalApi({
 				workspace: async () => {
 					const { panes, snapshot: generation } = await sessionsPayload();
-					return projectWorkspace(generation, panes);
+					return projectWorkspace(generation, panes, (pane) => (pane.sessionPath ? remoteStatusFor(pane.sessionPath) : undefined));
 				},
 				terminalInput,
 				terminalCreate,
 				terminalRead,
 				attachTerminalOutput,
 				isPureTerminalPane: lookupPureTerminalPane,
+				files: filesAdapter,
 			}),
 		],
 	};
