@@ -405,6 +405,24 @@ function makeClocks(): { now(): number; sleep(ms: number): Promise<void> } {
 	};
 }
 
+/** A manually released deferred — the explicit lifecycle gate for Step 3d tests. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+	let resolve!: () => void;
+	const promise = new Promise<void>((r) => { resolve = r; });
+	return { promise, resolve };
+}
+
+/** Wait until `condition` holds, polling on microtask turns only — a deferred
+ *  lifecycle condition (a branch read / adoption signal), never a fixed yield
+ *  count or timer. Bounded so a broken lifecycle fails instead of hanging. */
+async function waitFor(condition: () => boolean, label: string): Promise<void> {
+	for (let i = 0; i < 10000; i++) {
+		if (condition()) return;
+		await Promise.resolve();
+	}
+	throw new Error(`waitFor timed out: ${label}`);
+}
+
 interface DaemonCtx {
 	rec: { calls: RecordedCall[]; subs: SubscriptionSpec[][]; ops: string[]; starts: number; subKeys: Set<string> };
 	fire: (event: HerdrEvent) => void;
@@ -419,7 +437,7 @@ interface DaemonCtx {
 async function withDaemon(
 	script: FakeSocketScript,
 	body: (app: AppDeps, ctx: DaemonCtx) => Promise<void>,
-	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook },
+	extraSeams?: { now?(): number; sleep?(ms: number): Promise<void>; cliCall?: typeof defaultCliCall; webhook?: Webhook; branchRead?(paneId: string, path: string | undefined): Promise<void> | void },
 ): Promise<void> {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	const dir = mkdtempSync(join(tmpdir(), "pi-web-contract-"));
@@ -1351,17 +1369,21 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 		});
 		const genA = generation("w5");
 		const genB = generation("w9");
+		const reads: string[] = [];
 		await withDaemon({ snapshots: [genA, genB] }, async (app, { fire, setSnapshots }) => {
-			// Settle the boot refresh (consumes genA), then queue genA for the
-			// workspace request and genB for the concurrent push refresh.
-			await new Promise((r) => setTimeout(r, 0));
+			// Deferred on the actual lifecycle: boot's observe pass reads every
+			// pane once; wait for that, then queue genA for the request and genB
+			// for the concurrent push refresh.
+			await waitFor(() => reads.length >= 10, "boot observe pass branch reads");
 			setSnapshots([genA, genB]);
+			reads.length = 0;
 			const token = app.token()!;
 			const fakeServer = { timeout: () => undefined };
 			const pending = createApp(app)(new Request("http://h/api/workspaces", { headers: { authorization: `Bearer ${token}` } }), fakeServer);
-			// Let the request pass its refresh and enter the awaited per-pane
-			// row build, then replace the global snapshot underneath it.
-			for (let i = 0; i < 25; i++) await Promise.resolve();
+			// The request's refresh observe pass reads 10 panes; the 11th read
+			// is the first row-build read — the row build is provably underway
+			// (generation captured) before the push replaces the global.
+			await waitFor(() => reads.length >= 11, "row-build branch read");
 			fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w9:p1" } });
 			const res = await pending;
 			expect(res.status).toBe(200);
@@ -1381,56 +1403,73 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 				expect("tabId" in row).toBe(false);
 				expect("kind" in row).toBe(false);
 			}
-		});
+		}, { branchRead: (paneId) => { reads.push(paneId); } });
 	});
-	test("Step 3c: an old-generation read after a prune does not resurrect its transcript (distinct session paths, deferred on the observe-pass signal)", async () => {
+	test("Step 3d: an old-generation read after a prune does not resurrect its transcript (distinct session paths, gated branch read)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-web-stale-"));
 		const fileA = join(dir, "a.jsonl");
 		const fileB = join(dir, "b.jsonl");
 		try {
-			// Generation A: two panes, both reading the A-only file, both pending.
+			// Generation A: 10 panes, all reading the A-only file, all pending.
 			// Generation B: one pane reading a different, questionnaire-free file.
 			writeFileSync(fileA, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
 			writeFileSync(fileB, "", "utf8");
 			const genA = snapshotReply(Array.from({ length: 10 }, (_, i) => ({ pane_id: `w5:p${i + 1}`, agent_status: "working", agent_session: { value: fileA } })));
 			const genB = snapshotReply([{ pane_id: "w9:p1", agent_status: "idle", agent_session: { value: fileB } }], "w9");
-			const observations: PaneObservation[] = [];
-			const fakeWebhook: Webhook = {
-				observe: async (observation) => { observations.push(observation); },
-				fired: () => observations.length,
-				failures: () => 0,
-				activeKeys: () => observations.map((o) => o.pane),
+			const reads: { paneId: string; path: string | undefined }[] = [];
+			let fileAReads = 0;
+			let gateArmed = false;
+			let gateUsed = false;
+			const blocked = deferred();
+			const release = deferred();
+			const branchRead = async (paneId: string, path: string | undefined): Promise<void> => {
+				reads.push({ paneId, path });
+				if (path !== fileA) return;
+				fileAReads++;
+				// 12th fileA read = second row-build pane (observe pass reads 10,
+			// row build reads p1, then p2). Gate it: the prune check resumes
+				// only when the test releases it, after B has been adopted.
+				if (gateArmed && !gateUsed && fileAReads === 12) {
+					gateUsed = true;
+					blocked.resolve();
+					await release.promise;
+				}
 			};
 			await withDaemon({ snapshots: [genA] }, async (app, { fire, setSnapshots }) => {
-				// Settle the boot refresh, then queue A for the request and B for the push.
-				await new Promise((r) => setTimeout(r, 0));
-				observations.length = 0; // boot's observe pass is done; only the request's counts now
+				// Boot observe pass reads all 10 panes once.
+				await waitFor(() => reads.length >= 10, "boot observe pass branch reads");
 				setSnapshots([genA, genB]);
+				reads.length = 0;
+				fileAReads = 0;
+				gateArmed = true;
 				const pending = app.sessions();
-				// Deferred read, condition-based: wait until the request's refresh
-				// observe pass has recorded an observation, then yield twice more
-				// so the refresh and sessionsPayload continuations run and capture
-				// generation A. The push fired below then adopts B and prunes while
-				// the awaited row build is still running — a deferred old-generation
-				// read, not a fixed 25-microtask window.
-				while (observations.length === 0) await Promise.resolve();
-				await Promise.resolve();
-				await Promise.resolve();
+				// Explicit gate: the second row-build read is deferred.
+				await blocked.promise;
+				expect(fileAReads).toBe(12);
+				// Adopt B (and prune fileA) while the stale row build is gated.
 				fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w9:p1" } });
+				// A fileB branch read happens only in the push observe pass,
+				// which runs after fetchSnapshot adopted B and pruned fileA.
+				await waitFor(() => reads.some((r) => r.path === fileB), "B adoption branch read");
+				const adoptionIndex = reads.findIndex((r) => r.path === fileB);
+				release.resolve(); // stale reads now resume after pruning
 				const payload = (await pending) as { panes: { pane: string; pending: boolean }[] };
 				// Generation consistency is kept (all rows are A panes)…
 				expect(payload.panes.map((r) => r.pane)).toEqual(Array.from({ length: 10 }, (_, i) => `w5:p${i + 1}`));
-				// …but B pruned the A-only path while the row build was running, so
-				// the later old-generation reads must not resurrect it: the last
-				// pane's pending stays false instead of being re-parsed from fileA.
-				expect(payload.panes.at(-1)?.pending).toBe(false);
-			}, { webhook: fakeWebhook });
+				// …but the first row read (pre-prune) was pending, and every
+				// post-prune read must stay false — a resurrected cache/tailer
+				// would re-parse fileA and make this and all cached successors true.
+				expect(payload.panes[0]?.pending).toBe(true);
+				for (const row of payload.panes.slice(1)) expect(row.pending).toBe(false);
+				// Stale fileA reads did occur after the adoption signal.
+				expect(reads.slice(adoptionIndex + 1).some((r) => r.path === fileA)).toBe(true);
+			}, { branchRead });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	test("Step 3c: a persistent bridge rebinds when the same toolCallId moves to a new session path", async () => {
+	test("Step 3d: a persistent bridge rebinds when the same toolCallId moves to a new session path", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-web-bridge-"));
 		const fileA = join(dir, "a.jsonl");
 		const fileB = join(dir, "b.jsonl");
@@ -1439,6 +1478,7 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 			// (one answer is valid); B has TWO (one answer is bad-answers).
 			writeFileSync(fileA, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
 			writeFileSync(fileB, `${questionnaireCallTwoQuestions("e1", "t1", null)}\n`, "utf8");
+			const reads: { paneId: string; path: string | undefined }[] = [];
 			await withDaemon(
 				{
 					snapshots: [snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileA } }])],
@@ -1447,11 +1487,12 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 				async (app, { fire, setSnapshots, rec }) => {
 					await app.sessions(); // registers the bridge against fileA
 					const sends = () => rec.calls.filter((c) => c.method === "pane.send_keys");
-					// Deferred read: adopt B (same pane/toolCallId, new path) via a push,
-					// then answer. The bridge must read fileB, not the pruned fileA.
+					// Adopt B (same pane/toolCallId, new path) via a push, then
+					// answer. A fileB branch read happens only in the push observe
+					// pass, after fetchSnapshot adopted B and pruned fileA.
 					setSnapshots([snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileB } }])]);
 					fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w5:p1" } });
-					await new Promise((r) => setTimeout(r, 0)); // push refresh adopts B and prunes fileA
+					await waitFor(() => reads.some((r) => r.path === fileB), "B adoption branch read");
 					const outcome = await app.controls.answer("w5:p1", [{ option: 0 }]);
 					// Reading fileB: two questions, one answer → bad-answers, no send.
 					// (Reading stale fileA would send the one-question program and go unproven.)
@@ -1459,7 +1500,84 @@ describe("serve() wires the additive workspace API (Task 2)", () => {
 					expect(outcome.code).toBe("bad-answers");
 					expect(sends()).toHaveLength(0);
 				},
-				makeClocks(),
+				{ ...makeClocks(), branchRead: (paneId, path) => { reads.push({ paneId, path }); } },
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("Step 3d: a stale-generation payload must not evict or reset a current bridge/latch", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-web-stale-bridge-"));
+		const fileA = join(dir, "a.jsonl");
+		const fileB = join(dir, "b.jsonl");
+		try {
+			// Same pane, same toolCallId t1, same one-question shape on both
+			// paths: a reset latch would send again (and go unproven); a kept
+			// latch refuses as modal-disabled with no send.
+			writeFileSync(fileA, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+			writeFileSync(fileB, `${questionnaireCall("e1", "t1", null)}\n`, "utf8");
+			const genA = snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileA } }]);
+			const genB = snapshotReply([{ pane_id: "w5:p1", agent_status: "working", agent_session: { value: fileB } }]);
+			const reads: { paneId: string; path: string | undefined }[] = [];
+			let fileAReads = 0;
+			let gateArmed = false;
+			let gateUsed = false;
+			const blocked = deferred();
+			const release = deferred();
+			const branchRead = async (paneId: string, path: string | undefined): Promise<void> => {
+				reads.push({ paneId, path });
+				if (path !== fileA) return;
+				fileAReads++;
+				// 2nd fileA read = row-build read of the stale A payload
+				// (observe pass reads once). Gate it so B can adopt and install
+				// a current bridge before the stale read resumes.
+				if (gateArmed && !gateUsed && fileAReads === 2) {
+					gateUsed = true;
+					blocked.resolve();
+					await release.promise;
+				}
+			};
+			await withDaemon(
+				{
+					snapshots: [genA],
+					replies: { "pane.send_keys": { ok: true, result: { type: "ok" } } },
+				},
+				async (app, { fire, setSnapshots, rec }) => {
+					const sends = () => rec.calls.filter((c) => c.method === "pane.send_keys");
+					await app.sessions(); // installs the bridge against fileA
+					const first = await app.controls.answer("w5:p1", [{ option: 0 }]);
+					expect(first.ok).toBe(false);
+					expect(first.code).toBe("unproven"); // latch now disabled, one send
+					expect(sends()).toHaveLength(1);
+					// Start a stale A payload and gate its row-build read.
+					setSnapshots([genA, genB, genB]);
+					reads.length = 0;
+					fileAReads = 0;
+					gateArmed = true;
+					const stale = app.sessions();
+					await blocked.promise;
+					// Adopt B while stale is gated; a fileB read proves adoption.
+					fire({ name: "pane.agent_status_changed", rawName: "pane.agent_status_changed", data: { pane_id: "w5:p1" } });
+					await waitFor(() => reads.some((r) => r.path === fileB), "B adoption branch read");
+					// Current-generation B payload installs the current bridge.
+					// Same toolCallId, new path: latch must be preserved.
+					const current = (await app.sessions()) as { panes: { pending: boolean; modalDisabled: boolean }[] };
+					expect(current.panes[0]?.pending).toBe(true);
+					expect(current.panes[0]?.modalDisabled).toBe(true);
+					release.resolve(); // stale read resumes after pruning
+					const stalePayload = (await stale) as { panes: { pane: string; pending: boolean }[] };
+					expect(stalePayload.panes.map((r) => r.pane)).toEqual(["w5:p1"]);
+					expect(stalePayload.panes[0]?.pending).toBe(false); // pruned fileA reads as no transcript
+					// The gated stale read resumes only after release (post-adoption),
+					// so its pruned `[]` result is what makes pending false above.
+					// Current bridge/latch survives: no blind re-send.
+					const second = await app.controls.answer("w5:p1", [{ option: 0 }]);
+					expect(second.ok).toBe(false);
+					expect(second.code).toBe("modal-disabled");
+					expect(sends()).toHaveLength(1);
+				},
+				{ ...makeClocks(), branchRead },
 			);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

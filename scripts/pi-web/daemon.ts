@@ -571,6 +571,13 @@ export interface ServeSeams {
 	 * /api/sessions, and the edge is what the contract test pins.
 	 */
 	webhook?: Webhook;
+	/**
+	 * Test seam (Step 3d): notified when a generation-scoped branch read is
+	 * attempted, before the prune check. May return a promise to defer the
+	 * read until the test releases it, proving a read resumed after adoption.
+	 * Default: none — production branch reads are not deferred.
+	 */
+	branchRead?(paneId: string, path: string | undefined): Promise<void> | void;
 }
 
 /**
@@ -799,6 +806,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 	 */
 	const branchOfIn = async (generation: Snapshot, paneId: string): Promise<readonly TranscriptEntry[]> => {
 		const path = generation.panes.find((p) => p.paneId === paneId)?.sessionPath;
+		if (seams.branchRead) await seams.branchRead(paneId, path);
 		if (!path) return [];
 		// Step 3c: an old-generation read must not resurrect a pruned path.
 		// `transcripts.branch` creates a cache entry and starts a tailer for
@@ -830,16 +838,28 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		}
 	};
 
-	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null, branch: () => Promise<readonly TranscriptEntry[]> = () => branchOf(paneId), sessionPath?: string): QuestionnaireBridge | null => {
+	const registerBridge = (paneId: string, pending: PendingQuestionnaire | null, branch: () => Promise<readonly TranscriptEntry[]> = () => branchOf(paneId), sessionPath?: string, generation?: Snapshot): QuestionnaireBridge | null => {
+		// Step 3d: a stale-generation read is side-effect-free. If a newer
+		// snapshot has been adopted since `generation` was captured, this
+		// continuation must never evict or replace the newer bridge, nor
+		// reset its modal-disabled latch (its `pending === null` after a
+		// prune says nothing about the current path). Return the current
+		// bridge, if any, without mutating the map.
+		if (generation !== undefined && generation !== snapshot) return bridges.get(paneId)?.bridge ?? null;
 		const existing = bridges.get(paneId);
-		// Step 3c: a bridge is bound to the session path its pending read came
-		// from. The same toolCallId on a NEW path is a different transcript, so
-		// rebind (fresh bridge, fresh latch) instead of reusing a bridge whose
-		// branch closure still reads the pruned path.
-		if (existing && (pending === null || existing.toolCallId !== pending.toolCallId || (sessionPath !== undefined && existing.sessionPath !== sessionPath))) bridges.delete(paneId);
-		if (!pending) return null; // nothing to answer or cancel: no bridge to keep
-		const kept = bridges.get(paneId);
-		if (kept) return kept.bridge;
+		if (!pending) {
+			if (existing) bridges.delete(paneId); // spent questionnaire: latch gone (current generation only)
+			return null;
+		}
+		if (existing && existing.toolCallId !== pending.toolCallId) bridges.delete(paneId); // NEW questionnaire earns a fresh latch
+		if (existing && existing.toolCallId === pending.toolCallId) {
+			// Same toolCallId on a new path: keep the bridge (and its
+			// modal-disabled latch). Both call sites pass a dynamic
+			// `() => branchOf(paneId)` closure, so branch reads rebind
+			// to the current snapshot's path without a fresh bridge.
+			if (sessionPath !== undefined) existing.sessionPath = sessionPath;
+			return existing.bridge;
+		}
 		const bridge = createQuestionnaireBridge(paneId, {
 			call: (m, p) => socket.call(m, p),
 			branch,
@@ -851,7 +871,11 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		bridges.set(paneId, { bridge, toolCallId: pending.toolCallId, sessionPath });
 		return bridge;
 	};
-	const bridgeFor = async (paneId: string): Promise<QuestionnaireBridge | null> => registerBridge(paneId, await pendingQuestionnaireOf(paneId), () => branchOf(paneId), paneById(paneId)?.sessionPath);
+	const bridgeFor = async (paneId: string): Promise<QuestionnaireBridge | null> => {
+		const generation = snapshot;
+		const pending = await pendingQuestionnaireOfIn(generation, paneId);
+		return registerBridge(paneId, pending, () => branchOf(paneId), generation.panes.find((p) => p.paneId === paneId)?.sessionPath, generation);
+	};
 
 	/**
 	 * ALERT (D1/W6): the webhook's roll-up pass, run on EVERY observation —
@@ -965,7 +989,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				// Step 3c: the bridge's future answer/cancel/proof reads must resolve
 				// the CURRENT snapshot, not this captured generation — a bridge kept
 				// across a sessionPath change would otherwise read the pruned path.
-				const bridge = registerBridge(paneId, pending, () => branchOf(paneId), generation.panes.find((p) => p.paneId === paneId)?.sessionPath);
+				const bridge = registerBridge(paneId, pending, () => branchOf(paneId), generation.panes.find((p) => p.paneId === paneId)?.sessionPath, generation);
 				return { pending: pending !== null, modalDisabled: bridge?.modalDisabled() ?? false };
 			},
 			busyInfo: (paneId) => queue.busyInfo(paneId),
