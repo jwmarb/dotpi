@@ -1,11 +1,12 @@
 import type { WorkspacePane } from "../types";
+import { ChatPane } from "./ChatPane";
 
 /**
- * Task 9 placeholder stage. `kind` is authoritative (the backend classifies
+ * Task 9 placeholder stage, with Task 10's pi branch. `kind` is authoritative (the backend classifies
  * it from agentKind/sessionPath): a `terminal` pane gets only a minimal
- * terminal header and canvas, a `pi` pane gets the chat placeholder, and an
+ * terminal header and canvas, a `pi` pane gets the streaming ChatPane, and an
  * `unknown` pane gets an explicit unknown state — never a guess based on
- * `role`. Tasks 10–12 supply the real components.
+ * `role`. Tasks 11–12 supply the composer and terminal components.
  */
 export function PaneStage({ pane }: { pane?: WorkspacePane }) {
   if (!pane) {
@@ -30,12 +31,7 @@ export function PaneStage({ pane }: { pane?: WorkspacePane }) {
     );
   }
   if (pane.kind === "pi") {
-    return (
-      <section aria-label="Chat pane">
-        <h2>{pane.label || pane.name || pane.pane}</h2>
-        <p>Chat placeholder for {pane.label || pane.name || pane.pane}.</p>
-      </section>
-    );
+    return <ChatPane pane={pane} />;
   }
   return (
     <section aria-label="Unknown pane">
