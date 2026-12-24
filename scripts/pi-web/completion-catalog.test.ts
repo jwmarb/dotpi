@@ -12,7 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createCompletionSources, readCompletionCatalog, type CompletionItem, type CompletionSources } from "./completion-catalog.js";
+import { createCompletionSources, parseApprovedCommands, readCompletionCatalog, type CompletionItem, type CompletionSources } from "./completion-catalog.js";
 
 const spike = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "completion-spike.json"), "utf8")) as {
 	commandMetadataSource: { commands: Array<{ name: string; description: string; argumentHint?: string }> };
@@ -73,6 +73,28 @@ describe("readCompletionCatalog", () => {
 		expect(res.skills).toEqual([{ kind: "skill", name: "ok", description: "fine", insertText: "/skill:ok " }]);
 	});
 
+	test("mismatched insertText grammar is skipped, valid siblings survive", async () => {
+		const res = await readCompletionCatalog({
+			commands: async () =>
+				[
+					{ kind: "command", name: "model", description: "Select model", insertText: "/skill:model " },
+					{ kind: "command", name: "model", description: "Select model", insertText: "/model " },
+					{ kind: "command", name: "tree", description: "Navigate", insertText: "/tree" },
+					{ kind: "command", name: "thinking", description: "Set level", insertText: "/other " },
+					{ kind: "command", name: "no-hint", description: "x", parameterHint: 42, insertText: "/no-hint " },
+				] as never,
+			skills: async () =>
+				[
+					{ kind: "skill", name: "foo", description: "command form", insertText: "/foo " },
+					{ kind: "skill", name: "foo", description: "ok", insertText: "/skill:foo " },
+					{ kind: "skill", name: "bar", description: "no trailing space", insertText: "/skill:bar" },
+					{ kind: "skill", name: "baz", description: "wrong name", insertText: "/skill:other " },
+				] as never,
+		});
+		expect(res.commands).toEqual([{ kind: "command", name: "model", description: "Select model", insertText: "/model " }]);
+		expect(res.skills).toEqual([{ kind: "skill", name: "foo", description: "ok", insertText: "/skill:foo " }]);
+	});
+
 	test("a throwing source degrades to an empty list, not a crash", async () => {
 		const res = await readCompletionCatalog({
 			commands: async () => {
@@ -126,5 +148,51 @@ describe("createCompletionSources — approved sources only", () => {
 			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = saved;
 		}
+	});
+});
+
+describe("parseApprovedCommands — per-entry raw validation", () => {
+	test("null and malformed raw siblings are skipped, valid commands survive", () => {
+		const out = parseApprovedCommands({
+			commandMetadataSource: {
+				commands: [
+					null,
+					"junk",
+					42,
+					{ name: "settings", description: "Open settings menu" },
+					{ name: 42, description: "bad name" },
+					{ name: "", description: "empty name" },
+					{ name: "no-desc", description: 7 },
+					{ name: "model", description: "Select model", argumentHint: "<provider/model>" },
+				],
+			},
+		});
+		expect(out).toEqual([
+			{ kind: "command", name: "settings", description: "Open settings menu", insertText: "/settings " },
+			{ kind: "command", name: "model", description: "Select model", parameterHint: "<provider/model>", insertText: "/model " },
+		]);
+	});
+
+	test("a non-string argumentHint rejects only that entry, valid siblings survive", () => {
+		const out = parseApprovedCommands({
+			commandMetadataSource: {
+				commands: [
+					{ name: "model", description: "Select model", argumentHint: 42 },
+					{ name: "thinking", description: "Set level", argumentHint: null },
+					{ name: "tree", description: "Navigate" },
+					{ name: "login", description: "Configure provider authentication", argumentHint: "<provider>" },
+				],
+			},
+		});
+		expect(out).toEqual([
+			{ kind: "command", name: "tree", description: "Navigate", insertText: "/tree " },
+			{ kind: "command", name: "login", description: "Configure provider authentication", parameterHint: "<provider>", insertText: "/login " },
+		]);
+	});
+
+	test("missing or non-array command metadata yields an empty list", () => {
+		expect(parseApprovedCommands(null)).toEqual([]);
+		expect(parseApprovedCommands({})).toEqual([]);
+		expect(parseApprovedCommands({ commandMetadataSource: { commands: "nope" } })).toEqual([]);
 	});
 });

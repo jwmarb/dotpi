@@ -40,13 +40,17 @@ export interface CompletionSources {
 	skills(): Promise<readonly CompletionItem[]>;
 }
 
+function expectedInsertText(kind: "command" | "skill", name: string): string {
+	return kind === "command" ? `/${name} ` : `/skill:${name} `;
+}
+
 function isCompletionItem(value: unknown, kind: "command" | "skill"): value is CompletionItem {
 	if (!value || typeof value !== "object") return false;
 	const item = value as Record<string, unknown>;
 	if (item.kind !== kind) return false;
 	if (typeof item.name !== "string" || !item.name) return false;
 	if (typeof item.description !== "string") return false;
-	if (typeof item.insertText !== "string" || !item.insertText) return false;
+	if (item.insertText !== expectedInsertText(kind, item.name)) return false;
 	if (item.parameterHint !== undefined && typeof item.parameterHint !== "string") return false;
 	return true;
 }
@@ -66,7 +70,7 @@ async function safeList(source: () => Promise<readonly CompletionItem[]>, kind: 
 				name: entry.name,
 				description: entry.description,
 				...(entry.parameterHint ? { parameterHint: entry.parameterHint } : {}),
-				insertText: entry.insertText,
+				insertText: expectedInsertText(kind, entry.name),
 			});
 		}
 	}
@@ -81,23 +85,37 @@ export async function readCompletionCatalog(sources: CompletionSources): Promise
 	return { commands, skills };
 }
 
-/** The approved spike fixture's command metadata, validated at read time. */
-function approvedCommands(): readonly CompletionItem[] {
-	const spike = JSON.parse(readFileSync(fileURLToPath(new URL("fixtures/completion-spike.json", import.meta.url)), "utf8")) as {
-		commandMetadataSource?: { commands?: Array<{ name?: unknown; description?: unknown; argumentHint?: unknown }> };
-	};
+/**
+ * The approved spike fixture's command metadata, validated per entry.
+ * Each raw entry is validated independently: a non-object entry, a bad
+ * `name`/`description`, or a present non-string `argumentHint` skips only
+ * that entry, and `insertText` is reconstructed from `name` as `/<name> `.
+ */
+export function parseApprovedCommands(raw: unknown): CompletionItem[] {
+	if (!raw || typeof raw !== "object") return [];
+	const source = (raw as Record<string, unknown>).commandMetadataSource;
+	if (!source || typeof source !== "object") return [];
+	const commands = (source as Record<string, unknown>).commands;
+	if (!Array.isArray(commands)) return [];
 	const out: CompletionItem[] = [];
-	for (const entry of spike.commandMetadataSource?.commands ?? []) {
-		if (typeof entry.name !== "string" || !entry.name || typeof entry.description !== "string") continue;
+	for (const entry of commands) {
+		if (!entry || typeof entry !== "object") continue;
+		const e = entry as Record<string, unknown>;
+		if (typeof e.name !== "string" || !e.name || typeof e.description !== "string") continue;
+		if (e.argumentHint !== undefined && typeof e.argumentHint !== "string") continue;
 		out.push({
 			kind: "command",
-			name: entry.name,
-			description: entry.description,
-			...(typeof entry.argumentHint === "string" && entry.argumentHint ? { parameterHint: entry.argumentHint } : {}),
-			insertText: `/${entry.name} `,
+			name: e.name,
+			description: e.description,
+			...(typeof e.argumentHint === "string" && e.argumentHint ? { parameterHint: e.argumentHint } : {}),
+			insertText: `/${e.name} `,
 		});
 	}
 	return out;
+}
+
+function approvedCommands(): readonly CompletionItem[] {
+	return parseApprovedCommands(JSON.parse(readFileSync(fileURLToPath(new URL("fixtures/completion-spike.json", import.meta.url)), "utf8")));
 }
 
 /**
