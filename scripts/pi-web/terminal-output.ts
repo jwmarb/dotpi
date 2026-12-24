@@ -42,7 +42,11 @@ export interface TerminalOutputSource {
 }
 
 /** Poll cadence per attached pane (the proof-loop cadence the daemon already uses). */
+/** Poll cadence per attached pane (the proof-loop cadence the daemon already uses). */
 export const TERMINAL_OUTPUT_POLL_MS = 500;
+
+/** Retention bound: at most this many panes poll at once; attaching past it evicts the oldest (never the just-attached pane). */
+export const TERMINAL_OUTPUT_MAX_PANES = 4;
 
 interface TerminalTimers {
 	setTimeout(cb: () => void, ms: number): unknown;
@@ -57,10 +61,13 @@ const realTimers: TerminalTimers = {
 interface PaneState {
 	accumulated: string;
 	timer: unknown | null;
+	/** The last raw snapshot seen, for idempotence: a repeat of it publishes nothing even when the accumulated text has grown past it. */
+	lastSnapshot: string | undefined;
 }
 
-/** Diff one snapshot against the accumulated text. `delta` is undefined when nothing changed. */
-function diffSnapshot(accumulated: string, snapshot: string): { accumulated: string; delta: { text: string; reset: boolean } | undefined } {
+/** Diff one snapshot against the accumulated text. `delta` is undefined when nothing changed. `lastSnapshot` makes a repeated raw snapshot idempotent even after an overlap append grew the accumulator past it. */
+function diffSnapshot(accumulated: string, snapshot: string, lastSnapshot?: string): { accumulated: string; delta: { text: string; reset: boolean } | undefined } {
+	if (lastSnapshot !== undefined && snapshot === lastSnapshot) return { accumulated, delta: undefined };
 	if (snapshot.startsWith(accumulated)) {
 		const remainder = snapshot.slice(accumulated.length);
 		if (remainder === "") return { accumulated, delta: undefined };
@@ -82,14 +89,18 @@ export function createTerminalOutputTracker(
 	source: TerminalOutputSource,
 	publish: (delta: TerminalOutputDelta) => void,
 	timers: TerminalTimers = realTimers,
-): { attach(paneId: string): Promise<void>; detach(paneId: string): void } {
+): { attach(paneId: string): Promise<void>; detach(paneId: string): void; prune(livePaneIds: ReadonlySet<string> | readonly string[]): void } {
 	const states = new Map<string, PaneState>();
 
 	const pollOnce = async (paneId: string, state: PaneState): Promise<void> => {
 		try {
 			const read = await source.readRecent(paneId);
-			const diff = diffSnapshot(state.accumulated, read.text);
+			// State identity after the await: a detach (or detach+reattach) during
+			// the read must not let this generation publish or mutate the new one.
+			if (states.get(paneId) !== state) return;
+			const diff = diffSnapshot(state.accumulated, read.text, state.lastSnapshot);
 			state.accumulated = diff.accumulated;
+			state.lastSnapshot = read.text;
 			if (diff.delta) publish({ pane: paneId, ...diff.delta });
 		} catch {
 			// A failed read keeps the accumulator; the next poll retries.
@@ -107,19 +118,34 @@ export function createTerminalOutputTracker(
 		}, TERMINAL_OUTPUT_POLL_MS);
 	};
 
+	const detachState = (paneId: string): void => {
+		const state = states.get(paneId);
+		if (!state) return;
+		if (state.timer !== null) timers.clearTimeout(state.timer);
+		states.delete(paneId);
+	};
+
 	return {
 		async attach(paneId: string): Promise<void> {
 			if (states.has(paneId)) return; // idempotent: no reset, no double poll
-			const state: PaneState = { accumulated: "", timer: null };
+			while (states.size >= TERMINAL_OUTPUT_MAX_PANES) {
+				const oldest = states.keys().next().value;
+				if (oldest === undefined || oldest === paneId) break;
+				detachState(oldest);
+			}
+			const state: PaneState = { accumulated: "", timer: null, lastSnapshot: undefined };
 			states.set(paneId, state);
 			await pollOnce(paneId, state);
 			if (states.get(paneId) === state) schedule(paneId, state);
 		},
 		detach(paneId: string): void {
-			const state = states.get(paneId);
-			if (!state) return;
-			if (state.timer !== null) timers.clearTimeout(state.timer);
-			states.delete(paneId);
+			detachState(paneId);
+		},
+		prune(livePaneIds: ReadonlySet<string> | readonly string[]): void {
+			const live = livePaneIds instanceof Set ? livePaneIds : new Set(livePaneIds);
+			for (const paneId of [...states.keys()]) {
+				if (!live.has(paneId)) detachState(paneId);
+			}
 		},
 	};
 }

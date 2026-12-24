@@ -48,9 +48,9 @@ import { agentDir } from "../../agent/extensions/lib/layout.js";
 import { readRunRecordFromDisk, runsDir } from "../../agent/extensions/subagent-herdr/rundir.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
 import { createAdditionalApi } from "./additional-api.js";
-import { createTerminalPane, injectTerminalInput, readTerminalPane, selectTerminalTarget } from "./terminal.js";
+import { createTerminalPane, injectTerminalInput, isPureTerminalPane, readTerminalPane, selectTerminalTarget } from "./terminal.js";
 import type { TerminalInputBody, TerminalReadSource } from "./terminal.js";
-import { createTerminalOutputTracker } from "./terminal-output.js";
+import { createTerminalOutputTracker, TERMINAL_OUTPUT_MAX_PANES } from "./terminal-output.js";
 import { projectWorkspace } from "./workspace.js";
 
 import { enrollStoreForFiles, generateToken, readTokenFile, writeTokenFile } from "./auth.js";
@@ -656,6 +656,17 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		return id;
 	};
 
+	// Task 5: terminal output tracker. Created here (not at the terminal
+	// wiring below) so `fetchSnapshot` can prune closed/remapped attachments
+	// on every observation. It polls `pane.read` (`recent_unwrapped`) every
+	// 500 ms per attached pane and publishes `terminal.output` deltas.
+	const terminalCall = (method: string, params: Record<string, unknown>): Promise<SocketReply> => socket.call(method, params);
+	const terminalOutputTracker = createTerminalOutputTracker(
+		{ readRecent: (paneId: string) => readTerminalPane(terminalCall, paneId, "recent_unwrapped") },
+		(delta) => { publish("terminal.output", JSON.stringify(delta)); },
+	);
+	const attachedTerminalPanes = new Set<string>();
+
 	const webhook = seams.webhook ?? createWebhook(config.webhook, {
 		fetch: (url, init) => fetch(url, init),
 		now: Date.now,
@@ -755,6 +766,10 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		// spelled it. The old `"snapshot"` name errored on every call, so the
 		// cache stayed empty forever: /api/sessions empty, every control
 		// 409-refused, the watchdog counting zero parents.
+		// Capture attachments at entry: a pane attached while this fetch is
+		// in flight (e.g. just created) gets one observation grace and is
+		// pruned only by the NEXT fetch if it is still absent.
+		const attachedAtEntry = new Set(attachedTerminalPanes);
 		const next = snapshotFromReply(await socket.call("session.snapshot", {}));
 		if (!next) return false;
 		snapshot = next;
@@ -774,6 +789,16 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		const livePaneIds = new Set(next.panes.map((pane) => pane.paneId));
 		for (const paneId of bridges.keys()) {
 			if (!livePaneIds.has(paneId)) bridges.delete(paneId);
+		}
+
+		// Task 5: terminal attachments follow the snapshot too — a pane that
+		// left the tree stops polling (its tracker state is pruned here, not
+		// kept until server close).
+		for (const paneId of attachedAtEntry) {
+			if (!livePaneIds.has(paneId)) {
+				attachedTerminalPanes.delete(paneId);
+				terminalOutputTracker.detach(paneId);
+			}
 		}
 		return true;
 	};
@@ -1024,36 +1049,77 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 		});
 		return { panes, snapshot: generation };
 	};
-	// Task 5: terminal transport. The tracker polls `pane.read`
-	// (`recent_unwrapped`) every 500 ms per attached pane and publishes
-	// normalised `terminal.output` deltas on the existing events bus.
-	// Attaching happens only on explicit terminal routes (input/create/read),
-	// never on refresh — a snapshot is not human activity, and polling every
-	// terminal pane in the tree would cost reads nobody asked for.
+	// Task 5: terminal transport. The tracker (created above, next to the
+	// events bus) polls `pane.read` (`recent_unwrapped`) every 500 ms per
+	// attached pane. Attaching happens only on explicit terminal routes
+	// (input/create/read), never on refresh — a snapshot is not human
+	// activity, and polling every terminal pane in the tree would cost
+	// reads nobody asked for.
 	let terminalInputSeq = 0;
-	const terminalCall = (method: string, params: Record<string, unknown>): Promise<SocketReply> => socket.call(method, params);
-	const terminalOutputTracker = createTerminalOutputTracker(
-		{ readRecent: (paneId: string) => readTerminalPane(terminalCall, paneId, "recent_unwrapped") },
-		(delta) => { publish("terminal.output", JSON.stringify(delta)); },
-	);
-	const attachedTerminalPanes = new Set<string>();
+
+	/** The pure-terminal lookup: a fresh generation, projected, then the pure predicate. */
+	const lookupPureTerminalPane = async (paneId: string): Promise<boolean> => {
+		const { panes, snapshot: generation } = await sessionsPayload();
+		const pane = projectWorkspace(generation, panes).panes.find((p) => p.pane === paneId);
+		return pane !== undefined && isPureTerminalPane(pane);
+	};
+
 	const attachTerminalOutput = (paneId: string): void => {
-		attachedTerminalPanes.add(paneId);
+		if (!attachedTerminalPanes.has(paneId)) {
+			// LRU bound: evict the oldest attachment (never the just-attached
+			// pane) so the set cannot grow without bound.
+			while (attachedTerminalPanes.size >= TERMINAL_OUTPUT_MAX_PANES) {
+				const oldest = attachedTerminalPanes.values().next().value;
+				if (oldest === undefined || oldest === paneId) break;
+				attachedTerminalPanes.delete(oldest);
+				terminalOutputTracker.detach(oldest);
+			}
+			attachedTerminalPanes.add(paneId);
+		}
 		void terminalOutputTracker.attach(paneId).catch((err: unknown) => log(`terminal output attach failed for ${paneId}: ${err instanceof Error ? err.name : "error"}`));
 	};
-	const terminalInput = (pane: string, body: TerminalInputBody) =>
-		injectTerminalInput(pane, body, { call: terminalCall, queue, now, id: () => `terminal-${++terminalInputSeq}` });
-	const terminalRead = (paneId: string, source: TerminalReadSource) => readTerminalPane(terminalCall, paneId, source);
+
+	const terminalInput = async (pane: string, body: TerminalInputBody) => {
+		const pure = await lookupPureTerminalPane(pane);
+		return injectTerminalInput(pane, body, {
+			call: terminalCall,
+			queue,
+			now,
+			id: () => `terminal-${++terminalInputSeq}`,
+			validatePane: () => pure,
+		});
+	};
+
+	const terminalRead = async (paneId: string, source: TerminalReadSource) => {
+		if (!(await lookupPureTerminalPane(paneId))) {
+			const err = new Error(`not-terminal-pane: pane ${paneId} is not a pure terminal pane`) as Error & { code: string };
+			err.code = "not-terminal-pane";
+			throw err;
+		}
+		return readTerminalPane(terminalCall, paneId, source);
+	};
+
 	const terminalCreate = async (options: { workspaceId?: string; cwd: string; label: string; host?: string }): Promise<{ workspaceId: string; tabId: string; paneId: string }> => {
+		// The daemon owns one local herdr endpoint: a remote host cannot be
+		// honoured by `tab.create` here, so refuse rather than silently
+		// creating on the local endpoint.
+		if (options.host && options.host !== "local") {
+			const err = new Error(`unsupported_host: host ${options.host} is not supported by the local herdr endpoint`) as Error & { code: string };
+			err.code = "unsupported_host";
+			throw err;
+		}
 		const { panes, snapshot: generation } = await sessionsPayload();
+		// One effective workspace for BOTH selection and creation: explicit,
+		// else the focused workspace of the same generation.
+		const effectiveWorkspaceId = options.workspaceId ?? generation.focusedWorkspaceId;
 		const existing = selectTerminalTarget(projectWorkspace(generation, panes).panes, {
-			workspaceId: options.workspaceId ?? generation.focusedWorkspaceId ?? "",
+			workspaceId: effectiveWorkspaceId ?? "",
 			cwd: options.cwd,
 			...(options.host ? { host: options.host } : {}),
 		});
 		if (existing) return { workspaceId: existing.workspaceId, tabId: existing.tabId, paneId: existing.pane };
 		return createTerminalPane(terminalCall, {
-			...(options.workspaceId ? { workspaceId: options.workspaceId } : {}),
+			...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}),
 			cwd: options.cwd,
 			label: options.label,
 		});
@@ -1113,6 +1179,7 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 				terminalCreate,
 				terminalRead,
 				attachTerminalOutput,
+				isPureTerminalPane: lookupPureTerminalPane,
 			}),
 		],
 	};

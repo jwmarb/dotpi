@@ -163,4 +163,86 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 			{ pane: "w5:p1", text: "b\n", reset: false },
 		]);
 	});
+
+	test("repeated overlap snapshot is idempotent: no reset drops the accumulated head", async () => {
+		const { published } = await collect(["a\n", "a\nb\n", "b\nc\n", "b\nc\n"]);
+		expect(published).toEqual([
+			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "b\n", reset: false },
+			{ pane: "w5:p1", text: "c\n", reset: false },
+		]);
+		expect(applyAll(published)).toBe("a\nb\nc\n");
+	});
+
+	test("in-flight read resolving after detach publishes nothing", async () => {
+		const { timers } = fakeTimers();
+		let resolveRead!: (read: TerminalRead) => void;
+		const source: TerminalOutputSource = {
+			readRecent: () => new Promise<TerminalRead>((resolve) => { resolveRead = resolve; }),
+		};
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		const attaching = tracker.attach("w5:p1");
+		tracker.detach("w5:p1");
+		resolveRead({ text: "stale\n", source: "recent_unwrapped", revision: 0, truncated: false });
+		await attaching;
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(published).toEqual([]);
+	});
+
+	test("in-flight read from a detached generation does not publish after reattach", async () => {
+		const { timers } = fakeTimers();
+		let resolveOld!: (read: TerminalRead) => void;
+		let calls = 0;
+		const source: TerminalOutputSource = {
+			readRecent: () => {
+				calls++;
+				if (calls === 1) return new Promise<TerminalRead>((resolve) => { resolveOld = resolve; });
+				return Promise.resolve({ text: "new\n", source: "recent_unwrapped", revision: 0, truncated: false });
+			},
+		};
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		const firstAttach = tracker.attach("w5:p1");
+		tracker.detach("w5:p1");
+		await tracker.attach("w5:p1");
+		resolveOld({ text: "old\n", source: "recent_unwrapped", revision: 0, truncated: false });
+		await firstAttach;
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(published).toEqual([{ pane: "w5:p1", text: "new\n", reset: false }]);
+	});
+
+	test("retention is bounded to four panes: attaching a fifth evicts the oldest", async () => {
+		const { timers, tick } = fakeTimers();
+		const reads: string[] = [];
+		const source: TerminalOutputSource = {
+			async readRecent(paneId: string): Promise<TerminalRead> {
+				reads.push(paneId);
+				return { text: `${paneId}\n`, source: "recent_unwrapped", revision: 0, truncated: false };
+			},
+		};
+		const tracker = createTerminalOutputTracker(source, () => {}, timers);
+		for (const paneId of ["w5:p1", "w5:p2", "w5:p3", "w5:p4", "w5:p5"]) await tracker.attach(paneId);
+		await tick();
+		expect(reads.filter((r) => r === "w5:p1")).toHaveLength(1); // evicted: no second poll
+		for (const paneId of ["w5:p2", "w5:p3", "w5:p4", "w5:p5"]) expect(reads.filter((r) => r === paneId)).toHaveLength(2);
+	});
+
+	test("prune detaches panes not in the live set", async () => {
+		const { timers, tick } = fakeTimers();
+		const reads: string[] = [];
+		const source: TerminalOutputSource = {
+			async readRecent(paneId: string): Promise<TerminalRead> {
+				reads.push(paneId);
+				return { text: `${paneId}\n`, source: "recent_unwrapped", revision: 0, truncated: false };
+			},
+		};
+		const tracker = createTerminalOutputTracker(source, () => {}, timers);
+		await tracker.attach("w5:p1");
+		await tracker.attach("w5:p2");
+		tracker.prune(new Set(["w5:p1"]));
+		await tick();
+		expect(reads.filter((r) => r === "w5:p1")).toHaveLength(2);
+		expect(reads.filter((r) => r === "w5:p2")).toHaveLength(1);
+	});
 });

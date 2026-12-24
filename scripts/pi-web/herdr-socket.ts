@@ -44,6 +44,7 @@
 import net from "node:net";
 
 import { herdr } from "../../agent/extensions/subagent-herdr/herdr.js";
+import type { HerdrCall } from "../../agent/extensions/subagent-herdr/herdr.js";
 import type { HerdrEndpoint } from "./endpoint.js";
 
 // ---------------------------------------------------------------------------
@@ -324,10 +325,43 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 }
 
 /** Run one method through the CLI verbs via the repo's herdr seam. Never throws. */
-export async function defaultCliCall(method: string, params: Record<string, unknown>): Promise<SocketReply> {
+/** The herdr CLI seam `defaultCliCall` runs through (injectable for tests). */
+export type HerdrCallFn = (args: string[], timeoutMs?: number) => Promise<HerdrCall>;
+
+/**
+ * Normalise a successful plain-text `pane read` CLI reply. The measured CLI
+ * prints raw terminal text, not JSON, so `herdr()` leaves `data` null and
+ * preserves the verbatim stdout on `call.stdout`. No second parser is
+ * introduced: the raw stdout becomes `result.read.text` exactly as printed,
+ * with the requested (socket-spelled) source and a conservative
+ * `truncated: true` — the CLI supplies no truncation metadata, so claiming
+ * `false` would be inventing evidence. Returns `undefined` for JSON replies
+ * and failures, which keep the existing `result`-arm handling.
+ */
+export function paneReadCliReply(call: HerdrCall, params: Record<string, unknown>): SocketReply | undefined {
+	if (!call.ok || call.data !== null) return undefined;
+	const paneId = str(params, "pane_id");
+	if (!paneId) return undefined;
+	const source = str(params, "source");
+	const readSource = source === "visible" || source === "recent" || source === "recent_unwrapped" || source === "detection" ? source : "recent";
+	return {
+		ok: true,
+		result: {
+			type: "pane_read",
+			read: { pane_id: paneId, source: readSource, text: call.stdout ?? "", truncated: true },
+		},
+	};
+}
+
+/** Run one method through the CLI verbs via the repo's herdr seam. Never throws. */
+export async function defaultCliCall(method: string, params: Record<string, unknown>, herdrCall: HerdrCallFn = herdr): Promise<SocketReply> {
 	const args = cliArgsFor(method, params);
 	if (!args) return { ok: false, code: "cli_unsupported", message: `no CLI verb for ${method}` };
-	const call = await herdr(args);
+	const call = await herdrCall(args);
+	if (method === "pane.read") {
+		const raw = paneReadCliReply(call, params);
+		if (raw) return raw;
+	}
 	if (call.ok && call.data) {
 		const result = asRecord(call.data.result);
 		if (result) return { ok: true, result };

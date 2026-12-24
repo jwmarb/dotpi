@@ -1900,4 +1900,51 @@ describe("serve() wires the terminal transport (Task 5)", () => {
 			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("tab.create");
 		});
 	});
+
+	test("POST /api/terminal/create without workspaceId forwards the focused workspace and accepts a reply without workspace_id", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent: "pi", agent_status: "idle", agent_session: { value: "s.jsonl" } }])],
+			replies: { "tab.create": { ok: true, result: { type: "tab_created", tab: { tab_id: "w5:t9" }, root_pane: { pane_id: "w5:p9" } } } },
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/create", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ cwd: "C:\\x", label: "term" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+			expect(ctx.rec.calls.filter((c) => c.method === "tab.create")).toEqual([{ method: "tab.create", params: { workspace_id: "w5", cwd: "C:\\x", label: "term", focus: false } }]);
+		});
+	});
+
+	test("POST /api/terminal/create refuses a remote host instead of creating on the local endpoint", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([])],
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/create", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ cwd: "C:\\x", label: "term", host: "hornet.lan" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(422);
+			expect(await res.json()).toMatchObject({ error: "unsupported_host" });
+			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("tab.create");
+		});
+	});
+
+	test("POST /api/terminal/input refuses a Pi parent pane and sends nothing", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent: "pi", agent_status: "idle", agent_session: { value: "s.jsonl" } }])],
+			replies: { "pane.send_text": { ok: true, result: { type: "ok" } } },
+		}, async (app, ctx) => {
+			const res = await createApp(app)(new Request("http://h/api/terminal/input", {
+				method: "POST",
+				headers: { authorization: `Bearer ${app.token()!}` },
+				body: JSON.stringify({ pane: "w5:p1", text: "echo hi" }),
+			}), { timeout: () => undefined });
+			expect(res.status).toBe(422);
+			expect(await res.json()).toMatchObject({ error: "not-terminal-pane" });
+			expect(ctx.rec.calls.map((c) => c.method)).not.toContain("pane.send_text");
+		});
+	});
 });

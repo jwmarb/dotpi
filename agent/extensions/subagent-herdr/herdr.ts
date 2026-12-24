@@ -126,6 +126,8 @@ export interface HerdrCall {
   error: string | null;
   /** Raw stderr, when any. */
   stderr: string;
+  /** Raw stdout, verbatim — preserved when stdout is not a JSON document (e.g. `pane read` plain text). */
+  stdout: string;
 }
 
 /**
@@ -177,12 +179,13 @@ export function errorPayload(
 export function classifyExecFailure(e: unknown): HerdrCall {
   const ex = e as { code?: number | string; message?: string; stderr?: string; stdout?: string };
   const payload = errorPayload(ex.stdout) ?? errorPayload(ex.stderr);
-  if (payload) return { ok: false, data: payload.data, error: payload.code, stderr: ex.stderr ?? "" };
+  if (payload) return { ok: false, data: payload.data, error: payload.code, stderr: ex.stderr ?? "", stdout: ex.stdout ?? "" };
   return {
     ok: false,
     data: null,
     error: ex.code ? `herdr exited ${ex.code}` : ex.message ?? String(e),
     stderr: ex.stderr ?? "",
+    stdout: ex.stdout ?? "",
   };
 }
 
@@ -223,6 +226,7 @@ export async function herdr(args: string[], timeoutMs = HERDR_TIMEOUT_MS): Promi
     data,
     error: err ? String(err.code ?? err.message ?? "herdr_error") : null,
     stderr,
+    stdout,
   };
 }
 

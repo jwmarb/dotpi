@@ -28,8 +28,10 @@ export interface AdditionalApiDeps {
 	terminalRead?(paneId: string, source: TerminalReadSource): Promise<TerminalRead>;
 	/** Start 500 ms `terminal.output` streaming for a pane (daemon wiring). */
 	attachTerminalOutput?(paneId: string): void;
-}
+	/** Whether a pane is a pure terminal pane (role `none`, session-less, non-Pi). When supplied, input/read refuse non-pure panes before their deps run. */
+	isPureTerminalPane?(paneId: string): Promise<boolean>;
 
+}
 const READ_SOURCES: ReadonlySet<string> = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
 
 async function readBody(req: Request): Promise<Record<string, unknown> | null> {
@@ -57,10 +59,15 @@ export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 				const body = (await readBody(req)) ?? {};
 				const pane = typeof body.pane === "string" ? body.pane : "";
 				if (!pane) return badRequest("missing pane");
-				const hasText = typeof body.text === "string";
-				const hasKeys = Array.isArray(body.keys) && body.keys.every((k) => typeof k === "string");
-				if (hasText === hasKeys) return badRequest("terminal input needs exactly one of text or keys");
-				const inputBody: TerminalInputBody = hasText ? { pane, text: body.text as string } : { pane, keys: body.keys as string[] };
+				// Presence-based, not type-based: both arms present is malformed
+				// even when the second arm is malformed itself.
+				const hasTextArm = "text" in body;
+				const hasKeysArm = "keys" in body;
+				if (hasTextArm === hasKeysArm) return badRequest("terminal input needs exactly one of text or keys");
+				if (hasTextArm && (typeof body.text !== "string" || body.text.length === 0)) return badRequest("terminal input text must be a non-empty string");
+				if (hasKeysArm && (!Array.isArray(body.keys) || body.keys.length === 0 || body.keys.some((k) => typeof k !== "string" || k.length === 0))) return badRequest("terminal input keys must be a non-empty array of non-empty strings");
+				if (deps.isPureTerminalPane && !(await deps.isPureTerminalPane(pane))) return json(422, { error: "not-terminal-pane", reason: `pane ${pane} is not a pure terminal pane` });
+				const inputBody: TerminalInputBody = hasTextArm ? { pane, text: body.text as string } : { pane, keys: body.keys as string[] };
 				let result: ControlResult;
 				try {
 					result = await deps.terminalInput(pane, inputBody);
@@ -97,13 +104,16 @@ export function createAdditionalApi(deps: AdditionalApiDeps): ApiExtension {
 				if (!paneId) return badRequest("missing ?pane=");
 				const source = url.searchParams.get("source") ?? "recent_unwrapped";
 				if (!READ_SOURCES.has(source)) return badRequest(`unknown ?source= ${source}`);
+				if (deps.isPureTerminalPane && !(await deps.isPureTerminalPane(paneId))) return json(422, { error: "not-terminal-pane", reason: `pane ${paneId} is not a pure terminal pane` });
 				let read: TerminalRead;
 				try {
 					read = await deps.terminalRead(paneId, source as TerminalReadSource);
 				} catch (err) {
 					return thrownError(err);
 				}
-				deps.attachTerminalOutput?.(paneId);
+				// Output streaming is the `recent_unwrapped` snapshot stream only;
+				// other one-shot sources must not start it.
+				if (source === "recent_unwrapped") deps.attachTerminalOutput?.(paneId);
 				return json(200, read);
 			}
 

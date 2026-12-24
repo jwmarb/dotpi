@@ -83,6 +83,21 @@ describe("selectTerminalTarget", () => {
 		expect(selectTerminalTarget([local], { workspaceId: "w5", cwd: "C:\\x", host: "hornet.lan" })).toBeUndefined();
 		expect(selectTerminalTarget([local], { workspaceId: "w5", cwd: "C:\\x" })?.pane).toBe("w5:p1");
 	});
+
+	test("rejects role-child, session, ownerPane and pi panes even when kind is terminal", () => {
+		expect(selectTerminalTarget([pane({ pane: "w5:p1", kind: "terminal", role: "child" })], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		expect(selectTerminalTarget([pane({ pane: "w5:p1", kind: "terminal", sessionPath: "s.jsonl" })], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		expect(selectTerminalTarget([pane({ pane: "w5:p1", kind: "terminal", ownerPane: "w5:p0" })], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		expect(selectTerminalTarget([pane({ pane: "w5:p1", kind: "terminal", agentKind: "pi" })], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+	});
+
+	test("unknown remote evidence fails closed; a known remote host does not match when host is unspecified", () => {
+		const unknownRemote = pane({ pane: "w5:p1", remote: { kind: "remote" } } as Partial<WorkspacePane> & { pane: string; remote: unknown });
+		expect(selectTerminalTarget([unknownRemote], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		const remote = pane({ pane: "w5:p2", host: "hornet.lan" } as Partial<WorkspacePane> & { pane: string; host: string });
+		expect(selectTerminalTarget([remote], { workspaceId: "w5", cwd: "C:\\x" })).toBeUndefined();
+		expect(selectTerminalTarget([remote], { workspaceId: "w5", cwd: "C:\\x", host: "local" })).toBeUndefined();
+	});
 });
 
 describe("createTerminalPane", () => {
@@ -120,6 +135,22 @@ describe("createTerminalPane", () => {
 		const { call } = recordedCall({ "tab.create": { ok: false, code: "workspace_not_found", message: "no such workspace" } });
 		await expect(createTerminalPane(call, { workspaceId: "w9", cwd: "C:\\x", label: "term" })).rejects.toThrow(/workspace_not_found/);
 	});
+
+	test("accepts the nested result shape and falls back to the requested workspace when the reply omits workspace_id", async () => {
+		const { call } = recordedCall({
+			"tab.create": { ok: true, result: { result: { type: "tab_created", tab: { tab_id: "w5:t9" }, root_pane: { pane_id: "w5:p9" } } } },
+		});
+		const created = await createTerminalPane(call, { workspaceId: "w5", cwd: "C:\\x", label: "term" });
+		expect(created).toEqual({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p9" });
+	});
+
+	test("nested reply with workspace_id wins over the requested workspace", async () => {
+		const { call } = recordedCall({
+			"tab.create": { ok: true, result: { result: { type: "tab_created", tab: { tab_id: "w9:t9", workspace_id: "w9" }, root_pane: { pane_id: "w9:p9" } } } },
+		});
+		const created = await createTerminalPane(call, { workspaceId: "w5", cwd: "C:\\x", label: "term" });
+		expect(created).toEqual({ workspaceId: "w9", tabId: "w9:t9", paneId: "w9:p9" });
+	});
 });
 
 function fakeQueue(held: boolean) {
@@ -145,6 +176,11 @@ function fakeQueue(held: boolean) {
 			events.push(`observe:${paneId}`);
 			return { paneId, owner: "terminal", acquiredAt: 0, expiresAt: 999, observed: true };
 		},
+		observeTerminalActivityFor(paneId, owner) {
+			events.push(`observe:${paneId}:${owner}`);
+			if (held) return { ok: false, reason: "lease-held", holder: "other", expiresAt: 999 };
+			return { ok: true, lease: { paneId, owner, acquiredAt: 0, expiresAt: 999, observed: true } };
+		},
 		busyInfo() {
 			return { busy: false, reason: "idle" as const, queueDepth: 0 };
 		},
@@ -162,7 +198,7 @@ describe("injectTerminalInput", () => {
 		const result = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "echo hi" }, { call, queue, now: () => 0, id: () => "id-1" });
 		expect(result).toMatchObject({ ok: false, code: "lease-held" });
 		expect(calls).toEqual([]);
-		expect(events[0]).toBe("observe:w5:p1");
+		expect(events[0]).toBe("observe:w5:p1:id-1");
 	});
 
 	test("text sends exactly pane.send_text {pane_id, text} — no implicit Enter — and releases", async () => {
@@ -172,7 +208,7 @@ describe("injectTerminalInput", () => {
 		expect(result).toEqual({ ok: true });
 		expect(calls).toEqual([{ method: "pane.send_text", params: { pane_id: "w5:p1", text: "echo hi" } }]);
 		expect(events.filter((e) => e.startsWith("observe"))).toHaveLength(1);
-		expect(events.at(-1)).toBe("release:w5:p1:terminal");
+		expect(events.at(-1)).toBe("release:w5:p1:id-1");
 	});
 
 	test("keys send exactly pane.send_keys {pane_id, keys} and release even when the send fails", async () => {
@@ -202,6 +238,45 @@ describe("injectTerminalInput", () => {
 		const result = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "echo hi" }, { call, queue, now: () => 0, id: () => "id-1" });
 		expect(result).toEqual({ ok: true });
 		expect(calls).toHaveLength(1);
+	});
+
+	test("per-request owners: a second request is lease-held while the first send is in flight", async () => {
+		const queue = createInjectQueue({ now: () => 0, send: () => {} });
+		let releaseFirst!: () => void;
+		const firstSend = new Promise<SocketReply>((resolve) => { releaseFirst = () => resolve({ ok: true, result: { type: "ok" } }); });
+		const calls: { method: string; params: Record<string, unknown> }[] = [];
+		const call: Call = async (method, params) => {
+			calls.push({ method, params });
+			return method === "pane.send_text" && calls.length === 1 ? firstSend : { ok: true, result: { type: "ok" } };
+		};
+		const first = injectTerminalInput("w5:p1", { pane: "w5:p1", text: "first" }, { call, queue, now: () => 0, id: () => "req-1" });
+		for (let i = 0; i < 10; i++) await Promise.resolve(); // first acquires and blocks in send
+		const second = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "second" }, { call, queue, now: () => 0, id: () => "req-2" });
+		expect(second).toMatchObject({ ok: false, code: "lease-held" });
+		expect(calls).toHaveLength(1);
+		releaseFirst();
+		expect(await first).toEqual({ ok: true });
+	});
+
+	test("validatePane refusal happens before observe, with zero socket calls", async () => {
+		const { queue, events } = fakeQueue(false);
+		const { call, calls } = recordedCall({});
+		const result = await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "x" }, {
+			call, queue, now: () => 0, id: () => "id-1",
+			validatePane: () => false,
+		});
+		expect(result).toMatchObject({ ok: false, code: "not-terminal-pane" });
+		expect(events).toEqual([]);
+		expect(calls).toEqual([]);
+	});
+
+	test("presence of both arms is malformed even when the second arm is undefined", async () => {
+		const { queue, events } = fakeQueue(false);
+		const { call, calls } = recordedCall({});
+		const deps = { call, queue, now: () => 0, id: () => "id-1" };
+		expect(await injectTerminalInput("w5:p1", { pane: "w5:p1", text: "x", keys: undefined } as unknown as TerminalInputBody, deps)).toMatchObject({ ok: false, code: "bad-terminal-input" });
+		expect(events).toEqual([]);
+		expect(calls).toEqual([]);
 	});
 });
 
@@ -234,6 +309,20 @@ describe("readTerminalPane", () => {
 			{ ok: true, result: { type: "ok", read: { source: "recent", text: "x" } } },
 		];
 		for (const reply of malformed) {
+			const { call } = recordedCall({ "pane.read": reply });
+			await expect(readTerminalPane(call, "w5:p1", "recent")).rejects.toThrow(/malformed_pane_read/);
+		}
+	});
+
+	test("refuses replies for another pane, another source, or without boolean truncated", async () => {
+		const mismatched: SocketReply[] = [
+			{ ok: true, result: { type: "pane_read", read: { pane_id: "w5:p2", source: "recent", text: "x", truncated: false } } },
+			{ ok: true, result: { type: "pane_read", read: { pane_id: "w5:p1", source: "visible", text: "x", truncated: false } } },
+			{ ok: true, result: { type: "pane_read", read: { pane_id: "w5:p1", source: "recent", text: "x" } } },
+			{ ok: true, result: { type: "pane_read", read: { pane_id: "w5:p1", source: "recent", text: "x", truncated: "no" } } },
+			{ ok: true, result: { type: "pane_read", read: { source: "recent", text: "x", truncated: false } } },
+		];
+		for (const reply of mismatched) {
 			const { call } = recordedCall({ "pane.read": reply });
 			await expect(readTerminalPane(call, "w5:p1", "recent")).rejects.toThrow(/malformed_pane_read/);
 		}

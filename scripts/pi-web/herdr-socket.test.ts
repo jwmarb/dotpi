@@ -150,7 +150,6 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		expect(cliArgsFor("pane.close", P.paneClose!)).toEqual(["pane", "close", "w5:p5"]);
 		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "pi-web", "--cwd", "C:\\x", "--no-focus"]);
 		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
-		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
 	});
 
 	test("pane.read maps the socket source spelling to the CLI spelling (spike)", () => {
@@ -174,6 +173,32 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		const r = await defaultCliCall("server.stop", {});
 		expect(r.ok).toBe(false);
 		expect(!r.ok && r.code).toBe("cli_unsupported");
+	});
+
+	test("defaultCliCall preserves plain-text pane.read stdout as a pane_read result with truncated:true", async () => {
+		const seen: string[][] = [];
+		const fakeHerdr = async (args: string[]) => {
+			seen.push(args);
+			return { ok: true, data: null, stdout: "PS C:\\repo>\n", error: null, stderr: "" };
+		};
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1", source: "recent_unwrapped" }, fakeHerdr);
+		expect(seen).toEqual([["pane", "read", "w5:p1", "--source", "recent-unwrapped"]]);
+		expect(r.ok).toBe(true);
+		if (!r.ok) throw new Error("unreachable");
+		expect(r.result).toEqual({
+			type: "pane_read",
+			read: { pane_id: "w5:p1", source: "recent_unwrapped", text: "PS C:\\repo>\n", truncated: true },
+		});
+	});
+
+	test("defaultCliCall pane.read without a source defaults to recent in the raw result", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1" }, async () => ({ ok: true, data: null, stdout: "PS> ", error: null, stderr: "" }));
+		expect(r.ok && r.result.read).toEqual({ pane_id: "w5:p1", source: "recent", text: "PS> ", truncated: true });
+	});
+
+	test("defaultCliCall pane.read failure does not invent a raw read", async () => {
+		const r = await defaultCliCall("pane.read", { pane_id: "w5:p1" }, async () => ({ ok: false, data: null, stdout: "", error: "herdr exited 1", stderr: "" }));
+		expect(r).toEqual({ ok: false, code: "herdr exited 1" });
 	});
 });
 

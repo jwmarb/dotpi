@@ -247,6 +247,45 @@ describe("terminal routes — authenticated, bypass the Pi D10 matrix", () => {
 		expect(bad.status).toBe(400);
 	});
 
+	test("POST /api/terminal/input rejects both arms present, even when the second arm is malformed", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls));
+		for (const body of [
+			{ pane: "w5:p1", text: "x", keys: "enter" },
+			{ pane: "w5:p1", text: "x", keys: ["enter"] },
+			{ pane: "w5:p1", keys: "enter" },
+			{ pane: "w5:p1", keys: [] },
+			{ pane: "w5:p1", text: "" },
+		]) {
+			const res = await app(new Request("http://h/api/terminal/input", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify(body) }), fakeServer());
+			expect(res.status).toBe(400);
+		}
+		expect(calls.input).toEqual([]);
+		expect(calls.attach).toEqual([]);
+	});
+
+	test("GET /api/terminal/read attaches output only for recent_unwrapped", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls));
+		expect((await app(new Request("http://h/api/terminal/read?pane=w5:p1&source=visible", { headers: bearer(TOKEN) }), fakeServer())).status).toBe(200);
+		expect(calls.attach).toEqual([]);
+		expect((await app(new Request("http://h/api/terminal/read?pane=w5:p1&source=recent_unwrapped", { headers: bearer(TOKEN) }), fakeServer())).status).toBe(200);
+		expect(calls.attach).toEqual(["w5:p1"]);
+	});
+
+	test("input and read refuse a non-pure pane via the purity dep before running their deps", async () => {
+		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
+		const app = createApp(makeTerminalDeps(calls, { isPureTerminalPane: async () => false }));
+		const input = await app(new Request("http://h/api/terminal/input", { method: "POST", headers: bearer(TOKEN), body: JSON.stringify({ pane: "w5:p1", text: "x" }) }), fakeServer());
+		expect(input.status).toBe(422);
+		expect(await input.json()).toMatchObject({ error: "not-terminal-pane" });
+		const read = await app(new Request("http://h/api/terminal/read?pane=w5:p1", { headers: bearer(TOKEN) }), fakeServer());
+		expect(read.status).toBe(422);
+		expect(calls.input).toEqual([]);
+		expect(calls.read).toEqual([]);
+		expect(calls.attach).toEqual([]);
+	});
+
 	test("GET /api/terminal/read without pane is 400; a throwing read dep is 422", async () => {
 		const calls = { input: [] as unknown[], create: [] as unknown[], read: [] as unknown[], attach: [] as string[] };
 		const app = createApp(makeTerminalDeps(calls, { terminalRead: async () => { throw Object.assign(new Error("pane_not_found: gone"), { code: "pane_not_found" }); } }));

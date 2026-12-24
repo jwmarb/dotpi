@@ -2723,6 +2723,21 @@ describe("classifyExecFailure", () => {
     expect(classifyExecFailure({ code: 1, stderr: "boom" }).stderr).toBe("boom");
     expect(classifyExecFailure({ code: 1 }).stderr).toBe("");
   });
+
+  test("preserves raw stdout alongside stderr and the recovered code", () => {
+    const r = classifyExecFailure({
+      code: 1,
+      stdout: "PS C:\\repo>\n",
+      stderr: JSON.stringify({ id: "cli:agent:start", error: { code: "agent_name_taken" } }),
+    });
+    expect(r.stdout).toBe("PS C:\\repo>\n");
+    expect(r.error).toBe("agent_name_taken");
+  });
+
+  test("preserves raw stdout on a genuine crash too", () => {
+    expect(classifyExecFailure({ code: 137, stdout: "partial output\n", stderr: "Killed" }).stdout).toBe("partial output\n");
+    expect(classifyExecFailure({ code: 1 }).stdout).toBe("");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2735,8 +2750,9 @@ describe("probeFromCall", () => {
     data,
     error,
     stderr: "",
+    stdout: "",
   });
-  const reply = (agent: unknown): HerdrCall => ({ ok: true, data: { id: "cli:agent:get", result: { agent } }, error: null, stderr: "" });
+  const reply = (agent: unknown): HerdrCall => ({ ok: true, data: { id: "cli:agent:get", result: { agent } }, error: null, stderr: "", stdout: "" });
 
   // Measured, herdr 0.9.1: the exact refusal for a missing pane.
   test("agent_not_found is the one proof of absence", () => {
@@ -2762,9 +2778,9 @@ describe("probeFromCall", () => {
       error: "server_unavailable",
     });
     // Successful exit, but no usable document.
-    expect(probeFromCall({ ok: true, data: null, error: null, stderr: "" }).kind).toBe("unreachable");
-    expect(probeFromCall({ ok: true, data: { result: {} }, error: null, stderr: "" }).kind).toBe("unreachable");
-    expect(probeFromCall({ ok: true, data: { result: "x" }, error: null, stderr: "" }).kind).toBe("unreachable");
+    expect(probeFromCall({ ok: true, data: null, error: null, stderr: "", stdout: "" }).kind).toBe("unreachable");
+    expect(probeFromCall({ ok: true, data: { result: {} }, error: null, stderr: "", stdout: "" }).kind).toBe("unreachable");
+    expect(probeFromCall({ ok: true, data: { result: "x" }, error: null, stderr: "", stdout: "" }).kind).toBe("unreachable");
     expect(probeFromCall(reply(null)).kind).toBe("unreachable");
   });
 

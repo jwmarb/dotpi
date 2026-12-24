@@ -188,6 +188,24 @@ describe("observed terminal activity (the human wins)", () => {
 		h.advance(OBSERVED_LEASE_TTL_MS + 1);
 		expect(h.q.acquire("w1:p1", "req-A").ok).toBe(true); // silence: the pane is free again
 	});
+
+	test("per-request observed owners serialise: a second owner is lease-held until the first releases", () => {
+		const h = harness();
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-1")).toMatchObject({ ok: true, lease: { owner: "req-1", observed: true } });
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-2")).toMatchObject({ ok: false, reason: "lease-held", holder: "req-1" });
+		h.q.release("w1:p1", "req-2"); // foreign release steals nothing
+		expect(h.q.busyInfo("w1:p1")).toMatchObject({ busy: true, owner: "req-1" });
+		h.q.release("w1:p1", "req-1");
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-2")).toMatchObject({ ok: true, lease: { owner: "req-2", observed: true } });
+	});
+
+	test("per-request observed owner pre-empts a machine lease, and the same owner refreshes", () => {
+		const h = harness();
+		h.q.acquire("w1:p1", "machine", { ttlMs: 30_000 });
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-1")).toMatchObject({ ok: true, lease: { owner: "req-1", observed: true } });
+		h.advance(1_000);
+		expect(h.q.observeTerminalActivityFor("w1:p1", "req-1")).toMatchObject({ ok: true, lease: { owner: "req-1" } });
+	});
 });
 
 describe("busyInfo (the UI's 'in use at the terminal' chip)", () => {

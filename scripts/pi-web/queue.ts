@@ -114,7 +114,10 @@ export interface PaneInjectQueue {
 	/** A contended inject is a structured refusal (D7: not last-write-wins). Uncontended: acquire + dispatch. */
 	inject(paneId: string, cmd: InjectCommand): InjectResult;
 	/** A keystroke reached the pane through herdr's own events: the human takes (or refreshes) the lease. */
+	/** A keystroke reached the pane through herdr's own events: the human takes (or refreshes) the lease. */
 	observeTerminalActivity(paneId: string): Lease;
+	/** Like {@link observeTerminalActivity}, but under a per-request owner: a distinct owner is lease-held while another request holds the observed lease, so concurrent terminal inputs serialise instead of sharing `TERMINAL_OWNER`. */
+	observeTerminalActivityFor(paneId: string, owner: string): AcquireResult;
 	/** The chip's state: who holds the pane, how deep the queue is. */
 	busyInfo(paneId: string): BusyInfo;
 	/** Drop commands older than `STALE_CMD_TTL_MS`; returns how many were dropped. */
@@ -207,6 +210,9 @@ export function createInjectQueue(effects: QueueEffects): PaneInjectQueue {
 			// acquire with `observed` cannot refuse (it pre-empts or refreshes), so the cast is structural.
 			if (!acquired.ok) throw new Error(`observed acquire refused on ${paneId}: ${acquired.holder}`);
 			return acquired.lease;
+		},
+		observeTerminalActivityFor(paneId, owner) {
+			return acquire(paneId, owner, { observed: true });
 		},
 		busyInfo(paneId) {
 			evictStale(paneId);
