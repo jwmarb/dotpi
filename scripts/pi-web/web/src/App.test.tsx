@@ -86,11 +86,40 @@ const singleTabPayload: WorkspacePayload = {
   tabs: [{ tabId: "w5:t1", workspaceId: "w5", number: 1, label: "parent", focused: true, paneCount: 1 }],
 };
 
+const transcriptEntries = [
+  { kind: "message", ts: "2026-12-23T00:00:00.000Z", id: "e1", role: "user", text: "transcript user entry" },
+  { kind: "message", ts: "2026-12-23T00:00:01.000Z", id: "e2", role: "assistant", text: "transcript assistant entry" },
+];
+
+function isTranscriptRequest(url: string): boolean {
+  return url.startsWith("/api/transcript?session=");
+}
+
+function transcriptPayloadFor(url: string) {
+  let session = "";
+  try {
+    session = new URL(url, "http://localhost").searchParams.get("session") ?? "";
+  } catch {
+    session = decodeURIComponent(url.split("session=")[1] ?? "");
+  }
+  return { session, entries: transcriptEntries, compaction: -1, pending: false };
+}
+
+async function expectTranscriptPane() {
+  await waitFor(() => {
+    expect(screen.getByLabelText("Chat pane")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Transcript" })).toBeInTheDocument();
+    expect(screen.getByText("transcript user entry")).toBeInTheDocument();
+    expect(screen.getByText("transcript assistant entry")).toBeInTheDocument();
+  });
+}
+
 function mockWorkspaces(data: WorkspacePayload) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
       if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => data };
+      if (isTranscriptRequest(url)) return { ok: true, status: 200, json: async () => transcriptPayloadFor(url) };
       return { ok: false, status: 404, json: async () => ({ error: "not-found" }) };
     }),
   );
@@ -126,7 +155,7 @@ describe("App routing and shell", () => {
     window.history.pushState(null, "", "/w/w5/t/w5:t57/p/w5:p65");
     render(<App />);
     await waitFor(() => expect(screen.getAllByRole("heading", { name: /worker sub-b545/ }).length).toBeGreaterThan(0));
-    expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument();
+    await expectTranscriptPane();
   });
 
   test("stale identifiers show an actionable empty state and do not redirect", async () => {
@@ -143,7 +172,10 @@ describe("App routing and shell", () => {
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText("Terminal canvas")).toBeInTheDocument());
-    expect(screen.queryByText(/Chat placeholder/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Chat pane")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Transcript")).not.toBeInTheDocument();
+    expect(screen.queryByText("transcript user entry")).not.toBeInTheDocument();
+    expect(screen.queryByText("transcript assistant entry")).not.toBeInTheDocument();
     expect(screen.queryByText(/ModelCombobox|composer/i)).not.toBeInTheDocument();
   });
 
@@ -236,12 +268,15 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
       order.push(url);
       if (url === "/api/enroll") return { ok: true, status: 200, json: async () => ({ ok: true }) };
       if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => payload };
+      if (isTranscriptRequest(url)) return { ok: true, status: 200, json: async () => transcriptPayloadFor(url) };
       return { ok: false, status: 404, json: async () => ({}) };
     }));
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1#enroll=CODE");
     render(<App />);
     await waitFor(() => expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument());
-    expect(order).toEqual(["/api/enroll", "/api/workspaces"]);
+    await waitFor(() => expect(order).toEqual(["/api/enroll", "/api/workspaces", "/api/transcript?session=w5%3Ap1"]));
+    expect(order.indexOf("/api/enroll")).toBeLessThan(order.indexOf("/api/workspaces"));
+    await expectTranscriptPane();
     expect(window.location.hash).toBe("");
   });
 
@@ -270,13 +305,16 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     mockWorkspaces(kindPayload);
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p10");
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    await expectTranscriptPane();
     cleanup();
     mockWorkspaces(kindPayload);
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p11");
     render(<App />);
     await waitFor(() => expect(screen.getByLabelText("Unknown pane")).toBeInTheDocument());
-    expect(screen.queryByText(/Chat placeholder/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Chat pane")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Transcript")).not.toBeInTheDocument();
+    expect(screen.queryByText("transcript user entry")).not.toBeInTheDocument();
+    expect(screen.queryByText("transcript assistant entry")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Terminal canvas")).not.toBeInTheDocument();
   });
 
@@ -430,7 +468,7 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     mockWorkspaces(pctPayload);
     window.history.pushState(null, "", paneRoute({ workspaceId: "w5", tabId: "w5%2Ft1", paneId: "w5%2Fp1" }));
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    await expectTranscriptPane();
     expect(screen.queryByRole("heading", { name: /stale-/ })).not.toBeInTheDocument();
   });
 
@@ -439,7 +477,7 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     mockWorkspaces(payload);
     window.history.pushState(null, "", "/w/w5/t/w5%3At1/p/w5%3Ap1/");
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    await expectTranscriptPane();
     expect(screen.getByRole("navigation", { name: "Workspaces" })).toBeInTheDocument();
     expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
   });
@@ -448,7 +486,7 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     mockWorkspaces(payload);
     window.history.pushState(null, "", "/W/w5/T/w5%3At1/P/w5%3Ap1");
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    await expectTranscriptPane();
     expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
   });
 
@@ -461,7 +499,7 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     mockWorkspaces(pctPayload);
     window.history.pushState(null, "", paneRoute({ workspaceId: "w5", tabId: "w5%2Ft1", paneId: "w5%2Fp1" }) + "/");
     render(<App />);
-    await waitFor(() => expect(screen.getByText(/Chat placeholder/)).toBeInTheDocument());
+    await expectTranscriptPane();
     expect(screen.queryByRole("heading", { name: /stale-/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/Incomplete route/)).not.toBeInTheDocument();
   });
