@@ -35,7 +35,7 @@ import { join } from "node:path";
 
 import type { TranscriptEntry } from "../../agent/extensions/lib/analytics.js";
 import type { RunRecord } from "../../agent/extensions/subagent-herdr/rundir.js";
-import { buildSessionsPayload, runMetaFor, serve, transcriptPayload } from "./daemon.js";
+import { buildSessionsPayload, runMetaFor, serve, transcriptPayload, webDistDir } from "./daemon.js";
 import { writeTokenFile } from "./auth.js";
 import { defaultCliCall, subscriptionKey } from "./herdr-socket.js";
 import type { HerdrEvent, HerdrSocket, SocketReply, SubscriptionSpec } from "./herdr-socket.js";
@@ -443,6 +443,8 @@ interface DaemonCtx {
 	fire: (event: HerdrEvent) => void;
 	setSnapshots: (replies: SocketReply[]) => void;
 	log: string[];
+	/** The `webRoot` `serve()` handed to `startServer` (Task 13 wiring). */
+	webRoot?: string;
 }
 
 /**
@@ -461,6 +463,7 @@ async function withDaemon(
 	try {
 		process.env.PI_CODING_AGENT_DIR = dir;
 		let app: AppDeps | undefined;
+		let webRoot: string | undefined;
 		const result = serve({
 			endpoint: { kind: "pipe", pipeName: "\\\\.\\pipe\\pi-web-contract-fake", source: "env" },
 			log: (message) => log.push(message),
@@ -468,6 +471,7 @@ async function withDaemon(
 				socket,
 				startServer: (opts) => {
 					app = opts.app; // capture the wired app — the tests drive the REAL deps
+					webRoot = opts.webRoot;
 					return { urls: [], port: 0, url: "http://contract.fake", close() {} };
 				},
 				...extraSeams,
@@ -475,7 +479,7 @@ async function withDaemon(
 		});
 		expect(result.fatal).toBeUndefined();
 		expect(app).toBeDefined();
-		await body(app!, { rec, fire, setSnapshots, log });
+		await body(app!, { rec, fire, setSnapshots, log, webRoot });
 		result.server?.close();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -483,6 +487,23 @@ async function withDaemon(
 		else process.env.PI_CODING_AGENT_DIR = saved;
 	}
 }
+// ---------------------------------------------------------------------------
+// Task 13 — the serving path: `serve()` hands `startServer` the built dist
+// ---------------------------------------------------------------------------
+
+describe("webDistDir — the built SPA root (Task 13)", () => {
+	test("returns scripts/pi-web/web/dist via fileURLToPath(new URL('web/dist', import.meta.url))", () => {
+		expect(webDistDir()).toBe(join(import.meta.dir, "web", "dist"));
+		expect(webDistDir().replaceAll("\\", "/")).toContain("scripts/pi-web/web/dist");
+	});
+
+	test("serve() wires webRoot: webDistDir() into startServer", async () => {
+		await withDaemon({ snapshots: [snapshotReply([])] }, async (_app, ctx) => {
+			expect(ctx.webRoot).toBe(webDistDir());
+		});
+	});
+});
+
 
 /** One assistant JSONL line carrying a `questionnaire` toolCall (D6's detection signal). */
 const questionnaireCall = (id: string, callId: string, parentId: string | null): string =>

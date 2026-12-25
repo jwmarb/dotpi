@@ -8,7 +8,7 @@
  * Run from the repo root: `bun test scripts/pi-web/server.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -324,6 +324,145 @@ describe("static index (the F2 placeholder)", () => {
 			const text = await encoded.text();
 			expect([200, 404]).toContain(encoded.status);
 			expect(text).not.toContain("for 16-bit app support");
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("built SPA serving (Task 13)", () => {
+	/** A temp `web/dist`-shaped root: built index + hashed-style assets. */
+	function builtRoot(withIndex = true): string {
+		const dir = mkdtempSync(join(tmpdir(), "piweb-spa-"));
+		if (withIndex) writeFileSync(join(dir, "index.html"), "<!doctype html><title>built ui</title>");
+		mkdirSync(join(dir, "assets"));
+		writeFileSync(join(dir, "assets", "app.js"), "console.log('built');");
+		writeFileSync(join(dir, "assets", "app.css"), ".built { color: red; }");
+		return dir;
+	}
+
+	test("GET /, /index.html, and a /w/:workspaceId/t/:tabId/p/:paneId route serve the built index", async () => {
+		const dir = builtRoot();
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			for (const path of ["/", "/index.html", "/w/w5/t/w5:t1/p/w5:p1", "/w/w5/t/w5:t1/p/w5:p1?kanban=open"]) {
+				const res = await fetch(`${base}${path}`);
+				expect(res.status).toBe(200);
+				expect(res.headers.get("content-type")).toContain("text/html");
+				expect(await res.text()).toContain("built ui");
+			}
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("built assets carry their content type", async () => {
+		const dir = builtRoot();
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			const js = await fetch(`${base}/assets/app.js`);
+			expect(js.status).toBe(200);
+			expect(js.headers.get("content-type")).toContain("text/javascript");
+			expect(await js.text()).toBe("console.log('built');");
+			const css = await fetch(`${base}/assets/app.css`);
+			expect(css.status).toBe(200);
+			expect(css.headers.get("content-type")).toContain("text/css");
+			expect(await css.text()).toBe(".built { color: red; }");
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("missing static assets are a JSON 404, never HTML-as-JS", async () => {
+		const dir = builtRoot();
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			for (const path of ["/assets/missing.js", "/assets/missing.css", "/favicon.ico"]) {
+				const res = await fetch(`${base}${path}`);
+				expect(res.status).toBe(404);
+				expect(res.headers.get("content-type")).toContain("application/json");
+				const clone = res.clone();
+				const body = await res.text();
+				expect(body).not.toContain("built ui");
+				expect(body).not.toContain("Daemon is serving");
+				expect(await clone.json()).toEqual({ error: "not-found" });
+			}
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("/api/not-a-route stays a JSON 404 (and unauthenticated stays 401) even with a built webRoot; /healthz stays public", async () => {
+		const dir = builtRoot();
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			const health = await fetch(`${base}/healthz`);
+			expect(health.status).toBe(200);
+			expect(await health.json()).toEqual({ daemonVersion: "test", webhookFailures: 0 });
+
+			expect((await fetch(`${base}/api/not-a-route`)).status).toBe(401);
+			const res = await fetch(`${base}/api/not-a-route`, { headers: { authorization: `Bearer ${TOKEN}` } });
+			expect(res.status).toBe(404);
+			expect(res.headers.get("content-type")).toContain("application/json");
+			expect(await res.json()).toEqual({ error: "not-found" });
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("enrollment is unaffected by the SPA fallback", async () => {
+		const dir = builtRoot();
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			const good = await fetch(`${base}/api/enroll`, { method: "POST", body: JSON.stringify({ code: "GOOD" }) });
+			expect(good.status).toBe(200);
+			expect(good.headers.get("set-cookie") ?? "").toContain("HttpOnly");
+			const bad = await fetch(`${base}/api/enroll`, { method: "POST", body: JSON.stringify({ code: "BAD" }) });
+			expect(bad.status).toBe(401);
+		} finally {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("traversal never reads a file outside webRoot, in plain or encoded form", async () => {
+		const outer = mkdtempSync(join(tmpdir(), "piweb-traversal-"));
+		const dir = join(outer, "web");
+		mkdirSync(dir);
+		writeFileSync(join(dir, "index.html"), "<!doctype html><title>built ui</title>");
+		writeFileSync(join(outer, "secret.txt"), "SECRET-OUTSIDE-WEBROOT");
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			for (const path of [
+				"/assets/../secret.txt",
+				"/assets/%2e%2e/secret.txt",
+				"/assets/%2e%2e/%2e%2e/secret.txt",
+				"/%2e%2e/secret.txt",
+			]) {
+				const res = await fetch(`${base}${path}`);
+				expect(res.status).toBe(404);
+				expect(await res.text()).not.toContain("SECRET-OUTSIDE-WEBROOT");
+			}
+		} finally {
+			server.close();
+			rmSync(outer, { recursive: true, force: true });
+		}
+	});
+
+	test("a webRoot with no built index falls back to the placeholder for / and router paths", async () => {
+		const dir = builtRoot(false);
+		const { server, base } = boot({ webRoot: dir });
+		try {
+			for (const path of ["/", "/index.html", "/w/w5/t/w5:t1/p/w5:p1"]) {
+				const res = await fetch(`${base}${path}`);
+				expect(res.status).toBe(200);
+				expect(await res.text()).toBe(PLACEHOLDER_INDEX);
+			}
 		} finally {
 			server.close();
 			rmSync(dir, { recursive: true, force: true });

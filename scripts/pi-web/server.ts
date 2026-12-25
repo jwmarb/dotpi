@@ -24,8 +24,8 @@
  *
  * @module scripts/pi-web/server
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 
 import { createApp } from "./http.js";
 import type { AppDeps } from "./http.js";
@@ -85,6 +85,11 @@ const CONTENT_TYPES: Record<string, string> = {
 	".png": "image/png",
 	".ico": "image/x-icon",
 	".woff2": "font/woff2",
+	".woff": "font/woff",
+	".ttf": "font/ttf",
+	".webp": "image/webp",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
 };
 
 function contentType(path: string): string {
@@ -134,15 +139,49 @@ export function startServer(opts: ServeOptions): RunningServer | BindRefusal {
 				// its own connection out with server.timeout(req, 0).
 				fetch: (req: Request, server: { timeout(req: Request, seconds: number): number | undefined }) => {
 					const url = new URL(req.url);
-					// Static: the built UI at /, /index.html, /assets/*. Everything under
-					// /api and /healthz belongs to the app.
-					if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html" || url.pathname.startsWith("/assets/"))) {
-						const file = staticFile(webRoot, url.pathname);
-						if (file) {
-							opts.log?.(`GET ${url.pathname} → 200`);
-							return new Response(file.body, { status: 200, headers: { "content-type": file.type } });
+					// Static / SPA: every non-API GET except /healthz belongs here.
+					// `/api/*` and `/healthz` belong to the app (auth, JSON 404s,
+					// enrollment, SSE) and are never answered with static files.
+					// A built file is served when one exists; extensionless paths
+					// (React Router routes such as /w/:workspaceId/t/:tabId/p/:paneId)
+					// fall back to the built index.html; a missing file with an
+					// extension is a 404 — never HTML masquerading as JS/CSS.
+					// The placeholder is served only when no built index exists.
+					if (req.method === "GET" && url.pathname !== "/api" && !url.pathname.startsWith("/api/") && url.pathname !== "/healthz") {
+						let pathname: string;
+						try {
+							pathname = decodeURIComponent(url.pathname);
+						} catch {
+							opts.log?.(`GET ${url.pathname} → 404`);
+							return notFound();
 						}
-						// No built UI (F2 hasn't run) → the placeholder.
+						if (pathname.split(/[\\/]/).includes("..")) {
+							opts.log?.(`GET ${url.pathname} → 404`);
+							return notFound();
+						}
+						const lastSegment = pathname.split("/").pop() ?? "";
+						const hasExtension = lastSegment.includes(".");
+						if (pathname === "/" || pathname === "/index.html" || hasExtension) {
+							const file = staticFile(webRoot, pathname === "/" ? "/index.html" : pathname);
+							if (file) {
+								opts.log?.(`GET ${url.pathname} → 200`);
+								return new Response(file.body, { status: 200, headers: { "content-type": file.type } });
+							}
+							// `/` and `/index.html` have no built file yet → placeholder.
+							// Any other file (e.g. /assets/*.js) is a hard 404.
+							if (pathname === "/" || pathname === "/index.html") {
+								opts.log?.(`GET ${url.pathname} → 200 (placeholder)`);
+								return new Response(PLACEHOLDER_INDEX, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+							}
+							opts.log?.(`GET ${url.pathname} → 404`);
+							return notFound();
+						}
+						// Extensionless router path: SPA fallback to the built index.
+						const index = staticFile(webRoot, "/index.html");
+						if (index) {
+							opts.log?.(`GET ${url.pathname} → 200`);
+							return new Response(index.body, { status: 200, headers: { "content-type": index.type } });
+						}
 						opts.log?.(`GET ${url.pathname} → 200 (placeholder)`);
 						return new Response(PLACEHOLDER_INDEX, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
 					}
@@ -175,19 +214,34 @@ export function startServer(opts: ServeOptions): RunningServer | BindRefusal {
 	};
 }
 
+/** A JSON 404 for a missing static asset — never HTML, never a file read. */
+function notFound(): Response {
+	return new Response(JSON.stringify({ error: "not-found" }), {
+		status: 404,
+		headers: { "content-type": "application/json; charset=utf-8" },
+	});
+}
+
 /** Read a static file under `webRoot`, refusing path traversal. */
-function staticFile(webRoot: string | undefined, pathname: string): { body: string; type: string } | null {
+function staticFile(webRoot: string | undefined, pathname: string): { body: Buffer; type: string } | null {
 	if (!webRoot) return null;
-	// Normalize and require the result to stay inside webRoot (no `..` escape).
-	// `/` and `/index.html` are the app entry; `/assets/x` → `assets/x`. A `..` in
-	// any segment is refused outright (the client may also normalize it away).
+	// `/` and `/index.html` are the app entry; `/assets/x` → `assets/x`.
+	// A `..` in any segment (either separator) is refused outright, and the
+	// resolved path must stay strictly inside the resolved root — a prefix
+	// check on the raw string would admit a sibling such as `web-evil`.
 	const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-	if (rel.split("/").includes("..")) return null;
-	const abs = join(webRoot, rel);
-	if (!abs.startsWith(webRoot)) return null;
-	if (!existsSync(abs)) return null;
+	if (rel === "" || rel.split(/[\\/]/).includes("..")) return null;
+	const root = resolve(webRoot);
+	const abs = resolve(root, rel);
+	if (abs === root || !abs.startsWith(root + sep)) return null;
 	try {
-		return { body: readFileSync(abs, "utf8"), type: contentType(rel) };
+		if (!statSync(abs).isFile()) return null;
+	} catch {
+		return null;
+	}
+	try {
+		// Bytes, not utf8 text: binary assets (.png/.woff2) must survive intact.
+		return { body: readFileSync(abs), type: contentType(rel) };
 	} catch {
 		return null;
 	}

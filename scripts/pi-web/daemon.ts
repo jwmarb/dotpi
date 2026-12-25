@@ -338,13 +338,14 @@ export interface ServeResult {
 	fatal?: { reason: string; firewallHint?: string };
 }
 /**
- * The SPA's source dir. The plan is explicit that the UI has **no build step**,
- * so `web/` is served as it is checked in (there is no `web/dist`).
+ * The built SPA's directory (`web/dist`, produced by `bun run build` in
+ * `scripts/pi-web/web`). When the build is absent, `server.ts` falls back
+ * to its placeholder instead of serving the unbuilt source tree.
  */
-function webDistDir(): string {
+export function webDistDir(): string {
 	// `import.meta.url`, not Bun's `import.meta.dir`: the repo's tsc base types
 	// `import.meta` as Node's, which has no `dir`.
-	return fileURLToPath(new URL("web", import.meta.url));
+	return fileURLToPath(new URL("web/dist", import.meta.url));
 }
 
 // ---------------------------------------------------------------------------
