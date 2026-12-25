@@ -6,6 +6,7 @@ import type { ControlSender } from "./Composer";
 export interface ModelComboboxProps {
   row: WorkspacePane;
   sendControl: ControlSender;
+  forceDisabled?: boolean;
 }
 
 interface CatalogItem {
@@ -27,20 +28,21 @@ function isCatalogItem(value: unknown): value is CatalogItem {
     typeof (value as Record<string, unknown>).name === "string" && ((value as Record<string, unknown>).name as string).length > 0;
 }
 
-export function ModelCombobox({ row, sendControl }: ModelComboboxProps) {
+export function ModelCombobox({ row, sendControl, forceDisabled }: ModelComboboxProps) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<CatalogItem[] | null>(null);
   const [fallback, setFallback] = useState(false);
   const [customId, setCustomId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const generationRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const d = decision(row, "model");
-  const disabled = !d.allowed;
+  const disabled = forceDisabled || !d.allowed;
 
   useEffect(() => {
     if (!open || disabled) return;
@@ -67,20 +69,31 @@ export function ModelCombobox({ row, sendControl }: ModelComboboxProps) {
   }, [open, disabled]);
 
   const submitCustom = async () => {
-    if (!customId.trim()) return;
+    if (busyRef.current || disabled || !customId.trim()) return;
+    busyRef.current = true;
     setBusy(true); setError(null);
-    const outcome = await sendControl("/api/model", { pane: row.pane, model: customId });
-    setBusy(false);
-    if (!outcome.ok) setError(outcome.reason ?? outcome.error ?? "the server refused the action");
-    else setOpen(false);
+    try {
+      const outcome = await sendControl("/api/model", { pane: row.pane, model: customId });
+      if (!outcome.ok) setError(outcome.reason ?? outcome.error ?? "the server refused the action");
+      else setOpen(false);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   };
 
   const selectItem = async (id: string) => {
+    if (busyRef.current || disabled) return;
+    busyRef.current = true;
     setBusy(true); setError(null);
-    const outcome = await sendControl("/api/model", { pane: row.pane, model: id });
-    setBusy(false);
-    if (!outcome.ok) setError(outcome.reason ?? outcome.error ?? "the server refused the action");
-    else setOpen(false);
+    try {
+      const outcome = await sendControl("/api/model", { pane: row.pane, model: id });
+      if (!outcome.ok) setError(outcome.reason ?? outcome.error ?? "the server refused the action");
+      else setOpen(false);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   };
 
   return (
@@ -95,7 +108,7 @@ export function ModelCombobox({ row, sendControl }: ModelComboboxProps) {
           {items !== null && !fallback && (
             <ul role="listbox" aria-label="Models">
               {items.map((item) => (
-                <li key={item.id} role="option" aria-selected={false} onClick={() => void selectItem(item.id)} onKeyDown={(e) => { if (e.key === "Enter") void selectItem(item.id); }}>
+                <li key={item.id} role="option" aria-selected={false} aria-disabled={busy} onClick={() => void selectItem(item.id)} onKeyDown={(e) => { if (e.key === "Enter") void selectItem(item.id); }}>
                   <button type="button" disabled={busy}>{item.name}</button>
                 </li>
               ))}

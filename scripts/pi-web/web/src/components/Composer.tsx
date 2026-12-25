@@ -114,6 +114,14 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   const prevIdentityRef = useRef(`${row.pane}\0${row.sessionPath}`);
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const refreshIdentityRef = useRef(`${row.pane}\0${row.sessionPath}`);
+  const refreshGenerationRef = useRef(0);
+  const sendBusyRef = useRef(false);
+  const inputLockedRef = useRef(false);
+  if (refreshIdentityRef.current !== `${row.pane}\0${row.sessionPath}`) {
+    refreshIdentityRef.current = `${row.pane}\0${row.sessionPath}`;
+    refreshGenerationRef.current += 1;
+  }
 
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
@@ -138,6 +146,8 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   const [completionItems, setCompletionItems] = useState<CompletionItem[]>([]);
   const [completionLoaded, setCompletionLoaded] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [completionDismissed, setCompletionDismissed] = useState(false);
+  const [sendBusy, setSendBusy] = useState(false);
 
   const refreshWorkspaces = async (captured: WorkspacePane) => {
     const seq = ++refreshSeqRef.current;
@@ -189,13 +199,22 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
     return () => { cancelled = true; };
   }, [wantsCompletion, completionLoaded]);
 
-  const completion = completionLoaded && wantsCompletion ? slashCompletion(draft, completionItems) : undefined;
+  const completion = !completionDismissed && completionLoaded && wantsCompletion ? slashCompletion(draft, completionItems) : undefined;
   const disagreement = transcriptPending !== undefined && transcriptPending !== controlRow.pending;
+  const inputLocked = disagreement || (transcriptPending ?? controlRow.pending) === true;
+  inputLockedRef.current = inputLocked;
   const rawAction = composerAction(controlRow, draft);
   const action = disagreement ? { kind: "disabled" as const } : rawAction;
   const promptDecision = decision(controlRow, "prompt");
   const thinkingDecision = decision(controlRow, "thinking");
+  const abortDecision = decision(controlRow, "abort");
   const showQuestionnaire = !disagreement && (transcriptPending ?? controlRow.pending) === true;
+  const capturedRefreshGeneration = refreshGenerationRef.current;
+  const guardedOnTranscriptRefresh = onTranscriptRefresh ? () => {
+    if (!mountedRef.current) return;
+    if (refreshGenerationRef.current !== capturedRefreshGeneration) return;
+    onTranscriptRefresh();
+  } : undefined;
 
   const autogrow = (el: HTMLTextAreaElement) => {
     el.style.height = "auto";
@@ -203,11 +222,20 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   };
 
   const doSend = async () => {
+    if (sendBusyRef.current || inputLockedRef.current || action.kind !== "send") return;
+    const sentDraft = draft;
     const text = draft.trim();
-    if (!text || action.kind !== "send") return;
-    setControlError(null);
-    const outcome = await sendControl("/api/prompt", { pane: controlRowRef.current.pane, text });
-    if (outcome.ok) setDraft("");
+    if (!text) return;
+    sendBusyRef.current = true;
+    setSendBusy(true);
+    try {
+      setControlError(null);
+      const outcome = await sendControl("/api/prompt", { pane: controlRowRef.current.pane, text });
+      if (outcome.ok) setDraft((current) => current === sentDraft ? "" : current);
+    } finally {
+      sendBusyRef.current = false;
+      setSendBusy(false);
+    }
   };
 
   const openConfirm = (state: ConfirmState) => setConfirm(state);
@@ -235,7 +263,7 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   return (
     <section aria-label="Composer">
       {showQuestionnaire && (
-        <Questionnaire row={controlRow} pending={transcriptPending ?? controlRow.pending} entries={entries ?? []} sendControl={sendControl} onTranscriptRefresh={onTranscriptRefresh} />
+        <Questionnaire row={controlRow} pending={transcriptPending ?? controlRow.pending} entries={entries ?? []} sendControl={sendControl} onTranscriptRefresh={guardedOnTranscriptRefresh} />
       )}
       <div>
         <label htmlFor="composer-prompt">Prompt</label>
@@ -244,9 +272,9 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
           ref={textareaRef}
           aria-label="Prompt"
           value={draft}
-          onChange={(e) => { setDraft(e.target.value); autogrow(e.target); }}
+          onChange={(e) => { setDraft(e.target.value); setCompletionDismissed(false); setActiveIndex(completionLoaded ? (slashCompletion(e.target.value, completionItems)?.activeIndex ?? 0) : 0); autogrow(e.target); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !(e.nativeEvent as KeyboardEvent).isComposing && !completion && action.kind === "send") {
+            if (e.key === "Enter" && !e.shiftKey && !e.defaultPrevented && !(e.nativeEvent as KeyboardEvent).isComposing && !completion && action.kind === "send") {
               e.preventDefault();
               void doSend();
             }
@@ -258,31 +286,31 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
             items={completion.items}
             activeIndex={activeIndex}
             onActiveIndexChange={setActiveIndex}
-            onSelect={(item) => { setDraft(applySlashCompletion(draft, item)); setActiveIndex(0); textareaRef.current?.focus(); }}
-            onClose={() => setActiveIndex(0)}
+            onSelect={(item) => { setDraft(applySlashCompletion(draft, item)); setActiveIndex(0); setCompletionDismissed(true); textareaRef.current?.focus(); }}
+            onClose={() => { setActiveIndex(0); setCompletionDismissed(true); }}
           />
         )}
-        <Button type="button" disabled={action.kind !== "send"} onClick={() => void doSend()}>Send</Button>
-        <Button type="button" disabled={action.kind !== "abort"} onClick={() => openConfirm({
+        <Button type="button" disabled={sendBusy || inputLocked || action.kind !== "send"} onClick={() => void doSend()}>Send</Button>
+        <Button type="button" disabled={inputLocked || !abortDecision.allowed} onClick={() => openConfirm({
           title: "Abort this run?",
           body: "Esc lands on the pane once, the server-side way (the run's cancelled flag is not guaranteed — D5).",
           buttonLabel: "Abort",
-          onConfirm: async () => { setControlError(null); await sendControl("/api/abort", { pane: controlRowRef.current.pane }); },
+          onConfirm: async () => { if (inputLockedRef.current || !decision(controlRowRef.current, "abort").allowed) return; setControlError(null); await sendControl("/api/abort", { pane: controlRowRef.current.pane }); },
         })}>Abort</Button>
         {!promptDecision.allowed && <p>{promptDecision.reason}</p>}
         {controlError && <p role="alert">{controlError}</p>}
       </div>
       <div>
-        <ModelCombobox row={controlRow} sendControl={sendControl} />
+        <ModelCombobox row={controlRow} sendControl={sendControl} forceDisabled={inputLocked} />
         <label htmlFor="thinking-level">Thinking level</label>
         <select
           id="thinking-level"
           aria-label="Thinking level"
-          disabled={!thinkingDecision.allowed}
+          disabled={inputLocked || !thinkingDecision.allowed}
           defaultValue=""
           onChange={(e) => {
             const level = e.target.value;
-            if (!level) return;
+            if (!level || inputLocked || !thinkingDecision.allowed) return;
             void sendControl("/api/thinking", { pane: controlRowRef.current.pane, level });
           }}
         >

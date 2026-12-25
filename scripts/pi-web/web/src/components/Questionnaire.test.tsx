@@ -129,5 +129,132 @@ describe("Questionnaire", () => {
     const result: TranscriptEntry = { kind: "tool_result", ts: "t", id: "r1", toolCallId: "c1", content: "answered" } as TranscriptEntry;
     const { container } = render(<Questionnaire row={pane()} pending entries={[qEntry(), result]} sendControl={vi.fn()} />);
     expect(container.querySelector("fieldset")).toBeNull();
+    expect(container.querySelector("fieldset")).toBeNull();
+  });
+
+  test("Other then radio: selecting a radio clears Other and sends option", async () => {
+    const sendControl: ControlSender = vi.fn(async () => ({ ok: true, status: 200 } satisfies ControlOutcome));
+    render(<Questionnaire row={pane()} pending entries={[qEntry()]} sendControl={sendControl} />);
+    const other = screen.getByLabelText(/other answer for direction/i) as HTMLInputElement;
+    await userEvent.type(other, "text");
+    expect(other.value).toBe("text");
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    expect(other.value).toBe("");
+    expect(screen.getByRole("radio", { name: /Alpha/i })).toBeChecked();
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await waitFor(() => expect(sendControl).toHaveBeenCalledTimes(1));
+    expect(sendControl).toHaveBeenCalledWith("/api/answer", { pane: "w5:p1", answers: [{ option: 0 }, { option: 0 }] });
+  });
+
+  test("radio then Other: typing nonblank Other clears the radio and sends other", async () => {
+    const sendControl: ControlSender = vi.fn(async () => ({ ok: true, status: 200 } satisfies ControlOutcome));
+    render(<Questionnaire row={pane()} pending entries={[qEntry()]} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    expect(screen.getByRole("radio", { name: /Alpha/i })).toBeChecked();
+    await userEvent.type(screen.getByLabelText(/other answer for direction/i), "text");
+    expect(screen.getByRole("radio", { name: /Alpha/i })).not.toBeChecked();
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await waitFor(() => expect(sendControl).toHaveBeenCalledTimes(1));
+    expect(sendControl).toHaveBeenCalledWith("/api/answer", { pane: "w5:p1", answers: [{ other: "text" }, { option: 0 }] });
+  });
+
+  for (const error of ["unproven", "modal-disabled"] as const) {
+    test(`Cancel ${error} refusal latches with legacy copy and does not blind-retry on rerender`, async () => {
+      const sendControl: ControlSender = vi.fn(async (path: string) => {
+        if (path === "/api/cancel") return { ok: false, status: 422, error, reason: "cancel went unproven" } satisfies ControlOutcome;
+        return { ok: true, status: 200 } satisfies ControlOutcome;
+      });
+      const { rerender } = render(<Questionnaire row={pane({ modalDisabled: false })} pending entries={[qEntry()]} sendControl={sendControl} />);
+      await userEvent.click(screen.getByRole("button", { name: /^cancel questionnaire$/i }));
+      const dialog = screen.getByRole("dialog", { name: "Cancel the questionnaire?" });
+      await userEvent.click(within(dialog).getByRole("button", { name: /^cancel questionnaire$/i }));
+      await waitFor(() => expect(sendControl).toHaveBeenCalledTimes(1));
+      expect(sendControl).toHaveBeenCalledWith("/api/cancel", { pane: "w5:p1" });
+      expect(screen.getByRole("button", { name: /^answer$/i })).toBeDisabled();
+      expect(screen.getByText("cancel went unproven — the modal is disabled; answer at the terminal.")).toBeInTheDocument();
+      rerender(<Questionnaire row={pane({ modalDisabled: false })} pending entries={[qEntry()]} sendControl={sendControl} />);
+      expect(sendControl).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: /^answer$/i })).toBeDisabled();
+    });
+  }
+
+  test("Cancel unrelated failure does not latch and Answer stays enabled", async () => {
+    const sendControl: ControlSender = vi.fn(async (path: string) => {
+      if (path === "/api/cancel") return { ok: false, status: 409, error: "control-not-allowed", reason: "cancel refused" } satisfies ControlOutcome;
+      return { ok: true, status: 200 } satisfies ControlOutcome;
+    });
+    render(<Questionnaire row={pane()} pending entries={[qEntry()]} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("button", { name: /^cancel questionnaire$/i }));
+    await userEvent.click(within(screen.getByRole("dialog", { name: "Cancel the questionnaire?" })).getByRole("button", { name: /^cancel questionnaire$/i }));
+    await waitFor(() => expect(screen.getByText("cancel refused")).toBeInTheDocument());
+    expect(screen.queryByText(/cancel refused — the modal is disabled/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^answer$/i })).not.toBeDisabled();
+  });
+
+  test("identity reset through empty: c1 latch does not leak into c2", async () => {
+    const sendControl: ControlSender = vi.fn(async () => ({ ok: false, status: 422, error: "unproven", reason: "delivery went unproven" } satisfies ControlOutcome));
+    const { rerender } = render(<Questionnaire row={pane()} pending entries={[qEntry("c1")]} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await waitFor(() => expect(screen.getByText(/delivery went unproven/)).toBeInTheDocument());
+    rerender(<Questionnaire row={pane()} pending={false} entries={[]} sendControl={sendControl} />);
+    rerender(<Questionnaire row={pane()} pending entries={[qEntry("c2")]} sendControl={sendControl} />);
+    expect(screen.getByRole("radio", { name: /Alpha/i })).not.toBeChecked();
+    expect((screen.getByLabelText(/other answer for direction/i) as HTMLInputElement).value).toBe("");
+    expect(screen.queryByText(/delivery went unproven/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^answer$/i })).not.toBeDisabled();
+  });
+
+  test("identity reset through empty: dismissed c1 reopens when c1 returns", async () => {
+    const sendControl: ControlSender = vi.fn(async () => ({ ok: true, status: 200 } satisfies ControlOutcome));
+    const { rerender } = render(<Questionnaire row={pane()} pending entries={[qEntry("c1")]} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await waitFor(() => expect(sendControl).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("radio", { name: /Alpha/i })).not.toBeInTheDocument();
+    rerender(<Questionnaire row={pane()} pending={false} entries={[]} sendControl={sendControl} />);
+    rerender(<Questionnaire row={pane()} pending entries={[qEntry("c1")]} sendControl={sendControl} />);
+    expect(screen.getByRole("radio", { name: /Alpha/i })).not.toBeChecked();
+    expect((screen.getByLabelText(/other answer for direction/i) as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: /^answer$/i })).not.toBeDisabled();
+  });
+
+  test("duplicate Answer activations send once and refresh once after deferred success", async () => {
+    let resolveAnswer!: (value: ControlOutcome) => void;
+    const answerPromise = new Promise<ControlOutcome>((resolve) => { resolveAnswer = resolve; });
+    const sendControl: ControlSender = vi.fn(async () => await answerPromise);
+    const refresh = vi.fn();
+    render(<Questionnaire row={pane()} pending entries={[qEntry()]} sendControl={sendControl} onTranscriptRefresh={refresh} />);
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    expect(sendControl).toHaveBeenCalledWith("/api/answer", { pane: "w5:p1", answers: [{ option: 0 }, { option: 0 }] });
+    expect(screen.getByRole("button", { name: /^answer$/i })).toBeDisabled();
+    resolveAnswer({ ok: true, status: 200 });
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+
+  test("late c1 unproven completion cannot latch a new c2 identity", async () => {
+    let resolveAnswer!: (value: ControlOutcome) => void;
+    const answerPromise = new Promise<ControlOutcome>((resolve) => { resolveAnswer = resolve; });
+    const sendControl: ControlSender = vi.fn(async () => await answerPromise);
+    const { rerender } = render(<Questionnaire row={pane()} pending entries={[qEntry("c1")]} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    rerender(<Questionnaire row={pane()} pending={false} entries={[]} sendControl={sendControl} />);
+    rerender(<Questionnaire row={pane()} pending entries={[qEntry("c2")]} sendControl={sendControl} />);
+    resolveAnswer({ ok: false, status: 422, error: "unproven", reason: "old went unproven" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText(/old went unproven/)).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Alpha/i })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: /^answer$/i })).not.toBeDisabled();
   });
 });

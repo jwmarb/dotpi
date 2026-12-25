@@ -16,8 +16,9 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
   useEffect(() => { const r = anchorRef.current?.getBoundingClientRect(); if (r) setRect({ top: r.top, left: r.left, width: r.width }); }, [anchorRef]);
   const baseId = useId().replace(/[^a-zA-Z0-9]/g, "");
   const listboxId = `${baseId}-listbox`;
-  const activeRef = useRef(activeIndex);
-  activeRef.current = activeIndex;
+  const clampedActiveIndex = items.length > 0 ? Math.min(Math.max(activeIndex, 0), items.length - 1) : 0;
+  const activeRef = useRef(clampedActiveIndex);
+  activeRef.current = clampedActiveIndex;
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const callbacksRef = useRef({ onActiveIndexChange, onSelect, onClose });
@@ -27,7 +28,7 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
   useEffect(() => {
     const anchor = anchorRef.current;
     if (!anchor || items.length === 0) return;
-    const clamped = Math.min(Math.max(activeIndex, 0), items.length - 1);
+    const clamped = clampedActiveIndex;
     anchor.setAttribute("aria-activedescendant", `${baseId}-option-${clamped}`);
     anchor.setAttribute("aria-controls", listboxId);
     anchor.setAttribute("aria-haspopup", "listbox");
@@ -46,12 +47,15 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
       if (currentItems.length === 0) return;
       if (event.key === "ArrowDown") {
         event.preventDefault();
+        event.stopPropagation();
         callbacksRef.current.onActiveIndexChange((activeRef.current + 1) % currentItems.length);
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
+        event.stopPropagation();
         callbacksRef.current.onActiveIndexChange((activeRef.current - 1 + currentItems.length) % currentItems.length);
       } else if (event.key === "Tab" || event.key === "Enter") {
         event.preventDefault();
+        event.stopPropagation();
         const item = currentItems[Math.min(Math.max(activeRef.current, 0), currentItems.length - 1)];
         if (item) {
           callbacksRef.current.onSelect(item);
@@ -60,7 +64,9 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
         }
       } else if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         callbacksRef.current.onClose();
+        anchor.focus();
       }
     };
     anchor.addEventListener("keydown", handler);
@@ -90,7 +96,7 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
           key={`${item.kind}:${item.name}:${index}`}
           id={`${baseId}-option-${index}`}
           role="option"
-          aria-selected={index === activeIndex}
+          aria-selected={index === clampedActiveIndex}
           onClick={() => { onSelect(item); onClose(); anchorRef.current?.focus(); }}
         >
           <span>{item.name}</span>

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Composer, composerAction, postControl } from "./Composer";
@@ -280,9 +280,11 @@ describe("Composer controls", () => {
     await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/workspaces", expect.anything()));
     await new Promise((r) => setTimeout(r, 20));
-    // Draft was cleared on success, so Send is blank-disabled; the identity signal is Abort:
-    // a (wrong) working-row adoption would enable Abort. It must stay disabled.
-    expect(screen.getByRole("button", { name: /^abort$/i })).toBeDisabled();
+    // Draft was cleared on success, so Send is blank-disabled. The identity signal is the
+    // model/thinking matrix: a (wrong) working-row adoption would disable Model
+    // (and show the prompt reason); the idle row keeps Model enabled.
+    expect(screen.getByRole("button", { name: /^model$/i })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: /^send$/i })).toBeDisabled();
     expect(screen.queryByText("the composer is busy mid-run — steer a follow-up instead, or abort the turn")).not.toBeInTheDocument();
   });
 
@@ -306,5 +308,138 @@ describe("Composer controls", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/catalog/completions", expect.objectContaining({ credentials: "same-origin" }));
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(textarea.value).toBe("before /fake "));
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/prompt", expect.anything());
+  });
+
+  test("real Escape dismisses completion, keeps draft and focus, and editing reopens", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/catalog/completions") return jsonResponse(200, { commands: [{ kind: "command", name: "fake", description: "Fake", insertText: "/fake " }], skills: [] });
+      if (url === "/api/workspaces") return jsonResponse(200, { panes: [pane()] });
+      return jsonResponse(404, {});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Composer row={pane()} />);
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await userEvent.type(textarea, "/f");
+    await waitFor(() => expect(screen.getByRole("listbox")).toBeInTheDocument());
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(textarea.value).toBe("/f");
+    expect(document.activeElement).toBe(textarea);
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/prompt", expect.anything());
+    await userEvent.type(textarea, "a");
+    await waitFor(() => expect(screen.getByRole("listbox")).toBeInTheDocument());
+    expect(textarea.value).toBe("/fa");
+  });
+
+  test("draft edit resets activeIndex to the new projection (index 0)", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/catalog/completions") return jsonResponse(200, { commands: [{ kind: "command", name: "fake", description: "Fake", insertText: "/fake " }, { kind: "command", name: "far", description: "Far", insertText: "/far " }], skills: [] });
+      return jsonResponse(404, {});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Composer row={pane()} />);
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await userEvent.type(textarea, "/f");
+    await waitFor(() => expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(2));
+    await userEvent.keyboard("{ArrowDown}");
+    await waitFor(() => expect(textarea.getAttribute("aria-activedescendant")).toBe(within(screen.getByRole("listbox")).getAllByRole("option")[1]!.id));
+    await userEvent.type(textarea, "ake");
+    await waitFor(() => expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1));
+    const only = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+    await waitFor(() => expect(textarea.getAttribute("aria-activedescendant")).toBe(only.id));
+    expect(only.getAttribute("aria-selected")).toBe("true");
+    expect(within(screen.getByRole("listbox")).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(1);
+  });
+
+  for (const [name, rowPending, transcriptPending] of [
+    ["transcriptPending=true vs row pending=false", false, true],
+    ["transcriptPending=false vs row pending=true", true, false],
+    ["agreeing pending", true, true],
+  ] as const) {
+    test(`pending disagreement/agreement locks Send, Abort, model, and thinking: ${name}`, async () => {
+      const fetchMock = vi.fn(async () => jsonResponse(200, { ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+      render(<Composer row={pane({ pending: rowPending, controls: idleControls })} transcriptPending={transcriptPending} />);
+      await userEvent.type(screen.getByLabelText("Prompt"), "hello");
+      expect(screen.getByRole("button", { name: /^send$/i })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^abort$/i })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^model$/i })).toBeDisabled();
+      expect(screen.getByLabelText(/thinking level/i)).toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+      await userEvent.click(screen.getByRole("button", { name: /^abort$/i }));
+      await userEvent.click(screen.getByRole("button", { name: /^model$/i }));
+      fireEvent.change(screen.getByLabelText(/thinking level/i), { target: { value: "high" } });
+      expect(fetchMock).not.toHaveBeenCalledWith("/api/prompt", expect.anything());
+      expect(fetchMock).not.toHaveBeenCalledWith("/api/abort", expect.anything());
+      expect(fetchMock).not.toHaveBeenCalledWith("/api/model", expect.anything());
+      expect(fetchMock).not.toHaveBeenCalledWith("/api/thinking", expect.anything());
+    });
+  }
+
+  for (const status of ["idle", "done"] as const) {
+    test(`Abort uses its own D10 decision on ${status} rows with a blank draft`, async () => {
+      const fetchMock = vi.fn(async (url: string) => url === "/api/workspaces" ? jsonResponse(200, { panes: [pane({ status })] }) : jsonResponse(200, { ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+      render(<Composer row={pane({ status, controls: idleControls })} />);
+      expect(screen.getByRole("button", { name: /^abort$/i })).not.toBeDisabled();
+      await userEvent.click(screen.getByRole("button", { name: /^abort$/i }));
+      await userEvent.click(within(screen.getByRole("dialog", { name: "Abort this run?" })).getByRole("button", { name: /^abort$/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/abort", expect.objectContaining({ body: JSON.stringify({ pane: "w5:p1" }) })));
+    });
+  }
+
+  test("Abort confirmation rechecks pending disagreement before posting", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/workspaces" ? jsonResponse(200, { panes: [pane({ status: "working", controls: workingControls })] }) : jsonResponse(200, { ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<Composer row={pane({ status: "working", controls: workingControls })} />);
+    await userEvent.click(screen.getByRole("button", { name: /^abort$/i }));
+    expect(screen.getByText("Abort this run?")).toBeInTheDocument();
+    rerender(<Composer row={pane({ status: "working", controls: workingControls })} transcriptPending={true} />);
+    await userEvent.click(within(screen.getByRole("dialog", { name: "Abort this run?" })).getByRole("button", { name: /^abort$/i }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/abort", expect.anything());
+  });
+
+  test("duplicate Send by click and Enter sends exactly once", async () => {
+    let resolvePrompt!: (value: ReturnType<typeof jsonResponse>) => void;
+    const promptPromise = new Promise<ReturnType<typeof jsonResponse>>((resolve) => { resolvePrompt = resolve; });
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/prompt") return promptPromise;
+      if (url === "/api/workspaces") return Promise.resolve(jsonResponse(200, { panes: [pane()] }));
+      return Promise.resolve(jsonResponse(404, {}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Composer row={pane()} />);
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await userEvent.type(textarea, "hello");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^send$/i })).toBeDisabled());
+    textarea.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/prompt")).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/prompt", expect.objectContaining({ body: JSON.stringify({ pane: "w5:p1", text: "hello" }) }));
+    resolvePrompt(jsonResponse(200, { ok: true }));
+    await waitFor(() => expect(textarea.value).toBe("") );
+  });
+
+  test("late Send success preserves a newer draft", async () => {
+    let resolvePrompt!: (value: ReturnType<typeof jsonResponse>) => void;
+    const promptPromise = new Promise<ReturnType<typeof jsonResponse>>((resolve) => { resolvePrompt = resolve; });
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/prompt") return promptPromise;
+      if (url === "/api/workspaces") return Promise.resolve(jsonResponse(200, { panes: [pane()] }));
+      return Promise.resolve(jsonResponse(404, {}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Composer row={pane()} />);
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await userEvent.type(textarea, "first");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    fireEvent.change(textarea, { target: { value: "newer draft" } });
+    expect(textarea.value).toBe("newer draft");
+    resolvePrompt(jsonResponse(200, { ok: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(textarea.value).toBe("newer draft");
   });
 });

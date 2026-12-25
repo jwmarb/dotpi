@@ -94,4 +94,53 @@ describe("ModelCombobox", () => {
     expect(screen.getByRole("button", { name: /^model$/i })).toBeDisabled();
     expect(screen.getByText("not offered for this pane")).toBeInTheDocument();
   });
+
+  test("li activation is guarded synchronously while deferred", async () => {
+    let resolveModel!: (value: ControlOutcome) => void;
+    const modelPromise = new Promise<ControlOutcome>((resolve) => { resolveModel = resolve; });
+    const sendControl: ControlSender = vi.fn(async () => await modelPromise);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ items: [{ id: "fake-model-1", name: "Fake One" }] }) })));
+    render(<ModelCombobox row={pane()} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("button", { name: /^model$/i }));
+    await waitFor(() => expect(screen.getByRole("option", { name: /Fake One/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("option", { name: /Fake One/i }));
+    await userEvent.click(screen.getByRole("option", { name: /Fake One/i }));
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    expect(sendControl).toHaveBeenCalledWith("/api/model", { pane: "w5:p1", model: "fake-model-1" });
+    resolveModel(okOutcome);
+    await waitFor(() => expect(screen.queryByRole("option", { name: /Fake One/i })).not.toBeInTheDocument());
+  });
+
+  test("nested button activation does not duplicate via li bubbling while deferred", async () => {
+    let resolveModel!: (value: ControlOutcome) => void;
+    const modelPromise = new Promise<ControlOutcome>((resolve) => { resolveModel = resolve; });
+    const sendControl: ControlSender = vi.fn(async () => await modelPromise);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ items: [{ id: "fake-model-1", name: "Fake One" }] }) })));
+    render(<ModelCombobox row={pane()} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("button", { name: /^model$/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Fake One/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /Fake One/i }));
+    await userEvent.click(screen.getByRole("button", { name: /Fake One/i }));
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    expect(sendControl).toHaveBeenCalledWith("/api/model", { pane: "w5:p1", model: "fake-model-1" });
+    resolveModel(okOutcome);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Fake One/i })).not.toBeInTheDocument());
+  });
+
+  test("custom model submit is guarded synchronously while deferred", async () => {
+    let resolveModel!: (value: ControlOutcome) => void;
+    const modelPromise = new Promise<ControlOutcome>((resolve) => { resolveModel = resolve; });
+    const sendControl: ControlSender = vi.fn(async () => await modelPromise);
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
+    render(<ModelCombobox row={pane()} sendControl={sendControl} />);
+    await userEvent.click(screen.getByRole("button", { name: /^model$/i }));
+    await waitFor(() => expect(screen.getByLabelText(/custom model id/i)).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText(/custom model id/i), "custom-id-xyz");
+    await userEvent.click(screen.getByRole("button", { name: /use custom model/i }));
+    await userEvent.click(screen.getByRole("button", { name: /use custom model/i }));
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    expect(sendControl).toHaveBeenCalledWith("/api/model", { pane: "w5:p1", model: "custom-id-xyz" });
+    resolveModel(okOutcome);
+    await waitFor(() => expect(screen.queryByLabelText(/custom model id/i)).not.toBeInTheDocument());
+  });
 });

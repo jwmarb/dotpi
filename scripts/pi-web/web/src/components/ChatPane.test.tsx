@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ChatPane } from "./ChatPane";
@@ -600,5 +600,122 @@ describe("ChatPane + Composer integration", () => {
     await waitFor(() => expect(screen.getByText("streamed-early")).toBeInTheDocument());
     expect(document.body.innerHTML.indexOf("hello")).toBeLessThan(document.body.innerHTML.indexOf("streamed-early"));
     expect(transcriptCalls).toBe(1);
+  });
+
+  const pendingControlsForChat = {
+    ...controls,
+    prompt: { allowed: false, reason: "a questionnaire owns this pane" },
+    answer: { allowed: true, reason: "answer the pending questionnaire" },
+    cancel: { allowed: true, reason: "cancel the pending questionnaire" },
+    model: { allowed: false, reason: "a questionnaire owns this pane" },
+    thinking: { allowed: false, reason: "a questionnaire owns this pane" },
+  };
+  const questionnaireEntry = {
+    kind: "message", ts: "t", id: "m1", role: "assistant",
+    toolCalls: [{ id: "c1", name: "questionnaire", arguments: { questions: [
+      { id: "direction", label: "Direction", options: [{ value: "a", label: "Alpha" }], allowOther: true },
+      { id: "prio", label: "Priority", options: [{ value: "hi", label: "High" }], allowOther: false },
+    ] } }],
+  };
+
+  test("current-generation answer success refreshes transcript exactly once", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let transcriptCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/transcript")) { transcriptCalls++; return { ok: true, status: 200, json: async () => payloadWith([questionnaireEntry], true) }; }
+      if (url === "/api/answer") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => ({ panes: [pane({ pending: true, controls: pendingControlsForChat })] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatPane pane={pane({ pending: true, controls: pendingControlsForChat })} />);
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Alpha/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await waitFor(() => expect(transcriptCalls).toBe(2));
+    expect(fetchMock).toHaveBeenCalledWith("/api/answer", expect.objectContaining({ body: JSON.stringify({ pane: "w5:p1", answers: [{ option: 0 }, { option: 0 }] }) }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(transcriptCalls).toBe(2);
+  });
+
+  test("current-generation cancel success refreshes transcript exactly once", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let transcriptCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/transcript")) { transcriptCalls++; return { ok: true, status: 200, json: async () => payloadWith([questionnaireEntry], true) }; }
+      if (url === "/api/cancel") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => ({ panes: [pane({ pending: true, controls: pendingControlsForChat })] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatPane pane={pane({ pending: true, controls: pendingControlsForChat })} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^cancel questionnaire$/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^cancel questionnaire$/i }));
+    await userEvent.click(within(screen.getByRole("dialog", { name: "Cancel the questionnaire?" })).getByRole("button", { name: /^cancel questionnaire$/i }));
+    await waitFor(() => expect(transcriptCalls).toBe(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(transcriptCalls).toBe(2);
+  });
+
+  test("old-generation deferred answer cannot refresh a new sessionPath generation", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const answerDeferred = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let transcriptCalls = 0;
+    const newPayload = payloadWith([{ kind: "message", ts: "t", id: "n1", role: "user", text: "new-session" }], false);
+    const fetchMock = vi.fn((url: string) => {
+      if (url.startsWith("/api/transcript")) {
+        transcriptCalls++;
+        return Promise.resolve({ ok: true, status: 200, json: async () => transcriptCalls === 1 ? payloadWith([questionnaireEntry], true) : newPayload });
+      }
+      if (url === "/api/answer") return answerDeferred.promise;
+      if (url === "/api/workspaces") return Promise.resolve({ ok: true, status: 200, json: async () => ({ panes: [pane({ pending: true, controls: pendingControlsForChat })] }) });
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<ChatPane pane={pane({ pending: true, controls: pendingControlsForChat })} />);
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Alpha/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("radio", { name: /Alpha/i }));
+    await userEvent.click(screen.getByRole("radio", { name: /High/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^answer$/i }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/answer")).toHaveLength(1);
+    rerender(<ChatPane pane={pane({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\y.jsonl", pending: false })} />);
+    await waitFor(() => expect(screen.getByText("new-session")).toBeInTheDocument());
+    expect(transcriptCalls).toBe(2);
+    answerDeferred.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(transcriptCalls).toBe(2);
+    expect(screen.getByText("new-session")).toBeInTheDocument();
+  });
+
+  test("old-generation deferred cancel cannot refresh a new sessionPath generation", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const cancelDeferred = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let transcriptCalls = 0;
+    const newPayload = payloadWith([{ kind: "message", ts: "t", id: "n1", role: "user", text: "new-session" }], false);
+    const fetchMock = vi.fn((url: string) => {
+      if (url.startsWith("/api/transcript")) {
+        transcriptCalls++;
+        return Promise.resolve({ ok: true, status: 200, json: async () => transcriptCalls === 1 ? payloadWith([questionnaireEntry], true) : newPayload });
+      }
+      if (url === "/api/cancel") return cancelDeferred.promise;
+      if (url === "/api/workspaces") return Promise.resolve({ ok: true, status: 200, json: async () => ({ panes: [pane({ pending: true, controls: pendingControlsForChat })] }) });
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<ChatPane pane={pane({ pending: true, controls: pendingControlsForChat })} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^cancel questionnaire$/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^cancel questionnaire$/i }));
+    await userEvent.click(within(screen.getByRole("dialog", { name: "Cancel the questionnaire?" })).getByRole("button", { name: /^cancel questionnaire$/i }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/cancel")).toHaveLength(1);
+    rerender(<ChatPane pane={pane({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\y.jsonl", pending: false })} />);
+    await waitFor(() => expect(screen.getByText("new-session")).toBeInTheDocument());
+    expect(transcriptCalls).toBe(2);
+    cancelDeferred.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(transcriptCalls).toBe(2);
+    expect(screen.getByText("new-session")).toBeInTheDocument();
   });
 });

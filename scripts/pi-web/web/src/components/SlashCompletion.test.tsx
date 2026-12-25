@@ -88,4 +88,20 @@ describe("SlashCompletion", () => {
     cleanup();
     expect(textarea.getAttribute("aria-activedescendant")).toBeNull();
   });
+
+  test("activeIndex 99 clamps consistently for ARIA, navigation, and Enter", async () => {
+    const onActiveIndexChange = vi.fn(); const onSelect = vi.fn(); const onClose = vi.fn();
+    render(<Harness activeIndex={99} onActiveIndexChange={onActiveIndexChange} onSelect={onSelect} onClose={onClose} />);
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    const options = screen.getAllByRole("option");
+    await waitFor(() => expect(textarea.getAttribute("aria-activedescendant")).toBe(options[2]!.id));
+    expect(options.filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(1);
+    expect(options[2]!.getAttribute("aria-selected")).toBe("true");
+    expect(options[0]!.getAttribute("aria-selected")).toBe("false");
+    expect(options[1]!.getAttribute("aria-selected")).toBe("false");
+    fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    expect(onActiveIndexChange).toHaveBeenCalledWith(0);
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith(items[2]);
+  });
 });

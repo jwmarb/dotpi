@@ -93,25 +93,33 @@ export function Questionnaire({ row, pending, entries, sendControl, onTranscript
   const toolCallId = selected?.toolCallId ?? "";
   const parsed = selected ? parseQuestions(selected.arguments) : null;
 
-  const [selectedOptions, setSelectedOptions] = useState<number[]>([]);
+  const [selectedOptions, setSelectedOptions] = useState<Array<number | undefined>>([]);
   const [otherTexts, setOtherTexts] = useState<string[]>([]);
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [latched, setLatched] = useState(false);
   const [latchMessage, setLatchMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
-  const prevToolCallIdRef = useRef<string>("");
+  const [answerBusy, setAnswerBusy] = useState(false);
+  const answerBusyRef = useRef(false);
+  const prevToolCallIdRef = useRef<string | null>(null);
   const prevModalDisabledRef = useRef(row.modalDisabled);
+
+  const operationTokenRef = useRef({ pane: row.pane, sessionPath: row.sessionPath, toolCallId });
+  if (operationTokenRef.current.pane !== row.pane || operationTokenRef.current.sessionPath !== row.sessionPath || operationTokenRef.current.toolCallId !== toolCallId) {
+    operationTokenRef.current = { pane: row.pane, sessionPath: row.sessionPath, toolCallId };
+  }
 
   // A new questionnaire identity (or a server-row latch clearing) resets the latch.
   useEffect(() => {
-    if (toolCallId && prevToolCallIdRef.current && prevToolCallIdRef.current !== toolCallId) {
+    if (prevToolCallIdRef.current !== toolCallId) {
       setLatched(false);
       setLatchMessage(null);
       setError(null);
       setSelectedOptions([]);
       setOtherTexts([]);
       setDismissedId(null);
+      setConfirmCancelOpen(false);
     }
     prevToolCallIdRef.current = toolCallId;
     if (prevModalDisabledRef.current && !row.modalDisabled) {
@@ -141,14 +149,20 @@ export function Questionnaire({ row, pending, entries, sendControl, onTranscript
   const answerDecision = decision(row, "answer");
   const cancelDecision = decision(row, "cancel");
   const modalDisabled = row.modalDisabled === true;
-  const answerDisabled = latched || modalDisabled || !answerDecision.allowed;
+  const answerDisabled = latched || answerBusy || modalDisabled || !answerDecision.allowed;
 
   async function doCancel() {
     setConfirmCancelOpen(false);
+    const capturedToken = operationTokenRef.current;
     const outcome = await sendControl("/api/cancel", { pane: row.pane });
+    if (operationTokenRef.current !== capturedToken) return;
     if (outcome.ok) {
       setDismissedId(toolCallId);
       onTranscriptRefresh?.();
+    } else if (outcome.error === "unproven" || outcome.error === "modal-disabled") {
+      const reason = outcome.reason ?? outcome.error ?? "the server refused the action";
+      setLatched(true);
+      setLatchMessage(`${reason} — the modal is disabled; answer at the terminal.`);
     } else {
       setError(outcome.reason ?? outcome.error ?? "the server refused the action");
     }
@@ -156,35 +170,43 @@ export function Questionnaire({ row, pending, entries, sendControl, onTranscript
 
   async function doSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (answerDisabled) return;
-    // Validate: every question needs an option or non-empty Other (when allowed).
-    for (let i = 0; i < parsed!.length; i++) {
-      const other = otherTexts[i]?.trim();
-      if (other) continue;
-      if (selectedOptions[i] === undefined || selectedOptions[i]! < 0 || selectedOptions[i]! >= parsed![i]!.options.length) {
+    if (answerBusyRef.current || answerDisabled) return;
+    answerBusyRef.current = true;
+    setAnswerBusy(true);
+    try {
+      const capturedToken = operationTokenRef.current;
+      // Validate: every question needs a valid checked option or nonblank Other (when allowed).
+      for (let i = 0; i < parsed!.length; i++) {
+        const selected = selectedOptions[i];
+        if (selected !== undefined && selected >= 0 && selected < parsed![i]!.options.length) continue;
+        if (otherTexts[i]?.trim() && parsed![i]!.allowOther) continue;
         setError(`question ${i} (${parsed![i]!.id}) has no answer`);
         return;
       }
+      const answers: Array<{ option: number } | { other: string }> = parsed!.map((q, i) => {
+        const selected = selectedOptions[i];
+        if (selected !== undefined && selected >= 0 && selected < q.options.length) return { option: selected };
+        return { other: otherTexts[i]! };
+      });
+      setError(null);
+      const outcome = await sendControl("/api/answer", { pane: row.pane, answers });
+      if (operationTokenRef.current !== capturedToken) return;
+      if (outcome.ok) {
+        setDismissedId(toolCallId);
+        onTranscriptRefresh?.();
+        return;
+      }
+      if (outcome.error === "unproven" || outcome.error === "modal-disabled") {
+        const reason = outcome.reason ?? outcome.error ?? "the server refused the action";
+        setLatched(true);
+        setLatchMessage(`${reason} — the modal is disabled; answer at the terminal.`);
+        return;
+      }
+      setError(outcome.reason ?? outcome.error ?? "the server refused the action");
+    } finally {
+      answerBusyRef.current = false;
+      setAnswerBusy(false);
     }
-    const answers: Array<{ option: number } | { other: string }> = parsed!.map((q, i) => {
-      const other = otherTexts[i];
-      if (other && other.trim() && q.allowOther) return { other };
-      return { option: selectedOptions[i]! };
-    });
-    setError(null);
-    const outcome = await sendControl("/api/answer", { pane: row.pane, answers });
-    if (outcome.ok) {
-      setDismissedId(toolCallId);
-      onTranscriptRefresh?.();
-      return;
-    }
-    if (outcome.error === "unproven" || outcome.error === "modal-disabled") {
-      const reason = outcome.reason ?? outcome.error ?? "the server refused the action";
-      setLatched(true);
-      setLatchMessage(`${reason} — the modal is disabled; answer at the terminal.`);
-      return;
-    }
-    setError(outcome.reason ?? outcome.error ?? "the server refused the action");
   }
 
   return (
@@ -201,7 +223,7 @@ export function Questionnaire({ row, pending, entries, sendControl, onTranscript
                   name={`question-${qi}`}
                   value={String(oi)}
                   checked={selectedOptions[qi] === oi}
-                  onChange={() => setSelectedOptions((prev) => { const next = [...prev]; next[qi] = oi; return next; })}
+                  onChange={() => { setSelectedOptions((prev) => { const next = [...prev]; next[qi] = oi; return next; }); setOtherTexts((prev) => { const next = [...prev]; next[qi] = ""; return next; }); }}
                 />
                 {option.label}
                 {option.description ? <span> — {option.description}</span> : null}
@@ -214,7 +236,7 @@ export function Questionnaire({ row, pending, entries, sendControl, onTranscript
                   type="text"
                   aria-label={`Other answer for ${q.label}`}
                   value={otherTexts[qi] ?? ""}
-                  onChange={(e) => setOtherTexts((prev) => { const next = [...prev]; next[qi] = e.target.value; return next; })}
+                  onChange={(e) => { setOtherTexts((prev) => { const next = [...prev]; next[qi] = e.target.value; return next; }); if (e.target.value.trim()) setSelectedOptions((prev) => { const next = [...prev]; next[qi] = undefined; return next; }); }}
                 />
               </label>
             )}
