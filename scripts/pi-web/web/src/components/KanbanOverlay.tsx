@@ -125,7 +125,7 @@ export function KanbanOverlay({ workspaceId, open, onClose }: KanbanOverlayProps
         <p>No Kanban board is available for this workspace yet. Open a Pi session in this workspace and add a card from the kanban tool.</p>
       )}
       {!loading && !error && projection !== null && (
-        <div className="kanban-columns">
+        <div className="kanban-columns" role="region" aria-label="Kanban columns" tabIndex={0}>
           {COLUMNS.map((column) => {
             const inColumn = cards.filter((card) => card.column === column.id);
             return (

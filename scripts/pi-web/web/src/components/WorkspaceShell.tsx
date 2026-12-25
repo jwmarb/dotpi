@@ -88,6 +88,7 @@ function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, retention
         retention={retention}
         stageVisible={stageVisible}
         mobileView={view}
+        onOpenUtilities={() => setView("files")}
         onLeave={() => setView("chat")}
         onSplitChange={setSplit}
       />

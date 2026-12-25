@@ -69,7 +69,7 @@ describe("Transcript rendering", () => {
       toolResult("r1", "c1", { content: "one" }),
       toolResult("r2", "c2", { content: "two" }),
     ]} />);
-    const groups = screen.getAllByRole("region", { name: "Tool activity" });
+    const groups = screen.getAllByRole("region", { name: /^Tool activity/ });
     expect(groups).toHaveLength(1);
     expect(within(groups[0]!).getByText("bash")).toBeInTheDocument();
     expect(within(groups[0]!).getByText("read")).toBeInTheDocument();

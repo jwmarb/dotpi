@@ -23,6 +23,7 @@ export interface UtilitySidebarProps {
   retention?: TerminalRetention;
   stageVisible?: boolean;
   onLeave?: () => void;
+  onOpenUtilities?: () => void;
   /** Mobile per-Pi Chat | Files | Term selection from the shell. */
   mobileView?: "chat" | "files" | "term";
   onSplitChange?: (split: boolean) => void;
@@ -92,6 +93,7 @@ export function UtilitySidebar({
   retention,
   stageVisible = true,
   onLeave,
+  onOpenUtilities,
   mobileView,
   onSplitChange,
 }: UtilitySidebarProps) {
@@ -103,6 +105,7 @@ export function UtilitySidebar({
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState<"narrow" | "wide">("narrow");
   const [wideViewport, setWideViewport] = useState(false);
+  const [narrowViewport, setNarrowViewport] = useState(false);
   const creatingRef = useRef(false);
   const mobileTermStartedRef = useRef(false);
   const selectionGenRef = useRef(0);
@@ -110,7 +113,7 @@ export function UtilitySidebar({
 
   const mobileFiles = mobileView === "files";
   const mobileTerm = mobileView === "term";
-  const effectiveExpanded = stageVisible && expanded;
+  const effectiveExpanded = stageVisible && expanded && !(narrowViewport && mobileView === "chat");
   const effectiveTab: "files" | "terminal" = mobileTerm ? "terminal" : mobileFiles ? "files" : tab;
   const split = wideViewport && width === "wide" && effectiveExpanded;
 
@@ -120,6 +123,18 @@ export function UtilitySidebar({
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(min-width: 1600px)");
     const update = () => setWideViewport(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const update = () => setNarrowViewport(mq.matches);
     update();
     if (typeof mq.addEventListener === "function") {
       mq.addEventListener("change", update);
@@ -280,7 +295,7 @@ export function UtilitySidebar({
             <button type="button" aria-label="Collapse utilities" onClick={collapse}>▸</button>
           </>
         ) : (
-          <button type="button" aria-label="Expand utilities" onClick={() => setExpanded(true)}>▤</button>
+          <button type="button" aria-label="Expand utilities" onClick={() => { if (narrowViewport) onOpenUtilities?.(); else setExpanded(true); }}>▤</button>
         )}
       </div>
       <div className="utility-panels" hidden={!effectiveExpanded}>

@@ -469,6 +469,7 @@ function isToolActivity(entry: TranscriptEntry): boolean {
 
 function renderBlocks(entries: TranscriptEntry[], paired: Map<string, Extract<TranscriptEntry, { kind: "tool_result" }>>): ReactNode[] {
   const blocks: ReactNode[] = [];
+  let toolGroupCount = 0;
   let i = 0;
   while (i < entries.length) {
     const entry = entries[i]!;
@@ -476,7 +477,7 @@ function renderBlocks(entries: TranscriptEntry[], paired: Map<string, Extract<Tr
       const run: TranscriptEntry[] = [];
       while (i < entries.length && isToolActivity(entries[i]!)) { run.push(entries[i]!); i++; }
       blocks.push(
-        <section key={`tool-${blocks.length}`} role="region" aria-label="Tool activity">
+        <section key={`tool-${blocks.length}`} role="region" aria-label={`Tool activity ${++toolGroupCount}`}>
           {run.flatMap((e, idx) => {
             if (e.kind === "message") return Array.isArray(e.toolCalls) ? e.toolCalls.map((call) => <ToolCard key={`${idx}-${call.id || call.name}`} call={call} result={paired.get(call.id)} />) : [];
             // Paired results are consumed by their card; only orphans draw a row.
