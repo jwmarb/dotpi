@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
 import { applySlashCompletion, slashCompletion, type CompletionItem } from "../completion";
 import type { TranscriptEntry } from "../stream";
@@ -108,6 +108,7 @@ function isCompletionItem(value: unknown): value is CompletionItem {
 }
 
 export function Composer({ row, transcriptPending, entries, onTranscriptRefresh }: ComposerProps) {
+  const idPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const [controlRow, setControlRow] = useState<WorkspacePane>(row);
   const controlRowRef = useRef(row);
   controlRowRef.current = controlRow;
@@ -266,9 +267,9 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
         <Questionnaire row={controlRow} pending={transcriptPending ?? controlRow.pending} entries={entries ?? []} sendControl={sendControl} onTranscriptRefresh={guardedOnTranscriptRefresh} />
       )}
       <div>
-        <label htmlFor="composer-prompt">Prompt</label>
+        <label htmlFor={`${idPrefix}-composer-prompt`}>Prompt</label>
         <textarea
-          id="composer-prompt"
+          id={`${idPrefix}-composer-prompt`}
           ref={textareaRef}
           aria-label="Prompt"
           value={draft}
@@ -302,9 +303,9 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
       </div>
       <div>
         <ModelCombobox row={controlRow} sendControl={sendControl} forceDisabled={inputLocked} />
-        <label htmlFor="thinking-level">Thinking level</label>
+        <label htmlFor={`${idPrefix}-thinking-level`}>Thinking level</label>
         <select
-          id="thinking-level"
+          id={`${idPrefix}-thinking-level`}
           aria-label="Thinking level"
           disabled={inputLocked || !thinkingDecision.allowed}
           defaultValue=""
@@ -357,12 +358,12 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
       </Sheet>
       <Sheet open={newSessionOpen} onClose={() => setNewSessionOpen(false)} title="New session">
         <form onSubmit={submitNewSession}>
-          <label htmlFor="new-session-project">Project</label>
-          <input id="new-session-project" type="text" value={project} onChange={(e) => setProject(e.target.value)} />
-          <label htmlFor="new-session-cwd">cwd</label>
-          <input id="new-session-cwd" type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} />
-          <label htmlFor="new-session-first-prompt">First prompt</label>
-          <input id="new-session-first-prompt" type="text" value={firstPrompt} onChange={(e) => setFirstPrompt(e.target.value)} />
+          <label htmlFor={`${idPrefix}-new-session-project`}>Project</label>
+          <input id={`${idPrefix}-new-session-project`} type="text" value={project} onChange={(e) => setProject(e.target.value)} />
+          <label htmlFor={`${idPrefix}-new-session-cwd`}>cwd</label>
+          <input id={`${idPrefix}-new-session-cwd`} type="text" value={cwd} onChange={(e) => setCwd(e.target.value)} />
+          <label htmlFor={`${idPrefix}-new-session-first-prompt`}>First prompt</label>
+          <input id={`${idPrefix}-new-session-first-prompt`} type="text" value={firstPrompt} onChange={(e) => setFirstPrompt(e.target.value)} />
           {newSessionError && <p role="alert">{newSessionError}</p>}
           <Button type="submit">Create session</Button>
           <Button type="button" variant="ghost" onClick={() => setNewSessionOpen(false)}>Cancel</Button>

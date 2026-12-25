@@ -37,20 +37,37 @@ function useEnrollmentBootstrap(): [EnrollmentState, (next: EnrollmentState) => 
 
 function useWorkspaces(enabled: boolean) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
+  const seqRef = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     setState({ status: "loading" });
     try {
       const payload = await api<WorkspacePayload>("/api/workspaces");
+      if (seq !== seqRef.current) return;
       setState({ status: "ready", payload });
     } catch (err) {
+      if (seq !== seqRef.current) return;
       if (err instanceof ApiError && err.status === 401) setState({ status: "unauthorized" });
       else setState({ status: "error", message: "Could not load workspaces." });
+    }
+  }, []);
+  // Background refresh: fetch and commit a ready payload without touching
+  // `loading`; a newer request supersedes an older one by sequence guard.
+  const refresh = useCallback(async (): Promise<WorkspacePayload | undefined> => {
+    const seq = ++seqRef.current;
+    try {
+      const payload = await api<WorkspacePayload>("/api/workspaces");
+      if (seq !== seqRef.current) return undefined;
+      setState({ status: "ready", payload });
+      return payload;
+    } catch {
+      return undefined;
     }
   }, []);
   useEffect(() => {
     if (enabled) void load();
   }, [enabled, load]);
-  return { state, reload: load };
+  return { state, reload: load, refresh };
 }
 
 function Main({ children }: { children: React.ReactNode }) {
@@ -82,8 +99,8 @@ function HomeRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState;
 }
 
 function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
-  const { pathname } = useLocation();
-  const { state, reload } = useWorkspaces(enrollment === "done");
+  const { pathname, search } = useLocation();
+  const { state, reload, refresh } = useWorkspaces(enrollment === "done");
   if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;
   if (enrollment === "failed") {
     return <EnrollmentGate onEnrolled={() => setEnrollment("done")} />;
@@ -115,7 +132,7 @@ function PaneRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState;
       </Main>
     );
   }
-  return <WorkspaceShell payload={state.payload} pane={result.pane} />;
+  return <WorkspaceShell payload={state.payload} pane={result.pane} routeLocation={{ pathname, search }} onRefresh={refresh} />;
 }
 function NotFoundRoute({ enrollment, setEnrollment }: { enrollment: EnrollmentState; setEnrollment: (s: EnrollmentState) => void }) {
   if (enrollment === "pending") return <Main><p role="status">Loading workspaces…</p></Main>;

@@ -1,14 +1,39 @@
-import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { openEventStream } from "../api";
 import type { WorkspacePayload, WorkspacePane } from "../types";
+import {
+  createTerminalRuntime,
+  createTerminalStore,
+  TERMINAL_KEEP_ALIVE_CAPACITY,
+  type TerminalOutputDelta,
+  type TerminalRead,
+  type TerminalRuntime,
+  type TerminalStore,
+} from "../terminal-store";
 import { attentionCount, attentionEntries, cwdBasename, firstPaneInTab, firstPaneInWorkspace, groupRail, isOrphan, paneRouteFor, tabsForWorkspace } from "../workspace";
+import { KanbanOverlay } from "./KanbanOverlay";
 import { PaneStage } from "./PaneStage";
 import { ThemePicker } from "./ThemePicker";
+import { ToastRegion, type Toast } from "./ToastRegion";
+import { UtilitySidebar } from "./UtilitySidebar";
 import { Sheet } from "./ui/sheet";
 
 export interface WorkspaceShellProps {
   payload: WorkspacePayload;
   pane?: WorkspacePane;
+  routeLocation?: { pathname: string; search: string };
+  onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
+}
+
+interface MountedStage {
+  key: string;
+  pane: WorkspacePane;
+}
+
+/** Pane identity includes sessionPath: a same-ID remap is a different stage. */
+function stageKey(pane: WorkspacePane): string {
+  return `${pane.pane}\0${pane.sessionPath}`;
 }
 
 function PaneRow({ pane, active }: { pane: WorkspacePane; active: boolean }) {
@@ -27,9 +52,172 @@ function PaneRow({ pane, active }: { pane: WorkspacePane; active: boolean }) {
   );
 }
 
-export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
+interface PiStageProps {
+  pane: WorkspacePane;
+  payload: WorkspacePayload;
+  store: TerminalStore;
+  runtime: TerminalRuntime;
+  onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
+  onRetain: (paneId: string) => void;
+  evictedIds: readonly string[];
+  addToast: (text: string) => void;
+}
+
+/**
+ * Per-Pi composition: ChatPane stays mounted while the mobile segmented
+ * control switches Chat | Files | Term, and the utility sidebar keeps its
+ * Files and Terminal panels mounted across switches and collapse.
+ */
+function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedIds, addToast }: PiStageProps) {
+  const [view, setView] = useState<"chat" | "files" | "term">("chat");
+  return (
+    <div className="pi-composition">
+      <div className="mobile-view-tabs" role="group" aria-label="Pane view">
+        <button type="button" aria-pressed={view === "chat"} onClick={() => setView("chat")}>Chat</button>
+        <button type="button" aria-pressed={view === "files"} onClick={() => setView("files")}>Files</button>
+        <button type="button" aria-pressed={view === "term"} onClick={() => setView("term")}>Term</button>
+      </div>
+      <div className="pi-chat-view" hidden={view !== "chat"}>
+        <PaneStage pane={pane} />
+      </div>
+      <UtilitySidebar
+        pane={pane}
+        payload={payload}
+        store={store}
+        runtime={runtime}
+        onRefresh={onRefresh}
+        onRetain={onRetain}
+        onToast={addToast}
+        evictedIds={evictedIds}
+        mobileView={view}
+      />
+    </div>
+  );
+}
+
+export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: WorkspaceShellProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastSeq = useRef(0);
+  const shellRef = useRef<HTMLDivElement>(null);
+
+  const location = useLocation();
+  const navigate = useNavigate();
+  const currentPathname = routeLocation?.pathname ?? location.pathname;
+  const currentSearch = routeLocation?.search ?? location.search;
+  const params = new URLSearchParams(currentSearch);
+  const kanbanOpen = params.get("kanban") === "open";
+
+  const addToast = useCallback((text: string) => {
+    const id = `toast-${++toastSeq.current}`;
+    setToasts((prev) => [...prev, { id, text }].slice(-5));
+  }, []);
+
+  // One bounded store/runtime per shell. Terminal retention is capped at 4;
+  // chat retention has no artificial cap and no eviction policy.
+  const mountedRef = useRef<MountedStage[]>([]);
+  const [mounted, setMounted] = useState<MountedStage[]>([]);
+  const [evictedIds, setEvictedIds] = useState<string[]>([]);
+  const terminalRef = useRef<{ store: TerminalStore; runtime: TerminalRuntime } | null>(null);
+  if (!terminalRef.current) {
+    const store = createTerminalStore(TERMINAL_KEEP_ALIVE_CAPACITY);
+    const runtime = createTerminalRuntime(store, {
+      read: async (paneId: string): Promise<TerminalRead> => {
+        const response = await fetch(`/api/terminal/read?pane=${encodeURIComponent(paneId)}&source=recent_unwrapped`, {
+          credentials: "same-origin",
+        });
+        if (!response.ok) {
+          let payload: unknown;
+          try { payload = await response.json(); } catch { payload = undefined; }
+          let reason = `Terminal read failed: ${response.status}`;
+          if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+            const rec = payload as Record<string, unknown>;
+            if (typeof rec.reason === "string" && rec.reason) reason = rec.reason;
+            else if (typeof rec.error === "string" && rec.error) reason = rec.error;
+          }
+          throw new Error(reason);
+        }
+        return (await response.json()) as TerminalRead;
+      },
+      subscribe: (handler) => {
+        // Reuse the daemon's existing /api/events terminal.output stream.
+        const source = openEventStream(
+          {
+            "terminal.output": (data) => {
+              if (data && typeof data === "object") handler(data as TerminalOutputDelta);
+            },
+          },
+          () => {},
+        );
+        return () => source.close();
+      },
+      onEvict: (ids) => {
+        const next = mountedRef.current.filter((entry) => !ids.includes(entry.pane.pane));
+        mountedRef.current = next;
+        setMounted(next);
+        setEvictedIds((prev) => [...new Set([...prev, ...ids])]);
+      },
+    });
+    terminalRef.current = { store, runtime };
+  }
+  const { store, runtime } = terminalRef.current;
+
+  const handleRetain = useCallback(
+    (paneId: string) => {
+      runtime.retain(paneId);
+      setEvictedIds((prev) => prev.filter((id) => id !== paneId));
+    },
+    [runtime],
+  );
+
+  // Shell unmount closes the single terminal subscription and disposes all state.
+  useEffect(() => {
+    return () => {
+      runtime.dispose();
+    };
+  }, [runtime]);
+
+  // Keep visited stages mounted by pane identity; only identity removal from
+  // the payload (or shell unmount) drops one. Navigation hides, never unmounts.
+  useEffect(() => {
+    const live = new Map(payload.panes.map((p) => [p.pane, p]));
+    const next: MountedStage[] = [];
+    const removedTerminals: string[] = [];
+    for (const entry of mountedRef.current) {
+      const current = live.get(entry.pane.pane);
+      if (!current || stageKey(current) !== entry.key) {
+        if (entry.pane.kind === "terminal") removedTerminals.push(entry.pane.pane);
+        continue;
+      }
+      next.push({ key: entry.key, pane: current });
+    }
+    for (const id of removedTerminals) runtime.dispose(id);
+    if (pane) {
+      const key = stageKey(pane);
+      if (!next.some((entry) => entry.key === key)) next.push({ key, pane });
+    }
+    mountedRef.current = next;
+    setMounted(next);
+  }, [payload, pane, runtime]);
+
+  // visualViewport: keep the shell sized to the visible viewport.
+  useEffect(() => {
+    const shell = shellRef.current;
+    const viewport = (window as unknown as { visualViewport?: { height?: number; offsetTop?: number; addEventListener?: (n: string, cb: () => void) => void; removeEventListener?: (n: string, cb: () => void) => void } }).visualViewport;
+    if (!shell || !viewport || typeof viewport.addEventListener !== "function") return;
+    const update = () => {
+      if (typeof viewport.height === "number") shell.style.setProperty("--app-height", `${viewport.height}px`);
+      if (typeof viewport.offsetTop === "number") shell.style.setProperty("--app-offset-top", `${viewport.offsetTop}px`);
+    };
+    update();
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    return () => {
+      viewport.removeEventListener?.("resize", update);
+      viewport.removeEventListener?.("scroll", update);
+    };
+  }, []);
 
   const activeWorkspaceId = pane?.workspaceId ?? payload.focusedWorkspaceId ?? payload.panes[0]?.workspaceId ?? "";
   const workspaces: import("../types").SnapshotWorkspace[] = payload.workspaces?.length
@@ -57,8 +245,32 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
     };
   }, [bellOpen]);
 
+  const openKanban = () => {
+    const next = new URLSearchParams(currentSearch);
+    next.set("kanban", "open");
+    navigate({ pathname: currentPathname, search: `?${next.toString()}` });
+  };
+  const closeKanban = () => {
+    const next = new URLSearchParams(currentSearch);
+    next.delete("kanban");
+    const qs = next.toString();
+    navigate({ pathname: currentPathname, search: qs ? `?${qs}` : "" }, { replace: true });
+  };
+
+  const leaveTerminal = () => {
+    document.getElementById("main-content")?.focus();
+  };
+
+  // Render the active pane immediately, even before the registry effect runs.
+  const displayStages: MountedStage[] = [...mounted];
+  if (pane) {
+    const key = stageKey(pane);
+    if (!displayStages.some((entry) => entry.key === key)) displayStages.push({ key, pane });
+  }
+  const activeKey = pane ? stageKey(pane) : undefined;
+
   return (
-    <div className="workspace-shell">
+    <div className="workspace-shell" ref={shellRef}>
       <header className="topbar">
         <h1 className="brand">pi-web</h1>
         <button type="button" className="mobile-switcher" aria-haspopup="dialog" aria-expanded={switcherOpen} onClick={() => setSwitcherOpen(true)}>
@@ -82,6 +294,9 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
             })}
           </ul>
         </nav>
+        <button type="button" className="kanban-toggle" aria-pressed={kanbanOpen} onClick={kanbanOpen ? closeKanban : openKanban}>
+          Kanban
+        </button>
         <ThemePicker />
         <div className="bell-wrap">
           <button
@@ -196,8 +411,51 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
           )}
         </aside>
 
-        <main id="main-content" tabIndex={-1}>
-          <PaneStage pane={pane} />
+        <main id="main-content" tabIndex={-1} className="stage-registry">
+          {displayStages.map((entry) => {
+            const isActive = entry.key === activeKey;
+            const staged = entry.pane;
+            const hiddenProps = { hidden: !isActive, "aria-hidden": isActive ? undefined : true };
+            if (staged.kind === "pi") {
+              return (
+                <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+                  <PiStage
+                    pane={staged}
+                    payload={payload}
+                    store={store}
+                    runtime={runtime}
+                    onRefresh={onRefresh}
+                    onRetain={handleRetain}
+                    evictedIds={evictedIds}
+                    addToast={addToast}
+                  />
+                </div>
+              );
+            }
+            if (staged.kind === "terminal") {
+              const isEvicted = evictedIds.includes(staged.pane);
+              return (
+                <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+                  {isEvicted ? (
+                    <section aria-label="Terminal evicted" className="terminal-evicted">
+                      <p>Terminal {staged.pane} was evicted to keep at most 4 terminals alive.</p>
+                      {isActive && <button type="button" onClick={() => handleRetain(staged.pane)}>Re-retain terminal</button>}
+                    </section>
+                  ) : (
+                    <PaneStage
+                      pane={staged}
+                      terminal={{ store, runtime, active: isActive, onEscape: leaveTerminal, onToast: addToast }}
+                    />
+                  )}
+                </div>
+              );
+            }
+            return (
+              <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+                <PaneStage pane={staged} />
+              </div>
+            );
+          })}
         </main>
       </div>
 
@@ -244,6 +502,9 @@ export function WorkspaceShell({ payload, pane }: WorkspaceShellProps) {
           })}
         </nav>
       </Sheet>
+
+      <KanbanOverlay workspaceId={activeWorkspaceId} open={kanbanOpen} onClose={closeKanban} />
+      <ToastRegion toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((toast) => toast.id !== id))} />
     </div>
   );
 }

@@ -86,6 +86,46 @@ const singleTabPayload: WorkspacePayload = {
   tabs: [{ tabId: "w5:t1", workspaceId: "w5", number: 1, label: "parent", focused: true, paneCount: 1 }],
 };
 
+const xtermMocks = vi.hoisted(() => {
+  const instances: any[] = [];
+  class MockTerminal {
+    writes: string[] = []; disposed = false;
+    constructor(public opts: any) { instances.push(this); }
+    open(el: HTMLElement) {}
+    write(t: string) { this.writes.push(t); }
+    reset() {}
+    dispose() { this.disposed = true; }
+    onData() {}
+    attachCustomKeyEventHandler() {}
+  }
+  class MockFitAddon { fit() {} dispose() {} }
+  return { instances, MockTerminal, MockFitAddon };
+});
+vi.mock("@xterm/xterm", () => ({ Terminal: xtermMocks.MockTerminal }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: xtermMocks.MockFitAddon }));
+
+class FakeEventSource {
+  static CLOSED = 2;
+  readyState = 1;
+  listeners = new Map<string, ((event: { data: string }) => void)[]>();
+  static instances: FakeEventSource[] = [];
+  constructor(public url: string, public opts: { withCredentials: boolean }) { FakeEventSource.instances.push(this); }
+  addEventListener(name: string, fn: (event: { data: string }) => void) {
+    const list = this.listeners.get(name) ?? [];
+    list.push(fn);
+    this.listeners.set(name, list);
+  }
+  emit(name: string, data: unknown) {
+    for (const fn of this.listeners.get(name) ?? []) fn({ data: JSON.stringify(data) });
+  }
+  close() { this.readyState = FakeEventSource.CLOSED; }
+}
+
+const kanbanProjection = {
+  schemaVersion: 1, seq: 1, ownerPid: 1, sessionId: "sess-1", generatedAt: "2026-12-24T01:00:00.000Z", leafId: null,
+  state: { schemaVersion: 1, nextId: 2, revision: 1, cards: [{ id: "k1", title: "Kanban card one", column: "backlog" }] },
+};
+
 const transcriptEntries = [
   { kind: "message", ts: "2026-12-23T00:00:00.000Z", id: "e1", role: "user", text: "transcript user entry" },
   { kind: "message", ts: "2026-12-23T00:00:01.000Z", id: "e2", role: "assistant", text: "transcript assistant entry" },
@@ -115,20 +155,27 @@ async function expectTranscriptPane() {
 }
 
 function mockWorkspaces(data: WorkspacePayload) {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string) => {
+  const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => data };
       if (isTranscriptRequest(url)) return { ok: true, status: 200, json: async () => transcriptPayloadFor(url) };
+      if (url.startsWith("/api/kanban?workspace=")) return { ok: true, status: 200, json: async () => kanbanProjection };
+      if (url.startsWith("/api/terminal/read?pane=")) {
+        const paneId = new URL(url, "http://localhost").searchParams.get("pane") ?? "";
+        return { ok: true, status: 200, json: async () => ({ text: `snap-${paneId}`, source: "recent_unwrapped", truncated: false }) };
+      }
       return { ok: false, status: 404, json: async () => ({ error: "not-found" }) };
-    }),
-  );
+    });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
 }
 
 afterEach(() => {
   navigateGate.reset();
   cleanup();
   vi.unstubAllGlobals();
+  FakeEventSource.instances = [];
+  xtermMocks.instances.length = 0;
+  delete (window as any).visualViewport;
   window.history.pushState(null, "", "/");
 });
 
@@ -521,4 +568,146 @@ describe("fix round: bootstrap, kind, sheet, bell, landmarks", () => {
     expect(orphanLinks[0]?.textContent).toMatch(/waiting for your answer/i);
   });
 
+});
+
+describe("Task 12 continuity", () => {
+  test("Pi -> terminal -> Pi preserves ChatPane node, source, and streamed delta", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const fetchMock = mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    const chatNode = screen.getByLabelText("Chat pane");
+    const chatSource = FakeEventSource.instances[0]!;
+    const transcriptCallsBefore = fetchMock.mock.calls.filter(([u]: any) => isTranscriptRequest(u as string)).length;
+    expect(transcriptCallsBefore).toBe(1);
+    await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap61"));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    chatSource.emit("transcript.delta", { pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e-away", role: "user", text: "delta-while-away" }], reset: false });
+    await waitFor(() => expect(screen.getByText("delta-while-away")).toBeInTheDocument());
+    await userEvent.click(screen.getAllByRole("link", { name: /^parent/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
+    expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
+    expect(chatSource.readyState).not.toBe(FakeEventSource.CLOSED);
+    expect(fetchMock.mock.calls.filter(([u]: any) => isTranscriptRequest(u as string)).length).toBe(transcriptCallsBefore);
+    expect(screen.getByText("delta-while-away")).toBeInTheDocument();
+  });
+
+  test("Pi -> another Pi -> Pi keeps multiple chats mounted with unique element ids", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    await userEvent.click(screen.getAllByRole("link", { name: /worker sub-b545/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At57/p/w5%3Ap65"));
+    await waitFor(() => expect(screen.getAllByLabelText("Chat pane")).toHaveLength(2));
+    await userEvent.click(screen.getAllByRole("link", { name: /^parent/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
+    const ids = [...document.querySelectorAll("[id]")].map((el) => el.id);
+    expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([]);
+    expect(screen.getAllByLabelText("Chat pane")).toHaveLength(2);
+  });
+
+  test("Kanban open/close preserves pathname and other query, chat node/source and deltas", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1?foo=bar");
+    render(<App />);
+    await expectTranscriptPane();
+    const chatNode = screen.getByLabelText("Chat pane");
+    const chatSource = FakeEventSource.instances[0]!;
+    await userEvent.click(screen.getByRole("button", { name: /^kanban$/i }));
+    await waitFor(() => expect(window.location.search).toContain("kanban=open"));
+    expect(window.location.search).toContain("foo=bar");
+    await waitFor(() => expect(screen.getByText("Kanban card one")).toBeInTheDocument());
+    chatSource.emit("transcript.delta", { pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e-k", role: "user", text: "delta-in-kanban" }], reset: false });
+    await waitFor(() => expect(screen.getByText("delta-in-kanban")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /close kanban/i }));
+    await waitFor(() => expect(window.location.search).toBe("?foo=bar"));
+    expect(window.location.pathname).toBe("/w/w5/t/w5:t1/p/w5:p1");
+    expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
+    expect(chatSource.readyState).not.toBe(FakeEventSource.CLOSED);
+    expect(screen.getByText("delta-in-kanban")).toBeInTheDocument();
+  });
+
+  test("terminal away/back keeps xterm instance and buffer", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
+    render(<App />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const firstTerm = xtermMocks.instances[0]!;
+    await waitFor(() => expect(firstTerm.writes).toContain("snap-w5:p61"));
+    await userEvent.click(screen.getAllByRole("link", { name: /^parent/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
+    expect(firstTerm.disposed).toBe(false);
+    await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap61"));
+    expect(xtermMocks.instances).toHaveLength(1);
+    expect(xtermMocks.instances[0]).toBe(firstTerm);
+    expect(firstTerm.disposed).toBe(false);
+  });
+
+  test("fifth retained terminal evicts only the LRU terminal", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const terminals = ["w5:p61", "w5:p62", "w5:p63", "w5:p64", "w5:p65"].map((id, i) => pane({ pane: id, tabId: "w5:t1", role: "none", kind: "terminal", label: `term-${i + 1}`, sessionPath: "" }));
+    const fivePayload: WorkspacePayload = {
+      panes: [pane({ pane: "w5:p1", tabId: "w5:t1", label: "parent" }), ...terminals],
+      workspaces: [{ workspaceId: "w5", label: ".pi", focused: true, paneCount: 6, activeTabId: "w5:t1" }],
+      tabs: [{ tabId: "w5:t1", workspaceId: "w5", label: "parent", focused: true, paneCount: 6 }],
+    };
+    mockWorkspaces(fivePayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByRole("link", { name: /term-1/ }).length).toBeGreaterThan(0));
+    for (const [index, id] of ["w5:p62", "w5:p63", "w5:p64", "w5:p65"].entries()) {
+      await userEvent.click(screen.getAllByRole("link", { name: new RegExp(`term-${index + 2}`) })[0]!);
+      await waitFor(() => expect(window.location.pathname).toBe(`/w/w5/t/w5%3At1/p/${encodeURIComponent(id)}`));
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await waitFor(() => expect(xtermMocks.instances[0]!.disposed).toBe(true));
+    expect(xtermMocks.instances.slice(1).every((t: any) => !t.disposed)).toBe(true);
+    expect(xtermMocks.instances).toHaveLength(5);
+  });
+
+  test("visualViewport updates shell CSS variables and cleans up listeners", async () => {
+    const listeners = new Map<string, ((e: any) => void)[]>();
+    const fakeViewport = {
+      height: 844, offsetTop: 10,
+      addEventListener: vi.fn((name: string, cb: any) => { const l = listeners.get(name) ?? []; l.push(cb); listeners.set(name, l); }),
+      removeEventListener: vi.fn((name: string, cb: any) => { listeners.set(name, (listeners.get(name) ?? []).filter((f) => f !== cb)); }),
+    };
+    (window as any).visualViewport = fakeViewport;
+    mockWorkspaces(singleTabPayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    const { unmount } = render(<App />);
+    await waitFor(() => {
+      const shell = document.querySelector(".workspace-shell") as HTMLElement;
+      expect(shell.style.getPropertyValue("--app-height")).toBe("844px");
+      expect(shell.style.getPropertyValue("--app-offset-top")).toBe("10px");
+    });
+    expect(fakeViewport.addEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
+    expect(fakeViewport.addEventListener).toHaveBeenCalledWith("scroll", expect.any(Function));
+    unmount();
+    expect(fakeViewport.removeEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
+    expect(fakeViewport.removeEventListener).toHaveBeenCalledWith("scroll", expect.any(Function));
+    expect(fakeViewport.removeEventListener).toHaveBeenCalledWith("scroll", expect.any(Function));
+  });
+
+  test("per-Pi Chat | Files | Term segmented control switches view without unmounting chat", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const fetchMock = mockWorkspaces(singleTabPayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    const chatNode = screen.getByLabelText("Chat pane");
+    expect(screen.getByRole("button", { name: /^chat$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^term$/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^files$/i }));
+    expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
+    expect(screen.getByLabelText("Files")).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]: any) => String(u).startsWith("/api/files/list?pane=w5%3Ap1"))).toBe(true));
+  });
 });

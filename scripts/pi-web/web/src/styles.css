@@ -46,11 +46,11 @@ textarea {
 }
 
 .workspace-shell {
+  height: var(--app-height, 100dvh);
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
 }
-
 .topbar {
   display: flex;
   align-items: center;
@@ -280,5 +280,239 @@ textarea {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Task 12: persistent stage host, Pi composition, utility sidebar, terminal,
+   Kanban slide-over, toast region and viewport-safe layout. */
+.stage-registry {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.stage-host {
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.stage-host[hidden] {
+  display: none;
+}
+
+.pi-composition {
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.mobile-view-tabs {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem 0;
+}
+.mobile-view-tabs button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+.pi-chat-view {
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.pi-chat-view[hidden] {
+  display: none;
+}
+
+.kanban-toggle {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: var(--radius, 10px);
+  background: var(--bg, #fff);
+  color: var(--text, #1a1a1a);
+}
+
+.kanban-overlay {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(480px, 100vw);
+  max-height: var(--app-height, 100dvh);
+  overflow-y: auto;
+  background: var(--bg-panel, #fff);
+  color: var(--text, #1a1a1a);
+  border-left: 1px solid var(--border, #e0e0e0);
+  padding: calc(var(--safe-top, 0px) + 0.75rem) 0.75rem 0.75rem;
+  z-index: 50;
+}
+.kanban-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.kanban-head button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+.kanban-columns {
+  display: grid;
+  gap: 0.5rem;
+}
+.kanban-column ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.kanban-column li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: var(--radius, 10px);
+  background: var(--bg, #fff);
+}
+.kanban-card-id { color: var(--text-muted, #666); font-size: 12px; }
+.kanban-card-note, .kanban-card-runs { color: var(--text-muted, #666); font-size: 12px; }
+
+.utility-sidebar {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border, #e0e0e0);
+}
+.utility-sidebar.collapsed {
+  flex: none;
+}
+.utility-head {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+}
+.utility-tabs {
+  display: flex;
+  gap: 0.25rem;
+  flex: 1;
+}
+.utility-head button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+.utility-panels {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.utility-panels[hidden] {
+  display: none;
+}
+.utility-panel {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: 0.5rem;
+}
+.utility-panel[hidden] {
+  display: none;
+}
+.utility-sidebar.utility-wide {
+  width: 100%;
+}
+
+.terminal-pane {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.terminal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.terminal-canvas {
+  min-height: 40dvh;
+  background: var(--bg-panel, #f5f5f5);
+}
+.terminal-touch {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.5rem;
+  min-height: 44px;
+}
+.terminal-touch button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+
+.toast-region {
+  position: fixed;
+  top: calc(var(--safe-top, 0px) + 0.75rem);
+  right: 0.75rem;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: min(360px, calc(100vw - 24px));
+}
+.toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-panel, #fff);
+  color: var(--text, #1a1a1a);
+}
+.toast button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+
+@media (max-width: 1599px) {
+  .utility-sidebar.expanded .utility-panels {
+    display: flex;
+    flex-direction: column;
+  }
+  .utility-panel[hidden] {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .toast-region {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: min(360px, calc(100vw - 24px));
+    top: calc(var(--safe-top, 0px) + 0.5rem);
+  }
+}
+
+@media (min-width: 1600px) {
+  .utility-sidebar.utility-wide .utility-panels {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.5rem;
+  }
+  .utility-sidebar.utility-wide .utility-panel[hidden] {
+    display: none;
   }
 }

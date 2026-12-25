@@ -1,0 +1,140 @@
+import { useEffect, useRef } from "react";
+import type { WorkspacePane } from "../types";
+import type { TerminalOutputDelta, TerminalRuntime, TerminalStore } from "../terminal-store";
+
+export interface TerminalPaneProps {
+  pane: WorkspacePane;
+  store: TerminalStore;
+  runtime: TerminalRuntime;
+  active?: boolean;
+  evicted?: boolean;
+  onEscape: () => void;
+  onToast?: (text: string) => void;
+}
+
+async function postTerminalInput(
+  paneId: string,
+  body: { pane: string; text: string } | { pane: string; keys: string[] },
+  onToast?: (text: string) => void,
+): Promise<void> {
+  try {
+    const response = await fetch("/api/terminal/input", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (response.ok) return;
+    let payload: unknown;
+    try { payload = await response.json(); } catch { payload = undefined; }
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      const rec = payload as Record<string, unknown>;
+      const reason = typeof rec.reason === "string" && rec.reason ? rec.reason : typeof rec.error === "string" ? rec.error : undefined;
+      if (reason) { onToast?.(reason); return; }
+    }
+    onToast?.(`Terminal input failed: ${response.status}`);
+  } catch (err) {
+    onToast?.(err instanceof Error ? err.message : "Terminal input failed");
+  }
+}
+
+export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, onToast }: TerminalPaneProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const disposedRef = useRef(false);
+  const cleanupRef = useRef<(() => void) | null>(null);
+  const paneId = pane.pane;
+
+  // Active only refreshes LRU recency; it never tears down the effect.
+  useEffect(() => {
+    if (active) runtime.retain(paneId);
+  }, [active, paneId, runtime]);
+
+  useEffect(() => {
+    if (evicted) {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      disposedRef.current = true;
+    }
+  }, [evicted]);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    let cancelled = false;
+    let detach: (() => void) | null = null;
+    let term: any = null;
+    let fit: any = null;
+
+    const cleanup = () => {
+      detach?.();
+      detach = null;
+      try { fit?.dispose?.(); } catch { /* ignore */ }
+      try { term?.dispose?.(); } catch { /* ignore */ }
+      term = null;
+      fit = null;
+    };
+    cleanupRef.current = cleanup;
+
+    void (async () => {
+      try {
+        const [{ Terminal }, { FitAddon }] = await Promise.all([
+          import("@xterm/xterm"),
+          import("@xterm/addon-fit"),
+        ]);
+        if (cancelled || disposedRef.current || !containerRef.current) return;
+        term = new Terminal({ cursorBlink: true });
+        fit = new FitAddon();
+        try { term.loadAddon?.(fit); } catch { /* ignore */ }
+        term.open(containerRef.current);
+        try { fit.fit?.(); } catch { /* jsdom / hidden */ }
+        const snapshot = store.snapshot(paneId);
+        if (snapshot) term.write(snapshot);
+        detach = runtime.attach(paneId, (delta: TerminalOutputDelta) => {
+          if (cancelled || disposedRef.current) return;
+          if (delta.reset) {
+            try { term.reset(); } catch { /* ignore */ }
+          }
+          term.write(delta.text);
+        });
+        term.onData((data: string) => {
+          if (data === "\r" || data === "\r\n") {
+            void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToast);
+          } else if (data) {
+            void postTerminalInput(paneId, { pane: paneId, text: data }, onToast);
+          }
+        });
+        term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+          if (event.ctrlKey && event.shiftKey && (event.key === "Escape" || event.key === "Esc")) {
+            event.preventDefault();
+            onEscape();
+            return false;
+          }
+          return true;
+        });
+      } catch {
+        // xterm unavailable: keep the header/canvas shell mounted.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      cleanupRef.current = null;
+      cleanup();
+    };
+    // Identity includes sessionPath: a remapped pane is a new generation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneId, pane.sessionPath]);
+
+  return (
+    <section aria-label="Terminal pane" className="terminal-pane">
+      <header className="terminal-header">
+        <h2>{pane.label || pane.name || pane.pane}</h2>
+        <p><span aria-label={`Status: ${pane.status}`}>{pane.status}</span></p>
+      </header>
+      <div ref={containerRef} aria-label="Terminal canvas" className="terminal-canvas" />
+      <div className="terminal-touch" aria-label="Terminal touch controls">
+        <button type="button" onClick={() => void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToast)}>Enter</button>
+        <button type="button" onClick={onEscape}>Leave terminal</button>
+      </div>
+    </section>
+  );
+}

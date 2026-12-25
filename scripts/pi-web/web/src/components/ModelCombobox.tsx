@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
 import type { WorkspacePane } from "../types";
 import type { ControlSender } from "./Composer";
@@ -29,6 +29,7 @@ function isCatalogItem(value: unknown): value is CatalogItem {
 }
 
 export function ModelCombobox({ row, sendControl, forceDisabled }: ModelComboboxProps) {
+  const customModelId = `${useId().replace(/[^a-zA-Z0-9_-]/g, "")}-custom-model-id`;
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<CatalogItem[] | null>(null);
   const [fallback, setFallback] = useState(false);
@@ -116,8 +117,8 @@ export function ModelCombobox({ row, sendControl, forceDisabled }: ModelCombobox
           )}
           {fallback && (
             <form onSubmit={(event) => { event.preventDefault(); void submitCustom(); }}>
-              <label htmlFor="custom-model-id">Custom model ID</label>
-              <input id="custom-model-id" type="text" value={customId} onChange={(e) => setCustomId(e.target.value)} />
+              <label htmlFor={customModelId}>Custom model ID</label>
+              <input id={customModelId} type="text" value={customId} onChange={(e) => setCustomId(e.target.value)} />
               <button type="submit" disabled={busy || !customId.trim()}>Use custom model</button>
             </form>
           )}

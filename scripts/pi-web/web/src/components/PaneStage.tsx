@@ -1,14 +1,34 @@
+import type { ReactNode } from "react";
 import type { WorkspacePane } from "../types";
+import type { TerminalRuntime, TerminalStore } from "../terminal-store";
 import { ChatPane } from "./ChatPane";
+import { TerminalPane } from "./TerminalPane";
+
+export interface PaneStageTerminalConfig {
+  store: TerminalStore;
+  runtime: TerminalRuntime;
+  active?: boolean;
+  evicted?: boolean;
+  onEscape: () => void;
+  onToast?: (text: string) => void;
+}
+
+export interface PaneStageProps {
+  pane?: WorkspacePane;
+  terminal?: PaneStageTerminalConfig;
+  utility?: ReactNode;
+}
 
 /**
- * Task 9 placeholder stage, with Task 10's pi branch. `kind` is authoritative (the backend classifies
+ * Task 9 placeholder stage, with Task 10's pi branch and Task 12's
+ * terminal composition. `kind` is authoritative (the backend classifies
  * it from agentKind/sessionPath): a `terminal` pane gets only a minimal
- * terminal header and canvas, a `pi` pane gets the streaming ChatPane, and an
- * `unknown` pane gets an explicit unknown state — never a guess based on
- * `role`. Tasks 11–12 supply the composer and terminal components.
+ * terminal header and canvas (real xterm when terminal config is
+ * supplied), a `pi` pane gets the streaming ChatPane plus any supplied
+ * utility composition, and an `unknown` pane gets an explicit unknown
+ * state — never a guess based on `role`.
  */
-export function PaneStage({ pane }: { pane?: WorkspacePane }) {
+export function PaneStage({ pane, terminal, utility }: PaneStageProps) {
   if (!pane) {
     return (
       <section aria-label="Pane stage">
@@ -18,6 +38,19 @@ export function PaneStage({ pane }: { pane?: WorkspacePane }) {
     );
   }
   if (pane.kind === "terminal") {
+    if (terminal) {
+      return (
+        <TerminalPane
+          pane={pane}
+          store={terminal.store}
+          runtime={terminal.runtime}
+          active={terminal.active}
+          evicted={terminal.evicted}
+          onEscape={terminal.onEscape}
+          onToast={terminal.onToast}
+        />
+      );
+    }
     return (
       <section aria-label="Terminal pane">
         <header>
@@ -31,7 +64,12 @@ export function PaneStage({ pane }: { pane?: WorkspacePane }) {
     );
   }
   if (pane.kind === "pi") {
-    return <ChatPane pane={pane} />;
+    return (
+      <>
+        <ChatPane pane={pane} />
+        {utility}
+      </>
+    );
   }
   return (
     <section aria-label="Unknown pane">

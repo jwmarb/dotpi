@@ -34,4 +34,22 @@ describe("styles.css compatibility", () => {
     expect(block).toContain(".sheet-panel a");
     expect(block).toContain(".tab-strip a");
   });
+
+  test("Task 12 utility, terminal, kanban, toast and viewport styles", () => {
+    expect(css).toContain("@media (max-width: 1599px)");
+    expect(css).toContain("@media (min-width: 1600px)");
+    expect(css).toContain(".utility-sidebar");
+    expect(css).toContain(".utility-panel");
+    expect(css).toContain(".terminal-touch");
+    expect(css).toContain(".kanban-overlay");
+    expect(css).toContain(".toast-region");
+    expect(css).toContain(".stage-host");
+    expect(css).toMatch(/\.workspace-shell\s*\{[^}]*height:\s*var\(--app-height,\s*100dvh\)/);
+    expect(css).toMatch(/\.terminal-touch[^}]*min-height:\s*44px/);
+    expect(css).toMatch(/\.toast-region\s*\{[^}]*top[^}]*right:/);
+    expect(css).toMatch(/@media \(max-width: 767px\)[^}]*\.toast-region[^}]*left:\s*50%/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)/);
+    expect(css).toMatch(/\.utility-sidebar[^}]*min-height:\s*0/);
+    expect(css).toContain("@import \"../assets/themes.css\"");
+  });
 });
