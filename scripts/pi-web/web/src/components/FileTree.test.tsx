@@ -132,4 +132,37 @@ describe("FileTree", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+  test("identity change after navigating to a non-root path issues no old-path GET and only the new root after reset", async () => {
+    let rootCalls = 0;
+    const calls: string[] = [];
+    let resolveFirst: ((v: any) => void) | undefined;
+    const fetchMock = vi.fn((url: string) => {
+      calls.push(url);
+      if (url === "/api/files/list?pane=w5%3Ap1&path=") {
+        rootCalls++;
+        if (rootCalls === 1) return Promise.resolve({ ok: true, status: 200, json: async () => ({ root: "old", entries: [{ name: "sub", path: "sub", isDirectory: true }] }) });
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ root: "new", entries: [{ name: "new.txt", path: "new.txt", isDirectory: false }] }) });
+      }
+      if (url === "/api/files/list?pane=w5%3Ap1&path=sub") {
+        return new Promise((resolve) => { resolveFirst = resolve; });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ root: "new", entries: [{ name: "new.txt", path: "new.txt", isDirectory: false }] }) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<FileTree pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("sub")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /sub/ }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls).toContain("/api/files/list?pane=w5%3Ap1&path=sub");
+    const callsBefore = calls.length;
+    rerender(<FileTree pane={pane({ cwd: "C:\\Users\\diept\\other", tabId: "w5:t2" })} />);
+    await new Promise((r) => setTimeout(r, 20));
+    // No further old-path request after the identity change.
+    expect(calls.slice(callsBefore)).not.toContain("/api/files/list?pane=w5%3Ap1&path=sub");
+    await waitFor(() => expect(screen.getByText("new.txt")).toBeInTheDocument());
+    resolveFirst?.({ ok: true, status: 200, json: async () => ({ root: "old", entries: [{ name: "stale.txt", path: "stale.txt", isDirectory: false }] }) });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("stale.txt")).not.toBeInTheDocument();
+    expect(screen.getByText("new.txt")).toBeInTheDocument();
+  });
 });

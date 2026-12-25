@@ -72,28 +72,45 @@ describe("Sheet focus management", () => {
     document.body.appendChild(host);
     stageButton.focus();
     const { rerender } = render(
-      <StageVisibilityProvider visible stageKey="stage-1">
-        <button type="button" id="outside">outside</button>
-        <Sheet open onClose={onClose} title="Switch">
-          <button type="button">inside</button>
-        </Sheet>
-      </StageVisibilityProvider>,
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible stageKey="stage-1">
+          <button type="button" id="outside">outside</button>
+          <Sheet open onClose={onClose} title="Switch">
+            <button type="button">inside</button>
+          </Sheet>
+        </StageVisibilityProvider>
+      </div>,
     );
+    expect(document.getElementById("outside")?.parentElement?.getAttribute("data-stage-key")).toBe("stage-1");
     expect(screen.getByRole("dialog", { name: "Switch" })).toBeInTheDocument();
     expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(true);
     host.hidden = true;
     rerender(
-      <StageVisibilityProvider visible={false} stageKey="stage-1">
-        <button type="button" id="outside">outside</button>
-        <Sheet open onClose={onClose} title="Switch">
-          <button type="button">inside</button>
-        </Sheet>
-      </StageVisibilityProvider>,
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible={false} stageKey="stage-1">
+          <button type="button" id="outside">outside</button>
+          <Sheet open onClose={onClose} title="Switch">
+            <button type="button">inside</button>
+          </Sheet>
+        </StageVisibilityProvider>
+      </div>,
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(false);
     expect(document.activeElement).toBe(main);
     host.remove();
     main.remove();
+  });
+
+  test("provider inserts no wrapper div around Sheet children", async () => {
+    render(
+      <div data-stage-key="stage-2">
+        <StageVisibilityProvider visible stageKey="stage-2">
+          <button type="button" id="direct-child">direct</button>
+        </StageVisibilityProvider>
+      </div>,
+    );
+    expect(document.getElementById("direct-child")?.parentElement?.getAttribute("data-stage-key")).toBe("stage-2");
+    expect(document.querySelectorAll('[data-stage-key="stage-2"]')).toHaveLength(1);
   });
 });

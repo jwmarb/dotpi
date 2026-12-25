@@ -25,6 +25,7 @@ export interface UtilitySidebarProps {
   onLeave?: () => void;
   /** Mobile per-Pi Chat | Files | Term selection from the shell. */
   mobileView?: "chat" | "files" | "term";
+  onSplitChange?: (split: boolean) => void;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -92,6 +93,7 @@ export function UtilitySidebar({
   stageVisible = true,
   onLeave,
   mobileView,
+  onSplitChange,
 }: UtilitySidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<"files" | "terminal">("files");
@@ -112,6 +114,7 @@ export function UtilitySidebar({
   const effectiveTab: "files" | "terminal" = mobileTerm ? "terminal" : mobileFiles ? "files" : tab;
   const split = wideViewport && width === "wide" && effectiveExpanded;
 
+  useEffect(() => { onSplitChange?.(split); }, [split, onSplitChange]);
   // Wide viewport tracking.
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -134,7 +137,9 @@ export function UtilitySidebar({
   useEffect(() => {
     const ownerKey = terminalKey(terminalIdentityFromPane(pane));
     if (ownerKeyRef.current !== ownerKey) {
-      ownerKeyRef.current = ownerKey;
+      selectionGenRef.current++;
+      creatingRef.current = false;
+      setCreating(false);
       selectionGenRef.current++;
       setTerminalIdentity(null);
       setError(null);
@@ -152,6 +157,8 @@ export function UtilitySidebar({
     if (terminalIdentity && !terminalPane) {
       runtime.dispose?.(terminalIdentity);
       selectionGenRef.current++;
+      creatingRef.current = false;
+      setCreating(false);
       setTerminalIdentity(null);
       setError(null);
       creatingRef.current = false;
@@ -236,9 +243,13 @@ export function UtilitySidebar({
     onLeave?.();
   };
 
+  useEffect(() => {
+    return () => { selectionGenRef.current++; creatingRef.current = false; };
+  }, []);
+
   const effectiveRetention = retention ?? (typeof runtime.retention === "function" ? runtime.retention() : undefined);
   const evicted = terminalPane && terminalIdentity
-    ? (effectiveRetention ? effectiveRetention.attached.includes(terminalKey(terminalIdentity)) && !effectiveRetention.retained.includes(terminalKey(terminalIdentity)) : false) || evictedIds.includes(terminalPane.pane)
+    ? (effectiveRetention ? effectiveRetention.evicted.includes(terminalKey(terminalIdentity)) || (effectiveRetention.attached.includes(terminalKey(terminalIdentity)) && !effectiveRetention.retained.includes(terminalKey(terminalIdentity))) : false)
     : false;
 
   return (

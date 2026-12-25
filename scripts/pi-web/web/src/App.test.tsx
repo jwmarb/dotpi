@@ -1,8 +1,10 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import type { NavigateProps } from "react-router-dom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
+import { WorkspaceShell } from "./components/WorkspaceShell";
 import { EnrollmentGate } from "./components/EnrollmentGate";
 import { paneRoute } from "./workspace";
 import type { WorkspacePayload, WorkspacePane } from "./types";
@@ -154,6 +156,13 @@ async function expectTranscriptPane() {
   });
 }
 
+function terminalSource(): FakeEventSource | undefined {
+  return FakeEventSource.instances.filter((s) => s.listeners.has("terminal.output") && s.readyState !== FakeEventSource.CLOSED).at(-1);
+}
+async function emitTerminalReset(paneId: string, text: string) {
+  await waitFor(() => expect(terminalSource()).toBeDefined());
+  terminalSource()!.emit("terminal.output", { pane: paneId, text, reset: true });
+}
 function mockWorkspaces(data: WorkspacePayload) {
   const fetchMock = vi.fn(async (url: string, _init?: any) => {
       if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => data };
@@ -215,6 +224,7 @@ describe("App routing and shell", () => {
   });
 
   test("non-Pi panes render only a minimal terminal placeholder", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
     mockWorkspaces(payload);
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
     render(<App />);
@@ -639,6 +649,7 @@ describe("Task 12 continuity", () => {
     render(<App />);
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const firstTerm = xtermMocks.instances[0]!;
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
     await waitFor(() => expect(firstTerm.writes).toContain("snap-w5:p61"));
     await userEvent.click(screen.getAllByRole("link", { name: /^parent/ })[0]!);
     await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5%3At1/p/w5%3Ap1"));
@@ -730,6 +741,7 @@ describe("Task 12 continuity", () => {
     await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/not a pure terminal pane/));
     await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
     await waitFor(() => expect(xtermMocks.instances[0]!.writes).toContain("snap-w5:p61"));
   });
 
@@ -752,6 +764,7 @@ describe("Task 12 continuity", () => {
     await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/malformed terminal read/i));
     await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
     await waitFor(() => expect(xtermMocks.instances[0]!.writes).toContain("snap-w5:p61"));
   });
 
@@ -776,26 +789,111 @@ describe("Task 12 continuity", () => {
     await waitFor(() => expect(document.querySelector('.stage-host[data-pane="w5:p1"]')!.hasAttribute("hidden")).toBe(false));
   });
 
-  test("Pi remap by refresh preserves ChatPane and updates route", async () => {
+  test("Pi remap by payload transition preserves ChatPane node, source, and transcript", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
-    const base = mockWorkspaces(payload);
-    let calls = 0;
-    const remapped: WorkspacePayload = {
-      ...payload,
-      panes: payload.panes.map((p) => p.pane === "w5:p1" ? { ...p, cwd: "/new" } : p),
-      tabs: [{ tabId: "w5:t57", workspaceId: "w5", focused: true }, { tabId: "w5:t2", workspaceId: "w5", focused: false }],
+    const fetchMock = mockWorkspaces(payload);
+    const initialPane = payload.panes[0]!;
+    const { rerender } = render(<MemoryRouter><WorkspaceShell payload={payload} pane={initialPane} /></MemoryRouter>);
+    await expectTranscriptPane();
+    const chatNode = screen.getByLabelText("Chat pane");
+    const chatSource = FakeEventSource.instances.find((s) => s.listeners.has("transcript.delta"))!;
+    const transcriptCallsBefore = fetchMock.mock.calls.filter(([u]: any) => isTranscriptRequest(u as string)).length;
+    expect(transcriptCallsBefore).toBe(1);
+    const remappedPane = { ...initialPane, workspaceId: "w6", tabId: "w6:t1", cwd: "C:\\new" };
+    const remappedPayload: WorkspacePayload = { ...payload, panes: payload.panes.map((p) => p.pane === initialPane.pane ? remappedPane : p) };
+    rerender(<MemoryRouter><WorkspaceShell payload={remappedPayload} pane={remappedPane} /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByLabelText("Chat pane")).toBe(chatNode));
+    expect(chatSource.readyState).not.toBe(FakeEventSource.CLOSED);
+    expect(fetchMock.mock.calls.filter(([u]: any) => isTranscriptRequest(u as string)).length).toBe(transcriptCallsBefore);
+  });
+
+  test("pure terminal remap disposes old generation and quarantines until Retry plus ordered reset", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
+    const { rerender } = render(<MemoryRouter><WorkspaceShell payload={payload} pane={termPane} /></MemoryRouter>);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const firstTerm = xtermMocks.instances[0]!;
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
+    await waitFor(() => expect(firstTerm.writes).toContain("snap-w5:p61"));
+    const remappedTerm = { ...termPane, cwd: "C:\\other" };
+    const remappedPayload: WorkspacePayload = { ...payload, panes: payload.panes.map((p) => p.pane === "w5:p61" ? remappedTerm : p) };
+    rerender(<MemoryRouter><WorkspaceShell payload={remappedPayload} pane={remappedTerm} /></MemoryRouter>);
+    await waitFor(() => expect(firstTerm.disposed).toBe(true));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    // Quarantined: an ordered reset on the old subscription must not write.
+    const writesBefore = xtermMocks.instances.length;
+    terminalSource()?.emit("terminal.output", { pane: "w5:p61", text: "quarantined", reset: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(xtermMocks.instances).toHaveLength(writesBefore);
+    await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await emitTerminalReset("w5:p61", "new-baseline");
+    await waitFor(() => expect(xtermMocks.instances.at(-1)!.writes).toContain("new-baseline"));
+  });
+
+  test("HTTP terminal text alone does not populate xterm in the shell", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
+    render(<App />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(xtermMocks.instances[0]!.writes).not.toContain("snap-w5:p61");
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
+    await waitFor(() => expect(xtermMocks.instances[0]!.writes).toContain("snap-w5:p61"));
+  });
+
+  test("evicted terminal Re-retain uses activation (new read) and ordered reset recovers", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const terminals = ["w5:p61", "w5:p62", "w5:p63", "w5:p64", "w5:p65"].map((id, i) => pane({ pane: id, tabId: "w5:t1", role: "none", kind: "terminal", label: `term-${i + 1}`, sessionPath: "" }));
+    const fivePayload: WorkspacePayload = {
+      panes: [pane({ pane: "w5:p1", tabId: "w5:t1", label: "parent" }), ...terminals],
+      workspaces: [{ workspaceId: "w5", label: ".pi", focused: true, paneCount: 6, activeTabId: "w5:t1" }],
+      tabs: [{ tabId: "w5:t1", workspaceId: "w5", label: "parent", focused: true, paneCount: 6 }],
     };
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: any) => {
-      if (url === "/api/workspaces") { calls++; return { ok: true, status: 200, json: async () => calls <= 2 ? payload : remapped }; }
-      if (url === "/api/terminal/create") return { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) };
-      return base(url, init);
-    }));
+    const fetchMock = mockWorkspaces(fivePayload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByRole("link", { name: /term-1/ }).length).toBeGreaterThan(0));
+    for (const [index, id] of ["w5:p62", "w5:p63", "w5:p64", "w5:p65"].entries()) {
+      await userEvent.click(screen.getAllByRole("link", { name: new RegExp(`term-${index + 2}`) })[0]!);
+      await waitFor(() => expect(window.location.pathname).toBe(`/w/w5/t/w5%3At1/p/${encodeURIComponent(id)}`));
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await waitFor(() => expect(xtermMocks.instances[0]!.disposed).toBe(true));
+    const readsBefore = fetchMock.mock.calls.filter(([u]: any) => String(u).startsWith("/api/terminal/read")).length;
+    await userEvent.click(screen.getAllByRole("link", { name: /term-1/ })[0]!);
+    await waitFor(() => expect(screen.getByRole("button", { name: /re-retain terminal/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /re-retain terminal/i }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([u]: any) => String(u).startsWith("/api/terminal/read")).length).toBeGreaterThan(readsBefore));
+    await emitTerminalReset("w5:p61", "recovered");
+    await waitFor(() => expect(xtermMocks.instances.at(-1)!.writes).toContain("recovered"));
+  });
+
+  test("shell under StrictMode keeps one active terminal EventSource and cleans up on unmount", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p61");
+    const { StrictMode } = await import("react");
+    const { unmount } = render(<StrictMode><App /></StrictMode>);
+    await waitFor(() => expect(terminalSource()).toBeDefined());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(FakeEventSource.instances.filter((s) => s.listeners.has("terminal.output") && s.readyState !== FakeEventSource.CLOSED)).toHaveLength(1);
+    unmount();
+    expect(FakeEventSource.instances.every((s) => s.readyState === FakeEventSource.CLOSED)).toBe(true);
+  });
+
+  test("mobile Term Leave returns to Chat with the same ChatPane node", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(singleTabPayload);
     window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
     render(<App />);
     await expectTranscriptPane();
     const chatNode = screen.getByLabelText("Chat pane");
     await userEvent.click(screen.getByRole("button", { name: /^term$/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5:t1/p/w5:p1"));
-    expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
+    await waitFor(() => expect(screen.getByRole("button", { name: /collapse utilities/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /collapse utilities/i }));
+    await waitFor(() => expect(screen.getByLabelText("Chat pane")).toBe(chatNode));
+    expect(document.querySelector('.pi-chat-view')?.hasAttribute("hidden")).toBe(false);
   });
 });

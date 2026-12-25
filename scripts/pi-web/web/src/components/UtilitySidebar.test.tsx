@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { WorkspacePane, WorkspacePayload } from "../types";
-import { createTerminalStore } from "../terminal-store";
+import { createTerminalStore, terminalIdentityFromPane, terminalKey } from "../terminal-store";
 import { UtilitySidebar } from "./UtilitySidebar";
 
 const xtermMocks = vi.hoisted(() => {
@@ -135,7 +135,9 @@ describe("UtilitySidebar", () => {
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
     await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
-    rerender(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} evictedIds={["w5:p61"]} />);
+    const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
+    const key = terminalKey(terminalIdentityFromPane(termPane));
+    rerender(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} retention={{ retained: [], attached: [key], evicted: [key] }} />);
     await waitFor(() => expect(screen.getByRole("button", { name: /re-retain terminal/i })).toBeInTheDocument());
     expect(screen.getByText(/evicted/i)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /re-retain terminal/i }));
@@ -211,5 +213,62 @@ describe("UtilitySidebar", () => {
       expect(panel.hasAttribute("inert")).toBe(false);
     }
     expect(document.querySelector(".utility-sidebar")?.className).toContain("split");
+  });
+  test("deferred create is invalidated by owner change and old finally cannot clear a newer create", async () => {
+    let secondResolve: ((v: any) => void) | undefined;
+    let firstResolve: ((v: any) => void) | undefined;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/terminal/create") {
+        if (!firstResolve) return new Promise((resolve) => { firstResolve = resolve; });
+        if (!secondResolve) return new Promise((resolve) => { secondResolve = resolve; });
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
+    await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/Creating terminal/));
+    rerender(<UtilitySidebar pane={pane({ cwd: "C:\\other", tabId: "w5:t2" })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(2));
+    firstResolve?.({ ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("status")).toHaveTextContent(/Creating terminal/);
+    expect(xtermMocks.instances).toHaveLength(0);
+  });
+
+  test("full-key retention evicted entry shows Re-retain without legacy evictedIds", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/terminal/create"
+      ? { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) }
+      : { ok: false, status: 404, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    const onRetain = vi.fn();
+    const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} />);
+    await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
+    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
+    const key = terminalKey(terminalIdentityFromPane(termPane));
+    rerender(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} retention={{ retained: [], attached: [key], evicted: [key] }} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /re-retain terminal/i })).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /re-retain terminal/i }));
+    expect(onRetain).toHaveBeenCalledWith(expect.objectContaining({ paneId: "w5:p61" }));
+    rerender(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} retention={{ retained: [], attached: [], evicted: ["unknown\0key"] }} />);
+    expect(screen.queryByRole("button", { name: /re-retain terminal/i })).not.toBeInTheDocument();
+  });
+  test("reports split through onSplitChange when wide split engages and disengages", async () => {
+    vi.stubGlobal("matchMedia", vi.fn((q: string) => ({ matches: q === "(min-width: 1600px)", media: q, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn() })));
+    const fetchMock = vi.fn(async (url: string) => url === "/api/terminal/create" ? { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) } : { ok: false, status: 404, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    const onSplitChange = vi.fn();
+    render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onSplitChange={onSplitChange} />);
+    await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
+    await userEvent.click(screen.getByRole("button", { name: /resize utilities/i }));
+    await waitFor(() => expect(onSplitChange).toHaveBeenCalledWith(true));
+    await userEvent.click(screen.getByRole("button", { name: /collapse utilities/i }));
+    await waitFor(() => expect(onSplitChange).toHaveBeenLastCalledWith(false));
   });
 });

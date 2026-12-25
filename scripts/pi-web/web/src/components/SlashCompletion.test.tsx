@@ -109,17 +109,21 @@ describe("SlashCompletion", () => {
   test("hiding stage removes portal, cleans anchor ARIA, stops key handling, and does not call onClose", async () => {
     const onActiveIndexChange = vi.fn(); const onSelect = vi.fn(); const onClose = vi.fn();
     const { rerender } = render(
-      <StageVisibilityProvider visible stageKey="stage-1">
-        <Harness onActiveIndexChange={onActiveIndexChange} onSelect={onSelect} onClose={onClose} />
-      </StageVisibilityProvider>,
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible stageKey="stage-1">
+          <Harness onActiveIndexChange={onActiveIndexChange} onSelect={onSelect} onClose={onClose} />
+        </StageVisibilityProvider>
+      </div>,
     );
     const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
     expect(screen.getByRole("listbox")).toBeInTheDocument();
     expect(textarea.getAttribute("aria-controls")).not.toBeNull();
     rerender(
-      <StageVisibilityProvider visible={false} stageKey="stage-1">
-        <Harness onActiveIndexChange={onActiveIndexChange} onSelect={onSelect} onClose={onClose} />
-      </StageVisibilityProvider>,
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible={false} stageKey="stage-1">
+          <Harness onActiveIndexChange={onActiveIndexChange} onSelect={onSelect} onClose={onClose} />
+        </StageVisibilityProvider>
+      </div>,
     );
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     expect(textarea.getAttribute("aria-controls")).toBeNull();
@@ -127,5 +131,29 @@ describe("SlashCompletion", () => {
     fireEvent.keyDown(textarea, { key: "ArrowDown" });
     expect(onActiveIndexChange).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("provider inserts no wrapper div and restores focus from the outer stage marker", async () => {
+    const onRestoreFocus = vi.fn();
+    const { rerender } = render(
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible stageKey="stage-1" onRestoreFocus={onRestoreFocus}>
+          <Harness onActiveIndexChange={vi.fn()} onSelect={vi.fn()} onClose={vi.fn()} />
+        </StageVisibilityProvider>
+      </div>,
+    );
+    const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(textarea.parentElement?.getAttribute("data-stage-key")).toBe("stage-1");
+    // Outer StageHost marker plus the portal listbox's own marker; no provider wrapper.
+    expect(document.querySelectorAll('[data-stage-key="stage-1"]')).toHaveLength(2);
+    textarea.focus();
+    rerender(
+      <div data-stage-key="stage-1">
+        <StageVisibilityProvider visible={false} stageKey="stage-1" onRestoreFocus={onRestoreFocus}>
+          <Harness onActiveIndexChange={vi.fn()} onSelect={vi.fn()} onClose={vi.fn()} />
+        </StageVisibilityProvider>
+      </div>,
+    );
+    expect(onRestoreFocus).toHaveBeenCalledTimes(1);
   });
 });

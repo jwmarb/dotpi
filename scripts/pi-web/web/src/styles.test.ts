@@ -62,5 +62,12 @@ describe("styles.css compatibility", () => {
     expect(css).toMatch(/\.utility-sidebar\.utility-wide\.split \.utility-panel\s*\{[^}]*display:\s*block/);
     expect(css).toMatch(/\.utility-sidebar\.utility-wide:not\(\.split\) \.utility-panel\[hidden\]/);
     expect(css).toMatch(/\.utility-panel\[hidden\]\s*\{[^}]*display:\s*none/);
+    expect(css).toMatch(/\.stage-host\[inert\]\s*\{[^}]*display:\s*none/);
+    expect(css).toMatch(/\.terminal-evicted\s*\{[^}]*display:\s*flex/);
+    expect(css).toMatch(/\.terminal-evicted button\s*\{[^}]*min-height:\s*44px/);
+    const wide = css.slice(css.lastIndexOf("@media (min-width: 1600px)"));
+    expect(wide).toMatch(/\.pi-composition\.split\s*\{[^}]*flex-direction:\s*row/);
+    expect(wide).toMatch(/\.pi-composition\.split \.pi-chat-view[^}]*flex:\s*1/);
+    expect(wide).toMatch(/\.pi-composition\.split \.utility-sidebar[^}]*flex:\s*1/);
   });
 });

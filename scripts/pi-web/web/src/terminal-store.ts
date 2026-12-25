@@ -166,17 +166,19 @@ interface RecordState {
   writers: WriterEntry[];
   syncPromise: Promise<void> | null;
   syncToken: number;
-  phase: "initial" | "resync" | null;
-  buffered: BufferedEntry[];
-  bufferedBytes: number;
+  subscriptionGeneration: number;
+  baseline: string | null;
+  unverifiedSnapshot: TerminalRead | null;
+  pending: BufferedEntry[];
+  pendingBytes: number;
   overflow: boolean;
-  resyncOverflow: boolean;
   seq: number;
   ready: boolean;
   error: TerminalReadError | null;
   abort: AbortController | null;
   pendingDetach: boolean;
   hasBuffer: boolean;
+  quarantined: boolean;
 }
 
 export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntimeDeps): TerminalRuntime {
@@ -185,6 +187,8 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
   const retainedOrder: TerminalKey[] = [];
   const evictedNotices: TerminalKey[] = [];
   let unsubscribe: (() => void) | null = null;
+  let subscriptionGeneration = 0;
+  const quarantine = new Map<TerminalKey, { pending: BufferedEntry[]; pendingBytes: number; unverifiedSnapshot: TerminalRead | null; baseline: string | null }>();
   let closed = false;
 
   function retention(): TerminalRetention {
@@ -226,6 +230,7 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
     records.delete(key);
     if (paneIndex.get(rec.identity.paneId) === key) paneIndex.delete(rec.identity.paneId);
     store.dispose(key);
+    quarantine.delete(key);
     const ri = retainedOrder.indexOf(key);
     if (ri >= 0) retainedOrder.splice(ri, 1);
     if (!evictedNotices.includes(key)) {
@@ -241,38 +246,82 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
     records.delete(key);
     if (paneIndex.get(rec.identity.paneId) === key) paneIndex.delete(rec.identity.paneId);
     store.dispose(key);
+    quarantine.delete(key);
     const ri = retainedOrder.indexOf(key);
     if (ri >= 0) retainedOrder.splice(ri, 1);
     const ei = evictedNotices.indexOf(key);
     if (ei >= 0) evictedNotices.splice(ei, 1);
   }
 
+  function bufferPending(rec: RecordState, delta: TerminalOutputDelta) {
+    rec.pending.push({ delta, seq: ++rec.seq });
+    rec.pendingBytes += byteLength(delta.text);
+    if (rec.pending.length > TERMINAL_MAX_BUFFERED_DELTAS || rec.pendingBytes > TERMINAL_MAX_BUFFERED_BYTES) {
+      rec.pending = [];
+      rec.pendingBytes = 0;
+      rec.overflow = true;
+      if (!rec.syncPromise && !rec.quarantined) {
+        deliverError(rec, new TerminalReadError("Terminal output exceeded buffered bounds; Retry terminal read", "terminal-buffer-overflow"));
+      }
+    }
+  }
+
+  function applyDelta(rec: RecordState, delta: TerminalOutputDelta) {
+    if (!rec.hasBuffer) { store.retain(rec.key); rec.hasBuffer = true; }
+    store.apply(rec.key, delta);
+    for (const entry of [...rec.writers]) entry.writer(delta);
+  }
+
   function ensureSubscription() {
     if (unsubscribe) return;
+    const generation = ++subscriptionGeneration;
     unsubscribe = deps.subscribe((raw) => {
+      if (generation !== subscriptionGeneration) return;
       if (!raw || typeof raw !== "object") return;
       const delta = raw as TerminalOutputDelta;
       if (typeof delta.pane !== "string" || typeof delta.text !== "string" || typeof delta.reset !== "boolean") return;
       const key = paneIndex.get(delta.pane);
       if (!key) return;
       const rec = records.get(key);
-      if (!rec) return;
-      if (rec.syncPromise) {
-        const seq = ++rec.seq;
-        rec.buffered.push({ delta, seq });
-        rec.bufferedBytes += byteLength(delta.text);
-        if (rec.buffered.length > TERMINAL_MAX_BUFFERED_DELTAS || rec.bufferedBytes > TERMINAL_MAX_BUFFERED_BYTES) {
-          rec.buffered = [];
-          rec.bufferedBytes = 0;
-          if (rec.phase === "resync") rec.resyncOverflow = true;
-          else rec.overflow = true;
-        }
+      if (!rec || rec.subscriptionGeneration !== generation) return;
+      // Reset first: an ordered reset supersedes all earlier pending deltas,
+      // even when its text is empty.
+      if (delta.reset) {
+        if (rec.quarantined) { bufferPending(rec, delta); return; }
+        rec.pending = [];
+        rec.pendingBytes = 0;
+        rec.overflow = false;
+        rec.unverifiedSnapshot = null;
+        rec.baseline = delta.text;
+        rec.ready = true;
+        rec.error = null;
+        applyDelta(rec, delta);
         return;
       }
-      if (rec.error) return;
-      store.apply(key, delta);
-      for (const entry of [...rec.writers]) entry.writer(delta);
+      if (rec.quarantined) { bufferPending(rec, delta); return; }
+      if (rec.ready && rec.baseline !== null) { applyDelta(rec, delta); return; }
+      bufferPending(rec, delta);
     });
+    for (const rec of records.values()) rec.subscriptionGeneration = generation;
+  }
+
+  function renewSubscription() {
+    if (unsubscribe) { const old = unsubscribe; unsubscribe = null; old(); }
+    ensureSubscription();
+    const all = [...records.values()];
+    for (const rec of all) {
+      rec.abort?.abort();
+      rec.abort = null;
+      rec.syncPromise = null;
+      rec.syncToken++;
+      rec.subscriptionGeneration = subscriptionGeneration;
+      rec.ready = false;
+      rec.baseline = null;
+      rec.error = null;
+      rec.quarantined = false;
+      // Pending / unverified state is retained, not guessed away.
+    }
+    for (const rec of all) if (rec.writers.length > 0) void startSync(rec);
   }
 
   function deliverError(rec: RecordState, error: TerminalReadError) {
@@ -287,7 +336,7 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
         if (settled) return;
         settled = true;
         try { signal.reason; } catch { /* noop */ }
-        reject(new TerminalReadError(`Terminal read timed out after ${TERMINAL_READ_TIMEOUT_MS} ms`, "timeout"));
+        reject(new TerminalReadError(`Terminal read timed out after ${TERMINAL_READ_TIMEOUT_MS} ms; Retry terminal read`, "timeout"));
       }, TERMINAL_READ_TIMEOUT_MS);
       void deps.read(identity, signal).then(
         (read) => {
@@ -317,87 +366,59 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
   function startSync(rec: RecordState): Promise<void> {
     if (rec.syncPromise) return rec.syncPromise;
     const token = ++rec.syncToken;
+    const hadBaseline = rec.baseline !== null && rec.ready;
+    rec.subscriptionGeneration = subscriptionGeneration;
+    ensureSubscription();
+    rec.subscriptionGeneration = subscriptionGeneration;
     rec.error = null;
-    rec.buffered = [];
-    rec.bufferedBytes = 0;
-    rec.overflow = false;
-    rec.resyncOverflow = false;
-    rec.phase = "initial";
+    // Pending and unverified state are retained across a sync attempt.
     const controller = new AbortController();
     rec.abort = controller;
     const promise = (async () => {
       const isCurrent = () => records.get(rec.key) === rec && rec.syncToken === token;
       try {
-        const first = await readWithTimeout(rec.identity, controller.signal);
+        const read = await readWithTimeout(rec.identity, controller.signal);
         if (!isCurrent()) return;
-        if (rec.buffered.length === 0 && !rec.overflow) {
-          rec.phase = null;
-          rec.ready = true;
-          rec.syncPromise = null;
-          rec.abort = null;
-          if (!rec.hasBuffer) { store.retain(rec.key); rec.hasBuffer = true; }
-          store.apply(rec.key, { pane: rec.identity.paneId, text: first.text, reset: true });
-          for (const entry of [...rec.writers]) entry.writer({ pane: rec.identity.paneId, text: first.text, reset: true });
-          return;
-        }
-        // Barrier resync: exactly one more read.
-        const barrierSeq = rec.seq;
-        rec.buffered = [];
-        rec.bufferedBytes = 0;
-        rec.overflow = false;
-        rec.phase = "resync";
-        const second = await readWithTimeout(rec.identity, controller.signal);
-        if (!isCurrent()) return;
-        rec.phase = null;
         rec.syncPromise = null;
         rec.abort = null;
-        if (rec.resyncOverflow) {
-          rec.buffered = [];
-          rec.bufferedBytes = 0;
+        // An ordered reset arriving during the read already proved a baseline
+        // and applied live deltas in order; HTTP must not overwrite it.
+        if (rec.ready && rec.baseline !== null) return;
+        if (rec.overflow) {
           rec.ready = false;
-          deliverError(rec, new TerminalReadError("Terminal output exceeded buffered bounds during resync", "terminal-buffer-overflow"));
+          if (!rec.unverifiedSnapshot) rec.unverifiedSnapshot = read;
+          deliverError(rec, new TerminalReadError("Terminal output exceeded buffered bounds; Retry terminal read", "terminal-buffer-overflow"));
           return;
         }
-        rec.ready = true;
-        if (!rec.hasBuffer) { store.retain(rec.key); rec.hasBuffer = true; }
-        store.apply(rec.key, { pane: rec.identity.paneId, text: second.text, reset: true });
-        for (const entry of [...rec.writers]) entry.writer({ pane: rec.identity.paneId, text: second.text, reset: true });
-        const replay = rec.buffered.filter((e) => e.seq > barrierSeq);
-        rec.buffered = [];
-        rec.bufferedBytes = 0;
-        let comparison = second.text;
-        for (const { delta } of replay) {
-          if (!isCurrent()) return;
-          if (delta.text === "") continue;
-          if (delta.reset) {
-            if (delta.text === comparison) continue;
-            comparison = delta.text;
-            store.apply(rec.key, delta);
-            for (const entry of [...rec.writers]) entry.writer(delta);
-            continue;
-          }
-          if (comparison.endsWith(delta.text)) {
-            const before = comparison.slice(0, comparison.length - delta.text.length);
-            if (before.endsWith(delta.text)) {
-              // Ambiguous: snapshot may or may not include this append.
-              rec.ready = false;
-              deliverError(rec, new TerminalReadError("Ambiguous terminal replay; retry the terminal read", "ambiguous-terminal-replay"));
-              return;
-            }
-            continue; // already represented by the snapshot
-          }
-          comparison += delta.text;
-          store.apply(rec.key, delta);
-          for (const entry of [...rec.writers]) entry.writer(delta);
+        if (!rec.unverifiedSnapshot) rec.unverifiedSnapshot = read;
+        if (rec.pending.length > 0) {
+          rec.ready = false;
+          deliverError(rec, new TerminalReadError("Terminal output is ambiguous without an ordered reset; Retry terminal read", "terminal-sync-ambiguous"));
+          return;
         }
+        // No pending deltas: remain unverified until an ordered reset.
+        rec.ready = false;
+        void hadBaseline;
       } catch (err) {
         if (!isCurrent()) return;
-        rec.phase = null;
         rec.syncPromise = null;
         rec.abort = null;
-        rec.buffered = [];
-        rec.bufferedBytes = 0;
-        rec.ready = false;
+        if (hadBaseline && rec.baseline !== null) {
+          // Preserve the proven baseline and any pending live deltas.
+          rec.ready = true;
+          const pending = rec.pending;
+          rec.pending = [];
+          rec.pendingBytes = 0;
+          for (const { delta } of pending) {
+            if (delta.reset) {
+              rec.baseline = delta.text;
+              rec.unverifiedSnapshot = null;
+              applyDelta(rec, delta);
+            } else applyDelta(rec, delta);
+          }
+        } else {
+          rec.ready = false;
+        }
         deliverError(rec, toReadError(err));
       }
     })();
@@ -408,15 +429,30 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
   function getOrCreate(identity: TerminalIdentity): RecordState {
     const key = terminalKey(identity);
     let rec = records.get(key);
-    if (!rec) {
-      rec = {
-        key, identity, writers: [], syncPromise: null, syncToken: 0, phase: null,
-        buffered: [], bufferedBytes: 0, overflow: false, resyncOverflow: false,
-        seq: 0, ready: false, error: null, abort: null, pendingDetach: false, hasBuffer: false,
-      };
-      records.set(key, rec);
-      paneIndex.set(identity.paneId, key);
+    if (rec) return rec;
+    const overlappingKey = paneIndex.get(identity.paneId);
+    let quarantined = false;
+    if (overlappingKey && overlappingKey !== key) {
+      const old = records.get(overlappingKey);
+      if (old) {
+        const saved = { pending: [...old.pending], pendingBytes: old.pendingBytes, unverifiedSnapshot: old.unverifiedSnapshot, baseline: old.baseline };
+        disposeRecord(overlappingKey);
+        quarantine.set(overlappingKey, saved);
+        while (quarantine.size > TERMINAL_KEEP_ALIVE_CAPACITY) {
+          const oldest = quarantine.keys().next().value;
+          if (oldest === undefined) break;
+          quarantine.delete(oldest);
+        }
+        quarantined = true;
+      }
     }
+    rec = {
+      key, identity, writers: [], syncPromise: null, syncToken: 0, subscriptionGeneration,
+      baseline: null, unverifiedSnapshot: null, pending: [], pendingBytes: 0, overflow: false,
+      seq: 0, ready: false, error: quarantined ? new TerminalReadError("Terminal identity overlap requires an ordered reset; Retry terminal read", "terminal-sync-ambiguous") : null, abort: null, pendingDetach: false, hasBuffer: false, quarantined,
+    };
+    records.set(key, rec);
+    paneIndex.set(identity.paneId, key);
     return rec;
   }
 
@@ -481,18 +517,24 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
       const evicted = touchRetained(rec.key);
       for (const k of evicted) if (k !== rec.key) evictRecord(k);
       if (evicted.length) deps.onEvict?.(evicted);
+      const ei = evictedNotices.indexOf(rec.key);
+      if (ei >= 0) evictedNotices.splice(ei, 1);
       notifyRetention();
+      if (rec.quarantined) return;
       if (!rec.syncPromise) void startSync(rec);
     },
     reattach(input) {
       const identity = resolveIdentity(input);
       const rec = getOrCreate(identity);
       // Deliberately no browser retention change.
+      if (rec.quarantined) return;
       if (!rec.syncPromise) void startSync(rec);
     },
     retry(input) {
       const identity = resolveIdentity(input);
       const rec = getOrCreate(identity);
+      if (rec.quarantined) { renewSubscription(); return; }
+      ensureSubscription();
       if (!rec.syncPromise) void startSync(rec);
     },
     retain(input) {
@@ -509,6 +551,7 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
       for (const key of [...records.keys()]) {
         if (!liveKeys.has(key)) disposeRecord(key);
       }
+      for (const key of [...quarantine.keys()]) if (!liveKeys.has(key)) quarantine.delete(key);
       for (let i = retainedOrder.length - 1; i >= 0; i--) if (!liveKeys.has(retainedOrder[i]!)) retainedOrder.splice(i, 1);
       for (let i = evictedNotices.length - 1; i >= 0; i--) if (!liveKeys.has(evictedNotices[i]!)) evictedNotices.splice(i, 1);
       notifyRetention();
@@ -520,6 +563,7 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
         for (const key of [...records.keys()]) disposeRecord(key);
         retainedOrder.length = 0;
         evictedNotices.length = 0;
+        quarantine.clear();
         return;
       }
       disposeRecord(terminalKey(resolveIdentity(input)));

@@ -85,17 +85,24 @@ describe("createTerminalStore", () => {
 
 function makeDeps(readImpl: (paneId: string) => Promise<TerminalRead>) {
   let handler: ((delta: any) => void) | null = null;
+  const handlers: Array<(delta: any) => void> = [];
+  const order: string[] = [];
   const deps: TerminalRuntimeDeps = {
-    read: vi.fn((identity: TerminalIdentity) => readImpl(identity.paneId)),
+    read: vi.fn((identity: TerminalIdentity) => { order.push("read"); return readImpl(identity.paneId); }),
     subscribe: vi.fn((h) => {
+      order.push("subscribe");
       handler = h;
-      return () => { handler = null; };
+      handlers.push(h);
+      return () => { if (handler === h) handler = null; };
     }),
     onEvict: vi.fn(),
   };
   return {
     deps,
+    order,
+    handlers,
     emit: (delta: any) => { if (handler) handler(delta); },
+    emitHandler: (index: number, delta: any) => { handlers[index]?.(delta); },
     hasHandler: () => handler !== null,
   };
 }
@@ -104,7 +111,7 @@ const ident = (paneId = "p1", workspaceId = "w5", tabId = "w5:t1", cwd = "C:\\x"
 async function flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
 
 describe("createTerminalRuntime", () => {
-  test("two writers share one read and one listener; append delivered once each, reset replaces", async () => {
+  test("two writers share one read and one listener; HTTP alone is unverified, ordered reset establishes baseline", async () => {
     const store = createTerminalStore(4);
     const { deps, emit } = makeDeps(async () => ({ text: "initial", source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
@@ -112,61 +119,71 @@ describe("createTerminalRuntime", () => {
     const w2 = vi.fn();
     const detach1 = runtime.attach("p1", w1);
     const detach2 = runtime.attach("p1", w2);
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("initial"));
+    await flush();
+    // HTTP snapshot alone must not commit.
+    expect(store.snapshot("p1")).toBe("");
+    expect(w1).not.toHaveBeenCalled();
+    expect(w2).not.toHaveBeenCalled();
+    emit({ pane: "p1", text: "initial", reset: true });
+    expect(store.snapshot("p1")).toBe("initial");
     expect(deps.read).toHaveBeenCalledTimes(1);
     expect(deps.subscribe).toHaveBeenCalledTimes(1);
-    // initial reset delivered to both
     expect(w1).toHaveBeenCalledWith({ pane: "p1", text: "initial", reset: true });
     expect(w2).toHaveBeenCalledWith({ pane: "p1", text: "initial", reset: true });
-
     emit({ pane: "p1", text: "more", reset: false });
     expect(store.snapshot("p1")).toBe("initialmore");
     expect(w1).toHaveBeenCalledWith({ pane: "p1", text: "more", reset: false });
     expect(w2).toHaveBeenCalledWith({ pane: "p1", text: "more", reset: false });
     expect(w1.mock.calls.filter((c: any) => c[0].text === "more")).toHaveLength(1);
     expect(w2.mock.calls.filter((c: any) => c[0].text === "more")).toHaveLength(1);
-
     emit({ pane: "p1", text: "fresh", reset: true });
     expect(store.snapshot("p1")).toBe("fresh");
     detach1();
     detach2();
   });
 
-  test("early deltas trigger one resync and the resync snapshot is duplicate-free", async () => {
+  test("pre-barrier append is retained until an ordered reset proves inclusion", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
     const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
     const writer = vi.fn();
-    runtime.attach("p1", writer);
-    emit({ pane: "p1", text: "early", reset: false });
-    emit({ pane: "p1", text: "+2", reset: false });
+    const onError = vi.fn();
+    runtime.attach("p1", writer, onError);
+    emit({ pane: "p1", text: "a", reset: false });
     expect(store.snapshot("p1")).toBe("");
-    resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
+    resolvers[0]?.({ text: "aa", source: "recent_unwrapped", truncated: false });
     await flush();
-    expect(deps.read).toHaveBeenCalledTimes(2);
-    resolvers[1]?.({ text: "baseearly+2", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("baseearly+2"));
-    expect(writer.mock.calls.map((c: any) => c[0])).toEqual([
-      { pane: "p1", text: "baseearly+2", reset: true },
-    ]);
+    // No guessed write from HTTP "aa" + pending "a".
+    expect(store.snapshot("p1")).toBe("");
+    expect(writer).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalled();
+    expect(onError.mock.calls[0]?.[0].code).toBe("terminal-sync-ambiguous");
+    expect(onError.mock.calls[0]?.[0].message).toContain("Retry terminal read");
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    emit({ pane: "p1", text: "aa", reset: true });
+    expect(store.snapshot("p1")).toBe("aa");
+    expect(writer).toHaveBeenCalledWith({ pane: "p1", text: "aa", reset: true });
+    expect(deps.read).toHaveBeenCalledTimes(1);
   });
 
   test("stale read generation cannot overwrite newer reset after dispose/reattach", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
-    const { deps } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
+    const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
     const writer = vi.fn();
     const detach = runtime.attach("p1", writer);
     detach();
     runtime.dispose("p1");
     runtime.attach("p1", writer);
-    // first (stale) read resolves, second resolves
     resolvers[0]?.({ text: "stale", source: "recent_unwrapped", truncated: false });
     await new Promise((r) => setTimeout(r, 10));
     expect(store.snapshot("p1")).not.toBe("stale");
     resolvers[1]?.({ text: "fresh", source: "recent_unwrapped", truncated: false });
+    await flush();
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "fresh", reset: true });
     await vi.waitFor(() => expect(store.snapshot("p1")).toBe("fresh"));
   });
 
@@ -176,8 +193,9 @@ describe("createTerminalRuntime", () => {
     const runtime = createTerminalRuntime(store, deps);
     const writer = vi.fn();
     const detach = runtime.attach("p1", writer);
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("x"));
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("x"));
+    await flush();
+    emit({ pane: "p1", text: "x", reset: true });
+    expect(store.snapshot("p1")).toBe("x");
     detach();
     await flush();
     expect(store.snapshot("p1")).toBe("");
@@ -187,15 +205,20 @@ describe("createTerminalRuntime", () => {
 
   test("eviction disposes evicted pane and notifies registry, preserving others", async () => {
     const store = createTerminalStore(2);
-    const { deps } = makeDeps(async (id) => ({ text: `snap-${id}`, source: "recent_unwrapped", truncated: false }));
+    const { deps, emit } = makeDeps(async (id) => ({ text: `snap-${id}`, source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     const w = vi.fn();
     runtime.attach("A", w);
     runtime.attach("B", w);
-    await vi.waitFor(() => expect(store.snapshot("A")).toBe("snap-A"));
-    await vi.waitFor(() => expect(store.snapshot("B")).toBe("snap-B"));
+    await flush();
+    emit({ pane: "A", text: "snap-A", reset: true });
+    emit({ pane: "B", text: "snap-B", reset: true });
+    expect(store.snapshot("A")).toBe("snap-A");
+    expect(store.snapshot("B")).toBe("snap-B");
     runtime.attach("C", w);
-    await vi.waitFor(() => expect(store.snapshot("C")).toBe("snap-C"));
+    await flush();
+    emit({ pane: "C", text: "snap-C", reset: true });
+    expect(store.snapshot("C")).toBe("snap-C");
     expect(deps.onEvict).toHaveBeenCalledWith(["A"]);
     expect(store.snapshot("A")).toBe("");
     expect(store.snapshot("B")).toBe("snap-B");
@@ -218,7 +241,7 @@ describe("createTerminalRuntime", () => {
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach("A", vi.fn());
     runtime.attach("B", vi.fn());
-    await vi.waitFor(() => expect(store.snapshot("B")).toBe("s-B"));
+    await flush();
     runtime.retain("A");
     runtime.attach("C", vi.fn());
     expect(deps.onEvict).toHaveBeenCalledWith(["B"]);
@@ -235,12 +258,14 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(terminalIdentityFromPane({ pane: "p1", workspaceId: "w5", tabId: "w5:t1", cwd: "C:\\x" } as any)).toEqual(a);
   });
 
-  test("sequential writer after completed read gets cached snapshot with no new read", async () => {
+  test("sequential writer after completed reset gets cached snapshot with no new read", async () => {
     const store = createTerminalStore(4);
-    const { deps } = makeDeps(async () => ({ text: "initial", source: "recent_unwrapped", truncated: false }));
+    const { deps, emit } = makeDeps(async () => ({ text: "initial", source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach(ident(), vi.fn());
-    await vi.waitFor(() => expect(store.snapshot(terminalKey(ident()))).toBe("initial"));
+    await flush();
+    emit({ pane: "p1", text: "initial", reset: true });
+    expect(store.snapshot(terminalKey(ident()))).toBe("initial");
     const w2 = vi.fn();
     runtime.attach(ident(), w2);
     await flush();
@@ -251,7 +276,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
   test("cached refusal is shared without a new read; only retry starts one", async () => {
     const store = createTerminalStore(4);
     let calls = 0;
-    const { deps } = makeDeps(async () => {
+    const { deps, emit } = makeDeps(async () => {
       calls++;
       if (calls === 1) { const e: any = new Error("unsupported_host: host eagle.lan"); e.code = "unsupported_host"; e.status = 422; throw e; }
       return { text: "ok", source: "recent_unwrapped", truncated: false };
@@ -267,11 +292,15 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(err2).toHaveBeenCalled();
     expect(err2.mock.calls[0]?.[0].code).toBe("unsupported_host");
     runtime.retry(ident());
-    await vi.waitFor(() => expect(store.snapshot(terminalKey(ident()))).toBe("ok"));
+    await flush();
+    // Retry HTTP alone is still unverified.
+    expect(store.snapshot(terminalKey(ident()))).toBe("");
     expect(deps.read).toHaveBeenCalledTimes(2);
+    emit({ pane: "p1", text: "ok", reset: true });
+    expect(store.snapshot(terminalKey(ident()))).toBe("ok");
   });
 
-  test("post-barrier append not in resync snapshot replays once; reset wins", async () => {
+  test("pre-barrier append then ordered reset, then live append applies once", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
     const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
@@ -281,70 +310,91 @@ describe("identity, caching, activation and bounds (rework)", () => {
     emit({ pane: "p1", text: "early", reset: false });
     resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
     await flush();
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "baseearly", reset: true });
+    expect(store.snapshot("p1")).toBe("baseearly");
     emit({ pane: "p1", text: "post", reset: false });
-    resolvers[1]?.({ text: "baseearly", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("baseearlypost"));
-    expect(deps.read).toHaveBeenCalledTimes(2);
+    expect(store.snapshot("p1")).toBe("baseearlypost");
+    expect(deps.read).toHaveBeenCalledTimes(1);
   });
 
-  test("post-barrier reset replaces resync snapshot", async () => {
+  test("pre-barrier reset wins in SSE order", async () => {
     const store = createTerminalStore(4);
-    const resolvers: Array<(v: TerminalRead) => void> = [];
-    const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
+    const { deps, emit } = makeDeps(async () => ({ text: "ignored", source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach("p1", vi.fn());
-    emit({ pane: "p1", text: "early", reset: false });
-    resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
-    await flush();
-    emit({ pane: "p1", text: "fresh", reset: true });
-    resolvers[1]?.({ text: "baseearly", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("fresh"));
+    emit({ pane: "p1", text: "old", reset: false });
+    emit({ pane: "p1", text: "R", reset: true });
+    emit({ pane: "p1", text: "n", reset: false });
+    expect(store.snapshot("p1")).toBe("Rn");
+    emit({ pane: "p1", text: "", reset: true });
+    expect(store.snapshot("p1")).toBe("");
   });
 
-  test("ambiguous suffix replay is refused, not guessed", async () => {
+  test("ambiguous suffix without ordered reset fails closed; retry plus reset recovers", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
-    const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
+    const { deps, emit, order } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
     const onError = vi.fn();
     runtime.attach("p1", vi.fn(), onError);
-    emit({ pane: "p1", text: "x", reset: false });
-    resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
-    await flush();
     emit({ pane: "p1", text: "a", reset: false });
-    resolvers[1]?.({ text: "aa", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
-    expect(store.snapshot("p1")).toBe("aa");
+    resolvers[0]?.({ text: "aa", source: "recent_unwrapped", truncated: false });
+    await flush();
+    expect(onError).toHaveBeenCalled();
+    expect(onError.mock.calls[0]?.[0].code).toBe("terminal-sync-ambiguous");
+    expect(store.snapshot("p1")).toBe("");
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    // Subscription precedes every read; retry starts exactly one new read.
+    expect(order[0]).toBe("subscribe");
+    for (const [i, entry] of order.entries()) if (entry === "read") expect(order.slice(0, i)).toContain("subscribe");
+    runtime.retry("p1");
     expect(deps.read).toHaveBeenCalledTimes(2);
+    resolvers[1]?.({ text: "aa", source: "recent_unwrapped", truncated: false });
+    await flush();
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "aa", reset: true });
+    expect(store.snapshot("p1")).toBe("aa");
   });
 
-  test("activate does an intentional read and coalesces repeated activation", async () => {
+  test("activate does an intentional read, coalesces, and HTTP does not clear a ready baseline", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
-    const { deps } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
+    const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach("p1", vi.fn());
     resolvers[0]?.({ text: "initial", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("initial"));
+    await flush();
+    emit({ pane: "p1", text: "initial", reset: true });
+    expect(store.snapshot("p1")).toBe("initial");
     runtime.activate("p1");
     runtime.activate("p1");
     expect(deps.read).toHaveBeenCalledTimes(2);
     resolvers[1]?.({ text: "activated", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("activated"));
+    await flush();
+    // Unverified HTTP must not clear the proven baseline.
+    expect(store.snapshot("p1")).toBe("initial");
+    emit({ pane: "p1", text: "activated", reset: true });
+    expect(store.snapshot("p1")).toBe("activated");
   });
 
   test("reattach reads without changing browser retention order", async () => {
     const store = createTerminalStore(4);
-    const { deps } = makeDeps(async (id) => ({ text: `s-${id}`, source: "recent_unwrapped", truncated: false }));
+    const { deps, emit } = makeDeps(async (id) => ({ text: `s-${id}`, source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach(ident("A"), vi.fn());
     runtime.attach(ident("B"), vi.fn());
-    await vi.waitFor(() => expect(store.snapshot(terminalKey(ident("B")))).toBe("s-B"));
+    await flush();
+    emit({ pane: "A", text: "s-A", reset: true });
+    emit({ pane: "B", text: "s-B", reset: true });
+    expect(store.snapshot(terminalKey(ident("B")))).toBe("s-B");
     const before = runtime.retention().retained;
     runtime.reattach(ident("A"));
     await flush();
     expect(runtime.retention().retained).toEqual(before);
     expect(deps.read).toHaveBeenCalledTimes(3);
+    // HTTP from reattach alone does not clear the ready baseline.
+    expect(store.snapshot(terminalKey(ident("A")))).toBe("s-A");
   });
 
   test("40,000 ms timeout reports, ignores late data, and retry works", async () => {
@@ -353,7 +403,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
       const store = createTerminalStore(4);
       let resolveFirst!: (v: TerminalRead) => void;
       let calls = 0;
-      const { deps } = makeDeps(() => {
+      const { deps, emit } = makeDeps(() => {
         calls++;
         if (calls === 1) return new Promise<TerminalRead>((r) => { resolveFirst = r; });
         return Promise.resolve({ text: "after-retry", source: "recent_unwrapped", truncated: false });
@@ -366,45 +416,55 @@ describe("identity, caching, activation and bounds (rework)", () => {
       await flush();
       expect(onError).toHaveBeenCalled();
       expect(onError.mock.calls[0]?.[0].message).toContain("40000");
+      expect(onError.mock.calls[0]?.[0].message).toContain("Retry terminal read");
       resolveFirst({ text: "late", source: "recent_unwrapped", truncated: false });
       await flush();
       expect(store.snapshot("p1")).toBe("");
       runtime.retry("p1");
       await flush();
+      expect(store.snapshot("p1")).toBe("");
+      emit({ pane: "p1", text: "after-retry", reset: true });
       expect(store.snapshot("p1")).toBe("after-retry");
     } finally { vi.useRealTimers(); }
   });
 
-  test("more than 200 buffered deltas triggers exactly one resync", async () => {
+  test("more than 200 buffered deltas produces bounded sync-error, no extra read, reset recovers", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
     const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
-    runtime.attach("p1", vi.fn());
+    const onError = vi.fn();
+    runtime.attach("p1", vi.fn(), onError);
     for (let i = 0; i < 201; i++) emit({ pane: "p1", text: "x", reset: false });
     resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
     await flush();
-    expect(deps.read).toHaveBeenCalledTimes(2);
-    resolvers[1]?.({ text: "resync", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("resync"));
-    expect(deps.read).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalled();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "resync", reset: true });
+    expect(store.snapshot("p1")).toBe("resync");
+    expect(deps.read).toHaveBeenCalledTimes(1);
   });
 
-  test("786,336 byte buffered bound triggers exactly one resync", async () => {
+  test("786,336 byte buffered bound produces bounded sync-error, no extra read, reset recovers", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
     const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
     const runtime = createTerminalRuntime(store, deps);
-    runtime.attach("p1", vi.fn());
+    const onError = vi.fn();
+    runtime.attach("p1", vi.fn(), onError);
     emit({ pane: "p1", text: "x".repeat(786337), reset: false });
     resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
     await flush();
-    expect(deps.read).toHaveBeenCalledTimes(2);
-    resolvers[1]?.({ text: "resync", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("resync"));
+    expect(onError).toHaveBeenCalled();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "resync", reset: true });
+    expect(store.snapshot("p1")).toBe("resync");
+    expect(deps.read).toHaveBeenCalledTimes(1);
   });
 
-  test("overflow during resync errors without a third read", async () => {
+  test("overflow after an ambiguous sync errors without a second read", async () => {
     const store = createTerminalStore(4);
     const resolvers: Array<(v: TerminalRead) => void> = [];
     const { deps, emit } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
@@ -414,32 +474,40 @@ describe("identity, caching, activation and bounds (rework)", () => {
     emit({ pane: "p1", text: "early", reset: false });
     resolvers[0]?.({ text: "base", source: "recent_unwrapped", truncated: false });
     await flush();
+    expect(deps.read).toHaveBeenCalledTimes(1);
     for (let i = 0; i < 201; i++) emit({ pane: "p1", text: "x", reset: false });
-    resolvers[1]?.({ text: "resync", source: "recent_unwrapped", truncated: false });
-    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
-    expect(deps.read).toHaveBeenCalledTimes(2);
+    await flush();
+    expect(onError).toHaveBeenCalled();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    expect(store.snapshot("p1")).toBe("");
   });
 
   test("attach/detach/attach in one microtask is one logical sync", async () => {
     const store = createTerminalStore(4);
-    const { deps } = makeDeps(async () => ({ text: "once", source: "recent_unwrapped", truncated: false }));
+    const { deps, emit } = makeDeps(async () => ({ text: "once", source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     const detach = runtime.attach("p1", vi.fn());
     detach();
     const w2 = vi.fn();
     runtime.attach("p1", w2);
-    await vi.waitFor(() => expect(store.snapshot("p1")).toBe("once"));
+    await flush();
+    expect(store.snapshot("p1")).toBe("");
     expect(deps.read).toHaveBeenCalledTimes(1);
+    emit({ pane: "p1", text: "once", reset: true });
+    expect(store.snapshot("p1")).toBe("once");
     expect(w2).toHaveBeenCalledWith({ pane: "p1", text: "once", reset: true });
   });
 
   test("prune disposes non-live records and retention stays bounded", async () => {
     const store = createTerminalStore(4);
-    const { deps } = makeDeps(async (id) => ({ text: `s-${id}`, source: "recent_unwrapped", truncated: false }));
+    const { deps, emit } = makeDeps(async (id) => ({ text: `s-${id}`, source: "recent_unwrapped", truncated: false }));
     const runtime = createTerminalRuntime(store, deps);
     runtime.attach(ident("A"), vi.fn());
     runtime.attach(ident("B"), vi.fn());
-    await vi.waitFor(() => expect(store.snapshot(terminalKey(ident("B")))).toBe("s-B"));
+    await flush();
+    emit({ pane: "A", text: "s-A", reset: true });
+    emit({ pane: "B", text: "s-B", reset: true });
+    expect(store.snapshot(terminalKey(ident("B")))).toBe("s-B");
     runtime.prune([ident("A")]);
     await flush();
     expect(store.snapshot(terminalKey(ident("B")))).toBe("");
@@ -455,5 +523,121 @@ describe("identity, caching, activation and bounds (rework)", () => {
     store.apply(key, { pane: "p1", text: "hi", reset: true });
     expect(store.snapshot(key)).toBe("hi");
     expect(store.snapshot("p1")).toBe("");
+  });
+
+  test("HTTP snapshot alone remains unverified and times out with actionable Retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createTerminalStore(4);
+      let resolveFirst!: (v: TerminalRead) => void;
+      const { deps } = makeDeps(() => new Promise<TerminalRead>((r) => { resolveFirst = r; }));
+      const runtime = createTerminalRuntime(store, deps);
+      const writer = vi.fn();
+      const onError = vi.fn();
+      runtime.attach("p1", writer, onError);
+      vi.advanceTimersByTime(40000);
+      await flush();
+      expect(onError).toHaveBeenCalled();
+      expect(onError.mock.calls[0]?.[0].message).toContain("Retry terminal read");
+      expect(store.snapshot("p1")).toBe("");
+      expect(writer).not.toHaveBeenCalled();
+      resolveFirst({ text: "late", source: "recent_unwrapped", truncated: false });
+      await flush();
+      expect(store.snapshot("p1")).toBe("");
+      expect(writer).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  test("HTTP snapshot alone without a reset stays unverified and writes nothing", async () => {
+    const store = createTerminalStore(4);
+    const { deps } = makeDeps(async () => ({ text: "http-only", source: "recent_unwrapped", truncated: false }));
+    const runtime = createTerminalRuntime(store, deps);
+    const writer = vi.fn();
+    runtime.attach("p1", writer);
+    await flush();
+    expect(store.snapshot("p1")).toBe("");
+    expect(writer).not.toHaveBeenCalled();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+  });
+
+  test("empty ordered reset clears buffer and pending", async () => {
+    const store = createTerminalStore(4);
+    const { deps, emit } = makeDeps(async () => ({ text: "ignored", source: "recent_unwrapped", truncated: false }));
+    const runtime = createTerminalRuntime(store, deps);
+    const writer = vi.fn();
+    runtime.attach("p1", writer);
+    emit({ pane: "p1", text: "base", reset: true });
+    emit({ pane: "p1", text: "more", reset: false });
+    expect(store.snapshot("p1")).toBe("basemore");
+    emit({ pane: "p1", text: "", reset: true });
+    expect(store.snapshot("p1")).toBe("");
+    expect(writer).toHaveBeenCalledWith({ pane: "p1", text: "", reset: true });
+    runtime.dispose("p1");
+    runtime.attach("p1", writer);
+    emit({ pane: "p1", text: "pending", reset: false });
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "", reset: true });
+    expect(store.snapshot("p1")).toBe("");
+    emit({ pane: "p1", text: "n", reset: false });
+    expect(store.snapshot("p1")).toBe("n");
+  });
+
+  test("identity overlap quarantines raw-pane events until retry plus ordered reset", async () => {
+    const store = createTerminalStore(4);
+    const resolvers: Array<(v: TerminalRead) => void> = [];
+    const { deps, emit, emitHandler } = makeDeps(() => new Promise<TerminalRead>((r) => { resolvers.push(r); }));
+    const runtime = createTerminalRuntime(store, deps);
+    const old = ident("p1", "w5", "w5:t1", "C:\\old");
+    const nw = ident("p1", "w5", "w5:t1", "C:\\new");
+    const oldWriter = vi.fn();
+    runtime.attach(old, oldWriter);
+    resolvers[0]?.({ text: "old", source: "recent_unwrapped", truncated: false });
+    await flush();
+    emit({ pane: "p1", text: "old", reset: true });
+    expect(store.snapshot(terminalKey(old))).toBe("old");
+    const newWriter = vi.fn();
+    const newErr = vi.fn();
+    runtime.attach(nw, newWriter, newErr);
+    expect(store.snapshot(terminalKey(old))).toBe("");
+    expect(newErr).toHaveBeenCalled();
+    expect(newErr.mock.calls[0]?.[0].message).toContain("Retry terminal read");
+    emit({ pane: "p1", text: "quarantined", reset: true });
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+    expect(newWriter).not.toHaveBeenCalledWith({ pane: "p1", text: "quarantined", reset: true });
+    runtime.dispose(old);
+    const readsBefore = (deps.read as any).mock.calls.length;
+    runtime.retry(nw);
+    expect(deps.subscribe).toHaveBeenCalledTimes(2);
+    expect(deps.read).toHaveBeenCalledTimes(readsBefore + 1);
+    emitHandler(0, { pane: "p1", text: "stale-gen", reset: true });
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+    resolvers[resolvers.length - 1]?.({ text: "new-http", source: "recent_unwrapped", truncated: false });
+    await flush();
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+    emit({ pane: "p1", text: "new-baseline", reset: true });
+    expect(store.snapshot(terminalKey(nw))).toBe("new-baseline");
+    expect(newWriter).toHaveBeenCalledWith({ pane: "p1", text: "new-baseline", reset: true });
+  });
+
+  test("activate/reattach/retry subscribe before read and repeated activation coalesces", async () => {
+    const store = createTerminalStore(4);
+    const { deps, emit, order } = makeDeps(async () => ({ text: "http", source: "recent_unwrapped", truncated: false }));
+    const runtime = createTerminalRuntime(store, deps);
+    runtime.attach("p1", vi.fn());
+    await flush();
+    emit({ pane: "p1", text: "ready", reset: true });
+    runtime.activate("p1");
+    runtime.activate("p1");
+    await flush();
+    expect(deps.read).toHaveBeenCalledTimes(2);
+    runtime.reattach("p1");
+    await flush();
+    expect(deps.read).toHaveBeenCalledTimes(3);
+    expect(store.snapshot("p1")).toBe("ready");
+    runtime.retry("p1");
+    await flush();
+    expect(deps.read).toHaveBeenCalledTimes(4);
+    expect(order[0]).toBe("subscribe");
+    for (const [i, entry] of order.entries()) if (entry === "read") expect(order.slice(0, i)).toContain("subscribe");
   });
 });

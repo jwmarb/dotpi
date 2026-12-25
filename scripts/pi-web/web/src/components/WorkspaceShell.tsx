@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { openEventStream } from "../api";
 import type { WorkspacePayload, WorkspacePane } from "../types";
-import { createTerminalRuntime, createTerminalStore, TERMINAL_KEEP_ALIVE_CAPACITY, TerminalReadError, terminalIdentityFromPane, terminalKey, type TerminalIdentity, type TerminalOutputDelta, type TerminalRead, type TerminalRuntime, type TerminalStore } from "../terminal-store";
+import { createTerminalRuntime, createTerminalStore, TERMINAL_KEEP_ALIVE_CAPACITY, TerminalReadError, terminalIdentityFromPane, terminalKey, type TerminalIdentity, type TerminalOutputDelta, type TerminalRead, type TerminalRetention, type TerminalRuntime, type TerminalStore } from "../terminal-store";
 import { attentionCount, attentionEntries, cwdBasename, firstPaneInTab, firstPaneInWorkspace, groupRail, isOrphan, paneRouteFor, tabsForWorkspace } from "../workspace";
 import { KanbanOverlay } from "./KanbanOverlay";
 import { PaneStage } from "./PaneStage";
@@ -25,8 +25,9 @@ interface MountedStage {
 }
 
 /** Pi stage identity is paneId+sessionPath (tab/cwd remaps preserve ChatPane);
- * terminal identity is handled inside TerminalPane via its full identity key. */
+ * terminal identity is the full terminal key, so remaps create a new stage. */
 function stageKey(pane: WorkspacePane): string {
+  if (pane.kind === "terminal") return terminalKey(terminalIdentityFromPane(pane));
   return `${pane.pane}\0${pane.sessionPath}`;
 }
 
@@ -53,7 +54,7 @@ interface PiStageProps {
   runtime: TerminalRuntime;
   onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
   onRetain: (identity: TerminalIdentity) => void;
-  evictedIds: readonly string[];
+  retention: TerminalRetention;
   stageVisible?: boolean;
   addToast: (text: string) => void;
 }
@@ -63,16 +64,17 @@ interface PiStageProps {
  * control switches Chat | Files | Term, and the utility sidebar keeps its
  * Files and Terminal panels mounted across switches and collapse.
  */
-function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedIds, addToast, stageVisible }: PiStageProps) {
+function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, retention, addToast, stageVisible }: PiStageProps) {
   const [view, setView] = useState<"chat" | "files" | "term">("chat");
+  const [split, setSplit] = useState(false);
   return (
-    <div className="pi-composition">
+    <div className={`pi-composition${split ? " split" : ""}`}>
       <div className="mobile-view-tabs" role="group" aria-label="Pane view">
         <button type="button" aria-pressed={view === "chat"} onClick={() => setView("chat")}>Chat</button>
         <button type="button" aria-pressed={view === "files"} onClick={() => setView("files")}>Files</button>
         <button type="button" aria-pressed={view === "term"} onClick={() => setView("term")}>Term</button>
       </div>
-      <div className="pi-chat-view" hidden={view !== "chat"}>
+      <div className="pi-chat-view" hidden={view !== "chat" && !split}>
         <PaneStage pane={pane} />
       </div>
       <UtilitySidebar
@@ -83,9 +85,11 @@ function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedId
         onRefresh={onRefresh}
         onRetain={onRetain}
         onToast={addToast}
-        evictedIds={evictedIds}
+        retention={retention}
         stageVisible={stageVisible}
         mobileView={view}
+        onLeave={() => setView("chat")}
+        onSplitChange={setSplit}
       />
     </div>
   );
@@ -125,7 +129,8 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
   // chat retention has no artificial cap and no eviction policy.
   const mountedRef = useRef<MountedStage[]>([]);
   const [mounted, setMounted] = useState<MountedStage[]>([]);
-  const [evictedIds, setEvictedIds] = useState<string[]>([]);
+  const [retention, setRetention] = useState<TerminalRetention>({ retained: [], attached: [], evicted: [] });
+  const prevEvictedRef = useRef<readonly string[]>([]);
   const terminalRef = useRef<{ store: TerminalStore; runtime: TerminalRuntime } | null>(null);
   if (!terminalRef.current) {
     const store = createTerminalStore(TERMINAL_KEEP_ALIVE_CAPACITY);
@@ -167,12 +172,12 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
         return () => source.close();
       },
       onEvict: (keys) => {
-        const evictedPaneIds = keys.map((key) => key.split("\0")[0]!);
-        const next = mountedRef.current.filter((entry) => !evictedPaneIds.includes(entry.pane.pane));
+        const evictedKeys = new Set(keys);
+        const next = mountedRef.current.filter((entry) => !evictedKeys.has(entry.key));
         mountedRef.current = next;
         setMounted(next);
-        setEvictedIds((prev) => [...new Set([...prev, ...evictedPaneIds])]);
       },
+      onRetentionChange: (value) => { setRetention(value); },
     });
     terminalRef.current = { store, runtime };
   }
@@ -180,11 +185,22 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
 
   const handleRetain = useCallback(
     (identity: TerminalIdentity) => {
-      runtime.retain?.(identity);
-      setEvictedIds((prev) => prev.filter((id) => id !== identity.paneId));
+      runtime.activate?.(identity);
     },
     [runtime],
   );
+
+  // A new eviction notice for a different key may reattach the active
+  // terminal once; runtime coalesces repeated calls. Sync-error/quarantined
+  // records are never auto-retried here.
+  useEffect(() => {
+    const freshEvicted = retention.evicted.filter((key) => !prevEvictedRef.current.includes(key));
+    prevEvictedRef.current = [...retention.evicted];
+    if (!freshEvicted.length || !pane || pane.kind !== "terminal") return;
+    const activeIdentity = terminalIdentityFromPane(pane);
+    if (freshEvicted.includes(terminalKey(activeIdentity))) return;
+    runtime.reattach?.(activeIdentity);
+  }, [retention, pane, runtime]);
 
   // Shell unmount closes the single terminal subscription and disposes all state.
   useEffect(() => {
@@ -208,6 +224,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
       next.push({ key: entry.key, pane: current });
     }
     for (const identity of removedTerminals) runtime.dispose?.(identity);
+    runtime.prune?.(payload.panes.filter((p) => p.kind === "terminal").map(terminalIdentityFromPane));
     if (pane) {
       const key = stageKey(pane);
       if (!next.some((entry) => entry.key === key)) next.push({ key, pane });
@@ -452,7 +469,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
                     runtime={runtime}
                     onRefresh={onRefresh}
                     onRetain={handleRetain}
-                    evictedIds={evictedIds}
+                    retention={retention}
                     addToast={addToast}
                     stageVisible={isActive}
                   />
@@ -460,7 +477,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
               );
             }
             if (staged.kind === "terminal") {
-              const isEvicted = evictedIds.includes(staged.pane);
+              const isEvicted = retention.evicted.includes(entry.key);
               return (
                 <StageHost key={entry.key} entry={entry} isActive={isActive}>
                   {isEvicted ? (

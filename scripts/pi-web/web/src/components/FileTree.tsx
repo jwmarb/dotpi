@@ -42,7 +42,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 export function FileTree({ pane, active = true }: { pane: WorkspacePane; active?: boolean }) {
-  const [currentPath, setCurrentPath] = useState("");
+  const [pathState, setPathState] = useState<{ key: string; path: string }>({ key: "", path: "" });
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ path: string; text: string; truncated: boolean } | null>(null);
@@ -57,14 +57,15 @@ export function FileTree({ pane, active = true }: { pane: WorkspacePane; active?
     if (prevKeyRef.current === identityKey) return;
     prevKeyRef.current = identityKey;
     generationRef.current++;
-    setCurrentPath("");
+    setPathState({ key: identityKey, path: "" });
     setEntries([]);
     setPreview(null);
     setError(null);
   }, [identityKey]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || pathState.key !== identityKey) return;
+    const currentPath = pathState.path;
     const generation = ++generationRef.current;
     const keyAtStart = identityKey;
     void (async () => {
@@ -76,7 +77,7 @@ export function FileTree({ pane, active = true }: { pane: WorkspacePane; active?
       setError(null);
       setEntries(valid);
     })();
-  }, [identityKey, currentPath, active]);
+  }, [identityKey, pathState, active]);
 
   const openFile = async (path: string) => {
     const generation = ++generationRef.current;
@@ -92,20 +93,20 @@ export function FileTree({ pane, active = true }: { pane: WorkspacePane; active?
     setPreview({ path: result.data.path, text: result.data.text, truncated: result.data.truncated });
   };
 
+  const currentPath = pathState.key === identityKey ? pathState.path : "";
   const parentPath = currentPath.includes("/") ? currentPath.slice(0, currentPath.lastIndexOf("/")) : "";
-
   return (
     <section aria-label="Files" className="file-tree">
       <h3>Files</h3>
       {currentPath && (
-        <button type="button" onClick={() => { setPreview(null); setCurrentPath(parentPath); }}>Up</button>
+        <button type="button" onClick={() => { setPreview(null); setPathState({ key: identityKey, path: parentPath }); }}>Up</button>
       )}
       {error && <p role="alert">{error}</p>}
       <ul>
         {entries.map((entry) => (
           <li key={entry.path}>
             <button type="button" onClick={() => {
-              if (entry.isDirectory) { setPreview(null); setCurrentPath(entry.path); }
+              if (entry.isDirectory) { setPreview(null); setPathState({ key: identityKey, path: entry.path }); }
               else void openFile(entry.path);
             }}>
               <span>{entry.name}</span>{entry.isDirectory && <span aria-hidden="true">/</span>}

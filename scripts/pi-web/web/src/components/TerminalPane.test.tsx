@@ -1,8 +1,9 @@
+import { StrictMode } from "react";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { WorkspacePane } from "../types";
-import { createTerminalStore, terminalIdentityFromPane, terminalKey } from "../terminal-store";
+import { createTerminalRuntime, createTerminalStore, terminalIdentityFromPane, terminalKey } from "../terminal-store";
 import { TerminalPane } from "./TerminalPane";
 
 const xtermMocks = vi.hoisted(() => {
@@ -51,11 +52,13 @@ function pane(overrides: Partial<WorkspacePane> = {}): WorkspacePane {
 
 function makeRuntime() {
   const writers = new Map<string, ((d: any) => void)[]>();
+  let detachCalls = 0;
   const attach = vi.fn((identity: any, writer: (d: any) => void, _onError?: any) => {
     const paneId = typeof identity === "string" ? identity : identity.paneId;
     const list = writers.get(paneId) ?? [];
     list.push(writer); writers.set(paneId, list);
     return () => {
+      detachCalls++;
       const l = writers.get(paneId) ?? [];
       writers.set(paneId, l.filter((w) => w !== writer));
     };
@@ -68,6 +71,8 @@ function makeRuntime() {
     retry: vi.fn(),
     dispose: vi.fn(),
     retention: vi.fn(() => ({ retained: [], attached: [], evicted: [] })),
+    activeWriterCount: () => [...writers.values()].reduce((n, list) => n + list.length, 0),
+    detachCalls: () => detachCalls,
     emit: (delta: any) => { for (const w of writers.get(delta.pane) ?? []) w(delta); },
   };
 }
@@ -234,6 +239,69 @@ describe("TerminalPane", () => {
     await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
     expect(runtime.retry).toHaveBeenCalledTimes(1);
     expect(runtime.retry).toHaveBeenCalledWith(expect.objectContaining({ paneId: "w5:p61" }));
+  });
+
+  test("remap while xterm imports are pending detaches old generation immediately; late old import cannot attach or write", async () => {
+    const store = createTerminalStore(4);
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    const { rerender } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    // Synchronous remap: imports have not yet resolved in microtasks.
+    rerender(<TerminalPane pane={pane({ cwd: "C:\\Users\\diept\\other", tabId: "w5:t2", workspaceId: "w6" })} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    expect(runtime.detachCalls()).toBe(1);
+    expect(runtime.activeWriterCount()).toBe(1);
+    expect(xtermMocks.instances).toHaveLength(0);
+    // Allow both pending imports to settle; the cancelled old import must
+    // not attach again (concurrent dynamic imports may resolve to the real
+    // xterm in jsdom, so assert the generation contract via attach/detach).
+    await new Promise((r) => setTimeout(r, 30));
+    expect(runtime.attach).toHaveBeenCalledTimes(2);
+    expect(runtime.detachCalls()).toBe(1);
+    expect(runtime.activeWriterCount()).toBe(1);
+    expect(runtime.attach).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: "C:\\Users\\diept\\other", tabId: "w5:t2", workspaceId: "w6" }), expect.any(Function), expect.any(Function));
+  });
+
+  test("StrictMode mounts one logical writer and unmount cleans up", async () => {
+    const store = createTerminalStore(4);
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    const { unmount } = render(<StrictMode><TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} /></StrictMode>);
+    await waitFor(() => expect(runtime.activeWriterCount()).toBe(1));
+    expect(runtime.detachCalls()).toBeGreaterThanOrEqual(1);
+    unmount();
+    expect(runtime.activeWriterCount()).toBe(0);
+  });
+
+  test("real runtime: HTTP read text alone does not populate xterm; ordered reset does", async () => {
+    const store = createTerminalStore(4);
+    let handler: ((d: any) => void) | null = null;
+    const runtime = createTerminalRuntime(store, {
+      read: async () => ({ text: "http-only", source: "recent_unwrapped", truncated: false }),
+      subscribe: (h) => { handler = h; return () => { handler = null; }; },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    render(<TerminalPane pane={pane()} store={store} runtime={runtime} onEscape={vi.fn()} />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(xtermMocks.instances[0]!.writes).not.toContain("http-only");
+    handler!({ pane: "w5:p61", text: "ordered", reset: true });
+    expect(xtermMocks.instances[0]!.writes).toContain("ordered");
+  });
+
+  test("old identity callbacks cannot update the new generation after remap", async () => {
+    const store = createTerminalStore(4);
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    const { rerender } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const first = xtermMocks.instances[0]!;
+    rerender(<TerminalPane pane={pane({ cwd: "C:\\Users\\diept\\other" })} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(first.disposed).toBe(true));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(2));
+    const second = xtermMocks.instances[1]!;
+    runtime.emit({ pane: "w5:p61", text: "for-new", reset: false });
+    expect(second.writes).toContain("for-new");
+    expect(first.writes).not.toContain("for-new");
   });
 
 

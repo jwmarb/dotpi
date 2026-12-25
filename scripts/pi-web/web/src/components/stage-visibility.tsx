@@ -22,7 +22,6 @@ export function StageVisibilityProvider({
   onRestoreFocus?: () => void;
   children: ReactNode;
 }) {
-  const rootRef = useRef<HTMLDivElement>(null);
   const prevVisibleRef = useRef(visible);
   const callbackRef = useRef(onRestoreFocus);
   callbackRef.current = onRestoreFocus;
@@ -31,22 +30,18 @@ export function StageVisibilityProvider({
     const wasVisible = prevVisibleRef.current;
     prevVisibleRef.current = visible;
     if (!wasVisible || visible) return;
-    // visible -> hidden only: if focus is inside this stage or a portal
-    // marked with this stage key, move it out (after inert cleanup by
-    // children effects, which run before parent effects on unmount/hide).
+    // visible -> hidden only: if focus is inside this stage (the outer
+    // StageHost data-stage-key marker) or a portal marked with this
+    // stage key, move it out.
     const active = document.activeElement;
-    const root = rootRef.current;
     const inside =
-      (root && active && (active === root || root.contains(active))) ||
-      (active instanceof Element && stageKey && active.closest(`[data-stage-key="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(stageKey) : stageKey}"]`) !== null);
+      active instanceof Element && stageKey && active.closest(`[data-stage-key="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(stageKey) : stageKey}"]`) !== null;
     if (inside) callbackRef.current?.();
   }, [visible, stageKey]);
 
   return (
     <StageVisibilityContext.Provider value={{ visible, stageKey }}>
-      <div ref={rootRef} data-stage-key={stageKey || undefined}>
-        {children}
-      </div>
+      {children}
     </StageVisibilityContext.Provider>
   );
 }

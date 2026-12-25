@@ -301,7 +301,8 @@ textarea {
   display: flex;
   flex-direction: column;
 }
-.stage-host[hidden] {
+.stage-host[hidden],
+.stage-host[inert] {
   display: none;
 }
 
@@ -462,6 +463,18 @@ textarea {
   font-size: 16px;
 }
 
+.terminal-evicted {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1rem;
+}
+.terminal-evicted button {
+  min-height: 44px;
+  min-width: 44px;
+  font-size: 16px;
+}
+
 .toast-region {
   position: fixed;
   top: calc(var(--safe-top, 0px) + 0.75rem);
@@ -520,5 +533,16 @@ textarea {
   }
   .utility-sidebar.utility-wide:not(.split) .utility-panel[hidden] {
     display: none;
+  }
+  .pi-composition.split {
+    flex-direction: row;
+  }
+  .pi-composition.split .pi-chat-view {
+    flex: 1;
+    min-width: 0;
+  }
+  .pi-composition.split .utility-sidebar {
+    flex: 1;
+    min-width: 0;
   }
 }

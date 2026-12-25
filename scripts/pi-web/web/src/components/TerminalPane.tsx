@@ -48,7 +48,6 @@ async function postTerminalInput(
 
 export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, onToast }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const disposedRef = useRef(false);
   const cleanupRef = useRef<(() => void) | null>(null);
   const paneId = pane.pane;
   const identity: TerminalIdentity = terminalIdentityFromPane(pane);
@@ -74,20 +73,18 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
 
   useEffect(() => {
     if (evicted) {
-      cleanupRef.current?.();
-      cleanupRef.current = null;
-      disposedRef.current = true;
+      const current = cleanupRef.current;
+      current?.();
+      if (cleanupRef.current === current) cleanupRef.current = null;
     }
   }, [evicted]);
 
   useEffect(() => {
-    disposedRef.current = false;
     setReadError(null);
     let cancelled = false;
     let detach: (() => void) | null = null;
     let term: any = null;
     let fit: any = null;
-
     const cleanup = () => {
       detach?.();
       detach = null;
@@ -97,32 +94,35 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
       fit = null;
     };
     cleanupRef.current = cleanup;
-
+    // Attach before dynamic imports: the runtime/store own deltas until
+    // xterm is ready, and cleanup can detach immediately on remap.
+    detach = runtime.attach(identity, (delta: TerminalOutputDelta) => {
+      if (cancelled || !term) return;
+      setReadError(null);
+      if (delta.reset) {
+        try { term.reset(); } catch { /* ignore */ }
+      }
+      term.write(delta.text);
+    }, (error: TerminalReadError) => {
+      if (cancelled) return;
+      setReadError(error?.message ?? "Terminal read failed");
+    });
     void (async () => {
       try {
         const [{ Terminal }, { FitAddon }] = await Promise.all([
           import("@xterm/xterm"),
           import("@xterm/addon-fit"),
         ]);
-        if (cancelled || disposedRef.current || !containerRef.current) return;
+        if (cancelled || !containerRef.current) return;
         term = new Terminal({ cursorBlink: true });
         fit = new FitAddon();
         try { term.loadAddon?.(fit); } catch { /* ignore */ }
         term.open(containerRef.current);
         try { fit.fit?.(); } catch { /* jsdom / hidden */ }
+        // Write the current ordered baseline once; deltas received while
+        // imports were pending are already reflected in the store snapshot.
         const snapshot = store.snapshot(key);
         if (snapshot) term.write(snapshot);
-        detach = runtime.attach(identity, (delta: TerminalOutputDelta) => {
-          if (cancelled || disposedRef.current) return;
-          setReadError(null);
-          if (delta.reset) {
-            try { term.reset(); } catch { /* ignore */ }
-          }
-          term.write(delta.text);
-        }, (error: TerminalReadError) => {
-          if (cancelled || disposedRef.current) return;
-          setReadError(error?.message ?? "Terminal read failed");
-        });
         term.onData((data: string) => {
           if (data === "\r" || data === "\r\n") {
             void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToastRef.current);
@@ -142,10 +142,9 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
         // xterm unavailable: keep the header/canvas shell mounted.
       }
     })();
-
     return () => {
       cancelled = true;
-      cleanupRef.current = null;
+      if (cleanupRef.current === cleanup) cleanupRef.current = null;
       cleanup();
     };
     // Identity key includes workspace/tab/cwd: a remapped pane is a new
