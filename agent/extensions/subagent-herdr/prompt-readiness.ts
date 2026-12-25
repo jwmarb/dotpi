@@ -21,7 +21,7 @@ import { lockFilePath, resolveHerdrEndpoint, type HerdrEndpoint } from "../../..
 import { createHerdrSocket, type HerdrEvent, type HerdrSocket, type SocketReply } from "../../../scripts/pi-web/herdr-socket.js";
 
 /** Deadline for waiting on a launched pi pane to become ready for its first prompt. */
-export const PROMPT_READINESS_TIMEOUT_MS = 60_000;
+export const PROMPT_READINESS_TIMEOUT_MS = 180_000;
 
 /** Deadline for establishing the herdr `pane.updated` subscription before `startAgent`. */
 export const PROMPT_READINESS_ATTACH_TIMEOUT_MS = 10_000;
