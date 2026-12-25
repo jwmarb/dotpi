@@ -400,6 +400,60 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(store.snapshot(terminalKey(ident("A")))).toBe("s-A");
   });
 
+  test("reattach does not auto-retry a sync-error record with a proven baseline", async () => {
+    const store = createTerminalStore(4);
+    let calls = 0;
+    const { deps, emit } = makeDeps(async () => {
+      calls++;
+      if (calls === 1) return { text: "initial", source: "recent_unwrapped", truncated: false };
+      throw new Error("read failed");
+    });
+    const runtime = createTerminalRuntime(store, deps);
+    const onError = vi.fn();
+    runtime.attach("p1", vi.fn(), onError);
+    await flush();
+    emit({ pane: "p1", text: "initial", reset: true });
+    expect(store.snapshot("p1")).toBe("initial");
+    expect(deps.read).toHaveBeenCalledTimes(1);
+
+    // A failed explicit sync preserves the baseline but leaves an error.
+    runtime.activate("p1");
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+    expect(store.snapshot("p1")).toBe("initial");
+    expect(deps.read).toHaveBeenCalledTimes(2);
+
+    // Eviction-driven reattach must not retry the sync-error record.
+    runtime.reattach("p1");
+    await flush();
+    expect(deps.read).toHaveBeenCalledTimes(2);
+    expect(store.snapshot("p1")).toBe("initial");
+  });
+
+  test("reattach does not read for a quarantined record", async () => {
+    const store = createTerminalStore(4);
+    const { deps, emit } = makeDeps(async () => ({ text: "old", source: "recent_unwrapped", truncated: false }));
+    const runtime = createTerminalRuntime(store, deps);
+    const old = ident("p1", "w5", "w5:t1", "C:\\old");
+    const nw = ident("p1", "w5", "w5:t1", "C:\\new");
+    runtime.attach(old, vi.fn());
+    await flush();
+    emit({ pane: "p1", text: "old", reset: true });
+    expect(store.snapshot(terminalKey(old))).toBe("old");
+    expect(deps.read).toHaveBeenCalledTimes(1);
+
+    const newErr = vi.fn();
+    runtime.attach(nw, vi.fn(), newErr);
+    await flush();
+    expect(newErr).toHaveBeenCalled();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+
+    runtime.reattach(nw);
+    await flush();
+    expect(deps.read).toHaveBeenCalledTimes(1);
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+  });
+
   test("40,000 ms timeout reports, ignores late data, and retry works", async () => {
     vi.useFakeTimers();
     try {

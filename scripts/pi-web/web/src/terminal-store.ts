@@ -574,8 +574,10 @@ export function createTerminalRuntime(store: TerminalStore, deps: TerminalRuntim
       const identity = resolveIdentity(input);
       const rec = getOrCreate(identity);
       // Deliberately no browser retention change.
-      if (rec.quarantined) return;
-      if (!rec.syncPromise) void startSync(rec);
+      // Eviction-driven reattach is not an explicit retry: only a ready
+      // record with a proven baseline and no error/quarantine may sync.
+      if (rec.quarantined || rec.error || !rec.ready || rec.baseline === null || rec.syncPromise) return;
+      void startSync(rec);
     },
     retry(input) {
       const identity = resolveIdentity(input);
