@@ -50,6 +50,8 @@ management.** pi resolves extensions in package-manager order — `settings.pack
 - **Status + log.** The footer status line (key `pi-remote`) renders `statusLineText`; tunnel
   state transitions append to `agent/logs/pi-remote.log` through the lib's `appendLog`.
 
+- **Remote `@` completion + footer cwd.** Remote `@` completion is remote-only, rooted at the remote cwd, and fails closed: a nonzero exit, stderr, abort, or timeout yields no suggestions, never local ones. It preserves the typed absolute/`~/` display prefixes, requires GNU `find`/`-printf` on the remote, and uses `-L` to follow symlinks. The footer-cwd merge is via `lib/footer-cwd.ts`: pi-remote publishes the override and model-fallback's footer reads it; local sessions are unchanged (`undefined` = the local cwd). A model-fallback-disabled session still shows the local cwd — fixing that would need a pi-core change. `/remote-env user@host [path]` defaults an omitted `path` to the remote user's home.
+
 ## Environment (the routing axis)
 
 An explicit ENVIRONMENT axis sits above the per-call `host` (plan
@@ -60,7 +62,7 @@ lives in `lib/remote-env.ts` (per-pi-process module state; `currentEnvHost()`'s 
 is the local signal every consumer understands).
 
 - **The switch.** The orchestrator moves it with the `set_environment` tool; the human with
-  `/remote-env user@host /path/to/dir` (or `/remote-env local`). A remote target is gated
+  `/remote-env user@host [path]` (or `/remote-env local`); an omitted `[path]` defaults to the remote user's home. A remote target is gated
   behind its tunnel's readiness (`opsFor(name).cwd()`) BEFORE the environment moves — an
   unready tunnel throws the existing `tunnelUnavailable` grammar and the environment stays
   put; an optional `cwd` moves the target's cwd as part of the switch. The switch

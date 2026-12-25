@@ -19,6 +19,11 @@ import type {
 	ReadonlyFooterDataProvider,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
+import {
+	notifyFooterCwdOverrideChanged,
+	resetFooterCwdOverrideForTesting,
+	setFooterCwdOverrideProvider,
+} from "../lib/footer-cwd.js";
 import type { ChainEntry } from "./lib.ts";
 import { createFallbackFooter, formatCwdForFooter, formatTokens } from "./footer.ts";
 
@@ -343,4 +348,53 @@ describe("createFallbackFooter render", () => {
 		expect(line).toContain("actually-selected");
 		expect(line).not.toContain("stale-model");
 	});
+	test("shows the footer-cwd override on the pwd line, keeping model and stats", () => {
+		try {
+			setFooterCwdOverrideProvider(() => "~/remote-project");
+			currentCtx = ctx([
+				routerChange,
+				stateEntry(0),
+				{ type: "usage", usage: { input: 5000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 1.5 } } },
+			]);
+			const lines = footer()(tui, theme, footerData()).render(200);
+			expect(lines[0]).toContain("~/remote-project");
+			expect(lines[0]).not.toContain("/home/joseph/.pi");
+			expect(lines[1]).toContain("primary/one");
+			expect(lines[1]).toContain("↑5.0k");
+			expect(lines[1]).toContain("42.5%");
+		} finally {
+			resetFooterCwdOverrideForTesting();
+		}
+	});
+
+	test("uses the local cwd formatting when there is no footer-cwd override", () => {
+		try {
+			setFooterCwdOverrideProvider(undefined);
+			currentCtx = ctx([routerChange, stateEntry(0)]);
+			const sm = currentCtx.sessionManager;
+			const expected = formatCwdForFooter(sm.getCwd(), process.env.HOME || process.env.USERPROFILE);
+			const lines = footer()(tui, theme, footerData()).render(200);
+			expect(lines[0]).toContain(expected);
+		} finally {
+			resetFooterCwdOverrideForTesting();
+		}
+	});
+
+	test("re-renders on footer-cwd override notification until disposed", () => {
+		let renders = 0;
+		const countingTui = { requestRender: () => { renders++; } } as unknown as TUI;
+		try {
+			setFooterCwdOverrideProvider(() => "~/remote-project");
+			currentCtx = ctx([routerChange, stateEntry(0)]);
+			const component = footer()(countingTui, theme, footerData());
+			notifyFooterCwdOverrideChanged();
+			expect(renders).toBe(1);
+			component.dispose?.();
+			notifyFooterCwdOverrideChanged();
+			expect(renders).toBe(1);
+		} finally {
+			resetFooterCwdOverrideForTesting();
+		}
+	});
+
 });

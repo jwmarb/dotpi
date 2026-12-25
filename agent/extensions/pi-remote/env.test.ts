@@ -37,6 +37,7 @@ import { opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from
 import { currentEnv, currentEnvHost, resetEnvForTesting } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
 import { SESSION_ENV_EVENT } from "../lib/session-env.js";
+import { onFooterCwdOverrideChange, resetFooterCwdOverrideForTesting } from "../lib/footer-cwd.js";
 
 interface FakeChild extends EventEmitter {
 	stdin: {
@@ -133,7 +134,7 @@ let importCounter = 0;
  * → deps → startAll → the default export against a fake pi → session_start
  * (initEnv + the saved active-set capture) → wait for the restart's readiness.
  */
-async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promise<Harness> {
+async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: string | null; execHome?: string | "fail" } = {}): Promise<Harness> {
 	const root = mkdtempSync(join(tmpdir(), "pi-remote-env-"));
 	const agentDir = join(root, "agent");
 	const projDir = join(root, "proj");
@@ -161,20 +162,30 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost" } = {}): Promis
 			const list = serveByTarget.get(target) ?? [];
 			serveByTarget.set(target, list);
 			list.push(child);
-			// Auto-answer the install ping and the cwd op; exec frames are
-			// answered per test (the same contract the funnel harness uses).
+			// Auto-answer the install ping and the cwd op; the `$HOME` exec
+			// fallback (when `execHome` is set) is answered here too, and other
+			// exec frames are answered per test (the funnel harness contract).
 			child.stdin.write = (b: string | Uint8Array): boolean => {
 				for (const line of Buffer.from(b as Uint8Array).toString("utf8").split("\n")) {
 					if (!line) continue;
-					const frame = JSON.parse(line) as { id: number; op?: string; set?: string };
+					const frame = JSON.parse(line) as { id: number; op?: string; set?: string; command?: string };
 					child.stdin.written.push(Buffer.from(b as Uint8Array)); // the record: the hook IS the write
 					if (frame.op === "ping") {
-						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
+						// `pingHome: null` omits `home` from the ping, so no cached
+						// home exists and the `$HOME` exec fallback is exercised.
+						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", ...(opts.pingHome === null ? {} : { home: opts.pingHome ?? "/home/u" }), cwd: "/srv/a", pid: 77 } as Frame);
 					} else if (frame.op === "cwd") {
 						if (frame.set !== undefined) {
 							reply(child, { id: frame.id, type: "result", cwd: frame.set } as Frame);
 						} else {
 							reply(child, { id: frame.id, type: "result", cwd: "/srv/a" } as Frame);
+						}
+					} else if (frame.op === "exec" && opts.execHome !== undefined && frame.command === `printf '%s' "$HOME"`) {
+						if (opts.execHome === "fail") {
+							reply(child, { id: frame.id, type: "done", exitCode: 1, signal: null, pid: 9, timedOut: false, stdoutBytes: 0 } as Frame);
+						} else {
+							reply(child, { id: frame.id, type: "data", stream: "stdout", data: encodeB64(opts.execHome) } as Frame);
+							reply(child, { id: frame.id, type: "done", exitCode: 0, signal: null, pid: 9, timedOut: false, stdoutBytes: Buffer.byteLength(opts.execHome) } as Frame);
 						}
 					}
 				}
@@ -362,6 +373,29 @@ async function setEnvironment(h: Harness, params: Record<string, unknown>): Prom
 function execFramesOn(h: Harness, host: "devhost" | "prodhost"): number {
 	return writtenFrames(h.serveFor(host)).filter((x) => "op" in x && x.op === "exec").length;
 }
+/** Drive the `/remote-env` command, capturing every `ui.notify` it makes. */
+async function runRemoteEnvCommand(h: Harness, args: string): Promise<Array<{ message: string; level: string }>> {
+	const command = h.commands.get("remote-env");
+	if (!command) throw new Error("the remote-env command was not registered");
+	const notifications: Array<{ message: string; level: string }> = [];
+	const ctx = {
+		ui: {
+			notify: (message: string, level: string): void => {
+				notifications.push({ message, level });
+			},
+			setStatus: (): void => {},
+		},
+	};
+	await command.handler(args, ctx as unknown);
+	return notifications;
+}
+
+/** The `cwd` `set` values written to a host, in order. */
+function cwdSetFrames(h: Harness, host: "devhost" | "prodhost"): string[] {
+	return writtenFrames(h.serveFor(host))
+		.filter((x): x is { op: "cwd"; set: string } => "op" in x && x.op === "cwd" && typeof (x as { set?: unknown }).set === "string")
+		.map((x) => x.set);
+}
 
 afterEach(async () => {
 	if (cleanup) await cleanup();
@@ -457,6 +491,22 @@ describe("the environment axis (step 6)", () => {
 		expect(cwdMap.prodhost).toBe("/srv/a");
 	});
 
+	test("the switch notifies footer-cwd listeners through publishRemoteCwdEnv's funnel", async () => {
+		const h = await bringUp();
+		let notified = 0;
+		const unsubscribe = onFooterCwdOverrideChange(() => {
+			notified++;
+		});
+		try {
+			expect(notified).toBe(0);
+			await setEnvironment(h, { environment: "devhost" });
+			expect(notified).toBeGreaterThan(0);
+		} finally {
+			unsubscribe();
+			resetFooterCwdOverrideForTesting();
+		}
+	});
+
 	test("(vii) the vendored seam: remoteEnabled() follows the environment; the stamp carries [env …]", async () => {
 		const h = await bringUp();
 		const seam = await import("../pi-better-edit/src/remote-ops.js");
@@ -479,6 +529,88 @@ describe("the environment axis (step 6)", () => {
 		const command = h.commands.get("remote-env");
 		expect(command).toBeDefined();
 		expect(command?.description).toContain("environment");
+	});
+
+	test("/remote-env help states the remote-home default; both report forms use the optional-path help", async () => {
+		const h = await bringUp();
+		const command = h.commands.get("remote-env");
+		expect(command?.description).toContain("/remote-env user@host [path]");
+		expect(command?.description).toContain("defaults to the remote user's home");
+		// No argument: the command-form report carries the optional-path help.
+		const notifications = await runRemoteEnvCommand(h, "");
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.message).toContain("/remote-env user@host [path]");
+		expect(notifications[0]!.message).toContain("defaults to the remote user's home");
+		expect(notifications[0]!.message).not.toContain("needs a directory");
+		expect(notifications[0]!.message).not.toContain("the directory is required");
+		// The set_environment no-argument form reads the same.
+		const report = await setEnvironment(h, {});
+		expect(report).toContain("/remote-env user@host [path]");
+		expect(report).toContain("defaults to the remote user's home");
+		expect(report).not.toContain("/remote-env user@host /path/to/dir");
+		expect(report).not.toContain("the directory is required");
+	});
+
+	test("/remote-env with no path uses the cached ping home: setCwd(\"/home/u\") and switches", async () => {
+		const h = await bringUp();
+		expect(currentEnv()).toBe("local");
+		const notifications = await runRemoteEnvCommand(h, "u@devhost");
+		expect(currentEnv()).toBe("devhost");
+		expect(cwdSetFrames(h, "devhost")).toContain("/home/u");
+		expect(cwdSetFrames(h, "devhost").at(-1)).toBe("/home/u");
+		// Cached home: no $HOME exec was needed.
+		expect(execFramesOn(h, "devhost")).toBe(0);
+		expect(notifications.at(-1)?.message).toContain("environment → devhost (/home/u)");
+	});
+
+	test("/remote-env with no path and no cached home uses the successful $HOME exec", async () => {
+		const h = await bringUp({ pingHome: null, execHome: "/home/exec-u" });
+		const savedHome = process.env.HOME;
+		process.env.HOME = "/local/home-must-not-be-used";
+		try {
+			const notifications = await runRemoteEnvCommand(h, "u@devhost");
+			expect(currentEnv()).toBe("devhost");
+			expect(cwdSetFrames(h, "devhost")).toContain("/home/exec-u");
+			expect(cwdSetFrames(h, "devhost")).not.toContain("/local/home-must-not-be-used");
+			expect(execFramesOn(h, "devhost")).toBe(1);
+			expect(notifications.at(-1)?.message).toContain("environment → devhost (/home/exec-u)");
+			expect(notifications.map((n) => n.message).join("\n")).not.toContain("/local/home-must-not-be-used");
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+		}
+	});
+
+	test("/remote-env with no path and a failed $HOME exec notifies, does not switch, and never reads local $HOME", async () => {
+		const h = await bringUp({ pingHome: null, execHome: "fail" });
+		const savedHome = process.env.HOME;
+		process.env.HOME = "/local/home-must-not-be-used";
+		try {
+			const notifications = await runRemoteEnvCommand(h, "u@devhost");
+			expect(currentEnv()).toBe("local");
+			expect(notifications.some((n) => n.level === "error" && n.message.includes("exit code 1"))).toBe(true);
+			expect(notifications.map((n) => n.message).join("\n")).not.toContain("/local/home-must-not-be-used");
+			expect(cwdSetFrames(h, "devhost")).not.toContain("/local/home-must-not-be-used");
+			expect(execFramesOn(h, "devhost")).toBe(1);
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+		}
+	});
+
+	test("/remote-env with no path on a down tunnel notifies, does not switch, and never reads local $HOME", async () => {
+		const h = await bringUp({ deadHost: "prodhost" });
+		const savedHome = process.env.HOME;
+		process.env.HOME = "/local/home-must-not-be-used";
+		try {
+			const notifications = await runRemoteEnvCommand(h, "u@prodhost");
+			expect(currentEnv()).toBe("local");
+			expect(notifications.some((n) => n.level === "error" && n.message.includes("tunnel unavailable"))).toBe(true);
+			expect(notifications.map((n) => n.message).join("\n")).not.toContain("/local/home-must-not-be-used");
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+		}
 	});
 
 	test("the readiness gate precedes the move: an unready target never switches", async () => {

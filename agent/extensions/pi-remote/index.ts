@@ -54,6 +54,7 @@ import {
 	type GrepToolDetails,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 
 import { SENTINEL, type GrepMatch, type RemoteOps } from "../lib/remote-protocol.js";
 import { TUNNEL_STATE_EVENT } from "../lib/tunnel-states.js";
@@ -99,7 +100,13 @@ import {
 	republishStates,
 	type TunnelState,
 } from "../lib/remote-tunnel.js";
-
+import { execRemoteHome } from "./remote-exec.js";
+import { hasAtPrefix, wrapRemoteAutocompleteProvider } from "./autocomplete.js";
+import {
+	formatRemoteCwdForFooter,
+	notifyFooterCwdOverrideChanged,
+	setFooterCwdOverrideProvider,
+} from "../lib/footer-cwd.js";
 /** The config read once at import: the whole extension is gated on it. */
 const cfg = remoteConfig();
 
@@ -114,8 +121,115 @@ const STATUS_KEY = "pi-remote";
  */
 function publishRemoteCwdEnv(): void {
 	process.env.PI_REMOTE_CWD = JSON.stringify(remoteCwds());
+	notifyFooterCwdOverrideChanged();
 }
 
+/**
+ * The footer-cwd override for the CURRENT environment: a remote env's live
+ * mirror cwd, formatted with that host's home. Local is no override (the
+ * footer's local pwd is correct); a remote host with no cwd yet (unestablished)
+ * or an unknown host is the literal placeholder — never `undefined` in a
+ * remote environment, or the footer would fall back to the misleading local
+ * cwd. Read live by the footer through `lib/footer-cwd.ts`, so a `cd` shows
+ * on the next render without a snapshot taken at registration.
+ */
+function footerCwdOverrideValue(): string | undefined {
+	const host = currentEnvHost();
+	if (host === undefined) return undefined;
+	try {
+		const cwd = remoteCwdOf(host);
+		if (!cwd) return "(remote cwd unavailable)"; // undefined or "" (unestablished)
+		return formatRemoteCwdForFooter(cwd, remoteHomeOf(host));
+	} catch {
+		return "(remote cwd unavailable)";
+	}
+}
+
+/** Contexts that already registered the remote `@` autocomplete provider. */
+const autocompleteRegisteredFor = new WeakSet<ExtensionContext>();
+
+/**
+ * A fail-closed autocomplete provider: in a remote environment an `@` prefix
+ * yields no suggestions (never local); everything else delegates. Built
+ * explicitly, not spread from `current` — `applyCompletion` /
+ * `shouldTriggerFileCompletion` live on the prototype of the
+ * `CombinedAutocompleteProvider` class.
+ */
+function failClosedAutocompleteProvider(current: AutocompleteProvider): AutocompleteProvider {
+	return {
+		...(current.triggerCharacters !== undefined ? { triggerCharacters: current.triggerCharacters } : {}),
+		async getSuggestions(lines, cursorLine, cursorCol, options) {
+			if (currentEnvHost() !== undefined) {
+				const line = lines[cursorLine] ?? "";
+				if (hasAtPrefix(line.slice(0, cursorCol))) return null;
+			}
+			return current.getSuggestions(lines, cursorLine, cursorCol, options);
+		},
+		applyCompletion: (lines, cursorLine, cursorCol, item, prefix) =>
+			current.applyCompletion(lines, cursorLine, cursorCol, item, prefix),
+		...(current.shouldTriggerFileCompletion !== undefined
+			? {
+					shouldTriggerFileCompletion: (lines: string[], cursorLine: number, cursorCol: number) =>
+						current.shouldTriggerFileCompletion!(lines, cursorLine, cursorCol),
+				}
+			: {}),
+	};
+}
+
+/**
+ * Build the primary autocomplete factory. The fail-closed behavior lives
+ * INSIDE this factory: pi's `addAutocompleteProvider` pushes the factory and
+ * then re-runs setup over every registered wrapper, so a second
+ * `addAutocompleteProvider` call after a throw would re-run over the same
+ * failing wrapper and throw again. Degrading here is the only path that
+ * actually takes effect.
+ */
+function remoteAutocompleteFactory(config: RemoteConfig): (current: AutocompleteProvider) => AutocompleteProvider {
+	return (current) => {
+		try {
+			return wrapRemoteAutocompleteProvider(current, { config, currentHost: currentEnvHost, opsFor, remoteHomeOf });
+		} catch {
+			try {
+				return failClosedAutocompleteProvider(current);
+			} catch {
+				// `current` itself is unusable: return a provider that can only
+				// suppress remote `@` (no local suggestions).
+				return {
+					async getSuggestions(lines, cursorLine, cursorCol) {
+						if (currentEnvHost() !== undefined) {
+							const line = lines[cursorLine] ?? "";
+							if (hasAtPrefix(line.slice(0, cursorCol))) return null;
+						}
+						return null;
+					},
+					applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+				};
+			}
+		}
+	};
+}
+
+/**
+ * Register the remote `@` autocomplete provider once per UI context. The
+ * WeakSet guard keeps repeated `session_start` calls (e.g. `/reload`) from
+ * stacking providers; `session_shutdown` deletes the context so a fresh
+ * session can register again. Registration errors are reported, never thrown
+ * into `session_start`; a failed registration leaves the context unregistered
+ * so a later `session_start` retries.
+ */
+function registerRemoteAutocomplete(config: RemoteConfig, ctx: ExtensionContext): void {
+	if (!ctx.hasUI || autocompleteRegisteredFor.has(ctx)) return;
+	try {
+		ctx.ui.addAutocompleteProvider(remoteAutocompleteFactory(config));
+		autocompleteRegisteredFor.add(ctx);
+	} catch (err) {
+		try {
+			ctx.ui.notify(`pi-remote: autocomplete registration failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+		} catch {
+			// Contained: a failing notify must not throw into session_start either.
+		}
+	}
+}
 /**
  * The names this extension registers and the self-check guards. OWNED_NAMES in
  * full: the probe measured the edit trio as package-owned (no sentinel) when
@@ -558,16 +672,19 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
  * The environment report (the `set_environment` no-argument form and
  * `/remote-env` with no argument): the current environment, its cwd, and the
  * host list — the three facts a reader needs before moving the environment.
+ * Both forms state the same `/remote-env` help: `path` is optional and an
+ * omitted `path` defaults to the remote user's home.
  */
 function environmentReport(config: RemoteConfig): string {
 	const env = currentEnv();
 	const cwds = remoteCwds();
 	const cwd = env === LOCAL_ENV ? config.localCwd : cwds[env] ?? config.seedCwds?.[env] ?? "(not established)";
+	const moveLine = "Move it with `set_environment` (tool) or `/remote-env user@host [path]` (human — path is optional: omitted `path` defaults to the remote user's home; it moves the target's cwd as part of the switch; local ignores a cwd and rides this machine's own); the per-call `host` parameter overrides one call only and never moves the environment.";
 	return [
 		`Current environment: ${env}`,
 		`cwd: ${cwd}`,
 		`Hosts: ${Object.values(config.hosts).map((h) => `${h.name} ${h.target}`).join(", ")}`,
-		"Move it with `set_environment` (tool) or `/remote-env user@host /path/to/dir` (human — the directory is required: it moves the target's cwd as part of the switch; local ignores a cwd and rides this machine's own); the per-call `host` parameter overrides one call only and never moves the environment.",
+		moveLine,
 	].join("\n");
 }
 
@@ -645,15 +762,16 @@ function registerSetEnvironment(pi: ExtensionAPI, config: RemoteConfig): void {
 }
 
 /**
- * The human's mover (decision 2): `/remote-env user@host /path/to/dir` or
+ * The human's mover (decision 2): `/remote-env user@host [path]` or
  * `/remote-env local`. The target is the ssh destination — its host part names
  * the configured host — and the directory moves the target's cwd as part of
- * the switch, through the same gates the tool performs. With no argument it
- * reports the current environment.
+ * the switch, through the same gates the tool performs. An omitted `path`
+ * defaults to the remote user's home. With no argument it reports the
+ * current environment.
  */
 function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void {
 	pi.registerCommand("remote-env", {
-		description: "Show or move the session's environment: /remote-env user@host /path/to/dir, or /remote-env local",
+		description: "Show or move the session's environment: /remote-env user@host [path] (omitted `path` defaults to the remote user's home), or /remote-env local",
 		handler: async (args, ctx) => {
 			const raw = (args ?? "").trim();
 			const setStatus = (text: string): void => ctx.ui.setStatus(STATUS_KEY, text);
@@ -677,14 +795,16 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				ctx.ui.notify(`pi-remote: ${resolved.error}`, "error");
 				return;
 			}
-			if (dir === undefined || dir === "") {
-				ctx.ui.notify(`pi-remote: /remote-env ${targetPart} needs a directory — /remote-env user@host /path/to/dir`, "error");
-				return;
-			}
 			try {
 				// The same gates the tool performs: readiness first, then the cwd.
-				await opsFor(resolved.env).cwd();
-				await opsFor(resolved.env).setCwd(dir);
+				// An omitted path defaults to the remote user's home (cached from
+				// the ping, else a remote `$HOME` exec through the same gate);
+				// `ops.setCwd` sends the path directly, ungated by `mapPath`, so
+				// a remote absolute home path is correct here.
+				const ops = opsFor(resolved.env);
+				const remoteCwd = await ops.cwd();
+				const targetDir = dir || await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env));
+				await ops.setCwd(targetDir);
 			} catch (err) {
 				ctx.ui.notify(`pi-remote: ${err instanceof Error ? err.message : String(err)}`, "error");
 				return;
@@ -697,6 +817,9 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 
 
 export default function (pi: ExtensionAPI): void {
+	// Clear a previous load's footer-cwd provider first: an inert reload must
+	// not leave a stale remote cwd behind for the footer to show.
+	setFooterCwdOverrideProvider(undefined);
 	if (!cfg) {
 		const problem = configProblem();
 		if (problem) {
@@ -709,6 +832,7 @@ export default function (pi: ExtensionAPI): void {
 		return; // inert: zero registrations, zero handlers
 	}
 
+	setFooterCwdOverrideProvider(footerCwdOverrideValue);
 	registerBash(pi, cfg);
 	registerWrite(pi, cfg);
 	registerGrep(pi, cfg);
@@ -722,6 +846,7 @@ export default function (pi: ExtensionAPI): void {
 		// else local (decision 1: no key, no notify — a new session is local
 		// first, unconditionally) — and publish it for the descendants.
 		initEnv(cfg);
+		registerRemoteAutocomplete(cfg, ctx);
 		publishEnvVar();
 		// The pre-prune active set, captured ONCE per process (a /reload must
 		// not capture a mid-prune set).
@@ -802,7 +927,9 @@ export default function (pi: ExtensionAPI): void {
 		return { operations: bashOperations(cfg, target) };
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (_event, ctx) => {
+		autocompleteRegisteredFor.delete(ctx);
+		setFooterCwdOverrideProvider(undefined);
 		void stopAll();
 	});
 }

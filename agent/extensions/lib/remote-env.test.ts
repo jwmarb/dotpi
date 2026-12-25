@@ -161,6 +161,9 @@ describe("the display text", () => {
 		expect(local).toContain("never moves the environment");
 		expect(local).toContain("`set_environment`");
 		expect(local).toContain("/remote-env");
+		expect(local).toContain("/remote-env user@host [path]");
+		expect(local).toContain("defaults to the remote user's home");
+		expect(local).not.toContain("/path/to/dir");
 		expect(local).toContain("- dev u@dev");
 		expect(local).toContain("- prod u@prod");
 		// The current environment is marked; the primary is not when it is not the environment.

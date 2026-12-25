@@ -3,7 +3,7 @@
  * unconditional default (decision 1: NO settings key, no migration, no
  * notify) — or a named host from `remoteAgent`, that the orchestrator switches
  * with the `set_environment` tool and the human with `/remote-env user@host
- * /path/to/dir`. Every routed tool routes by the current environment; the
+ * [path]` (omitted `path` defaults to the remote user's home). Every routed tool routes by the current environment; the
  * per-call `host` parameter stays a one-call override that never moves it.
  *
  * The environment is per-pi-process module state (like the tunnel registry),
@@ -185,7 +185,7 @@ export function envPromptSection(
 		envHeadline(cfg, env, cwds, notices),
 		"",
 		body,
-		"`set_environment` (tool) or `/remote-env user@host /path/to/dir` (human) moves the environment. Hosts:",
+		"`set_environment` (tool) or `/remote-env user@host [path]` (human — omitted `path` defaults to the remote user's home) moves the environment. Hosts:"
 	];
 	for (const h of Object.values(cfg.hosts)) {
 		const cwd = cwds[h.name];

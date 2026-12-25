@@ -52,6 +52,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fitLines } from "../lib/widget.js";
+import { footerCwdOverride, onFooterCwdOverrideChange } from "../lib/footer-cwd.js";
 import { type ChainEntry, computeDisplay } from "./lib.js";
 
 /**
@@ -210,6 +211,8 @@ export function createFallbackFooter(
 	return (tui, theme, footerData) => {
 		// Re-render when the git branch changes, so the pwd line stays honest.
 		const onBranch = footerData.onBranchChange(() => tui.requestRender());
+		// Re-render when pi-remote publishes a new footer-cwd override.
+		const onOverride = onFooterCwdOverrideChange(() => tui.requestRender());
 
 		return {
 			invalidate(): void {
@@ -217,6 +220,7 @@ export function createFallbackFooter(
 			},
 			dispose(): void {
 				onBranch();
+				onOverride();
 				cache = undefined;
 			},
 			render(width: number): string[] {
@@ -299,7 +303,7 @@ export function createFallbackFooter(
 				const contextWindow = contextUsage?.contextWindow ?? shownModel?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 
 				// Line 1: pwd (git branch, session name).
-				let pwd = formatCwdForFooter(sm.getCwd(), process.env.HOME || process.env.USERPROFILE);
+				let pwd = footerCwdOverride() ?? formatCwdForFooter(sm.getCwd(), process.env.HOME || process.env.USERPROFILE);
 				const branch = footerData.getGitBranch();
 				if (branch) pwd = `${pwd} (${branch})`;
 				const sessionName = sm.getSessionName();
