@@ -73,7 +73,7 @@ describe("createTerminalOutputTracker — snapshot rule", () => {
 		expect(TERMINAL_OUTPUT_POLL_MS).toBe(500);
 		const { published } = await collect(["a\n", "a\nb\n"]);
 		expect(published).toEqual([
-			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "a\n", reset: true },
 			{ pane: "w5:p1", text: "b\n", reset: false },
 		]);
 	});
@@ -81,7 +81,7 @@ describe("createTerminalOutputTracker — snapshot rule", () => {
 	test("identical snapshots are idempotent: no duplicate publish", async () => {
 		const { published, reads } = await collect(["same\n", "same\n", "same\n"]);
 		expect(reads).toHaveLength(3);
-		expect(published).toEqual([{ pane: "w5:p1", text: "same\n", reset: false }]);
+		expect(published).toEqual([{ pane: "w5:p1", text: "same\n", reset: true }]);
 	});
 
 	test("strict-suffix truncation replaces, checked before overlap", async () => {
@@ -105,7 +105,7 @@ describe("createTerminalOutputTracker — snapshot rule", () => {
 	test("chained probe: append → append → overlap-append → reset, exact text each step", async () => {
 		const { published } = await collect(["a\n", "a\nb\n", "b\nc\n", "z\n"]);
 		expect(published).toEqual([
-			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "a\n", reset: true },
 			{ pane: "w5:p1", text: "b\n", reset: false },
 			{ pane: "w5:p1", text: "c\n", reset: false },
 			{ pane: "w5:p1", text: "z\n", reset: true },
@@ -113,6 +113,11 @@ describe("createTerminalOutputTracker — snapshot rule", () => {
 		expect(applyAll(published)).toBe("z\n");
 		// The intermediate buffer after the overlap step is the spike's chain result.
 		expect(applyAll(published.slice(0, 3))).toBe("a\nb\nc\n");
+	});
+
+	test("first attach publishes reset:true even for an empty snapshot", async () => {
+		const { published } = await collect([""]);
+		expect(published).toEqual([{ pane: "w5:p1", text: "", reset: true }]);
 	});
 });
 
@@ -159,15 +164,35 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 		await tick();
 		expect(reads).toHaveLength(2);
 		expect(published).toEqual([
-			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "a\n", reset: true },
 			{ pane: "w5:p1", text: "b\n", reset: false },
+		]);
+	});
+
+	test("requestReset uses the existing poll and publishes one ordered reset", async () => {
+		const { timers, pending, tick } = fakeTimers();
+		const { source, reads } = sourceFrom(["a\n", "a\nb\n"]);
+		const published: TerminalOutputDelta[] = [];
+		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
+		await tracker.attach("w5:p1");
+		expect(published).toEqual([{ pane: "w5:p1", text: "a\n", reset: true }]);
+		expect(pending.size).toBe(1);
+		tracker.requestReset("w5:p1");
+		tracker.requestReset("w5:unknown");
+		expect(pending.size).toBe(1);
+		expect(reads).toHaveLength(1);
+		await tick();
+		expect(reads).toHaveLength(2);
+		expect(published).toEqual([
+			{ pane: "w5:p1", text: "a\n", reset: true },
+			{ pane: "w5:p1", text: "a\nb\n", reset: true },
 		]);
 	});
 
 	test("repeated overlap snapshot is idempotent: no reset drops the accumulated head", async () => {
 		const { published } = await collect(["a\n", "a\nb\n", "b\nc\n", "b\nc\n"]);
 		expect(published).toEqual([
-			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "a\n", reset: true },
 			{ pane: "w5:p1", text: "b\n", reset: false },
 			{ pane: "w5:p1", text: "c\n", reset: false },
 		]);
@@ -264,7 +289,7 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 		const tracker = createTerminalOutputTracker(source, (delta) => published.push(delta), timers);
 		for (const paneId of ["w5:p1", "w5:p2", "w5:p3", "w5:p4", "w5:p5"]) await tracker.attach(paneId); // p5 evicts p1
 		const before = published.filter((d) => d.pane === "w5:p1");
-		expect(before).toEqual([{ pane: "w5:p1", text: "a\n", reset: false }]);
+		expect(before).toEqual([{ pane: "w5:p1", text: "a\n", reset: true }]);
 		await tracker.attach("w5:p1");
 		const p1Deltas = published.filter((d) => d.pane === "w5:p1");
 		expect(p1Deltas.at(-1)).toEqual({ pane: "w5:p1", text: "a\nb\n", reset: true });
@@ -288,7 +313,7 @@ describe("createTerminalOutputTracker — lifecycle", () => {
 		await tracker.attach("w5:p1", { workspaceId: "w5", tabId: "w5:t1", cwd: "C:\\x" });
 		await tick(); // second snapshot appends
 		expect(published).toEqual([
-			{ pane: "w5:p1", text: "a\n", reset: false },
+			{ pane: "w5:p1", text: "a\n", reset: true },
 			{ pane: "w5:p1", text: "b\n", reset: false },
 		]);
 		tracker.prune([{ paneId: "w5:p1", workspaceId: "w5", tabId: "w5:t2", cwd: "C:\\x" }]); // same ID, new tab: remapped

@@ -23,10 +23,13 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function openEventStream(
-  handlers: Record<string, (data: unknown) => void>,
+  handlers: Record<string, (data: unknown, meta: { replay: boolean }) => void>,
   onUnauthorized: () => void,
 ): EventSource {
   const source = new EventSource("/api/events", { withCredentials: true });
+  let replaying = true;
+  source.addEventListener("open", () => { replaying = true; });
+  source.addEventListener("ready", () => { replaying = false; });
   for (const [name, handler] of Object.entries(handlers)) {
     source.addEventListener(name, (event: MessageEvent) => {
       let data: unknown;
@@ -35,10 +38,11 @@ export function openEventStream(
       } catch {
         data = event.data;
       }
-      handler(data);
+      handler(data, { replay: replaying });
     });
   }
   source.addEventListener("error", () => {
+    replaying = true;
     if (source.readyState === EventSource.CLOSED) onUnauthorized();
   });
   return source;

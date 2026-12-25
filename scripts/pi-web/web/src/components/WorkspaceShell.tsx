@@ -163,8 +163,8 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
         // Reuse the daemon's existing /api/events terminal.output stream.
         const source = openEventStream(
           {
-            "terminal.output": (data) => {
-              if (data && typeof data === "object") handler(data as TerminalOutputDelta);
+            "terminal.output": (data, meta) => {
+              if (data && typeof data === "object") handler(data as TerminalOutputDelta, meta);
             },
           },
           () => {},

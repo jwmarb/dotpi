@@ -6,6 +6,8 @@ import {
   terminalKey,
   TERMINAL_KEEP_ALIVE_CAPACITY,
   TERMINAL_READ_TIMEOUT_MS,
+  TERMINAL_SYNC_RESYNC_DELAY_MS,
+  TERMINAL_SYNC_RESYNC_MAX_ATTEMPTS,
   type TerminalIdentity,
   type TerminalRead,
   type TerminalRuntimeDeps,
@@ -84,8 +86,8 @@ describe("createTerminalStore", () => {
 });
 
 function makeDeps(readImpl: (paneId: string) => Promise<TerminalRead>) {
-  let handler: ((delta: any) => void) | null = null;
-  const handlers: Array<(delta: any) => void> = [];
+  let handler: ((delta: any, meta?: { replay: boolean }) => void) | null = null;
+  const handlers: Array<(delta: any, meta?: { replay: boolean }) => void> = [];
   const order: string[] = [];
   const deps: TerminalRuntimeDeps = {
     read: vi.fn((identity: TerminalIdentity) => { order.push("read"); return readImpl(identity.paneId); }),
@@ -101,8 +103,8 @@ function makeDeps(readImpl: (paneId: string) => Promise<TerminalRead>) {
     deps,
     order,
     handlers,
-    emit: (delta: any) => { if (handler) handler(delta); },
-    emitHandler: (index: number, delta: any) => { handlers[index]?.(delta); },
+    emit: (delta: any, meta?: { replay: boolean }) => { if (handler) handler(delta, meta); },
+    emitHandler: (index: number, delta: any, meta?: { replay: boolean }) => { handlers[index]?.(delta, meta); },
     hasHandler: () => handler !== null,
   };
 }
@@ -245,6 +247,7 @@ describe("createTerminalRuntime", () => {
     runtime.retain("A");
     runtime.attach("C", vi.fn());
     expect(deps.onEvict).toHaveBeenCalledWith(["B"]);
+    runtime.dispose();
   });
 });
 
@@ -444,6 +447,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
     emit({ pane: "p1", text: "resync", reset: true });
     expect(store.snapshot("p1")).toBe("resync");
     expect(deps.read).toHaveBeenCalledTimes(1);
+    runtime.dispose("p1");
   });
 
   test("786,336 byte buffered bound produces bounded sync-error, no extra read, reset recovers", async () => {
@@ -462,6 +466,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
     emit({ pane: "p1", text: "resync", reset: true });
     expect(store.snapshot("p1")).toBe("resync");
     expect(deps.read).toHaveBeenCalledTimes(1);
+    runtime.dispose("p1");
   });
 
   test("overflow after an ambiguous sync errors without a second read", async () => {
@@ -480,6 +485,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(onError).toHaveBeenCalled();
     expect(deps.read).toHaveBeenCalledTimes(1);
     expect(store.snapshot("p1")).toBe("");
+    runtime.dispose("p1");
   });
 
   test("attach/detach/attach in one microtask is one logical sync", async () => {
@@ -558,6 +564,7 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(store.snapshot("p1")).toBe("");
     expect(writer).not.toHaveBeenCalled();
     expect(deps.read).toHaveBeenCalledTimes(1);
+    runtime.dispose("p1");
   });
 
   test("empty ordered reset clears buffer and pending", async () => {
@@ -639,5 +646,103 @@ describe("identity, caching, activation and bounds (rework)", () => {
     expect(deps.read).toHaveBeenCalledTimes(4);
     expect(order[0]).toBe("subscribe");
     for (const [i, entry] of order.entries()) if (entry === "read") expect(order.slice(0, i)).toContain("subscribe");
+  });
+
+  test("replayed reset cannot establish readiness or reset the bounded resync budget", async () => {
+    vi.useFakeTimers();
+    try {
+      expect(TERMINAL_SYNC_RESYNC_DELAY_MS).toBe(1000);
+      expect(TERMINAL_SYNC_RESYNC_MAX_ATTEMPTS).toBe(2);
+      const store = createTerminalStore(4);
+      const { deps, emit } = makeDeps(async () => ({ text: "http", source: "recent_unwrapped", truncated: false }));
+      const runtime = createTerminalRuntime(store, deps);
+      const writer = vi.fn();
+      runtime.attach("p1", writer);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(1);
+      expect(store.snapshot("p1")).toBe("");
+      emit({ pane: "p1", text: "replay", reset: true }, { replay: true });
+      expect(store.snapshot("p1")).toBe("");
+      expect(writer).not.toHaveBeenCalled();
+      emit({ pane: "p1", text: "replay-again", reset: true }, { replay: true });
+      emit({ pane: "p1", text: "replay-append", reset: false }, { replay: true });
+      expect(deps.read).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(2);
+      emit({ pane: "p1", text: "replay-burst", reset: true }, { replay: true });
+      expect(deps.read).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(3);
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(3);
+      emit({ pane: "p1", text: "live", reset: true });
+      expect(store.snapshot("p1")).toBe("live");
+      expect(writer).toHaveBeenCalledWith({ pane: "p1", text: "live", reset: true });
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(3);
+      runtime.dispose("p1");
+    } finally { vi.useRealTimers(); }
+  });
+
+  test("replay invalidates an established baseline without applying stale data", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createTerminalStore(4);
+      const { deps, emit } = makeDeps(async () => ({ text: "http", source: "recent_unwrapped", truncated: false }));
+      const runtime = createTerminalRuntime(store, deps);
+      const writer = vi.fn();
+      runtime.attach("p1", writer);
+      await flush();
+      emit({ pane: "p1", text: "base", reset: true });
+      expect(store.snapshot("p1")).toBe("base");
+      emit({ pane: "p1", text: "stale", reset: false }, { replay: true });
+      expect(store.snapshot("p1")).toBe("base");
+      expect(writer).not.toHaveBeenCalledWith({ pane: "p1", text: "stale", reset: false });
+      emit({ pane: "p1", text: "stale-reset", reset: true }, { replay: true });
+      expect(store.snapshot("p1")).toBe("base");
+      expect(deps.read).toHaveBeenCalledTimes(1);
+      emit({ pane: "p1", text: "more", reset: false });
+      expect(store.snapshot("p1")).toBe("base");
+      expect(writer).not.toHaveBeenCalledWith({ pane: "p1", text: "more", reset: false });
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(2);
+      expect(store.snapshot("p1")).toBe("base");
+      emit({ pane: "p1", text: "fresh", reset: true });
+      expect(store.snapshot("p1")).toBe("fresh");
+      expect(writer).toHaveBeenCalledWith({ pane: "p1", text: "fresh", reset: true });
+      vi.advanceTimersByTime(1000);
+      await flush();
+      expect(deps.read).toHaveBeenCalledTimes(2);
+      runtime.dispose("p1");
+    } finally { vi.useRealTimers(); }
+  });
+
+  test("replayed old reset cannot initialize a remapped identity", async () => {
+    const store = createTerminalStore(4);
+    const { deps, emit } = makeDeps(async () => ({ text: "http", source: "recent_unwrapped", truncated: false }));
+    const runtime = createTerminalRuntime(store, deps);
+    const old = ident("p1", "w5", "w5:t1", "C:\\old");
+    const nw = ident("p1", "w5", "w5:t1", "C:\\new");
+    runtime.attach(old, vi.fn());
+    await flush();
+    emit({ pane: "p1", text: "old", reset: true });
+    expect(store.snapshot(terminalKey(old))).toBe("old");
+    const newWriter = vi.fn();
+    runtime.attach(nw, newWriter, vi.fn());
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+    emit({ pane: "p1", text: "old", reset: true }, { replay: true });
+    expect(store.snapshot(terminalKey(nw))).toBe("");
+    expect(newWriter).not.toHaveBeenCalledWith({ pane: "p1", text: "old", reset: true });
+    runtime.retry(nw);
+    await flush();
+    emit({ pane: "p1", text: "new-baseline", reset: true });
+    expect(store.snapshot(terminalKey(nw))).toBe("new-baseline");
+    expect(newWriter).toHaveBeenCalledWith({ pane: "p1", text: "new-baseline", reset: true });
+    runtime.dispose(nw);
   });
 });

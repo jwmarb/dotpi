@@ -73,7 +73,7 @@ interface PaneState {
 	lastSnapshot: string | undefined;
 	/** Identity captured at attach, for remap-aware prune. */
 	identity?: { workspaceId?: string; tabId?: string; cwd?: string };
-	/** Set on reattach after a detach/eviction: the first snapshot must publish `reset: true` so a client that already applied earlier deltas reconciles instead of appending a duplicate. */
+	/** Set on first attach and by `requestReset`: the next snapshot must publish `reset: true` so a client reconciles instead of appending a duplicate. */
 	resetNext?: boolean;
 }
 
@@ -109,9 +109,8 @@ export function createTerminalOutputTracker(
 	source: TerminalOutputSource,
 	publish: (delta: TerminalOutputDelta) => void,
 	timers: TerminalTimers = realTimers,
-): { attach(paneId: string, identity?: TerminalPaneIdentity): Promise<void>; detach(paneId: string): void; prune(live: ReadonlySet<string> | readonly string[] | readonly TerminalPaneIdentity[]): void } {
+): { attach(paneId: string, identity?: TerminalPaneIdentity): Promise<void>; requestReset(paneId: string): void; detach(paneId: string): void; prune(live: ReadonlySet<string> | readonly string[] | readonly TerminalPaneIdentity[]): void } {
 	const states = new Map<string, PaneState>();
-	const seen = new Set<string>();
 
 	const pollOnce = async (paneId: string, state: PaneState): Promise<void> => {
 		try {
@@ -161,16 +160,17 @@ export function createTerminalOutputTracker(
 				if (oldest === undefined || oldest === paneId) break;
 				detachState(oldest);
 			}
-			const reattach = seen.has(paneId);
-			seen.add(paneId);
 			const state: PaneState = {
-				accumulated: "", timer: null, lastSnapshot: undefined,
+				accumulated: "", timer: null, lastSnapshot: undefined, resetNext: true,
 				...(identity ? { identity: { workspaceId: identity.workspaceId, tabId: identity.tabId, cwd: identity.cwd } } : {}),
-				...(reattach ? { resetNext: true } : {}),
 			};
 			states.set(paneId, state);
 			await pollOnce(paneId, state);
 			if (states.get(paneId) === state) schedule(paneId, state);
+		},
+		requestReset(paneId: string): void {
+			const state = states.get(paneId);
+			if (state) state.resetNext = true;
 		},
 		detach(paneId: string): void {
 			detachState(paneId);

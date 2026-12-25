@@ -161,6 +161,14 @@ function terminalSource(): FakeEventSource | undefined {
 }
 async function emitTerminalReset(paneId: string, text: string) {
   await waitFor(() => expect(terminalSource()).toBeDefined());
+  terminalSource()!.emit("ready", {});
+  terminalSource()!.emit("terminal.output", { pane: paneId, text, reset: true });
+}
+
+async function emitTerminalReplay(paneId: string, text: string) {
+  await waitFor(() => expect(terminalSource()).toBeDefined());
+  terminalSource()!.emit("error", {});
+  terminalSource()!.emit("open", {});
   terminalSource()!.emit("terminal.output", { pane: paneId, text, reset: true });
 }
 function mockWorkspaces(data: WorkspacePayload) {
@@ -827,6 +835,28 @@ describe("Task 12 continuity", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(xtermMocks.instances).toHaveLength(writesBefore);
     await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await emitTerminalReset("w5:p61", "new-baseline");
+    await waitFor(() => expect(xtermMocks.instances.at(-1)!.writes).toContain("new-baseline"));
+  });
+
+  test("replayed old terminal reset cannot initialize a remapped identity", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
+    const { rerender } = render(<MemoryRouter><WorkspaceShell payload={payload} pane={termPane} /></MemoryRouter>);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const firstTerm = xtermMocks.instances[0]!;
+    await emitTerminalReset("w5:p61", "snap-w5:p61");
+    await waitFor(() => expect(firstTerm.writes).toContain("snap-w5:p61"));
+    const remappedTerm = { ...termPane, cwd: "C:\\other" };
+    const remappedPayload: WorkspacePayload = { ...payload, panes: payload.panes.map((p) => p.pane === "w5:p61" ? remappedTerm : p) };
+    rerender(<MemoryRouter><WorkspaceShell payload={remappedPayload} pane={remappedTerm} /></MemoryRouter>);
+    await waitFor(() => expect(firstTerm.disposed).toBe(true));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await emitTerminalReplay("w5:p61", "old");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(xtermMocks.instances.flatMap((t: any) => t.writes)).not.toContain("old");
     await emitTerminalReset("w5:p61", "new-baseline");
     await waitFor(() => expect(xtermMocks.instances.at(-1)!.writes).toContain("new-baseline"));
   });

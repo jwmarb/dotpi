@@ -1881,6 +1881,35 @@ describe("serve() wires the terminal transport (Task 5)", () => {
 		});
 	});
 
+	test("every recent_unwrapped read requests a fresh ordered reset barrier", async () => {
+		await withDaemon({
+			snapshots: [snapshotReply([{ pane_id: "w5:p61", workspace_id: "w5", tab_id: "w5:t1", agent_status: "idle" }])],
+			paneReadDynamic: true,
+		}, async (app) => {
+			const resets: { pane: string; text: string; reset: boolean }[] = [];
+			const unsubscribe = app.events.subscribe((event, data) => {
+				if (event !== "terminal.output") return;
+				const parsed = JSON.parse(data) as { pane: string; text: string; reset: boolean };
+				if (parsed.reset) resets.push(parsed);
+			});
+			const doRead = async (): Promise<void> => {
+				const res = await createApp(app)(new Request("http://h/api/terminal/read?pane=w5:p61", { headers: { authorization: `Bearer ${app.token()!}` } }), { timeout: () => undefined });
+				expect(res.status).toBe(200);
+			};
+			const waitForResets = async (count: number): Promise<void> => {
+				for (let i = 0; i < 50 && resets.length < count; i++) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+				expect(resets.length).toBeGreaterThanOrEqual(count);
+			};
+			await doRead();
+			await waitForResets(1);
+			expect(resets[0]).toEqual({ pane: "w5:p61", text: "x\n", reset: true });
+			await doRead();
+			await waitForResets(2);
+			expect(resets[1]).toEqual({ pane: "w5:p61", text: "x\n", reset: true });
+			unsubscribe();
+		});
+	});
+
 	test("POST /api/terminal/create with no matching terminal calls tab.create and returns reply IDs", async () => {
 		await withDaemon({
 			snapshots: [snapshotReply([{ pane_id: "w5:p1", workspace_id: "w5", tab_id: "w5:t1", cwd: "C:\\x", agent: "pi", agent_status: "idle", agent_session: { value: "s.jsonl" } }])],

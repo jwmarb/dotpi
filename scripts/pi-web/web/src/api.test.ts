@@ -88,4 +88,39 @@ describe("openEventStream", () => {
     openEventStream({}, onUnauthorized);
     expect(onUnauthorized).toHaveBeenCalled();
   });
+
+  test("openEventStream marks pre-ready frames replayed and resets on reconnect", () => {
+    let instance: FakeEventSource | undefined;
+    class FakeEventSource {
+      static CLOSED = 2;
+      readyState = 1;
+      listeners = new Map<string, ((event: { data: string }) => void)[]>();
+      constructor(public url: string, public opts: { withCredentials: boolean }) {
+        instance = this;
+      }
+      addEventListener(name: string, fn: (event: { data: string }) => void) {
+        const list = this.listeners.get(name) ?? [];
+        list.push(fn);
+        this.listeners.set(name, list);
+      }
+      emit(name: string, data: unknown) {
+        for (const fn of this.listeners.get(name) ?? []) fn({ data: JSON.stringify(data) });
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const seen: Array<[unknown, { replay: boolean }]> = [];
+    openEventStream({ herdr: (data, meta) => seen.push([data, meta]) }, () => {});
+    instance!.emit("open", {});
+    instance!.emit("herdr", { event: "pre-ready" });
+    instance!.emit("ready", {});
+    instance!.emit("herdr", { event: "live" });
+    instance!.emit("error", {});
+    instance!.emit("open", {});
+    instance!.emit("herdr", { event: "pre-ready-again" });
+    expect(seen).toEqual([
+      [{ event: "pre-ready" }, { replay: true }],
+      [{ event: "live" }, { replay: false }],
+      [{ event: "pre-ready-again" }, { replay: true }],
+    ]);
+  });
 });

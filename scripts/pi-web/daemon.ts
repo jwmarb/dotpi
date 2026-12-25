@@ -1136,7 +1136,9 @@ export function serve(context: { endpoint: HerdrEndpoint; log: (message: string)
 			err.code = "not-terminal-pane";
 			throw err;
 		}
-		return readTerminalPane(terminalCall, paneId, source);
+		const read = await readTerminalPane(terminalCall, paneId, source);
+		if (source === "recent_unwrapped" && read.source === "recent_unwrapped") terminalOutputTracker.requestReset(paneId);
+		return read;
 	};
 
 	const terminalCreate = async (options: { workspaceId?: string; cwd: string; label: string; host?: string }): Promise<{ workspaceId: string; tabId: string; paneId: string }> => {
