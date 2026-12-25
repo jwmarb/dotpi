@@ -37,9 +37,6 @@ function isString(value: unknown): value is string {
   return typeof value === "string";
 }
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
 
 function isValidEntry(value: unknown): value is TranscriptEntry {
   if (!isRecord(value)) return false;
@@ -56,7 +53,7 @@ function isValidEntry(value: unknown): value is TranscriptEntry {
       if (value.thinking !== undefined && !isString(value.thinking)) return false;
       if (value.provider !== undefined && !isString(value.provider)) return false;
       if (value.model !== undefined && !isString(value.model)) return false;
-      if (value.durationMs !== undefined && !isFiniteNumber(value.durationMs)) return false;
+      if (value.durationMs !== undefined && typeof value.durationMs !== "number") return false;
       if (value.stopReason !== undefined && !isString(value.stopReason)) return false;
       if (value.toolCalls !== undefined) {
         if (!Array.isArray(value.toolCalls)) return false;
@@ -68,7 +65,7 @@ function isValidEntry(value: unknown): value is TranscriptEntry {
     }
     case "tool_result": {
       if (!isString(value.ts)) return false;
-      if (value.durationMs !== undefined && !isFiniteNumber(value.durationMs)) return false;
+      if (value.durationMs !== undefined && typeof value.durationMs !== "number") return false;
       if (value.toolCallId !== undefined && !isString(value.toolCallId)) return false;
       if (value.runId !== undefined && !isString(value.runId)) return false;
       if (value.toolName !== undefined && !isString(value.toolName)) return false;
@@ -315,7 +312,7 @@ export function ChatPane({ pane }: { pane: WorkspacePane }) {
         scheduleSnapshot();
         return;
       }
-      if (nextTranscript !== current.transcript) appendCredits += 1;
+      appendCredits += 1;
       commit({ ...current, transcript: nextTranscript, error: null, ...compactionForEntries(nextTranscript.entries, current) });
       if (mayChangePending(delta, current.transcript.entries, current.pending)) scheduleSnapshot();
     };

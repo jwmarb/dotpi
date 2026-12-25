@@ -170,6 +170,18 @@ describe("ChatPane", () => {
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
   });
 
+  test("non-finite numeric durationMs renders instead of invalidating the snapshot", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => payloadWith([
+      { kind: "message", ts: "t", id: "e1", role: "user", text: "non-finite-message", durationMs: Infinity },
+      { kind: "tool_result", ts: "t", id: "r1", toolCallId: "c1", toolName: "bash", content: "non-finite-result", durationMs: NaN },
+    ]) })));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("non-finite-message")).toBeInTheDocument());
+    expect(screen.getByText(/non-finite-result/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   test("deferred initial snapshot with an early append renders both once, in order", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
     const initial = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
@@ -254,6 +266,19 @@ describe("ChatPane", () => {
     await waitFor(() => expect(calls).toBe(2));
     await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /jump to latest/i })).toBeInTheDocument();
+    // Now exercise an actual Retry, still with follow:false: an SSE close
+    // makes Retry available, and the Retry refetch must also preserve follow.
+    const source = FakeEventSource.instances[0]!;
+    source.readyState = FakeEventSource.CLOSED;
+    source.emit("error", {});
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /jump to latest/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /retry/i }));
+    await waitFor(() => expect(calls).toBe(3));
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /jump to latest/i })).toBeInTheDocument();
   });
 
   test("same pane id with a new sessionPath discards late old fetches and events", async () => {
@@ -320,6 +345,27 @@ describe("ChatPane", () => {
     expect(calls).toBe(1);
   });
 
+  test("a duplicate (already-present) delta followed by its legacy append does not fetch", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      return { ok: true, status: 200, json: async () => transcriptPayload };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    // e1 is already present in the snapshot, so applyTranscriptDelta is a
+    // no-op for this replayed duplicate. The paired legacy append must still
+    // be credited, not treated as uncredited growth.
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e1", role: "user", text: "hello" }], reset: false,
+    });
+    FakeEventSource.instances[0]!.emit("append", { pane: "w5:p1", kind: "append" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+    expect(screen.getAllByText("hello")).toHaveLength(1);
+  });
+
   test("reset plus append while refetch is deferred causes no parallel or duplicate follow-up", async () => {
     vi.stubGlobal("EventSource", FakeEventSource);
     const refetch = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
@@ -362,6 +408,33 @@ describe("ChatPane", () => {
     refresh.resolve({ ok: true, status: 200, json: async () => payloadWith([questionnaireCall, resultEntry], false) });
     await waitFor(() => expect(document.querySelector('[data-state="done"]')).not.toBeNull());
     expect(screen.queryByText(/waiting for your answer/i)).not.toBeInTheDocument();
+  });
+
+  test("pending:false questionnaire tool_result refreshes via the questionnaire-ID predicate", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    // pending is false throughout, so mayChangePending cannot return early
+    // on currentlyPending: only matching the result's toolCallId against a
+    // questionnaire call in the current snapshot can trigger the refresh.
+    const questionnaireCall = { kind: "message", ts: "t", id: "m1", role: "assistant", toolCalls: [{ id: "c1", name: "questionnaire", arguments: { questions: [{ label: "Direction" }] } }] };
+    const resultEntry = { kind: "tool_result", ts: "t", id: "r1", toolCallId: "c1", content: "answered", durationMs: 12 };
+    const refresh = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(() => {
+      calls++;
+      if (calls === 1) return Promise.resolve({ ok: true, status: 200, json: async () => payloadWith([questionnaireCall], false) });
+      return refresh.promise;
+    }));
+    render(<ChatPane pane={pane({ pending: false })} />);
+    await waitFor(() => expect(document.querySelector('[data-state="pending"]')).not.toBeNull());
+    expect(screen.queryByText(/waiting for your answer/i)).not.toBeInTheDocument();
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [resultEntry], reset: false,
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    refresh.resolve({ ok: true, status: 200, json: async () => payloadWith([questionnaireCall, resultEntry], false) });
+    await waitFor(() => expect(document.querySelector('[data-state="done"]')).not.toBeNull());
+    expect(screen.queryByText(/waiting for your answer/i)).not.toBeInTheDocument();
+    expect(calls).toBe(2);
   });
 
   test("capped snapshot without a marker reaches Transcript as a before-window compaction", async () => {
