@@ -127,6 +127,36 @@ describe("Transcript rendering", () => {
     expect(screen.getByTestId("transcript-live-region")).toHaveTextContent(/streaming/i);
   });
 
+  test("before-window compaction shows a notice without slicing by the uncapped index", () => {
+    render(<Transcript entries={[userMsg("e1", "before"), userMsg("e2", "after")]} compaction={5} beforeWindow />);
+    expect(screen.getByRole("separator", { name: /compaction boundary/i })).toBeInTheDocument();
+    expect(screen.getByText(/context compacted/i)).toBeInTheDocument();
+    expect(screen.getByText("before")).toBeInTheDocument();
+    expect(screen.getByText("after")).toBeInTheDocument();
+  });
+
+  test("pending/done/error tool cards use inline state colors", () => {
+    const { rerender } = render(<Transcript entries={[toolCall("c1", "bash", { command: "ls" })]} />);
+    let card = document.querySelector('[data-state="pending"]') as HTMLElement;
+    expect(card.style.border).toContain("var(--text-muted)");
+    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--text-muted)");
+    rerender(<Transcript entries={[toolCall("c1", "bash", { command: "ls" }), toolResult("r1", "c1", { content: "ok" })]} />);
+    card = document.querySelector('[data-state="done"]') as HTMLElement;
+    expect(card.style.border).toContain("var(--success)");
+    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--success)");
+    rerender(<Transcript entries={[toolCall("c1", "bash", { command: "ls" }), toolResult("r1", "c1", { content: "boom", isError: true })]} />);
+    card = document.querySelector('[data-state="error"]') as HTMLElement;
+    expect(card.style.border).toContain("var(--danger)");
+    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--danger)");
+  });
+
+  test("empty state Reload transcript calls onRetry once", async () => {
+    const onRetry = vi.fn();
+    render(<Transcript entries={[]} onRetry={onRetry} />);
+    await userEvent.click(screen.getByRole("button", { name: /reload transcript/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
   test("questionnaire tool call without a result stays pending", () => {
     render(<Transcript entries={[toolCall("c1", "questionnaire", { questions: [{ label: "Direction", options: [{ label: "Push" }] }] })]} />);
     expect(document.querySelector('[data-state="pending"]')).not.toBeNull();

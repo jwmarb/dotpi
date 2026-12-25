@@ -15,6 +15,8 @@ export interface TranscriptProps {
   onFollowChange?: (follow: boolean) => void;
   error?: string | null;
   onRetry?: () => void;
+  compaction?: number;
+  beforeWindow?: boolean;
 }
 
 const FOLLOW_THRESHOLD_PX = 40;
@@ -355,10 +357,11 @@ function ToolCard({ call, result }: { call: ToolCallRef; result?: Extract<Transc
   const state = result ? (result.isError === true ? "error" : "done") : "pending";
   const preview = toolCallPreview(call.name, call.arguments);
   const dur = result ? formatDuration(result.durationMs) : "";
+  const stateColor = state === "pending" ? "var(--text-muted)" : state === "error" ? "var(--danger)" : "var(--success)";
   return (
-    <details className="toolcard" data-state={state} style={{ margin: "0.5rem 0", border: "1px solid var(--border)", borderRadius: "var(--radius)", padding: "0.5rem" }}>
+    <details className="toolcard" data-state={state} style={{ margin: "0.5rem 0", border: `1px solid ${stateColor}`, borderRadius: "var(--radius)", padding: "0.5rem" }}>
       <summary aria-label={`tool call ${call.name}${preview ? `: ${preview}` : ""} — ${state === "pending" ? "running" : state === "error" ? "failed" : "completed"}`}>
-        <span className="toolcard-name" style={{ fontWeight: 700 }}>{call.name}</span>
+        <span className="toolcard-name" style={{ fontWeight: 700, color: stateColor }}>{call.name}</span>
         {preview && <span dir="auto"> {preview}</span>}
         {dur && <span> · {dur}</span>}
       </summary>
@@ -495,7 +498,7 @@ function renderBlocks(entries: TranscriptEntry[], paired: Map<string, Extract<Tr
 // Transcript
 // ---------------------------------------------------------------------------
 
-export function Transcript({ entries, lifecycle = "idle", follow = true, onFollowChange, error = null, onRetry }: TranscriptProps) {
+export function Transcript({ entries, lifecycle = "idle", follow = true, onFollowChange, error = null, onRetry, compaction, beforeWindow }: TranscriptProps) {
   const scrollerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -520,6 +523,11 @@ export function Transcript({ entries, lifecycle = "idle", follow = true, onFollo
   const paired = pairToolResults(entries);
   const compactionIndex = [...entries].reverse().findIndex((e) => e.kind === "compaction");
   const cut = compactionIndex === -1 ? -1 : entries.length - 1 - compactionIndex;
+  // `compaction` is an uncapped-branch index when the marker fell outside
+  // the capped slice; never use it as a slice index. A slice-local marker
+  // (cut >= 0) takes precedence; otherwise a nonnegative server signal
+  // means compaction happened before the loaded window.
+  const effectiveBeforeWindow = beforeWindow === true || (beforeWindow === undefined && cut < 0 && Number.isInteger(compaction) && (compaction as number) >= 0);
 
   return (
     <div>
@@ -542,7 +550,10 @@ export function Transcript({ entries, lifecycle = "idle", follow = true, onFollo
         )}
         <div style={{ maxWidth: "var(--chat-content-max-width, 820px)", marginInline: "auto", width: "100%", padding: "1rem" }}>
           {entries.length === 0 && !error ? (
-            <p>No transcript entries yet.</p>
+            <>
+              <p>No transcript entries yet.</p>
+              {onRetry && <button type="button" className="btn" onClick={onRetry}>Reload transcript</button>}
+            </>
           ) : cut >= 0 ? (
             <>
               {cut > 0 && (
@@ -553,6 +564,11 @@ export function Transcript({ entries, lifecycle = "idle", follow = true, onFollo
               )}
               <div role="separator" aria-label="compaction boundary" style={{ margin: "1rem 0", color: "var(--text-muted)", textAlign: "center" }}>context compacted</div>
               {renderBlocks(entries.slice(cut + 1), paired)}
+            </>
+          ) : effectiveBeforeWindow ? (
+            <>
+              <div role="separator" aria-label="compaction boundary" style={{ margin: "1rem 0", color: "var(--text-muted)", textAlign: "center" }}>context compacted</div>
+              {renderBlocks(entries, paired)}
             </>
           ) : (
             renderBlocks(entries, paired)

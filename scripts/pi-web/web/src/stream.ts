@@ -103,7 +103,9 @@ export function lifecycleLabel(lifecycle: TranscriptState["lifecycle"]): string 
  * entries are deduplicated by stable `id`, so a replayed frame (e.g. after a
  * reconnect) never duplicates rows. `reset: true` clears the branch and marks
  * `needsSnapshot` so the caller refetches `/api/transcript` instead of
- * merging a suffix onto a branch that no longer matches. Deltas for other
+ * merging a suffix onto a branch that no longer matches. Non-reset appends
+ * and rewrites preserve `needsSnapshot`; only a validated snapshot (the
+ * caller, in ChatPane) may clear it.
  * panes are ignored.
  */
 export function applyTranscriptDelta(state: TranscriptState, delta: TranscriptDelta): TranscriptState {
@@ -121,7 +123,7 @@ export function applyTranscriptDelta(state: TranscriptState, delta: TranscriptDe
       }
       entries.push(entry);
     }
-    return { ...state, entries, needsSnapshot: false, lifecycle: entries.length > 0 ? "streaming" : state.lifecycle };
+    return { ...state, entries, needsSnapshot: state.needsSnapshot, lifecycle: entries.length > 0 ? "streaming" : state.lifecycle };
   }
   // append
   const seen = new Set<string>();
@@ -137,5 +139,5 @@ export function applyTranscriptDelta(state: TranscriptState, delta: TranscriptDe
     fresh.push(entry);
   }
   if (fresh.length === 0) return state;
-  return { ...state, entries: [...state.entries, ...fresh], needsSnapshot: false, lifecycle: "streaming" };
+  return { ...state, entries: [...state.entries, ...fresh], needsSnapshot: state.needsSnapshot, lifecycle: "streaming" };
 }

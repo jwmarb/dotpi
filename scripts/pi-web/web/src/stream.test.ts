@@ -50,6 +50,28 @@ describe("applyTranscriptDelta", () => {
     expect(setTranscriptFollow(unfollowed, true).follow).toBe(true);
   });
 
+  test("reset then a nonempty append keeps needsSnapshot true (append does not synthesize a snapshot)", () => {
+    const reset = applyTranscriptDelta(initialTranscriptState("w5:p1"), {
+      pane: "w5:p1", kind: "rewrite", entries: [], reset: true,
+    });
+    expect(reset.needsSnapshot).toBe(true);
+    const appended = applyTranscriptDelta(reset, {
+      pane: "w5:p1", kind: "append", entries: [user("e1", "hi")], reset: false,
+    });
+    expect(appended.needsSnapshot).toBe(true);
+  });
+
+  test("a non-reset rewrite after reset preserves needsSnapshot", () => {
+    const reset = applyTranscriptDelta(initialTranscriptState("w5:p1"), {
+      pane: "w5:p1", kind: "rewrite", entries: [], reset: true,
+    });
+    const rewritten = applyTranscriptDelta(reset, {
+      pane: "w5:p1", kind: "rewrite", entries: [user("e1", "hi")], reset: false,
+    });
+    expect(rewritten.entries.map((e) => e.id)).toEqual(["e1"]);
+    expect(rewritten.needsSnapshot).toBe(true);
+  });
+
   test("initial state is idle, following, and needs no snapshot", () => {
     const state = initialTranscriptState("w5:p1");
     expect(state).toEqual({ pane: "w5:p1", entries: [], follow: true, needsSnapshot: false, lifecycle: "idle" });

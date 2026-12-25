@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ChatPane } from "./ChatPane";
 import { PaneStage } from "./PaneStage";
@@ -36,7 +37,9 @@ class FakeEventSource {
   readyState = 1;
   listeners = new Map<string, ((event: { data: string }) => void)[]>();
   static instances: FakeEventSource[] = [];
+  static order: string[] = [];
   constructor(public url: string, public opts: { withCredentials: boolean }) {
+    FakeEventSource.order.push("source");
     FakeEventSource.instances.push(this);
   }
   addEventListener(name: string, fn: (event: { data: string }) => void) {
@@ -56,7 +59,25 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   FakeEventSource.instances = [];
+  FakeEventSource.order = [];
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function payloadWith(entries: unknown[], pending = false, compaction = -1) {
+  return { session: "C:\\Users\\diept\\.pi\\agent\\sessions\\x.jsonl", entries, compaction, pending };
+}
+
+function setScroll(el: HTMLElement, scrollTop: number, scrollHeight: number, clientHeight: number) {
+  Object.defineProperty(el, "scrollTop", { value: scrollTop, configurable: true, writable: true });
+  Object.defineProperty(el, "scrollHeight", { value: scrollHeight, configurable: true });
+  Object.defineProperty(el, "clientHeight", { value: clientHeight, configurable: true });
+}
 
 describe("ChatPane", () => {
   test("fetches /api/transcript?session=<pane> and renders server entries only", async () => {
@@ -119,6 +140,240 @@ describe("ChatPane", () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 500, json: async () => ({ error: "boom" }) })));
     render(<ChatPane pane={pane()} />);
     await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+  });
+
+  test("opens the event stream before requesting the initial snapshot", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      FakeEventSource.order.push("fetch");
+      return { ok: true, status: 200, json: async () => transcriptPayload };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    expect(FakeEventSource.order).toEqual(["source", "fetch"]);
+  });
+
+  test("HTTP 200 error payload shows an alert and Retry, never iterating undefined entries", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ error: "not-found", session: "w5:p1" }) })));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    expect(screen.queryByText("hello")).not.toBeInTheDocument();
+  });
+
+  test("malformed entry payloads show an alert and Retry instead of rendering bad entries", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => payloadWith([{ kind: "message", ts: "t", id: "bad" }]) })));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+  });
+
+  test("deferred initial snapshot with an early append renders both once, in order", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const initial = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    vi.stubGlobal("fetch", vi.fn(() => initial.promise));
+    render(<ChatPane pane={pane()} />);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e3", role: "user", text: "streamed-early" }], reset: false,
+    });
+    initial.resolve({ ok: true, status: 200, json: async () => transcriptPayload });
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("streamed-early")).toBeInTheDocument());
+    expect(screen.getAllByText("streamed-early")).toHaveLength(1);
+    expect(document.body.innerHTML.indexOf("hello")).toBeLessThan(document.body.innerHTML.indexOf("streamed-early"));
+  });
+
+  test("reset followed by failed refetch and another append keeps Retry and does not apply the append", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      if (calls === 1) return { ok: true, status: 200, json: async () => transcriptPayload };
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("transcript.delta", { pane: "w5:p1", kind: "rewrite", entries: [], reset: true });
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    expect(calls).toBe(2);
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e9", role: "user", text: "should-buffer" }], reset: false,
+    });
+    expect(screen.queryByText("should-buffer")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+  });
+
+  test("fetch failure then Retry success clears the alert and renders valid entries", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      if (calls === 1) return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+      return { ok: true, status: 200, json: async () => transcriptPayload };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: /retry/i }));
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  test("SSE error followed by valid deltas clears the error and deltas survive", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => transcriptPayload })));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    const source = FakeEventSource.instances[0]!;
+    source.readyState = FakeEventSource.CLOSED;
+    source.emit("error", {});
+    await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
+    source.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e3", role: "user", text: "after-error" }], reset: false,
+    });
+    await waitFor(() => expect(screen.getByText("after-error")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  test("same-pane reset and Retry with follow:false keeps Jump to latest visible", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      return { ok: true, status: 200, json: async () => transcriptPayload };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    const scroller = screen.getByLabelText("Transcript") as HTMLElement;
+    setScroll(scroller, 0, 1000, 200);
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(screen.getByRole("button", { name: /jump to latest/i })).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("transcript.delta", { pane: "w5:p1", kind: "rewrite", entries: [], reset: true });
+    await waitFor(() => expect(calls).toBe(2));
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /jump to latest/i })).toBeInTheDocument();
+  });
+
+  test("same pane id with a new sessionPath discards late old fetches and events", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const oldFetch = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let calls = 0;
+    const newPayload = payloadWith([{ kind: "message", ts: "t", id: "n1", role: "user", text: "new-session" }]);
+    vi.stubGlobal("fetch", vi.fn(() => {
+      calls++;
+      if (calls === 1) return oldFetch.promise;
+      return Promise.resolve({ ok: true, status: 200, json: async () => newPayload });
+    }));
+    const { rerender } = render(<ChatPane pane={pane({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\x.jsonl" })} />);
+    rerender(<ChatPane pane={pane({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\y.jsonl" })} />);
+    await waitFor(() => expect(screen.getByText("new-session")).toBeInTheDocument());
+    expect(FakeEventSource.instances).toHaveLength(2);
+    oldFetch.resolve({ ok: true, status: 200, json: async () => transcriptPayload });
+    await waitFor(() => expect(screen.getByText("new-session")).toBeInTheDocument());
+    expect(screen.queryByText("hello")).not.toBeInTheDocument();
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "stale", role: "user", text: "stale-old" }], reset: false,
+    });
+    expect(screen.queryByText("stale-old")).not.toBeInTheDocument();
+    FakeEventSource.instances[1]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "ng1", role: "user", text: "new-gen" }], reset: false,
+    });
+    await waitFor(() => expect(screen.getByText("new-gen")).toBeInTheDocument());
+  });
+
+  test("legacy append without a delta causes exactly one additional snapshot and renders its entries", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      if (calls === 1) return { ok: true, status: 200, json: async () => transcriptPayload };
+      return { ok: true, status: 200, json: async () => payloadWith([
+        { kind: "message", ts: "t", id: "e1", role: "user", text: "hello" },
+        { kind: "message", ts: "t", id: "e4", role: "user", text: "appended-entry" },
+      ]) };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("append", { pane: "w5:p1", kind: "append" });
+    await waitFor(() => expect(calls).toBe(2));
+    await waitFor(() => expect(screen.getByText("appended-entry")).toBeInTheDocument());
+    expect(calls).toBe(2);
+  });
+
+  test("a valid delta followed by its legacy append does not double-fetch", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      calls++;
+      return { ok: true, status: 200, json: async () => transcriptPayload };
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e3", role: "user", text: "delta-entry" }], reset: false,
+    });
+    await waitFor(() => expect(screen.getByText("delta-entry")).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("append", { pane: "w5:p1", kind: "append" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+  });
+
+  test("reset plus append while refetch is deferred causes no parallel or duplicate follow-up", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const refetch = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(() => {
+      calls++;
+      if (calls === 1) return Promise.resolve({ ok: true, status: 200, json: async () => transcriptPayload });
+      return refetch.promise;
+    }));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    FakeEventSource.instances[0]!.emit("transcript.delta", { pane: "w5:p1", kind: "rewrite", entries: [], reset: true });
+    await waitFor(() => expect(calls).toBe(2));
+    FakeEventSource.instances[0]!.emit("append", { pane: "w5:p1", kind: "append" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(2);
+    refetch.resolve({ ok: true, status: 200, json: async () => transcriptPayload });
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    expect(calls).toBe(2);
+  });
+
+  test("questionnaire tool_result refreshes pending from the server and completes the tool card", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const questionnaireCall = { kind: "message", ts: "t", id: "m1", role: "assistant", toolCalls: [{ id: "c1", name: "questionnaire", arguments: { questions: [{ label: "Direction" }] } }] };
+    const resultEntry = { kind: "tool_result", ts: "t", id: "r1", toolCallId: "c1", content: "answered", durationMs: 12 };
+    const refresh = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(() => {
+      calls++;
+      if (calls === 1) return Promise.resolve({ ok: true, status: 200, json: async () => payloadWith([questionnaireCall], true) });
+      return refresh.promise;
+    }));
+    render(<ChatPane pane={pane({ pending: true })} />);
+    await waitFor(() => expect(screen.getByText(/waiting for your answer/i)).toBeInTheDocument());
+    expect(document.querySelector('[data-state="pending"]')).not.toBeNull();
+    FakeEventSource.instances[0]!.emit("transcript.delta", {
+      pane: "w5:p1", kind: "append", entries: [resultEntry], reset: false,
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    refresh.resolve({ ok: true, status: 200, json: async () => payloadWith([questionnaireCall, resultEntry], false) });
+    await waitFor(() => expect(document.querySelector('[data-state="done"]')).not.toBeNull());
+    expect(screen.queryByText(/waiting for your answer/i)).not.toBeInTheDocument();
+  });
+
+  test("capped snapshot without a marker reaches Transcript as a before-window compaction", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => payloadWith([
+      { kind: "message", ts: "t", id: "e1", role: "user", text: "before" },
+      { kind: "message", ts: "t", id: "e2", role: "user", text: "after" },
+    ], false, 5) })));
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("before")).toBeInTheDocument());
+    expect(screen.getByRole("separator", { name: /compaction boundary/i })).toBeInTheDocument();
+    expect(screen.getByText("after")).toBeInTheDocument();
   });
 
   test("contains no transcript parser or unsafe HTML sink", () => {
