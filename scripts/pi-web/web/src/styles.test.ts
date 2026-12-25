@@ -52,4 +52,15 @@ describe("styles.css compatibility", () => {
     expect(css).toMatch(/\.utility-sidebar[^}]*min-height:\s*0/);
     expect(css).toContain("@import \"../assets/themes.css\"");
   });
+  test("rework: real xterm CSS, viewport offset, and wide-split panel display", () => {
+    expect(css.startsWith('@import "../node_modules/@xterm/xterm/css/xterm.css";')).toBe(true);
+    const shell = /\.workspace-shell\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(shell).toContain("min-height: 0");
+    expect(shell).not.toContain("min-height: 100dvh");
+    expect(shell).toContain("position: relative");
+    expect(shell).toContain("top: var(--app-offset-top, 0px)");
+    expect(css).toMatch(/\.utility-sidebar\.utility-wide\.split \.utility-panel\s*\{[^}]*display:\s*block/);
+    expect(css).toMatch(/\.utility-sidebar\.utility-wide:not\(\.split\) \.utility-panel\[hidden\]/);
+    expect(css).toMatch(/\.utility-panel\[hidden\]\s*\{[^}]*display:\s*none/);
+  });
 });

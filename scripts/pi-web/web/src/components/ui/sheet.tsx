@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { useStageVisibility } from "../stage-visibility";
 
 export interface SheetProps {
   open: boolean;
@@ -13,9 +14,11 @@ export function Sheet({ open, onClose, title, children }: SheetProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const { visible } = useStageVisibility();
+  const effectiveOpen = open && visible;
 
   useEffect(() => {
-    if (!open) return;
+    if (!effectiveOpen) return;
     const panel = panelRef.current;
     if (!panel) return;
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -52,12 +55,14 @@ export function Sheet({ open, onClose, title, children }: SheetProps) {
     document.addEventListener("keydown", handler);
     return () => {
       document.removeEventListener("keydown", handler);
+      const hiddenTarget = previouslyFocused?.closest('[hidden]') !== null;
       for (const el of inerted) el.removeAttribute("inert");
-      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      if (previouslyFocused?.isConnected && !hiddenTarget) previouslyFocused.focus();
+      else document.getElementById('main-content')?.focus();
     };
-  }, [open]);
+  }, [effectiveOpen]);
 
-  if (!open) return null;
+  if (!effectiveOpen) return null;
   return (
     <div className="sheet-scrim">
       <div

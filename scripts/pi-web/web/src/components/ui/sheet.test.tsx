@@ -2,6 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Sheet } from "./sheet";
+import { StageVisibilityProvider } from "../stage-visibility";
 
 afterEach(() => cleanup());
 
@@ -56,5 +57,43 @@ describe("Sheet focus management", () => {
     );
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
+  });
+  test("hidden stage removes dialog, cleans inert, and restores focus to main", async () => {
+    const main = document.createElement("main");
+    main.id = "main-content";
+    main.tabIndex = -1;
+    document.body.appendChild(main);
+    const onClose = vi.fn();
+    // Focus a stage element first so Sheet captures it as previously focused.
+    const stageButton = document.createElement("button");
+    stageButton.id = "pre-focus";
+    const host = document.createElement("div");
+    host.appendChild(stageButton);
+    document.body.appendChild(host);
+    stageButton.focus();
+    const { rerender } = render(
+      <StageVisibilityProvider visible stageKey="stage-1">
+        <button type="button" id="outside">outside</button>
+        <Sheet open onClose={onClose} title="Switch">
+          <button type="button">inside</button>
+        </Sheet>
+      </StageVisibilityProvider>,
+    );
+    expect(screen.getByRole("dialog", { name: "Switch" })).toBeInTheDocument();
+    expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(true);
+    host.hidden = true;
+    rerender(
+      <StageVisibilityProvider visible={false} stageKey="stage-1">
+        <button type="button" id="outside">outside</button>
+        <Sheet open onClose={onClose} title="Switch">
+          <button type="button">inside</button>
+        </Sheet>
+      </StageVisibilityProvider>,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(main);
+    host.remove();
+    main.remove();
   });
 });

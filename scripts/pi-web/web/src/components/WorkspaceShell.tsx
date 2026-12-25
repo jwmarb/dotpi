@@ -2,15 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { openEventStream } from "../api";
 import type { WorkspacePayload, WorkspacePane } from "../types";
-import {
-  createTerminalRuntime,
-  createTerminalStore,
-  TERMINAL_KEEP_ALIVE_CAPACITY,
-  type TerminalOutputDelta,
-  type TerminalRead,
-  type TerminalRuntime,
-  type TerminalStore,
-} from "../terminal-store";
+import { createTerminalRuntime, createTerminalStore, TERMINAL_KEEP_ALIVE_CAPACITY, TerminalReadError, terminalIdentityFromPane, terminalKey, type TerminalIdentity, type TerminalOutputDelta, type TerminalRead, type TerminalRuntime, type TerminalStore } from "../terminal-store";
 import { attentionCount, attentionEntries, cwdBasename, firstPaneInTab, firstPaneInWorkspace, groupRail, isOrphan, paneRouteFor, tabsForWorkspace } from "../workspace";
 import { KanbanOverlay } from "./KanbanOverlay";
 import { PaneStage } from "./PaneStage";
@@ -18,6 +10,7 @@ import { ThemePicker } from "./ThemePicker";
 import { ToastRegion, type Toast } from "./ToastRegion";
 import { UtilitySidebar } from "./UtilitySidebar";
 import { Sheet } from "./ui/sheet";
+import { StageVisibilityProvider } from "./stage-visibility";
 
 export interface WorkspaceShellProps {
   payload: WorkspacePayload;
@@ -31,7 +24,8 @@ interface MountedStage {
   pane: WorkspacePane;
 }
 
-/** Pane identity includes sessionPath: a same-ID remap is a different stage. */
+/** Pi stage identity is paneId+sessionPath (tab/cwd remaps preserve ChatPane);
+ * terminal identity is handled inside TerminalPane via its full identity key. */
 function stageKey(pane: WorkspacePane): string {
   return `${pane.pane}\0${pane.sessionPath}`;
 }
@@ -58,8 +52,9 @@ interface PiStageProps {
   store: TerminalStore;
   runtime: TerminalRuntime;
   onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
-  onRetain: (paneId: string) => void;
+  onRetain: (identity: TerminalIdentity) => void;
   evictedIds: readonly string[];
+  stageVisible?: boolean;
   addToast: (text: string) => void;
 }
 
@@ -68,7 +63,7 @@ interface PiStageProps {
  * control switches Chat | Files | Term, and the utility sidebar keeps its
  * Files and Terminal panels mounted across switches and collapse.
  */
-function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedIds, addToast }: PiStageProps) {
+function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedIds, addToast, stageVisible }: PiStageProps) {
   const [view, setView] = useState<"chat" | "files" | "term">("chat");
   return (
     <div className="pi-composition">
@@ -89,8 +84,20 @@ function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, evictedId
         onRetain={onRetain}
         onToast={addToast}
         evictedIds={evictedIds}
+        stageVisible={stageVisible}
         mobileView={view}
       />
+    </div>
+  );
+}
+
+
+function StageHost({ entry, isActive, children }: { entry: MountedStage; isActive: boolean; children: React.ReactNode }) {
+  return (
+    <div className="stage-host" data-pane={entry.pane.pane} data-stage-key={entry.key} hidden={!isActive} inert={!isActive} aria-hidden={isActive ? undefined : true}>
+      <StageVisibilityProvider visible={isActive} stageKey={entry.key} onRestoreFocus={() => document.getElementById("main-content")?.focus()}>
+        {children}
+      </StageVisibilityProvider>
     </div>
   );
 }
@@ -123,9 +130,11 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
   if (!terminalRef.current) {
     const store = createTerminalStore(TERMINAL_KEEP_ALIVE_CAPACITY);
     const runtime = createTerminalRuntime(store, {
-      read: async (paneId: string): Promise<TerminalRead> => {
-        const response = await fetch(`/api/terminal/read?pane=${encodeURIComponent(paneId)}&source=recent_unwrapped`, {
+      read: async (identity: TerminalIdentity, signal: AbortSignal): Promise<TerminalRead> => {
+        if (signal.aborted) throw new TerminalReadError("Terminal read aborted", "aborted");
+        const response = await fetch(`/api/terminal/read?pane=${encodeURIComponent(identity.paneId)}&source=recent_unwrapped`, {
           credentials: "same-origin",
+          signal,
         });
         if (!response.ok) {
           let payload: unknown;
@@ -136,9 +145,14 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
             if (typeof rec.reason === "string" && rec.reason) reason = rec.reason;
             else if (typeof rec.error === "string" && rec.error) reason = rec.error;
           }
-          throw new Error(reason);
+          throw new TerminalReadError(reason, "refused");
         }
-        return (await response.json()) as TerminalRead;
+        let data: unknown;
+        try { data = await response.json(); } catch { throw new TerminalReadError("Malformed terminal read response", "malformed"); }
+        if (!data || typeof data !== "object" || Array.isArray(data) || typeof (data as Record<string, unknown>).text !== "string" || typeof (data as Record<string, unknown>).source !== "string" || typeof (data as Record<string, unknown>).truncated !== "boolean") {
+          throw new TerminalReadError("Malformed terminal read response", "malformed");
+        }
+        return data as TerminalRead;
       },
       subscribe: (handler) => {
         // Reuse the daemon's existing /api/events terminal.output stream.
@@ -152,11 +166,12 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
         );
         return () => source.close();
       },
-      onEvict: (ids) => {
-        const next = mountedRef.current.filter((entry) => !ids.includes(entry.pane.pane));
+      onEvict: (keys) => {
+        const evictedPaneIds = keys.map((key) => key.split("\0")[0]!);
+        const next = mountedRef.current.filter((entry) => !evictedPaneIds.includes(entry.pane.pane));
         mountedRef.current = next;
         setMounted(next);
-        setEvictedIds((prev) => [...new Set([...prev, ...ids])]);
+        setEvictedIds((prev) => [...new Set([...prev, ...evictedPaneIds])]);
       },
     });
     terminalRef.current = { store, runtime };
@@ -164,9 +179,9 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
   const { store, runtime } = terminalRef.current;
 
   const handleRetain = useCallback(
-    (paneId: string) => {
-      runtime.retain(paneId);
-      setEvictedIds((prev) => prev.filter((id) => id !== paneId));
+    (identity: TerminalIdentity) => {
+      runtime.retain?.(identity);
+      setEvictedIds((prev) => prev.filter((id) => id !== identity.paneId));
     },
     [runtime],
   );
@@ -181,18 +196,18 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
   // Keep visited stages mounted by pane identity; only identity removal from
   // the payload (or shell unmount) drops one. Navigation hides, never unmounts.
   useEffect(() => {
-    const live = new Map(payload.panes.map((p) => [p.pane, p]));
+    const live = new Map(payload.panes.map((p) => [stageKey(p), p]));
     const next: MountedStage[] = [];
-    const removedTerminals: string[] = [];
+    const removedTerminals: TerminalIdentity[] = [];
     for (const entry of mountedRef.current) {
-      const current = live.get(entry.pane.pane);
+      const current = live.get(entry.key);
       if (!current || stageKey(current) !== entry.key) {
-        if (entry.pane.kind === "terminal") removedTerminals.push(entry.pane.pane);
+        if (entry.pane.kind === "terminal") removedTerminals.push(terminalIdentityFromPane(entry.pane));
         continue;
       }
       next.push({ key: entry.key, pane: current });
     }
-    for (const id of removedTerminals) runtime.dispose(id);
+    for (const identity of removedTerminals) runtime.dispose?.(identity);
     if (pane) {
       const key = stageKey(pane);
       if (!next.some((entry) => entry.key === key)) next.push({ key, pane });
@@ -200,6 +215,18 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
     mountedRef.current = next;
     setMounted(next);
   }, [payload, pane, runtime]);
+
+  // Refresh-driven remap: if the current paneId now resolves under a different
+  // workspace/tab, follow the new route so the stage (keyed by paneId for Pi)
+  // is preserved instead of going stale.
+  useEffect(() => {
+    if (!pane || !onRefresh) return;
+    const found = payload.panes.find((p) => p.pane === pane.pane);
+    if (found && (found.workspaceId !== pane.workspaceId || found.tabId !== pane.tabId || found.cwd !== pane.cwd)) {
+      const next = paneRouteFor(found);
+      if (next !== currentPathname) navigate(next, { replace: true });
+    }
+  }, [payload, pane, onRefresh, currentPathname, navigate]);
 
   // visualViewport: keep the shell sized to the visible viewport.
   useEffect(() => {
@@ -415,10 +442,9 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
           {displayStages.map((entry) => {
             const isActive = entry.key === activeKey;
             const staged = entry.pane;
-            const hiddenProps = { hidden: !isActive, "aria-hidden": isActive ? undefined : true };
             if (staged.kind === "pi") {
               return (
-                <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+                <StageHost key={entry.key} entry={entry} isActive={isActive}>
                   <PiStage
                     pane={staged}
                     payload={payload}
@@ -428,18 +454,19 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
                     onRetain={handleRetain}
                     evictedIds={evictedIds}
                     addToast={addToast}
+                    stageVisible={isActive}
                   />
-                </div>
+                </StageHost>
               );
             }
             if (staged.kind === "terminal") {
               const isEvicted = evictedIds.includes(staged.pane);
               return (
-                <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+                <StageHost key={entry.key} entry={entry} isActive={isActive}>
                   {isEvicted ? (
                     <section aria-label="Terminal evicted" className="terminal-evicted">
                       <p>Terminal {staged.pane} was evicted to keep at most 4 terminals alive.</p>
-                      {isActive && <button type="button" onClick={() => handleRetain(staged.pane)}>Re-retain terminal</button>}
+                      {isActive && <button type="button" onClick={() => handleRetain(terminalIdentityFromPane(staged))}>Re-retain terminal</button>}
                     </section>
                   ) : (
                     <PaneStage
@@ -447,13 +474,13 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
                       terminal={{ store, runtime, active: isActive, onEscape: leaveTerminal, onToast: addToast }}
                     />
                   )}
-                </div>
+                </StageHost>
               );
             }
             return (
-              <div key={entry.key} className="stage-host" data-pane={staged.pane} {...hiddenProps}>
+              <StageHost key={entry.key} entry={entry} isActive={isActive}>
                 <PaneStage pane={staged} />
-              </div>
+              </StageHost>
             );
           })}
         </main>

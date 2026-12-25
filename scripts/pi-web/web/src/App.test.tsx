@@ -155,7 +155,7 @@ async function expectTranscriptPane() {
 }
 
 function mockWorkspaces(data: WorkspacePayload) {
-  const fetchMock = vi.fn(async (url: string) => {
+  const fetchMock = vi.fn(async (url: string, _init?: any) => {
       if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => data };
       if (isTranscriptRequest(url)) return { ok: true, status: 200, json: async () => transcriptPayloadFor(url) };
       if (url.startsWith("/api/kanban?workspace=")) return { ok: true, status: 200, json: async () => kanbanProjection };
@@ -709,5 +709,93 @@ describe("Task 12 continuity", () => {
     expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
     expect(screen.getByLabelText("Files")).toBeInTheDocument();
     await waitFor(() => expect(fetchMock.mock.calls.some(([u]: any) => String(u).startsWith("/api/files/list?pane=w5%3Ap1"))).toBe(true));
+  });
+
+  test("terminal read refusal surfaces reason and Retry succeeds", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const base = mockWorkspaces(payload);
+    let readCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: any) => {
+      if (url.startsWith("/api/terminal/read?pane=")) {
+        readCalls++;
+        if (readCalls === 1) return { ok: false, status: 422, json: async () => ({ reason: "pane w5:p61 is not a pure terminal pane" }) };
+        const paneId = new URL(url, "http://localhost").searchParams.get("pane") ?? "";
+        return { ok: true, status: 200, json: async () => ({ text: `snap-${paneId}`, source: "recent_unwrapped", truncated: false }) };
+      }
+      return base(url, init);
+    }));
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/not a pure terminal pane/));
+    await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await waitFor(() => expect(xtermMocks.instances[0]!.writes).toContain("snap-w5:p61"));
+  });
+
+  test("malformed terminal read surfaces error and Retry succeeds", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const base = mockWorkspaces(payload);
+    let readCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: any) => {
+      if (url.startsWith("/api/terminal/read?pane=")) {
+        readCalls++;
+        if (readCalls === 1) return { ok: true, status: 200, json: async () => ({ text: 123, source: "recent_unwrapped", truncated: false }) };
+        const paneId = new URL(url, "http://localhost").searchParams.get("pane") ?? "";
+        return { ok: true, status: 200, json: async () => ({ text: `snap-${paneId}`, source: "recent_unwrapped", truncated: false }) };
+      }
+      return base(url, init);
+    }));
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/malformed terminal read/i));
+    await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    await waitFor(() => expect(xtermMocks.instances[0]!.writes).toContain("snap-w5:p61"));
+  });
+
+  test("hidden stage is hidden and inert but its chat stream continues", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    mockWorkspaces(payload);
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    const chatSource = FakeEventSource.instances[0]!;
+    await userEvent.click(screen.getAllByRole("link", { name: /Kanban/ })[0]!);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const host = document.querySelector('.stage-host[data-pane="w5:p1"]');
+    expect(host).not.toBeNull();
+    expect(host!.hasAttribute("hidden")).toBe(true);
+    expect(host!.hasAttribute("inert")).toBe(true);
+    expect(host!.getAttribute("data-stage-key")).toBeTruthy();
+    expect(document.querySelector('.stage-host[data-pane="w5:p61"]')!.hasAttribute("hidden")).toBe(false);
+    chatSource.emit("transcript.delta", { pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e-hidden", role: "user", text: "still streaming" }], reset: false });
+    await waitFor(() => expect(screen.getByText("still streaming")).toBeInTheDocument());
+    await userEvent.click(screen.getAllByRole("link", { name: /^parent/ })[0]!);
+    await waitFor(() => expect(document.querySelector('.stage-host[data-pane="w5:p1"]')!.hasAttribute("hidden")).toBe(false));
+  });
+
+  test("Pi remap by refresh preserves ChatPane and updates route", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const base = mockWorkspaces(payload);
+    let calls = 0;
+    const remapped: WorkspacePayload = {
+      ...payload,
+      panes: payload.panes.map((p) => p.pane === "w5:p1" ? { ...p, cwd: "/new" } : p),
+      tabs: [{ tabId: "w5:t57", workspaceId: "w5", focused: true }, { tabId: "w5:t2", workspaceId: "w5", focused: false }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: any) => {
+      if (url === "/api/workspaces") { calls++; return { ok: true, status: 200, json: async () => calls <= 2 ? payload : remapped }; }
+      if (url === "/api/terminal/create") return { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) };
+      return base(url, init);
+    }));
+    window.history.pushState(null, "", "/w/w5/t/w5:t1/p/w5:p1");
+    render(<App />);
+    await expectTranscriptPane();
+    const chatNode = screen.getByLabelText("Chat pane");
+    await userEvent.click(screen.getByRole("button", { name: /^term$/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/w/w5/t/w5:t1/p/w5:p1"));
+    expect(screen.getByLabelText("Chat pane")).toBe(chatNode);
   });
 });

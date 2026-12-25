@@ -1,18 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkspacePane, WorkspacePayload } from "../types";
-import type { TerminalRuntime, TerminalStore } from "../terminal-store";
+import {
+  terminalIdentityFromPane,
+  terminalKey,
+  type TerminalIdentity,
+  type TerminalRetention,
+  type TerminalRuntime,
+  type TerminalStore,
+} from "../terminal-store";
 import { FileTree } from "./FileTree";
 import { TerminalPane } from "./TerminalPane";
-
-/**
- * Pi-session-scoped utility sidebar: collapsible/resizable, read-only Files
- * plus a herdr-backed Terminal. Below 1600px the two panels are exposed as
- * Files | Terminal tabs; wider layouts may split vertically (CSS only).
- * Both panels stay mounted once activated — switch, collapse and resize
- * change CSS/hidden state only. Terminal attach/create is an explicit user
- * action; the server owns reuse and target selection, and an unknown remote
- * status fails closed without creating a local shell.
- */
 
 export interface UtilitySidebarProps {
   pane: WorkspacePane;
@@ -20,9 +17,12 @@ export interface UtilitySidebarProps {
   store: TerminalStore;
   runtime: TerminalRuntime;
   onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
-  onRetain?: (paneId: string) => void;
+  onRetain?: (identity: TerminalIdentity) => void;
   onToast?: (text: string) => void;
   evictedIds?: readonly string[];
+  retention?: TerminalRetention;
+  stageVisible?: boolean;
+  onLeave?: () => void;
   /** Mobile per-Pi Chat | Files | Term selection from the shell. */
   mobileView?: "chat" | "files" | "term";
 }
@@ -37,6 +37,34 @@ function hostFor(pane: WorkspacePane): string | "unknown" {
   if (remote.kind === "local") return "local";
   if (remote.kind === "remote") return remote.host;
   return "unknown";
+}
+
+function isPureTerminal(pane: WorkspacePane): boolean {
+  return pane.kind === "terminal" && pane.role === "none" && !pane.sessionPath && !pane.ownerPane && pane.agentKind !== "pi";
+}
+
+/** Exact remote host evidence only; unknown evidence never counts as local. */
+function candidateHost(pane: WorkspacePane): string | "local" | "unknown" {
+  const loose = pane as unknown as { host?: unknown; remote?: unknown };
+  if ("remote" in loose) {
+    const remote = isRecord(loose.remote) ? loose.remote : undefined;
+    if (remote?.kind === "local") return "local";
+    if (remote?.kind === "remote" && typeof remote.host === "string" && remote.host.length > 0 && remote.host !== "local") return remote.host;
+    return "unknown";
+  }
+  if ("host" in loose) {
+    if (typeof loose.host === "string" && loose.host.length > 0) return loose.host === "local" ? "local" : loose.host;
+    return "unknown";
+  }
+  return "local";
+}
+
+function exactRemoteTerminal(payload: WorkspacePayload, target: WorkspacePane, host: string): WorkspacePane | undefined {
+  return payload.panes.find((candidate) => {
+    if (!isPureTerminal(candidate)) return false;
+    if (candidate.workspaceId !== target.workspaceId || candidate.cwd !== target.cwd) return false;
+    return candidateHost(candidate) === host;
+  });
 }
 
 async function refusalReason(response: { status: number; json: () => Promise<unknown> }): Promise<string> {
@@ -60,32 +88,94 @@ export function UtilitySidebar({
   onRetain,
   onToast,
   evictedIds = [],
+  retention,
+  stageVisible = true,
+  onLeave,
   mobileView,
 }: UtilitySidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<"files" | "terminal">("files");
   const [filesActivated, setFilesActivated] = useState(false);
-  const [terminalPane, setTerminalPane] = useState<WorkspacePane | null>(null);
+  const [terminalIdentity, setTerminalIdentity] = useState<TerminalIdentity | null>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [width, setWidth] = useState<"narrow" | "wide">("narrow");
+  const [wideViewport, setWideViewport] = useState(false);
   const creatingRef = useRef(false);
   const mobileTermStartedRef = useRef(false);
+  const selectionGenRef = useRef(0);
+  const ownerKeyRef = useRef(terminalKey(terminalIdentityFromPane(pane)));
 
   const mobileFiles = mobileView === "files";
   const mobileTerm = mobileView === "term";
-  const effectiveExpanded = expanded || mobileFiles || mobileTerm;
+  const effectiveExpanded = stageVisible && expanded;
   const effectiveTab: "files" | "terminal" = mobileTerm ? "terminal" : mobileFiles ? "files" : tab;
+  const split = wideViewport && width === "wide" && effectiveExpanded;
+
+  // Wide viewport tracking.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1600px)");
+    const update = () => setWideViewport(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
+    if (mobileFiles || mobileTerm) setExpanded(true);
     if (mobileFiles) setFilesActivated(true);
-  }, [mobileFiles]);
+  }, [mobileFiles, mobileTerm]);
+
+  // Owner change: clear selection and reset lazy attach flags.
+  useEffect(() => {
+    const ownerKey = terminalKey(terminalIdentityFromPane(pane));
+    if (ownerKeyRef.current !== ownerKey) {
+      ownerKeyRef.current = ownerKey;
+      selectionGenRef.current++;
+      setTerminalIdentity(null);
+      setError(null);
+      creatingRef.current = false;
+      mobileTermStartedRef.current = false;
+    }
+  }, [pane]);
+
+  // Payload reconciliation: derive the current pane from payload; removal
+  // clears selection, disposes the old identity, and resets lazy flags.
+  const terminalPane = terminalIdentity
+    ? payload.panes.find((p) => terminalKey(terminalIdentityFromPane(p)) === terminalKey(terminalIdentity)) ?? null
+    : null;
+  useEffect(() => {
+    if (terminalIdentity && !terminalPane) {
+      runtime.dispose?.(terminalIdentity);
+      selectionGenRef.current++;
+      setTerminalIdentity(null);
+      setError(null);
+      creatingRef.current = false;
+      mobileTermStartedRef.current = false;
+    }
+  }, [terminalIdentity, terminalPane, runtime]);
 
   const attachTerminal = async () => {
     if (creatingRef.current || terminalPane) return;
+    const generation = ++selectionGenRef.current;
+    const ownerKey = terminalKey(terminalIdentityFromPane(pane));
     const host = hostFor(pane);
     if (host === "unknown") {
       setError("Remote status is unknown for this pane — refusing to create a terminal.");
+      return;
+    }
+    if (host !== "local") {
+      const exact = exactRemoteTerminal(payload, pane, host);
+      if (exact) {
+        setTerminalIdentity(terminalIdentityFromPane(exact));
+        setError(null);
+        return;
+      }
+      setError(`unsupported_host: host ${host} is not supported by the local herdr endpoint`);
       return;
     }
     creatingRef.current = true;
@@ -98,29 +188,34 @@ export function UtilitySidebar({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workspaceId: pane.workspaceId, cwd: pane.cwd, label: "Terminal", host }),
       });
+      if (selectionGenRef.current !== generation || terminalKey(terminalIdentityFromPane(pane)) !== ownerKey) return;
       if (!response.ok) {
         setError(await refusalReason(response as { status: number; json: () => Promise<unknown> }));
         return;
       }
       let created: unknown;
       try { created = await response.json(); } catch { created = undefined; }
+      if (selectionGenRef.current !== generation || terminalKey(terminalIdentityFromPane(pane)) !== ownerKey) return;
       if (!isRecord(created) || typeof created.paneId !== "string" || created.paneId.length === 0) {
         setError("Invalid terminal create response");
         return;
       }
       const refreshed = await onRefresh?.();
+      if (selectionGenRef.current !== generation || terminalKey(terminalIdentityFromPane(pane)) !== ownerKey) return;
       const panes = refreshed && Array.isArray(refreshed.panes) ? refreshed.panes : payload.panes;
       const createdPane = panes.find((p) => p.pane === created.paneId);
       if (!createdPane) {
         setError(`Terminal ${created.paneId} is not present in the refreshed workspace`);
         return;
       }
-      setTerminalPane(createdPane);
+      setTerminalIdentity(terminalIdentityFromPane(createdPane));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Terminal create failed");
+      if (selectionGenRef.current === generation) setError(err instanceof Error ? err.message : "Terminal create failed");
     } finally {
-      creatingRef.current = false;
-      setCreating(false);
+      if (selectionGenRef.current === generation) {
+        creatingRef.current = false;
+        setCreating(false);
+      }
     }
   };
 
@@ -128,19 +223,28 @@ export function UtilitySidebar({
     if (!mobileTerm || mobileTermStartedRef.current) return;
     mobileTermStartedRef.current = true;
     void attachTerminal();
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mobileTerm]);
 
   const selectTerminal = () => {
     setTab("terminal");
     void attachTerminal();
   };
 
-  const evicted = terminalPane ? evictedIds.includes(terminalPane.pane) : false;
+  const collapse = () => {
+    setExpanded(false);
+    onLeave?.();
+  };
+
+  const effectiveRetention = retention ?? (typeof runtime.retention === "function" ? runtime.retention() : undefined);
+  const evicted = terminalPane && terminalIdentity
+    ? (effectiveRetention ? effectiveRetention.attached.includes(terminalKey(terminalIdentity)) && !effectiveRetention.retained.includes(terminalKey(terminalIdentity)) : false) || evictedIds.includes(terminalPane.pane)
+    : false;
 
   return (
     <aside
       aria-label="Utility sidebar"
-      className={`utility-sidebar ${effectiveExpanded ? "expanded" : "collapsed"} utility-${width}`}
+      className={`utility-sidebar ${effectiveExpanded ? "expanded" : "collapsed"} utility-${width}${split ? " split" : ""}`}
     >
       <div className="utility-head">
         {effectiveExpanded ? (
@@ -162,23 +266,23 @@ export function UtilitySidebar({
               </button>
             </div>
             <button type="button" aria-label="Resize utilities" onClick={() => setWidth((w) => (w === "narrow" ? "wide" : "narrow"))}>⇔</button>
-            <button type="button" aria-label="Collapse utilities" onClick={() => setExpanded(false)}>▸</button>
+            <button type="button" aria-label="Collapse utilities" onClick={collapse}>▸</button>
           </>
         ) : (
           <button type="button" aria-label="Expand utilities" onClick={() => setExpanded(true)}>▤</button>
         )}
       </div>
       <div className="utility-panels" hidden={!effectiveExpanded}>
-          <div className="utility-panel utility-files" hidden={effectiveTab !== "files"}>
+          <div className="utility-panel utility-files" hidden={!split && effectiveTab !== "files"} inert={!split && effectiveTab !== "files"}>
             <FileTree pane={pane} active={effectiveExpanded && filesActivated} />
           </div>
-          <div className="utility-panel utility-terminal" hidden={effectiveTab !== "terminal"}>
+          <div className="utility-panel utility-terminal" hidden={!split && effectiveTab !== "terminal"} inert={!split && effectiveTab !== "terminal"}>
             {error && <p role="alert">{error}</p>}
             {creating && <p role="status">Creating terminal…</p>}
-            {terminalPane && evicted && (
+            {terminalPane && evicted && terminalIdentity && (
               <div className="terminal-evicted">
                 <p>Terminal {terminalPane.pane} was evicted to keep at most 4 terminals alive.</p>
-                <button type="button" onClick={() => onRetain?.(terminalPane.pane)}>Re-retain terminal</button>
+                <button type="button" onClick={() => onRetain?.(terminalIdentity)}>Re-retain terminal</button>
               </div>
             )}
             {terminalPane && !evicted && (
@@ -186,8 +290,8 @@ export function UtilitySidebar({
                 pane={terminalPane}
                 store={store}
                 runtime={runtime}
-                active={effectiveExpanded && effectiveTab === "terminal"}
-                onEscape={() => setExpanded(false)}
+                active={effectiveExpanded && (split || effectiveTab === "terminal")}
+                onEscape={collapse}
                 onToast={onToast}
               />
             )}

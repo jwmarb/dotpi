@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import type { CompletionItem } from "../completion";
+import { useStageVisibility } from "./stage-visibility";
 
 export interface SlashCompletionProps {
   anchorRef: RefObject<HTMLTextAreaElement | null>;
@@ -12,8 +13,9 @@ export interface SlashCompletionProps {
 }
 
 export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexChange, onSelect, onClose }: SlashCompletionProps) {
+  const { visible, stageKey } = useStageVisibility();
   const [rect, setRect] = useState<{ top: number; left: number; width: number } | null>(null);
-  useEffect(() => { const r = anchorRef.current?.getBoundingClientRect(); if (r) setRect({ top: r.top, left: r.left, width: r.width }); }, [anchorRef]);
+  useEffect(() => { if (!visible) return; const r = anchorRef.current?.getBoundingClientRect(); if (r) setRect({ top: r.top, left: r.left, width: r.width }); }, [anchorRef, visible]);
   const baseId = useId().replace(/[^a-zA-Z0-9]/g, "");
   const listboxId = `${baseId}-listbox`;
   const clampedActiveIndex = items.length > 0 ? Math.min(Math.max(activeIndex, 0), items.length - 1) : 0;
@@ -26,6 +28,7 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
 
   // Keep aria-activedescendant / aria-controls on the anchored textarea only while open.
   useEffect(() => {
+    if (!visible) return;
     const anchor = anchorRef.current;
     if (!anchor || items.length === 0) return;
     const clamped = clampedActiveIndex;
@@ -37,9 +40,10 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
       anchor.removeAttribute("aria-controls");
       anchor.removeAttribute("aria-haspopup");
     };
-  }, [anchorRef, activeIndex, items, baseId, listboxId]);
+  }, [anchorRef, activeIndex, items, baseId, listboxId, visible]);
 
   useEffect(() => {
+    if (!visible) return;
     const anchor = anchorRef.current;
     if (!anchor) return;
     const handler = (event: KeyboardEvent) => {
@@ -71,9 +75,9 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
     };
     anchor.addEventListener("keydown", handler);
     return () => anchor.removeEventListener("keydown", handler);
-  }, [anchorRef]);
+  }, [anchorRef, visible]);
 
-  if (items.length === 0 || typeof document === "undefined") return null;
+  if (!visible || items.length === 0 || typeof document === "undefined") return null;
   const top = rect?.top ?? 0;
   const left = rect?.left ?? 0;
   const width = rect?.width ?? 0;
@@ -88,6 +92,7 @@ export function SlashCompletion({ anchorRef, items, activeIndex, onActiveIndexCh
     <div
       id={listboxId}
       role="listbox"
+      data-stage-key={stageKey || undefined}
       aria-label="Slash completion"
       style={style}
     >

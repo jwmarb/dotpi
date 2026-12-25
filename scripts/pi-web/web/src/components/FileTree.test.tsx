@@ -87,4 +87,49 @@ describe("FileTree", () => {
     rerender(<FileTree pane={pane()} active />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
   });
+  test("cwd/identity change clears state and only new root is requested; stale promises cannot repopulate", async () => {
+    const resolvers: Array<() => void> = [];
+    let calls = 0;
+    const fetchMock = vi.fn((url: string) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => { resolvers.push(() => resolve({ ok: true, status: 200, json: async () => ({ root: "old", entries: [{ name: "old.txt", path: "old.txt", isDirectory: false }] }) })); });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ root: "new", entries: [{ name: "new.txt", path: "new.txt", isDirectory: false }] }) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<FileTree pane={pane()} />);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    rerender(<FileTree pane={pane({ cwd: "C:\\Users\\diept\\other", tabId: "w5:t2" })} />);
+    await waitFor(() => expect(screen.getByText("new.txt")).toBeInTheDocument());
+    expect(screen.queryByText("old.txt")).not.toBeInTheDocument();
+    // Resolve the stale old-root promise after the new root response.
+    resolvers[0]?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("new.txt")).toBeInTheDocument();
+    expect(screen.queryByText("old.txt")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.map((c: any) => c[0])).toEqual(["/api/files/list?pane=w5%3Ap1&path=", "/api/files/list?pane=w5%3Ap1&path="]);
+  });
+
+  test("identity change while inactive makes no request until activation", async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ root: "x", entries: [] }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<FileTree pane={pane()} active={false} />);
+    rerender(<FileTree pane={pane({ cwd: "C:\\Users\\diept\\other" })} active={false} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender(<FileTree pane={pane({ cwd: "C:\\Users\\diept\\other" })} active />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  });
+
+  test("same identity does not reload", async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ root: "x", entries: [] }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<FileTree pane={pane()} />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    rerender(<FileTree pane={pane()} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1,6 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { WorkspacePane } from "../types";
-import type { TerminalOutputDelta, TerminalRuntime, TerminalStore } from "../terminal-store";
+import {
+  terminalIdentityFromPane,
+  terminalKey,
+  type TerminalIdentity,
+  type TerminalOutputDelta,
+  type TerminalReadError,
+  type TerminalRuntime,
+  type TerminalStore,
+} from "../terminal-store";
 
 export interface TerminalPaneProps {
   pane: WorkspacePane;
@@ -43,11 +51,26 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
   const disposedRef = useRef(false);
   const cleanupRef = useRef<(() => void) | null>(null);
   const paneId = pane.pane;
+  const identity: TerminalIdentity = terminalIdentityFromPane(pane);
+  const key = terminalKey(identity);
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const prevActiveRef = useRef(false);
+  const [readError, setReadError] = useState<string | null>(null);
 
-  // Active only refreshes LRU recency; it never tears down the effect.
+  // Recency only; activation (false -> true) is a separate intentional read.
   useEffect(() => {
-    if (active) runtime.retain(paneId);
-  }, [active, paneId, runtime]);
+    if (active) runtime.retain?.(identity);
+  }, [active, key, runtime]);
+
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      runtime.activate?.(identity);
+    }
+    prevActiveRef.current = !!active;
+  }, [active, key, runtime]);
 
   useEffect(() => {
     if (evicted) {
@@ -59,6 +82,7 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
 
   useEffect(() => {
     disposedRef.current = false;
+    setReadError(null);
     let cancelled = false;
     let detach: (() => void) | null = null;
     let term: any = null;
@@ -86,26 +110,30 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
         try { term.loadAddon?.(fit); } catch { /* ignore */ }
         term.open(containerRef.current);
         try { fit.fit?.(); } catch { /* jsdom / hidden */ }
-        const snapshot = store.snapshot(paneId);
+        const snapshot = store.snapshot(key);
         if (snapshot) term.write(snapshot);
-        detach = runtime.attach(paneId, (delta: TerminalOutputDelta) => {
+        detach = runtime.attach(identity, (delta: TerminalOutputDelta) => {
           if (cancelled || disposedRef.current) return;
+          setReadError(null);
           if (delta.reset) {
             try { term.reset(); } catch { /* ignore */ }
           }
           term.write(delta.text);
+        }, (error: TerminalReadError) => {
+          if (cancelled || disposedRef.current) return;
+          setReadError(error?.message ?? "Terminal read failed");
         });
         term.onData((data: string) => {
           if (data === "\r" || data === "\r\n") {
-            void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToast);
+            void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToastRef.current);
           } else if (data) {
-            void postTerminalInput(paneId, { pane: paneId, text: data }, onToast);
+            void postTerminalInput(paneId, { pane: paneId, text: data }, onToastRef.current);
           }
         });
         term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
           if (event.ctrlKey && event.shiftKey && (event.key === "Escape" || event.key === "Esc")) {
             event.preventDefault();
-            onEscape();
+            onEscapeRef.current();
             return false;
           }
           return true;
@@ -120,9 +148,10 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
       cleanupRef.current = null;
       cleanup();
     };
-    // Identity includes sessionPath: a remapped pane is a new generation.
+    // Identity key includes workspace/tab/cwd: a remapped pane is a new
+    // generation. active/onEscape/onToast are handled via refs/separate effects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paneId, pane.sessionPath]);
+  }, [key]);
 
   return (
     <section aria-label="Terminal pane" className="terminal-pane">
@@ -130,9 +159,15 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
         <h2>{pane.label || pane.name || pane.pane}</h2>
         <p><span aria-label={`Status: ${pane.status}`}>{pane.status}</span></p>
       </header>
+      {readError && (
+        <div role="alert" className="terminal-read-error">
+          <p>{readError}</p>
+          <button type="button" onClick={() => { setReadError(null); runtime.retry?.(identity); }}>Retry terminal read</button>
+        </div>
+      )}
       <div ref={containerRef} aria-label="Terminal canvas" className="terminal-canvas" />
       <div className="terminal-touch" aria-label="Terminal touch controls">
-        <button type="button" onClick={() => void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToast)}>Enter</button>
+        <button type="button" onClick={() => void postTerminalInput(paneId, { pane: paneId, keys: ["enter"] }, onToastRef.current)}>Enter</button>
         <button type="button" onClick={onEscape}>Leave terminal</button>
       </div>
     </section>

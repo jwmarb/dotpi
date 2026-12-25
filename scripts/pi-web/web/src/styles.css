@@ -1,3 +1,4 @@
+@import "../node_modules/@xterm/xterm/css/xterm.css";
 @import "../assets/themes.css";
 
 /* Mobile-first shell: 100dvh, no horizontal overflow, >=44px targets,
@@ -47,7 +48,9 @@ textarea {
 
 .workspace-shell {
   height: var(--app-height, 100dvh);
-  min-height: 100dvh;
+  min-height: 0;
+  position: relative;
+  top: var(--app-offset-top, 0px);
   display: flex;
   flex-direction: column;
 }
@@ -512,7 +515,10 @@ textarea {
     grid-template-columns: 1fr 1fr;
     gap: 0.5rem;
   }
-  .utility-sidebar.utility-wide .utility-panel[hidden] {
+  .utility-sidebar.utility-wide.split .utility-panel {
+    display: block;
+  }
+  .utility-sidebar.utility-wide:not(.split) .utility-panel[hidden] {
     display: none;
   }
 }

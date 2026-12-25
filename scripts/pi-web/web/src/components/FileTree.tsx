@@ -47,25 +47,42 @@ export function FileTree({ pane, active = true }: { pane: WorkspacePane; active?
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ path: string; text: string; truncated: boolean } | null>(null);
   const generationRef = useRef(0);
+  const identityKey = `${pane.pane}\0${pane.workspaceId}\0${pane.tabId}\0${pane.sessionPath}\0${pane.cwd}\0${pane.kind}`;
+  const prevKeyRef = useRef<string | null>(null);
+  const keyRef = useRef(identityKey);
+  keyRef.current = identityKey;
+  // On identity change, invalidate immediately: clear root-owned state and
+  // bump the generation so in-flight list/read responses cannot commit.
+  useEffect(() => {
+    if (prevKeyRef.current === identityKey) return;
+    prevKeyRef.current = identityKey;
+    generationRef.current++;
+    setCurrentPath("");
+    setEntries([]);
+    setPreview(null);
+    setError(null);
+  }, [identityKey]);
 
   useEffect(() => {
     if (!active) return;
     const generation = ++generationRef.current;
+    const keyAtStart = identityKey;
     void (async () => {
       const result = await fetchJson(`/api/files/list?pane=${encodeURIComponent(pane.pane)}&path=${encodeURIComponent(currentPath)}`);
-      if (generationRef.current !== generation) return;
+      if (generationRef.current !== generation || keyRef.current !== keyAtStart) return;
       if (!result.ok) { setError(result.message); setEntries([]); return; }
       if (!isRecord(result.data) || !Array.isArray(result.data.entries)) { setError("Invalid file list response"); setEntries([]); return; }
       const valid = (result.data.entries as unknown[]).filter((e): e is FileEntry => isRecord(e) && typeof e.name === "string" && typeof e.path === "string" && typeof e.isDirectory === "boolean");
       setError(null);
       setEntries(valid);
     })();
-  }, [pane.pane, currentPath, active]);
+  }, [identityKey, currentPath, active]);
 
   const openFile = async (path: string) => {
     const generation = ++generationRef.current;
+    const keyAtStart = identityKey;
     const result = await fetchJson(`/api/files/read?pane=${encodeURIComponent(pane.pane)}&path=${encodeURIComponent(path)}`);
-    if (generationRef.current !== generation) return;
+    if (generationRef.current !== generation || keyRef.current !== keyAtStart) return;
     if (!result.ok) { setError(result.message); return; }
     if (!isRecord(result.data) || typeof result.data.text !== "string" || typeof result.data.truncated !== "boolean" || typeof result.data.path !== "string") {
       setError("Invalid file read response");

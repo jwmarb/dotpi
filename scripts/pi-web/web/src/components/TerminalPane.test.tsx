@@ -2,7 +2,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { WorkspacePane } from "../types";
-import { createTerminalStore } from "../terminal-store";
+import { createTerminalStore, terminalIdentityFromPane, terminalKey } from "../terminal-store";
 import { TerminalPane } from "./TerminalPane";
 
 const xtermMocks = vi.hoisted(() => {
@@ -51,7 +51,8 @@ function pane(overrides: Partial<WorkspacePane> = {}): WorkspacePane {
 
 function makeRuntime() {
   const writers = new Map<string, ((d: any) => void)[]>();
-  const attach = vi.fn((paneId: string, writer: (d: any) => void) => {
+  const attach = vi.fn((identity: any, writer: (d: any) => void, _onError?: any) => {
+    const paneId = typeof identity === "string" ? identity : identity.paneId;
     const list = writers.get(paneId) ?? [];
     list.push(writer); writers.set(paneId, list);
     return () => {
@@ -62,7 +63,11 @@ function makeRuntime() {
   return {
     attach,
     retain: vi.fn(),
+    activate: vi.fn(),
+    reattach: vi.fn(),
+    retry: vi.fn(),
     dispose: vi.fn(),
+    retention: vi.fn(() => ({ retained: [], attached: [], evicted: [] })),
     emit: (delta: any) => { for (const w of writers.get(delta.pane) ?? []) w(delta); },
   };
 }
@@ -76,8 +81,8 @@ afterEach(() => {
 describe("TerminalPane", () => {
   test("printable input posts exactly {pane,text} and Enter posts exactly {pane,keys:[enter]}", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
-    store.apply({ pane: "w5:p61", text: "seed", reset: true });
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    store.apply(terminalKey(terminalIdentityFromPane(pane())), { pane: "w5:p61", text: "seed", reset: true });
     const runtime = makeRuntime();
     const fetchMock = vi.fn(async (_url: string, _init?: any) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
     vi.stubGlobal("fetch", fetchMock);
@@ -96,7 +101,7 @@ describe("TerminalPane", () => {
 
   test("touch Enter sends enter keys and Leave terminal calls onEscape", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     const fetchMock = vi.fn(async (_url: string, _init?: any) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
     vi.stubGlobal("fetch", fetchMock);
@@ -113,7 +118,7 @@ describe("TerminalPane", () => {
 
   test("Ctrl+Shift+Esc calls onEscape without any terminal-input request", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     const fetchMock = vi.fn(async (_url: string, _init?: any) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
     vi.stubGlobal("fetch", fetchMock);
@@ -130,7 +135,7 @@ describe("TerminalPane", () => {
 
   test("hiding via active change does not dispose; unmount disposes", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
     const { rerender, unmount } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} active onEscape={vi.fn()} />);
@@ -138,14 +143,15 @@ describe("TerminalPane", () => {
     const term = xtermMocks.instances[0]!;
     rerender(<TerminalPane pane={pane()} store={store} runtime={runtime as any} active={false} onEscape={vi.fn()} />);
     expect(term.disposed).toBe(false);
-    expect(runtime.retain).toHaveBeenCalledWith("w5:p61");
+    expect(runtime.retain).toHaveBeenCalledWith(expect.objectContaining({ paneId: "w5:p61" }));
+    expect(runtime.activate).toHaveBeenCalledTimes(1);
     unmount();
     expect(term.disposed).toBe(true);
   });
 
   test("evicted prop disposes xterm", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
     const { rerender } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
@@ -157,7 +163,7 @@ describe("TerminalPane", () => {
 
   test("runtime deltas write/reset and never enter an aria-live region", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
     render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
@@ -173,7 +179,7 @@ describe("TerminalPane", () => {
 
   test("non-2xx input refusal reason is parsed locally and toasted", async () => {
     const store = createTerminalStore(4);
-    store.retain("w5:p61");
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
     const runtime = makeRuntime();
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 422, json: async () => ({ error: "lease-held", reason: "pane w5:p61 is leased" }) })));
     const onToast = vi.fn();
@@ -182,4 +188,53 @@ describe("TerminalPane", () => {
     xtermMocks.instances[0]!.dataHandler!("x");
     await waitFor(() => expect(onToast).toHaveBeenCalledWith("pane w5:p61 is leased"));
   });
+
+  test("remap by workspace/tab/cwd disposes old generation and attaches new identity", async () => {
+    const store = createTerminalStore(4);
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    const { rerender } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const first = xtermMocks.instances[0]!;
+    rerender(<TerminalPane pane={pane({ cwd: "C:\\Users\\diept\\other" })} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(first.disposed).toBe(true));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(2));
+    expect(runtime.attach).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: "C:\\Users\\diept\\other" }), expect.any(Function), expect.any(Function));
+  });
+
+  test("active false->true calls activate once; active-only change does not tear down", async () => {
+    const store = createTerminalStore(4);
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    const { rerender } = render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} active={false} onEscape={vi.fn()} />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const term = xtermMocks.instances[0]!;
+    expect(runtime.activate).not.toHaveBeenCalled();
+    rerender(<TerminalPane pane={pane()} store={store} runtime={runtime as any} active onEscape={vi.fn()} />);
+    expect(runtime.activate).toHaveBeenCalledTimes(1);
+    expect(term.disposed).toBe(false);
+    expect(xtermMocks.instances).toHaveLength(1);
+  });
+
+  test("read refusal shows inline alert and Retry starts exactly one new read", async () => {
+    const store = createTerminalStore(4);
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    const runtime = makeRuntime();
+    // Simulate runtime delivering a parsed read error via onError.
+    const origAttach = runtime.attach;
+    runtime.attach = vi.fn((identity: any, writer: any, onError: any) => {
+      onError?.({ message: "unsupported_host: host eagle.lan is not supported", code: "unsupported_host", status: 422 });
+      return origAttach(identity, writer, onError);
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/host eagle\.lan is not supported/));
+    await userEvent.click(screen.getByRole("button", { name: /retry terminal read/i }));
+    expect(runtime.retry).toHaveBeenCalledTimes(1);
+    expect(runtime.retry).toHaveBeenCalledWith(expect.objectContaining({ paneId: "w5:p61" }));
+  });
+
+
 });
