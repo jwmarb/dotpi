@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, openEventStream } from "../api";
 import { applyTranscriptDelta, initialTranscriptState, setTranscriptFollow, type TranscriptDelta, type TranscriptEntry, type TranscriptState } from "../stream";
 import type { WorkspacePane } from "../types";
+import { Composer } from "./Composer";
 import { Transcript } from "./Transcript";
 
 /**
@@ -379,6 +380,7 @@ export function ChatPane({ pane }: { pane: WorkspacePane }) {
         compaction={state.compaction}
         beforeWindow={state.beforeWindow}
       />
+      <Composer key={`${pane.pane}:${pane.sessionPath}`} row={pane} transcriptPending={state.pending} entries={state.transcript.entries} onTranscriptRefresh={() => retryRef.current()} />
     </section>
   );
 }

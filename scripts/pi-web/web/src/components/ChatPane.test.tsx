@@ -476,3 +476,129 @@ describe("PaneStage kind authority", () => {
     expect(screen.getByLabelText("Unknown pane")).toBeInTheDocument();
   });
 });
+
+const workingControlsForChat = {
+  ...controls,
+  prompt: { allowed: false, reason: "the composer is busy mid-run — steer a follow-up instead, or abort the turn" },
+  abort: { allowed: true, reason: "interrupt the current turn (Esc = app.interrupt)" },
+  model: { allowed: false, reason: "model switch is disabled mid-run — the composer is busy" },
+  thinking: { allowed: false, reason: "thinking switch is disabled mid-run" },
+};
+function workingRow(overrides: Partial<WorkspacePane> = {}): WorkspacePane {
+  return pane({ status: "working", controls: workingControlsForChat, ...overrides });
+}
+
+describe("ChatPane + Composer integration", () => {
+  test("refused control shows exact 409 reason, local workspace refresh updates only composer controls, transcript unchanged", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let transcriptCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/transcript")) { transcriptCalls++; return { ok: true, status: 200, json: async () => transcriptPayload }; }
+      if (url === "/api/prompt") return { ok: false, status: 409, json: async () => ({ error: "control-not-allowed", control: "prompt", reason: "the composer is busy mid-run — steer a follow-up instead, or abort the turn" }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => ({ panes: [workingRow()] }) };
+      return { ok: false, status: 404, json: async () => ({ error: "not-found" }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText("Prompt"), "hello");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => expect(screen.getAllByText("the composer is busy mid-run — steer a follow-up instead, or abort the turn").length).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^abort$/i })).not.toBeDisabled());
+    expect(screen.getAllByText("hello").length).toBeGreaterThanOrEqual(1);
+    // The only alert is the composer's local control error; the transcript error stays null.
+    expect(transcriptCalls).toBe(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  test("success stale-control refresh uses exact identity only, no extra EventSource or transcript fetch", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let transcriptCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/transcript")) { transcriptCalls++; return { ok: true, status: 200, json: async () => transcriptPayload }; }
+      if (url === "/api/prompt") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => ({ panes: [
+        pane({ pane: "w5:p2", sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\other.jsonl" }),
+        workingRow({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\different.jsonl" }),
+        workingRow(),
+      ] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText("Prompt"), "hi");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^abort$/i })).not.toBeDisabled());
+    expect(screen.getByRole("button", { name: /^send$/i })).toBeDisabled();
+    expect(transcriptCalls).toBe(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  test("no-match workspace refresh preserves composer controls and transcript", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/transcript")) return { ok: true, status: 200, json: async () => transcriptPayload };
+      if (url === "/api/prompt") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === "/api/workspaces") return { ok: true, status: 200, json: async () => ({ panes: [pane({ pane: "w5:p2", sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\other.jsonl" })] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText("Prompt"), "hi");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/workspaces", expect.anything()));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("button", { name: /^abort$/i })).toBeDisabled();
+    expect(screen.queryByText("the composer is busy mid-run — steer a follow-up instead, or abort the turn")).not.toBeInTheDocument();
+    expect(screen.getByText("hello")).toBeInTheDocument();
+  });
+
+  test("deferred old-identity workspace response after sessionPath change is discarded", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const workspaceDeferred = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let transcriptCalls = 0;
+    const newPayload = payloadWith([{ kind: "message", ts: "t", id: "n1", role: "user", text: "new-session" }]);
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.startsWith("/api/transcript")) {
+        transcriptCalls++;
+        return Promise.resolve({ ok: true, status: 200, json: async () => transcriptCalls === 1 ? transcriptPayload : newPayload });
+      }
+      if (url === "/api/prompt") return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+      if (url === "/api/workspaces") return workspaceDeferred.promise;
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    }));
+    const { rerender } = render(<ChatPane pane={pane()} />);
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText("Prompt"), "hi");
+    await userEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await new Promise((r) => setTimeout(r, 20));
+    rerender(<ChatPane pane={pane({ sessionPath: "C:\\Users\\diept\\.pi\\agent\\sessions\\y.jsonl" })} />);
+    await waitFor(() => expect(screen.getByText("new-session")).toBeInTheDocument());
+    workspaceDeferred.resolve({ ok: true, status: 200, json: async () => ({ panes: [workingRow()] }) });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByRole("button", { name: /^abort$/i })).toBeDisabled();
+    expect(screen.queryByText("hello")).not.toBeInTheDocument();
+  });
+
+  test("composer open during deferred snapshot: catalog activity does not alter delta ordering", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const initial = deferred<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let transcriptCalls = 0;
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.startsWith("/api/transcript")) { transcriptCalls++; return initial.promise; }
+      if (url === "/api/catalog/completions") return Promise.resolve({ ok: true, status: 200, json: async () => ({ commands: [{ kind: "command", name: "fake", description: "Fake", insertText: "/fake " }], skills: [] }) });
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    }));
+    render(<ChatPane pane={pane()} />);
+    FakeEventSource.instances[0]!.emit("transcript.delta", { pane: "w5:p1", kind: "append", entries: [{ kind: "message", ts: "t", id: "e3", role: "user", text: "streamed-early" }], reset: false });
+    await userEvent.type(screen.getByLabelText("Prompt"), "/f");
+    await waitFor(() => expect(screen.getByRole("listbox")).toBeInTheDocument());
+    initial.resolve({ ok: true, status: 200, json: async () => transcriptPayload });
+    await waitFor(() => expect(screen.getByText("hello")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("streamed-early")).toBeInTheDocument());
+    expect(document.body.innerHTML.indexOf("hello")).toBeLessThan(document.body.innerHTML.indexOf("streamed-early"));
+    expect(transcriptCalls).toBe(1);
+  });
+});
