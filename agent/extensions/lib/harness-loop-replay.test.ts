@@ -15,7 +15,7 @@
  * Run from the repo root: `bun test agent/extensions/lib/harness-loop-replay.test.ts`
  */
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -834,6 +834,22 @@ describe("piProposer", () => {
 			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = saved;
 		}
+	});
+
+	test("piProposer: a newly written session with an older mtime is still attributed", async () => {
+		const liveDir = mkdtempSync(join(tmpdir(), "t8-mtime-"));
+		const spawn: SpawnPi = async () => {
+			const file = writeSession(join(liveDir, "sessions"), "proj", "child.jsonl", [
+				sessionRecord("2026-12-01T00:00:00.000Z", "/p", "s1"),
+				userMsg("2026-12-01T00:00:00.500Z", "edit the live tree"),
+				costedUsageMsg("2026-12-01T00:00:02.000Z", 0.02),
+			]);
+			const old = new Date(Date.now() - 1000);
+			utimesSync(file, old, old);
+			return { stdout: "MECHANISM: m\n", stderr: "", code: 0, killed: false };
+		};
+		const res = await piProposer({ spawn, liveAgentDir: liveDir, launch: HERMETIC_LAUNCH })(PROPOSER_REQ());
+		expect(res.cost).toBe(0.02);
 	});
 
 
