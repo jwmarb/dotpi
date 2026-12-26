@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { inertBackground } from "./modal-layer";
 
 /**
  * Read-only Kanban slide-over. Consumes the daemon's Task 8 projection
@@ -109,15 +111,48 @@ export function KanbanOverlay({ workspaceId, open, onClose }: KanbanOverlayProps
     return () => { cancelled = true; };
   }, [workspaceId, open]);
 
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const dialog = dialogRef.current;
+    const release = dialog ? inertBackground(dialog) : null;
+    closeButtonRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === "Escape") { event.preventDefault(); onCloseRef.current(); return; }
+      if (event.key !== "Tab") return;
+      const target = dialogRef.current;
+      if (!target) return;
+      const focusables = Array.from(target.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+        .filter((el) => el.getAttribute("tabindex") !== "-1");
+      if (focusables.length === 0) { event.preventDefault(); closeButtonRef.current?.focus(); return; }
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || !target.contains(active)) { event.preventDefault(); focusables[0]?.focus(); return; }
+      const idx = focusables.indexOf(active);
+      if (!event.shiftKey && idx === focusables.length - 1) { event.preventDefault(); focusables[0]?.focus(); }
+      else if (event.shiftKey && idx === 0) { event.preventDefault(); focusables[focusables.length - 1]?.focus(); }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      release?.();
+      if (previous?.isConnected && previous !== document.body) previous.focus();
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const cards = projection?.state?.cards ?? [];
 
-  return (
-    <aside aria-label="Kanban board" className="kanban-overlay">
+  const dialog = (
+    <aside ref={dialogRef} role="dialog" aria-modal="true" aria-label="Kanban board" className="kanban-overlay">
       <header className="kanban-head">
         <h2>Kanban</h2>
-        <button type="button" aria-label="Close Kanban" onClick={onClose}>✕</button>
+        <button ref={closeButtonRef} type="button" aria-label="Close Kanban" onClick={onClose}>✕</button>
       </header>
       {loading && <p role="status">Loading Kanban…</p>}
       {error && <p role="alert">{error}</p>}
@@ -136,7 +171,7 @@ export function KanbanOverlay({ workspaceId, open, onClose }: KanbanOverlayProps
                 ) : (
                   <ul>
                     {inColumn.map((card) => (
-                      <li key={card.id}>
+                      <li key={card.id} className="kanban-card">
                         <span className="kanban-card-id">{card.id}</span>
                         <span className="kanban-card-title">{card.title}</span>
                         {card.note && <span className="kanban-card-note">{card.note}</span>}
@@ -152,4 +187,6 @@ export function KanbanOverlay({ workspaceId, open, onClose }: KanbanOverlayProps
       )}
     </aside>
   );
+  // Body portal: the overlay must not be inerted by the app root it sits in.
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }

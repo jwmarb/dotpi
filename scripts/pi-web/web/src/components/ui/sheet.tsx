@@ -1,4 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { inertBackground } from "../modal-layer";
 import { useStageVisibility } from "../stage-visibility";
 
 export interface SheetProps {
@@ -8,8 +10,6 @@ export interface SheetProps {
   children: ReactNode;
 }
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 export function Sheet({ open, onClose, title, children }: SheetProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -17,70 +17,103 @@ export function Sheet({ open, onClose, title, children }: SheetProps) {
   const { visible } = useStageVisibility();
   const effectiveOpen = open && visible;
 
+  // Capture the focused element during render (before Radix's focus effect
+  // runs) so a hidden-stage close can fall back to #main-content, matching
+  // the previous hand-rolled behaviour.
+  const wasOpenRef = useRef(false);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  if (effectiveOpen && !wasOpenRef.current) {
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement && document.activeElement !== panelRef.current
+        ? document.activeElement
+        : null;
+  }
+  wasOpenRef.current = effectiveOpen;
+
+  // Background inertness while open (Radix owns the focus trap + Escape),
+  // refcounted/preserved via the shared modal-layer helper so overlapping
+  // overlays do not clobber each other's inert state.
   useEffect(() => {
     if (!effectiveOpen) return;
     const panel = panelRef.current;
     if (!panel) return;
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    // Background inertness: everything outside the dialog is inert while open.
-    const inerted: HTMLElement[] = [];
-    for (const el of document.querySelectorAll<HTMLElement>("body *")) {
-      if (panel.contains(el) || el.contains(panel)) continue;
-      el.setAttribute("inert", "");
-      inerted.push(el);
-    }
+    const release = inertBackground(panel);
+    // Radix focuses the first focusable; the prior contract focused the
+    // panel itself so Tab starts at the Close button.
     panel.focus();
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onCloseRef.current();
-        return;
+    return () => {
+      release();
+      const prev = previouslyFocusedRef.current;
+      if (prev?.isConnected && prev.closest('[hidden]') === null && document.activeElement !== prev) {
+        prev.focus();
+      } else if (document.activeElement?.closest('[hidden]') !== null || prev?.closest('[hidden]') !== null) {
+        document.getElementById("main-content")?.focus();
       }
-      if (event.key !== "Tab") return;
-      const focusable = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      if (focusable.length === 0) {
+    };
+  }, [effectiveOpen]);
+
+  // Explicit container/edge handling for Shift+Tab. Radix's FocusScope
+  // only wraps when focus is on the first/last *tabbable* element; the
+  // panel itself is only programmatically focusable (tabindex -1), so a
+  // first Shift+Tab from the panel would walk backwards to a Radix
+  // [data-radix-focus-guard] instead of wrapping to the last control.
+  // Intercept that edge (panel, first control, or a focus guard) and
+  // wrap to the last focusable control.
+  useEffect(() => {
+    if (!effectiveOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== "Tab" || !event.shiftKey) return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      // Only the topmost (last in the DOM) active dialog owns the edge.
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== panel) return;
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )).filter((el) => el.getAttribute("tabindex") !== "-1" && !el.hasAttribute("disabled"));
+      if (focusables.length === 0) {
         event.preventDefault();
         panel.focus();
         return;
       }
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      const active = document.activeElement as HTMLElement | null;
+      const atStartEdge =
+        active === panel || active === focusables[0] || active?.hasAttribute("data-radix-focus-guard") === true;
+      if (!atStartEdge) return;
+      event.preventDefault();
+      focusables[focusables.length - 1]?.focus();
     };
-    document.addEventListener("keydown", handler);
-    return () => {
-      document.removeEventListener("keydown", handler);
-      const hiddenTarget = previouslyFocused?.closest('[hidden]') !== null;
-      for (const el of inerted) el.removeAttribute("inert");
-      if (previouslyFocused?.isConnected && !hiddenTarget) previouslyFocused.focus();
-      else document.getElementById('main-content')?.focus();
-    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [effectiveOpen]);
-
   if (!effectiveOpen) return null;
   return (
-    <div className="sheet-scrim">
-      <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        tabIndex={-1}
-        className="sheet-panel"
-      >
-        <div className="sheet-head">
-          <h2>{title}</h2>
-          <button type="button" aria-label="Close" onClick={onClose}>
-            ✕
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
+    <Dialog.Root
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        if (!next) onCloseRef.current();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="sheet-scrim" />
+        <Dialog.Content
+          ref={panelRef}
+          aria-label={title}
+          aria-modal="true"
+          className="sheet-panel"
+          onInteractOutside={(e) => e.preventDefault()}
+        >
+          <div className="sheet-head">
+            <h2>{title}</h2>
+            <Dialog.Close asChild>
+              <button type="button" aria-label="Close">
+                ✕
+              </button>
+            </Dialog.Close>
+          </div>
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

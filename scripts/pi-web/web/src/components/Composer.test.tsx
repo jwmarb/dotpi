@@ -442,4 +442,20 @@ describe("Composer controls", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(textarea.value).toBe("newer draft");
   });
+  test("Composer controls toggle expands secondary controls while Send stays primary", async () => {
+    render(<Composer row={pane()} />);
+    const toggle = screen.getByRole("button", { name: /composer controls/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.getElementById(toggle.getAttribute("aria-controls")!)).toHaveClass(/is-collapsed/);
+    expect(screen.getByRole("button", { name: /^send$/i })).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(screen.getByRole("button", { name: /^send$/i })).toHaveClass(/btn-primary/);
+    expect(screen.getByRole("button", { name: /^send$/i })).toHaveClass(/composer-send/);
+    expect(screen.getByRole("button", { name: /^send$/i }).className).not.toContain("catalog");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(document.getElementById(toggle.getAttribute("aria-controls")!)).not.toHaveClass(/is-collapsed/);
+    expect(screen.getByRole("button", { name: /^abort$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^new session$/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/thinking level/i)).toBeInTheDocument();
+  });
 });

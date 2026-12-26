@@ -70,4 +70,46 @@ describe("styles.css compatibility", () => {
     expect(wide).toMatch(/\.pi-composition\.split \.pi-chat-view[^}]*flex:\s*1/);
     expect(wide).toMatch(/\.pi-composition\.split \.utility-sidebar[^}]*flex:\s*1/);
   });
+  test("canon layer: no Card Catalog remnants, primary accent and model panel", () => {
+    expect(css).not.toContain("--catalog-");
+    expect(css).not.toContain(".catalog-");
+    expect(css).not.toContain("Card Catalog");
+    expect(css).not.toMatch(/manila|oak|guide-red/i);
+    const btnPrimary = /\.btn-primary\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(btnPrimary).toContain("var(--accent)");
+    expect(btnPrimary).toContain("var(--accent-contrast)");
+    expect(btnPrimary).not.toContain("#245bce");
+    expect(css).toMatch(/\.model-panel\s*\{[^}]*position:\s*fixed/);
+    expect(css).toMatch(/\.composer-secondary\.is-collapsed\s*\{[^}]*display:\s*none/);
+    expect(css).toContain(".rail-item");
+    expect(css).toContain(".topbar-tools");
+    expect(css).toContain(".chat-header");
+    expect(css).toContain(".utility-shell-entry");
+    expect(css).toContain(".terminal-enlarge");
+    expect(css).toContain(".utility-sidebar.utility-enlarged");
+    expect(css).toContain('@import "../assets/themes.css"');
+    expect(css.indexOf('@import "../assets/themes.css"')).toBeLessThan(css.indexOf("/* Mobile-first shell"));
+  });
+  test("rework: chevron, mobile topbar scroll, and narrow model panel", () => {
+    expect(css).toMatch(/summary \.chevron\s*\{[^}]*display:\s*inline-block/);
+    expect(css).toMatch(/details\[open\] > summary \.chevron\s*\{[^}]*rotate\(180deg\)/);
+    expect(css).not.toMatch(/\n\.topbar\s*\{[^}]*overflow:\s*visible/);
+    expect(css).toMatch(/@media \(max-width: 767px\)\s*\{[^}]*\.topbar\s*\{[^}]*overflow-x:\s*auto/);
+    // Inline JS width/max-height must win: no layout-viewport min/max
+    // constraints on .model-panel may fight the visual-viewport sizing.
+    const modelPanel = /\.model-panel\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(modelPanel).not.toContain("min-width");
+    expect(modelPanel).not.toContain("max-width");
+    expect(modelPanel).not.toContain("max-height");
+    const btnPrimary = /\.btn-primary\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(btnPrimary).toContain("color: var(--accent-contrast)");
+    expect(css).toContain(".composer-send");
+  });
+  test("btn-primary and composer-send consume accent tokens", () => {
+    const btnPrimary = /\.btn-primary\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(btnPrimary).toContain("background: var(--accent)");
+    expect(btnPrimary).toContain("border-color: var(--accent)");
+    expect(btnPrimary).toContain("color: var(--accent-contrast)");
+    expect(css).toMatch(/\.composer-send-row \.btn-primary\s*\{[^}]*flex:\s*0 0 auto/);
+  });
 });

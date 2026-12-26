@@ -219,11 +219,11 @@ function CodeBlock({ lang, source }: { lang: string; source: string }) {
     setHighlighted(true);
   }, []);
   return (
-    <div ref={ref} data-highlighting={highlighted ? "ready" : "lazy"} style={{ margin: "0.75rem 0", border: "1px solid var(--border)", borderRadius: "var(--radius)" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", padding: "0.25rem 0.5rem", color: "var(--text-muted)", fontSize: "12px" }}>
-        <span>{lang || "text"}</span>
+    <div ref={ref} data-highlighting={highlighted ? "ready" : "lazy"} className="codeblock">
+      <div className="codeblock-head">
+        <span className="codeblock-lang">{lang || "text"}</span>
       </div>
-      <pre style={{ margin: 0, padding: "0.5rem", overflowX: "auto", fontFamily: "var(--font-mono)", fontSize: "13px" }}>
+      <pre className="codeblock-body">
         <code>{highlighted ? highlightedCode(source) : source}</code>
       </pre>
     </div>
@@ -336,6 +336,15 @@ function Markdown({ text }: { text: string }) {
 // Tool cards
 // ---------------------------------------------------------------------------
 
+// Inline SVG chevron: no unicode icon; rotates with the details open state via CSS.
+function Chevron() {
+  return (
+    <svg className="chevron" aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" focusable="false">
+      <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function diffLines(diff: string): ReactNode[] {
   const lines = diff.split(/\r?\n/);
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
@@ -357,11 +366,11 @@ function ToolCard({ call, result }: { call: ToolCallRef; result?: Extract<Transc
   const state = result ? (result.isError === true ? "error" : "done") : "pending";
   const preview = toolCallPreview(call.name, call.arguments);
   const dur = result ? formatDuration(result.durationMs) : "";
-  const stateColor = state === "pending" ? "var(--text-muted)" : state === "error" ? "var(--danger)" : "var(--success)";
   return (
-    <details className="toolcard" data-state={state} style={{ margin: "0.5rem 0", border: `1px solid ${stateColor}`, borderRadius: "var(--radius)", padding: "0.5rem" }}>
+    <details className="toolcard" data-state={state}>
       <summary aria-label={`tool call ${call.name}${preview ? `: ${preview}` : ""} — ${state === "pending" ? "running" : state === "error" ? "failed" : "completed"}`}>
-        <span className="toolcard-name" style={{ fontWeight: 700, color: stateColor }}>{call.name}</span>
+        <Chevron />
+        <span className="toolcard-name" style={{ fontWeight: 700 }}>{call.name}</span>
         {preview && <span dir="auto"> {preview}</span>}
         {dur && <span> · {dur}</span>}
       </summary>
@@ -376,8 +385,8 @@ function ToolCard({ call, result }: { call: ToolCallRef; result?: Extract<Transc
 function ToolResultRow({ entry }: { entry: Extract<TranscriptEntry, { kind: "tool_result" }> }) {
   const dur = formatDuration(entry.durationMs);
   return (
-    <details style={{ margin: "0.5rem 0", border: "1px solid var(--border)", borderRadius: "var(--radius)", padding: "0.5rem" }}>
-      <summary>{`tool result${entry.toolName ? ` · ${entry.toolName}` : ""}${dur ? ` · ${dur}` : ""}${entry.isError === true ? " · error" : ""}`}</summary>
+    <details className="toolcard" data-state={entry.isError === true ? "error" : "done"}>
+      <summary><Chevron />{`tool result${entry.toolName ? ` · ${entry.toolName}` : ""}${dur ? ` · ${dur}` : ""}${entry.isError === true ? " · error" : ""}`}</summary>
       <div dir="auto" style={{ whiteSpace: "pre-wrap" }}>{[entry.toolName, entry.content].filter((s) => typeof s === "string" && s.length > 0).join(" — ") || entry.toolCallId || ""}</div>
     </details>
   );
@@ -401,8 +410,8 @@ function ThinkingBlock({ entry }: { entry: Extract<TranscriptEntry, { kind: "mes
   const preview = thinking.replace(/\s+/g, " ").trim().slice(0, 80);
   const dur = formatDuration(entry.durationMs);
   return (
-    <details style={{ margin: "0.5rem 0" }}>
-      <summary aria-label={`thinking: ${preview || "…"}`}>thinking{preview ? ` · ${preview}` : ""}{dur ? ` · ${dur}` : ""}</summary>
+    <details className="thinking">
+      <summary aria-label={`thinking: ${preview || "…"}`}><Chevron />thinking{preview ? ` · ${preview}` : ""}{dur ? ` · ${dur}` : ""}</summary>
       <Markdown text={thinking} />
     </details>
   );

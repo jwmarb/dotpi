@@ -135,19 +135,21 @@ describe("Transcript rendering", () => {
     expect(screen.getByText("after")).toBeInTheDocument();
   });
 
-  test("pending/done/error tool cards use inline state colors", () => {
+  test("pending/done/error tool cards use standard toolcard classes, not inline state colors", () => {
     const { rerender } = render(<Transcript entries={[toolCall("c1", "bash", { command: "ls" })]} />);
     let card = document.querySelector('[data-state="pending"]') as HTMLElement;
-    expect(card.style.border).toContain("var(--text-muted)");
-    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--text-muted)");
+    expect(card.className).toContain("toolcard");
+    expect(card.className).not.toContain("catalog-toolcard");
+    expect(card.style.border).toBe("");
+    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("");
     rerender(<Transcript entries={[toolCall("c1", "bash", { command: "ls" }), toolResult("r1", "c1", { content: "ok" })]} />);
     card = document.querySelector('[data-state="done"]') as HTMLElement;
-    expect(card.style.border).toContain("var(--success)");
-    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--success)");
+    expect(card.className).toContain("toolcard");
+    expect(card.className).not.toContain("catalog-toolcard");
     rerender(<Transcript entries={[toolCall("c1", "bash", { command: "ls" }), toolResult("r1", "c1", { content: "boom", isError: true })]} />);
     card = document.querySelector('[data-state="error"]') as HTMLElement;
-    expect(card.style.border).toContain("var(--danger)");
-    expect((card.querySelector(".toolcard-name") as HTMLElement).style.color).toBe("var(--danger)");
+    expect(card.className).toContain("toolcard");
+    expect(card.className).not.toContain("catalog-toolcard");
   });
 
   test("empty state Reload transcript calls onRetry once", async () => {
@@ -161,5 +163,17 @@ describe("Transcript rendering", () => {
     render(<Transcript entries={[toolCall("c1", "questionnaire", { questions: [{ label: "Direction", options: [{ label: "Push" }] }] })]} />);
     expect(document.querySelector('[data-state="pending"]')).not.toBeNull();
     expect(screen.getByText("Direction")).toBeInTheDocument();
+  });
+
+  test("tool, result, and thinking summaries render a visible inline SVG chevron (no unicode icon)", () => {
+    render(<Transcript entries={[toolCall("c1", "bash", { command: "ls" }), toolResult("r1", "c1", { content: "ok" }), toolResult("r2", "orphan", { content: "orphan" }), assistantMsg("e1", "hi", { thinking: "pondering" })]} />);
+    const summaries = Array.from(document.querySelectorAll("summary"));
+    expect(summaries.length).toBeGreaterThanOrEqual(3);
+    for (const summary of summaries) {
+      const svg = summary.querySelector("svg.chevron");
+      expect(svg).not.toBeNull();
+      expect(svg?.getAttribute("aria-hidden")).toBe("true");
+      expect(summary.textContent ?? "").not.toMatch(/[▸▾▶▼]/);
+    }
   });
 });

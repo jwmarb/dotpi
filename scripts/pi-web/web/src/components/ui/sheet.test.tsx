@@ -24,7 +24,7 @@ describe("Sheet focus management", () => {
     );
     const dialog = screen.getByRole("dialog", { name: "Switch" });
     expect(document.activeElement).toBe(dialog);
-    expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(true);
+    expect(document.getElementById("outside")?.closest('[inert]')).not.toBeNull();
     await userEvent.tab();
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Close");
     await userEvent.tab();
@@ -83,7 +83,7 @@ describe("Sheet focus management", () => {
     );
     expect(document.getElementById("outside")?.parentElement?.getAttribute("data-stage-key")).toBe("stage-1");
     expect(screen.getByRole("dialog", { name: "Switch" })).toBeInTheDocument();
-    expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(true);
+    expect(document.getElementById("outside")?.closest('[inert]')).not.toBeNull();
     host.hidden = true;
     rerender(
       <div data-stage-key="stage-1">
@@ -96,7 +96,7 @@ describe("Sheet focus management", () => {
       </div>,
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(document.getElementById("outside")?.hasAttribute("inert")).toBe(false);
+    expect(document.getElementById("outside")?.closest('[inert]')).toBeNull();
     expect(document.activeElement).toBe(main);
     host.remove();
     main.remove();
@@ -112,5 +112,40 @@ describe("Sheet focus management", () => {
     );
     expect(document.getElementById("direct-child")?.parentElement?.getAttribute("data-stage-key")).toBe("stage-2");
     expect(document.querySelectorAll('[data-stage-key="stage-2"]')).toHaveLength(1);
+  });
+  test("Radix dialog is aria-modal with a scrim and labelled heading", () => {
+    render(
+      <Sheet open onClose={vi.fn()} title="Switch">
+        <button type="button">inside</button>
+      </Sheet>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Switch" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(document.querySelector(".sheet-scrim")).not.toBeNull();
+    expect(document.querySelector(".sheet-panel")).toBe(dialog);
+  });
+  test("Shift+Tab from the panel wraps to the last focusable control instead of a focus guard", async () => {
+    render(
+      <>
+        <button type="button" id="outside">outside</button>
+        <Sheet open onClose={vi.fn()} title="Switch">
+          <a href="/x">first link</a>
+          <button type="button">second</button>
+        </Sheet>
+      </>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Switch" });
+    expect(document.activeElement).toBe(dialog);
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement?.hasAttribute("data-radix-focus-guard")).toBe(false);
+    expect(document.activeElement?.textContent).toBe("second");
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement?.textContent).toBe("first link");
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Close");
+    // Shift+Tab from the first control wraps to the last again.
+    await userEvent.tab({ shift: true });
+    expect(document.activeElement?.textContent).toBe("second");
+    expect(document.getElementById("outside")).not.toBe(document.activeElement);
   });
 });

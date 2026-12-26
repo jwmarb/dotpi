@@ -1,68 +1,27 @@
-import { createContext, useContext, type ReactNode } from "react";
+import type { ReactNode } from "react";
+import * as TabsPrimitive from "@radix-ui/react-tabs";
 
-interface TabsContextValue {
-  value: string;
-  onChange: (value: string) => void;
-}
-
-const TabsContext = createContext<TabsContextValue | null>(null);
-
-export function Tabs({
-  value,
-  onChange,
-  label,
-  children,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  label?: string;
-  children: ReactNode;
-}) {
+// Thin Radix Tabs wrapper. UtilitySidebar uses forceMount content so panels
+// stay mounted with hidden/inert while xterm state survives.
+export function Tabs({ value, onChange, children, className }: { value: string; onChange: (value: string) => void; children: ReactNode; className?: string }) {
   return (
-    <TabsContext.Provider value={{ value, onChange }}>
-      <div role="tablist" aria-label={label}>
-        {children}
-      </div>
-    </TabsContext.Provider>
-  );
-}
-
-export function Tab({
-  value: tabValue,
-  children,
-  controls,
-}: {
-  value: string;
-  children: ReactNode;
-  controls?: string;
-}) {
-  const ctx = useContext(TabsContext);
-  const selected = ctx?.value === tabValue;
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={selected}
-      aria-controls={controls}
-      onClick={() => ctx?.onChange(tabValue)}
-    >
+    <TabsPrimitive.Root value={value} onValueChange={onChange} activationMode="manual" className={className}>
       {children}
-    </button>
+    </TabsPrimitive.Root>
   );
 }
 
-export function TabPanel({
-  id,
-  labelledBy,
-  children,
-}: {
-  id: string;
-  labelledBy?: string;
-  children: ReactNode;
-}) {
+export function TabsList({ children, className, label }: { children: ReactNode; className?: string; label?: string }) {
+  return <TabsPrimitive.List aria-label={label} className={className}>{children}</TabsPrimitive.List>;
+}
+export function TabsTrigger({ value, children, className, onClick, ...props }: { value: string; children: ReactNode; className?: string; onClick?: () => void; [key: string]: unknown }) {
   return (
-    <div role="tabpanel" id={id} aria-labelledby={labelledBy}>
+    <TabsPrimitive.Trigger value={value} className={className} onClick={onClick} {...props}>
       {children}
-    </div>
+    </TabsPrimitive.Trigger>
   );
+}
+
+export function TabsContent({ value, children, className, forceMount, ...props }: { value: string; children: ReactNode; className?: string; forceMount?: true; [key: string]: unknown }) {
+  return <TabsPrimitive.Content value={value} forceMount={forceMount} className={className} {...props}>{children}</TabsPrimitive.Content>;
 }

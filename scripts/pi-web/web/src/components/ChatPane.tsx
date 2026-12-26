@@ -362,10 +362,11 @@ export function ChatPane({ pane }: { pane: WorkspacePane }) {
   }, [pane.pane, pane.sessionPath, commit]);
 
   return (
-    <section aria-label="Chat pane">
-      <header>
+    <section aria-label="Chat pane" className="chat-pane">
+      <header className="chat-header">
         <h2>{pane.label || pane.name || pane.pane}</h2>
         <p>
+          <span className={`status-dot status-${pane.status}${pane.pending ? " pending" : ""}`} aria-hidden="true" />
           <span aria-label={`Status: ${pane.status}`}>{pane.status}</span>
           {state.pending && <span> · waiting for your answer</span>}
         </p>

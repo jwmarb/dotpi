@@ -132,6 +132,8 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
       prevIdentityRef.current = identity;
       setControlRow(row);
       setDraft("");
+    } else {
+      setControlRow(row);
     }
   }, [row.pane, row.sessionPath, row]);
 
@@ -149,7 +151,7 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   const [activeIndex, setActiveIndex] = useState(0);
   const [completionDismissed, setCompletionDismissed] = useState(false);
   const [sendBusy, setSendBusy] = useState(false);
-
+  const [controlsOpen, setControlsOpen] = useState(false);
   const refreshWorkspaces = async (captured: WorkspacePane) => {
     const seq = ++refreshSeqRef.current;
     try {
@@ -171,7 +173,7 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
     if (outcome.status !== 0) {
       void refreshWorkspaces(captured);
     }
-    if (!outcome.ok && outcome.status !== 0) {
+    if (!outcome.ok) {
       setControlError(outcome.reason ?? outcome.error ?? REFUSAL_FALLBACK);
     }
     return outcome;
@@ -262,11 +264,11 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
   };
 
   return (
-    <section aria-label="Composer">
+    <section aria-label="Composer" className="composer">
       {showQuestionnaire && (
         <Questionnaire row={controlRow} pending={transcriptPending ?? controlRow.pending} entries={entries ?? []} sendControl={sendControl} onTranscriptRefresh={guardedOnTranscriptRefresh} />
       )}
-      <div>
+      <div className="composer-row">
         <label htmlFor={`${idPrefix}-composer-prompt`}>Prompt</label>
         <textarea
           id={`${idPrefix}-composer-prompt`}
@@ -291,19 +293,10 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
             onClose={() => { setActiveIndex(0); setCompletionDismissed(true); }}
           />
         )}
-        <Button type="button" disabled={sendBusy || inputLocked || action.kind !== "send"} onClick={() => void doSend()}>Send</Button>
-        <Button type="button" disabled={inputLocked || !abortDecision.allowed} onClick={() => openConfirm({
-          title: "Abort this run?",
-          body: "Esc lands on the pane once, the server-side way (the run's cancelled flag is not guaranteed — D5).",
-          buttonLabel: "Abort",
-          onConfirm: async () => { if (inputLockedRef.current || !decision(controlRowRef.current, "abort").allowed) return; setControlError(null); await sendControl("/api/abort", { pane: controlRowRef.current.pane }); },
-        })}>Abort</Button>
-        {!promptDecision.allowed && <p>{promptDecision.reason}</p>}
-        {controlError && <p role="alert">{controlError}</p>}
       </div>
-      <div>
+      <div className="composer-row composer-send-row">
         <ModelCombobox row={controlRow} sendControl={sendControl} forceDisabled={inputLocked} />
-        <label htmlFor={`${idPrefix}-thinking-level`}>Thinking level</label>
+        <label htmlFor={`${idPrefix}-thinking-level`}>Thinking</label>
         <select
           id={`${idPrefix}-thinking-level`}
           aria-label="Thinking level"
@@ -324,9 +317,23 @@ export function Composer({ row, transcriptPending, entries, onTranscriptRefresh 
           <option value="xhigh">xhigh</option>
           <option value="max">max</option>
         </select>
-        {!thinkingDecision.allowed && <p>{thinkingDecision.reason}</p>}
+        <button type="button" aria-label="Composer controls" aria-controls={`${idPrefix}-composer-controls`} aria-expanded={controlsOpen} onClick={() => setControlsOpen((v) => !v)}>More</button>
+        <span className="spacer" />
+        <Button type="button" variant="ghost" disabled={inputLocked || !abortDecision.allowed} onClick={() => openConfirm({
+          title: "Abort this run?",
+          body: "Esc lands on the pane once, the server-side way (the run's cancelled flag is not guaranteed — D5).",
+          buttonLabel: "Abort",
+          onConfirm: async () => { if (inputLockedRef.current || !decision(controlRowRef.current, "abort").allowed) return; setControlError(null); await sendControl("/api/abort", { pane: controlRowRef.current.pane }); },
+        })}>Abort</Button>
+        <Button type="button" variant="primary" className="composer-send" disabled={sendBusy || inputLocked || action.kind !== "send"} onClick={() => void doSend()}>Send</Button>
+        <div className="composer-reasons">
+          {!promptDecision.allowed && <span>{promptDecision.reason}</span>}
+          {!thinkingDecision.allowed && <span>{thinkingDecision.reason}</span>}
+          {disagreement && <span>Waiting for the transcript and workspace state to agree.</span>}
+        </div>
+        {controlError && <p role="alert">{controlError}</p>}
       </div>
-      <div>
+      <div id={`${idPrefix}-composer-controls`} className={`composer-row composer-secondary${controlsOpen ? "" : " is-collapsed"}`}>
         <Button type="button" disabled={!decision(controlRow, "start").allowed} onClick={() => { setNewSessionError(null); setNewSessionOpen(true); }}>New session</Button>
         <Button type="button" disabled={!decision(controlRow, "stop").allowed} onClick={() => {
           if (controlRow.status === "working") {

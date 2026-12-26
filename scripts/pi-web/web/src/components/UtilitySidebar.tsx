@@ -9,6 +9,7 @@ import {
   type TerminalStore,
 } from "../terminal-store";
 import { FileTree } from "./FileTree";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs";
 import { TerminalPane } from "./TerminalPane";
 
 export interface UtilitySidebarProps {
@@ -27,6 +28,9 @@ export interface UtilitySidebarProps {
   /** Mobile per-Pi Chat | Files | Term selection from the shell. */
   mobileView?: "chat" | "files" | "term";
   onSplitChange?: (split: boolean) => void;
+  /** Incremented by the rail "Open shell" entry; opens + enlarges the terminal. */
+  shellRequest?: number;
+  onEnlargeChange?: (enlarged: boolean) => void;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -96,9 +100,12 @@ export function UtilitySidebar({
   onOpenUtilities,
   mobileView,
   onSplitChange,
+  shellRequest = 0,
+  onEnlargeChange,
 }: UtilitySidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<"files" | "terminal">("files");
+  const [enlarged, setEnlarged] = useState(false);
   const [filesActivated, setFilesActivated] = useState(false);
   const [terminalIdentity, setTerminalIdentity] = useState<TerminalIdentity | null>(null);
   const [creating, setCreating] = useState(false);
@@ -107,6 +114,7 @@ export function UtilitySidebar({
   const [wideViewport, setWideViewport] = useState(false);
   const [narrowViewport, setNarrowViewport] = useState(false);
   const creatingRef = useRef(false);
+  const handledShellRequestRef = useRef(shellRequest);
   const mobileTermStartedRef = useRef(false);
   const selectionGenRef = useRef(0);
   const ownerKeyRef = useRef(terminalKey(terminalIdentityFromPane(pane)));
@@ -116,8 +124,11 @@ export function UtilitySidebar({
   const effectiveExpanded = stageVisible && expanded && !(narrowViewport && mobileView === "chat");
   const effectiveTab: "files" | "terminal" = mobileTerm ? "terminal" : mobileFiles ? "files" : tab;
   const split = wideViewport && width === "wide" && effectiveExpanded;
+  const effectiveEnlarged = enlarged && effectiveExpanded && effectiveTab === "terminal";
 
   useEffect(() => { onSplitChange?.(split); }, [split, onSplitChange]);
+  useEffect(() => { onEnlargeChange?.(effectiveEnlarged); }, [effectiveEnlarged, onEnlargeChange]);
+  useEffect(() => { if (effectiveTab !== "terminal") setEnlarged(false); }, [effectiveTab]);
   // Wide viewport tracking.
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -152,6 +163,7 @@ export function UtilitySidebar({
   useEffect(() => {
     const ownerKey = terminalKey(terminalIdentityFromPane(pane));
     if (ownerKeyRef.current !== ownerKey) {
+      ownerKeyRef.current = ownerKey;
       selectionGenRef.current++;
       creatingRef.current = false;
       setCreating(false);
@@ -241,21 +253,52 @@ export function UtilitySidebar({
     }
   };
 
+  const ownerKey = terminalKey(terminalIdentityFromPane(pane));
   useEffect(() => {
     if (!mobileTerm || mobileTermStartedRef.current) return;
     mobileTermStartedRef.current = true;
     void attachTerminal();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mobileTerm]);
+  }, [mobileTerm, ownerKey]);
+
+  useEffect(() => {
+    if (!shellRequest || handledShellRequestRef.current === shellRequest) return;
+    handledShellRequestRef.current = shellRequest;
+    if (!stageVisible) return;
+    setExpanded(true);
+    setTab("terminal");
+    setEnlarged(true);
+    void attachTerminal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shellRequest, stageVisible]);
 
   const selectTerminal = () => {
     setTab("terminal");
     void attachTerminal();
   };
 
+  const expandUtilities = () => {
+    setExpanded(true);
+    if (effectiveTab === "files") setFilesActivated(true);
+    else void attachTerminal();
+  };
+
+  const enlarge = () => {
+    setExpanded(true);
+    setTab("terminal");
+    setEnlarged(true);
+    void attachTerminal();
+  };
+
   const collapse = () => {
+    setEnlarged(false);
     setExpanded(false);
     onLeave?.();
+  };
+
+  const handleEscape = () => {
+    if (enlarged) { setEnlarged(false); return; }
+    collapse();
   };
 
   useEffect(() => {
@@ -270,39 +313,32 @@ export function UtilitySidebar({
   return (
     <aside
       aria-label="Utility sidebar"
-      className={`utility-sidebar ${effectiveExpanded ? "expanded" : "collapsed"} utility-${width}${split ? " split" : ""}`}
+      className={`utility-sidebar ${effectiveExpanded ? "expanded" : "collapsed"} utility-${width}${split ? " split" : ""}${effectiveEnlarged ? " utility-enlarged" : ""}`}
     >
+    <Tabs value={effectiveTab} onChange={(value) => { if (value === "terminal") selectTerminal(); else { setTab("files"); setFilesActivated(true); } }} className="utility-tabs-root">
       <div className="utility-head">
         {effectiveExpanded ? (
           <>
-            <div className="utility-tabs" aria-label="Utility panels">
-              <button
-                type="button"
-                aria-pressed={effectiveTab === "files"}
-                onClick={() => { setTab("files"); setFilesActivated(true); }}
-              >
-                Files
-              </button>
-              <button
-                type="button"
-                aria-pressed={effectiveTab === "terminal"}
-                onClick={selectTerminal}
-              >
-                Terminal
-              </button>
-            </div>
+              <TabsList className="utility-tabs" label="Utility panels">
+                <TabsTrigger value="files" onClick={() => { setTab("files"); setFilesActivated(true); }}>Files</TabsTrigger>
+                <TabsTrigger value="terminal" onClick={selectTerminal}>Terminal</TabsTrigger>
+                <span className="utility-shell-label" aria-hidden="true">Bash / PowerShell</span>
+              </TabsList>
+            {effectiveTab === "terminal" && (
+              <button type="button" className="terminal-enlarge" aria-label={enlarged ? "Restore terminal size" : "Enlarge terminal"} aria-pressed={enlarged} onClick={enlarged ? () => setEnlarged(false) : enlarge}>⤢</button>
+            )}
             <button type="button" aria-label="Resize utilities" onClick={() => setWidth((w) => (w === "narrow" ? "wide" : "narrow"))}>⇔</button>
             <button type="button" aria-label="Collapse utilities" onClick={collapse}>▸</button>
           </>
         ) : (
-          <button type="button" aria-label="Expand utilities" onClick={() => { if (narrowViewport) onOpenUtilities?.(); else setExpanded(true); }}>▤</button>
+          <button type="button" aria-label="Expand utilities" onClick={() => { if (narrowViewport) onOpenUtilities?.(); else expandUtilities(); }}>▤</button>
         )}
       </div>
       <div className="utility-panels" hidden={!effectiveExpanded}>
-          <div className="utility-panel utility-files" hidden={!split && effectiveTab !== "files"} inert={!split && effectiveTab !== "files"}>
+          <TabsContent value="files" forceMount className="utility-panel utility-files" aria-labelledby={undefined} aria-label="Files utility panel" hidden={!split && effectiveTab !== "files"} inert={!split && effectiveTab !== "files"}>
             <FileTree pane={pane} active={effectiveExpanded && filesActivated} />
-          </div>
-          <div className="utility-panel utility-terminal" hidden={!split && effectiveTab !== "terminal"} inert={!split && effectiveTab !== "terminal"}>
+          </TabsContent>
+          <TabsContent value="terminal" forceMount className="utility-panel utility-terminal" aria-labelledby={undefined} aria-label="Terminal utility panel" hidden={!split && effectiveTab !== "terminal"} inert={!split && effectiveTab !== "terminal"}>
             {error && <p role="alert">{error}</p>}
             {creating && <p role="status">Creating terminal…</p>}
             {terminalPane && evicted && terminalIdentity && (
@@ -317,15 +353,16 @@ export function UtilitySidebar({
                 store={store}
                 runtime={runtime}
                 active={effectiveExpanded && (split || effectiveTab === "terminal")}
-                onEscape={collapse}
+                onEscape={handleEscape}
                 onToast={onToast}
               />
             )}
             {!terminalPane && !creating && !error && (
               <p>Select Terminal to attach or create a terminal for this session.</p>
             )}
-          </div>
-        </div>
+          </TabsContent>
+    </div>
+  </Tabs>
     </aside>
   );
 }

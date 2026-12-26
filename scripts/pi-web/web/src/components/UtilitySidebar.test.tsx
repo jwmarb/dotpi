@@ -62,9 +62,9 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<UtilitySidebar pane={pane({ remote: { kind: "remote", host: "eagle.lan", state: "up", liveSessions: 1, here: false } })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unsupported_host/));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(0);
   });
 
   test("local host is explicit when remote kind is local", async () => {
@@ -74,7 +74,7 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<UtilitySidebar pane={pane({ remote: { kind: "local" } })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/terminal/create", expect.anything()));
     const call = fetchMock.mock.calls.find((c: any) => c[0] === "/api/terminal/create")!;
     expect(JSON.parse(call[1].body)).toEqual({ workspaceId: "w5", cwd: "C:\\Users\\diept\\.pi", label: "Terminal", host: "local" });
@@ -85,16 +85,16 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<UtilitySidebar pane={pane({ remote: { kind: "unknown", reason: "host-not-live" } })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unknown/i));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(0);
   });
 
   test("create refusal reason survives locally", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 422, json: async () => ({ error: "unsupported_host", reason: "host eagle.lan is not supported" }) })));
     render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/host eagle\.lan is not supported/));
   });
 
@@ -107,13 +107,13 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^files$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^files$/i }));
     await waitFor(() => expect(screen.getByText("file.txt")).toBeInTheDocument());
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const termCount = xtermMocks.instances.length;
     // Back to Files: terminal panel remains mounted (xterm not disposed, still 1 instance)
-    await userEvent.click(screen.getByRole("button", { name: /^files$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^files$/i }));
     expect(xtermMocks.instances).toHaveLength(termCount);
     expect(xtermMocks.instances[0]!.disposed).toBe(false);
     expect(screen.getByText("file.txt")).toBeInTheDocument();
@@ -133,7 +133,7 @@ describe("UtilitySidebar", () => {
     const onRetain = vi.fn();
     const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
     const key = terminalKey(terminalIdentityFromPane(termPane));
@@ -156,9 +156,9 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<UtilitySidebar pane={remotePayload.panes[0]!} payload={remotePayload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => remotePayload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(0);
   });
 
   test("payload update with same terminal identity updates without disposal; removal disposes and clears", async () => {
@@ -169,7 +169,7 @@ describe("UtilitySidebar", () => {
     const runtime = makeRuntime();
     const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={runtime as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const term = xtermMocks.instances[0]!;
     const updated: WorkspacePayload = { ...payload, panes: payload.panes.map((p) => p.pane === "w5:p61" ? { ...p, label: "Kanban renamed" } : p) };
@@ -202,9 +202,9 @@ describe("UtilitySidebar", () => {
     render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
     await userEvent.click(screen.getByRole("button", { name: /resize utilities/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^files$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^files$/i }));
     await waitFor(() => expect(screen.getByText("file.txt")).toBeInTheDocument());
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const panels = document.querySelectorAll(".utility-panel");
     expect(panels).toHaveLength(2);
@@ -228,11 +228,11 @@ describe("UtilitySidebar", () => {
     vi.stubGlobal("fetch", fetchMock);
     const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/Creating terminal/));
     rerender(<UtilitySidebar pane={pane({ cwd: "C:\\other", tabId: "w5:t2" })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
     await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(2));
     firstResolve?.({ ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) });
     await new Promise((r) => setTimeout(r, 20));
@@ -248,7 +248,7 @@ describe("UtilitySidebar", () => {
     const onRetain = vi.fn();
     const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} onRetain={onRetain} />);
     await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
-    await userEvent.click(screen.getByRole("button", { name: /^terminal$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
     await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
     const termPane = payload.panes.find((p) => p.pane === "w5:p61")!;
     const key = terminalKey(terminalIdentityFromPane(termPane));
@@ -270,5 +270,65 @@ describe("UtilitySidebar", () => {
     await waitFor(() => expect(onSplitChange).toHaveBeenCalledWith(true));
     await userEvent.click(screen.getByRole("button", { name: /collapse utilities/i }));
     await waitFor(() => expect(onSplitChange).toHaveBeenLastCalledWith(false));
+  });
+  test("Enlarge terminal sets aria-pressed and utility-enlarged without a second create; Restore removes it", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/terminal/create" ? { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) } : { ok: false, status: 404, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
+    await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    const creates = () => fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create").length;
+    expect(creates()).toBe(1);
+    await userEvent.click(screen.getAllByRole("button", { name: /^enlarge terminal$/i })[0]!);
+    expect(screen.getByLabelText("Utility sidebar")).toHaveClass(/utility-enlarged/);
+    expect(screen.getAllByRole("button", { name: /^restore terminal size$/i }).every((b) => b.getAttribute("aria-pressed") === "true")).toBe(true);
+    expect(creates()).toBe(1);
+    await userEvent.click(screen.getAllByRole("button", { name: /^restore terminal size$/i })[0]!);
+    expect(screen.getByLabelText("Utility sidebar")).not.toHaveClass(/utility-enlarged/);
+    expect(creates()).toBe(1);
+  });
+
+  test("Collapse utilities resets enlarge", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/terminal/create" ? { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) } : { ok: false, status: 404, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} />);
+    await userEvent.click(screen.getByRole("button", { name: /^expand utilities$/i }));
+    await userEvent.click(screen.getByRole("tab", { name: /^terminal$/i }));
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    await userEvent.click(screen.getAllByRole("button", { name: /^enlarge terminal$/i })[0]!);
+    expect(screen.getByLabelText("Utility sidebar")).toHaveClass(/utility-enlarged/);
+    await userEvent.click(screen.getByRole("button", { name: /collapse utilities/i }));
+    expect(screen.getByLabelText("Utility sidebar")).not.toHaveClass(/utility-enlarged/);
+    expect(screen.getByLabelText("Utility sidebar")).toHaveClass(/collapsed/);
+  });
+
+  test("shellRequest triggers exactly one create and enlarges", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/terminal/create" ? { ok: true, status: 200, json: async () => ({ workspaceId: "w5", tabId: "w5:t9", paneId: "w5:p61" }) } : { ok: false, status: 404, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} shellRequest={0} />);
+    rerender(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} shellRequest={1} />);
+    await waitFor(() => expect(xtermMocks.instances).toHaveLength(1));
+    expect(fetchMock.mock.calls.filter((c: any) => c[0] === "/api/terminal/create")).toHaveLength(1);
+    expect(screen.getByLabelText("Utility sidebar")).toHaveClass(/utility-enlarged/);
+  });
+
+  test("shellRequest on unknown host still refuses with no fetch", async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(<UtilitySidebar pane={pane({ remote: { kind: "unknown", reason: "host-not-live" } })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} shellRequest={0} />);
+    rerender(<UtilitySidebar pane={pane({ remote: { kind: "unknown", reason: "host-not-live" } })} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} shellRequest={1} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/unknown/i));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("shellRequest on a freshly mounted stage does not replay stale requests", async () => {
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<UtilitySidebar pane={pane()} payload={payload} store={createTerminalStore(4)} runtime={makeRuntime() as any} onRefresh={async () => payload} shellRequest={1} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByLabelText("Utility sidebar")).toHaveClass(/collapsed/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(xtermMocks.instances).toHaveLength(0);
   });
 });

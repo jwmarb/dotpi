@@ -35,13 +35,15 @@ function PaneRow({ pane, active }: { pane: WorkspacePane; active: boolean }) {
   const base = cwdBasename(pane.cwd);
   return (
     <li>
-      <Link to={paneRouteFor(pane)} aria-current={active ? "page" : undefined}>
+      <Link to={paneRouteFor(pane)} aria-current={active ? "page" : undefined} className="rail-item">
         <span className={`status-dot status-${pane.status}${pane.pending ? " pending" : ""}`} aria-hidden="true" />
-        <span>{pane.label || pane.name || pane.pane}</span>
+        <span className="rail-item-title">{pane.label || pane.name || pane.pane}</span>
+        <span className="rail-item-meta">
+          {base && <span className="pane-cwd">{base}</span>}
+          {pane.remote?.kind === "remote" && <span className="remote-chip">{pane.remote.host}</span>}
+          {pane.pending && <span className="chip-wait">waiting for your answer</span>}
+        </span>
         <span className="pane-status">{pane.status}</span>
-        {pane.pending && <span className="chip-wait">waiting for your answer</span>}
-        {base && <span className="pane-cwd">{base}</span>}
-        {pane.remote?.kind === "remote" && <span className="remote-chip">{pane.remote.host}</span>}
       </Link>
     </li>
   );
@@ -54,8 +56,8 @@ interface PiStageProps {
   runtime: TerminalRuntime;
   onRefresh?: () => Promise<WorkspacePayload | undefined | void>;
   onRetain: (identity: TerminalIdentity) => void;
-  retention: TerminalRetention;
   stageVisible?: boolean;
+  shellRequest?: number;
   addToast: (text: string) => void;
 }
 
@@ -64,17 +66,25 @@ interface PiStageProps {
  * control switches Chat | Files | Term, and the utility sidebar keeps its
  * Files and Terminal panels mounted across switches and collapse.
  */
-function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, retention, addToast, stageVisible }: PiStageProps) {
+function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, addToast, stageVisible, shellRequest }: PiStageProps) {
   const [view, setView] = useState<"chat" | "files" | "term">("chat");
   const [split, setSplit] = useState(false);
+  const [terminalEnlarged, setTerminalEnlarged] = useState(false);
+  const handledShellRequestRef = useRef(shellRequest ?? 0);
+  useEffect(() => {
+    if (!shellRequest || handledShellRequestRef.current === shellRequest) return;
+    handledShellRequestRef.current = shellRequest;
+    if (!stageVisible) return;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 767px)").matches) setView("term");
+  }, [shellRequest, stageVisible]);
   return (
     <div className={`pi-composition${split ? " split" : ""}`}>
       <div className="mobile-view-tabs" role="group" aria-label="Pane view">
         <button type="button" aria-pressed={view === "chat"} onClick={() => setView("chat")}>Chat</button>
         <button type="button" aria-pressed={view === "files"} onClick={() => setView("files")}>Files</button>
-        <button type="button" aria-pressed={view === "term"} onClick={() => setView("term")}>Term</button>
+        <button type="button" aria-pressed={view === "term"} title="Bash / PowerShell terminal" onClick={() => setView("term")}>Term</button>
       </div>
-      <div className="pi-chat-view" hidden={view !== "chat" && !split}>
+      <div className="pi-chat-view" hidden={view !== "chat" && !split} inert={(view !== "chat" && !split) || terminalEnlarged} aria-hidden={(view !== "chat" && !split) || terminalEnlarged ? true : undefined}>
         <PaneStage pane={pane} />
       </div>
       <UtilitySidebar
@@ -85,8 +95,9 @@ function PiStage({ pane, payload, store, runtime, onRefresh, onRetain, retention
         onRefresh={onRefresh}
         onRetain={onRetain}
         onToast={addToast}
-        retention={retention}
         stageVisible={stageVisible}
+        shellRequest={shellRequest}
+        onEnlargeChange={setTerminalEnlarged}
         mobileView={view}
         onOpenUtilities={() => setView("files")}
         onLeave={() => setView("chat")}
@@ -109,6 +120,8 @@ function StageHost({ entry, isActive, children }: { entry: MountedStage; isActiv
 
 export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: WorkspaceShellProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [shellRequest, setShellRequest] = useState(0);
+  const openSidebarShell = () => setShellRequest((v) => v + 1);
   const [bellOpen, setBellOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -339,6 +352,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
             })}
           </ul>
         </nav>
+        <div className="topbar-tools" role="group" aria-label="Workspace tools">
         <button type="button" className="kanban-toggle" aria-pressed={kanbanOpen} onClick={kanbanOpen ? closeKanban : openKanban}>
           Kanban
         </button>
@@ -353,7 +367,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
             aria-label={count > 0 ? `${count} session${count > 1 ? "s" : ""} waiting for you` : "No sessions waiting"}
             onClick={() => setBellOpen((v) => !v)}
           >
-            🔔
+            <span className="bell-label" aria-hidden="true">Notifications</span>
             {count > 0 && (
               <span aria-label="Attention count" className="bell-count">
                 {count}
@@ -384,6 +398,7 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
             </div>
           )}
         </div>
+        </div>
       </header>
 
       {tabs.length > 1 && (
@@ -409,6 +424,13 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
 
       <div className="shell-body">
         <aside aria-label="Workspace panes" className="rail">
+          {pane?.kind === "pi" && (
+            <div className="utility-shell-entry">
+              <button type="button" onClick={openSidebarShell}>
+                Open shell <span className="utility-shell-label">Bash / PowerShell</span>
+              </button>
+            </div>
+          )}
           {rail.tabs.map((section) => (
             <section key={section.tab.tabId} aria-label={`Tab ${section.tab.tabId}`}>
               <h2>{section.tab.label ?? section.tab.tabId}</h2>
@@ -470,9 +492,9 @@ export function WorkspaceShell({ payload, pane, routeLocation, onRefresh }: Work
                     runtime={runtime}
                     onRefresh={onRefresh}
                     onRetain={handleRetain}
-                    retention={retention}
                     addToast={addToast}
                     stageVisible={isActive}
+                    shellRequest={shellRequest}
                   />
                 </StageHost>
               );

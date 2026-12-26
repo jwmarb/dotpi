@@ -59,4 +59,85 @@ describe("KanbanOverlay", () => {
     await userEvent.click(screen.getByRole("button", { name: /close kanban/i }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  test("focuses close button, traps Tab, restores previous focus, and cleans up on close", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => projection })));
+    const trigger = document.createElement("button");
+    trigger.textContent = "outside";
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    const { rerender } = render(<KanbanOverlay workspaceId="w5" open onClose={onClose} />);
+    await waitFor(() => expect(screen.getByText("First card")).toBeInTheDocument());
+    const close = screen.getByRole("button", { name: /close kanban/i });
+    expect(document.activeElement).toBe(close);
+    expect(trigger.closest("[inert]")).not.toBeNull();
+    const columns = screen.getByRole("region", { name: /kanban columns/i });
+    columns.focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(close);
+    rerender(<KanbanOverlay workspaceId="w5" open={false} onClose={onClose} />);
+    expect(document.querySelector("[aria-label='Kanban board']")).toBeNull();
+    expect(trigger.closest("[inert]")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  test("Escape calls onClose", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => projection })));
+    const onClose = vi.fn();
+    render(<KanbanOverlay workspaceId="w5" open onClose={onClose} />);
+    await waitFor(() => expect(screen.getByText("First card")).toBeInTheDocument());
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("renders in a body portal and stabilizes onClose across parent rerenders", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => projection })));
+    const onClose = vi.fn();
+    const { rerender } = render(<div id="app-root"><KanbanOverlay workspaceId="w5" open onClose={onClose} /></div>);
+    await waitFor(() => expect(screen.getByText("First card")).toBeInTheDocument());
+    const dialog = screen.getByRole("dialog", { name: /kanban board/i });
+    expect(dialog.parentElement).toBe(document.body);
+    const appRoot = document.getElementById("app-root")!;
+    expect(appRoot.hasAttribute("inert")).toBe(false);
+    const filter = document.querySelector(".kanban-columns") as HTMLElement;
+    filter.focus();
+    // Re-render with a new onClose identity; focus and inert are not torn down.
+    const onClose2 = vi.fn();
+    rerender(<div id="app-root"><KanbanOverlay workspaceId="w5" open onClose={onClose2} /></div>);
+    expect(document.activeElement).toBe(filter);
+    expect(appRoot.hasAttribute("inert")).toBe(false);
+  });
+
+  test("overlapping overlays do not clobber each other's background inertness", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => projection })));
+    const { Sheet } = await import("./ui/sheet");
+    const { rerender } = render(
+      <>
+        <div id="background-piece" />
+        <KanbanOverlay workspaceId="w5" open onClose={vi.fn()} />
+      </>,
+    );
+    await waitFor(() => expect(screen.getByText("First card")).toBeInTheDocument());
+    const bg = document.getElementById("background-piece")!;
+    rerender(
+      <>
+        <div id="background-piece" />
+        <KanbanOverlay workspaceId="w5" open onClose={vi.fn()} />
+        <Sheet open onClose={vi.fn()} title="Switch"><button type="button">inside</button></Sheet>
+      </>,
+    );
+    expect(bg.closest("[inert]")).not.toBeNull();
+    rerender(
+      <>
+        <div id="background-piece" />
+        <KanbanOverlay workspaceId="w5" open onClose={vi.fn()} />
+        <Sheet open={false} onClose={vi.fn()} title="Switch"><button type="button">inside</button></Sheet>
+      </>,
+    );
+    // Closing only the Sheet must not clear inertness owned by Kanban.
+    expect(bg.closest("[inert]")).not.toBeNull();
+  });
+
 });

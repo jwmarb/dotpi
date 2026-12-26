@@ -18,6 +18,8 @@ export interface TerminalPaneProps {
   evicted?: boolean;
   onEscape: () => void;
   onToast?: (text: string) => void;
+  enlarged?: boolean;
+  onToggleEnlarge?: () => void;
 }
 
 async function postTerminalInput(
@@ -46,7 +48,8 @@ async function postTerminalInput(
   }
 }
 
-export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, onToast }: TerminalPaneProps) {
+export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, onToast, enlarged, onToggleEnlarge }: TerminalPaneProps) {
+  const fitRef = useRef<{ fit?: () => void } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
   const paneId = pane.pane;
@@ -78,6 +81,15 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
       if (cleanupRef.current === current) cleanupRef.current = null;
     }
   }, [evicted]);
+  // Re-fit xterm when the container resizes (enlarge/collapse changes
+  // only the local viewport; the herdr pane geometry is untouched).
+  useEffect(() => {
+    if (typeof ResizeObserver !== "function" || !containerRef.current) return;
+    const observer = new ResizeObserver(() => { fitRef.current?.fit?.(); });
+    observer.observe(containerRef.current);
+    return () => observer.disconnect();
+  }, [key]);
+
 
   useEffect(() => {
     setReadError(null);
@@ -89,6 +101,7 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
       detach?.();
       detach = null;
       try { fit?.dispose?.(); } catch { /* ignore */ }
+      fitRef.current = null;
       try { term?.dispose?.(); } catch { /* ignore */ }
       term = null;
       fit = null;
@@ -117,6 +130,7 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
         term = new Terminal({ cursorBlink: true });
         fit = new FitAddon();
         try { term.loadAddon?.(fit); } catch { /* ignore */ }
+        fitRef.current = fit as unknown as { fit?: () => void } | null;
         term.open(containerRef.current);
         try { fit.fit?.(); } catch { /* jsdom / hidden */ }
         // Write the current ordered baseline once; deltas received while
@@ -157,6 +171,12 @@ export function TerminalPane({ pane, store, runtime, active, evicted, onEscape, 
       <header className="terminal-header">
         <h2>{pane.label || pane.name || pane.pane}</h2>
         <p><span aria-label={`Status: ${pane.status}`}>{pane.status}</span></p>
+        <div className="terminal-header-actions">
+          <span className="utility-shell-label">Bash / PowerShell</span>
+          {onToggleEnlarge && (
+            <button type="button" className="terminal-enlarge" aria-label={enlarged ? "Restore terminal size" : "Enlarge terminal"} aria-pressed={enlarged} onClick={(e) => { onToggleEnlarge(); e.currentTarget.focus(); }}>⤢</button>
+          )}
+        </div>
       </header>
       {readError && (
         <div role="alert" className="terminal-read-error">

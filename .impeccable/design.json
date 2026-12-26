@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-26T00:00:00.000Z",
+  "title": "Design System: pi-web",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Accent",
+        "canonical": "#a4c2f4",
+        "tonalRamp": [
+          "#101b2c",
+          "#1c2f4d",
+          "#2d4870",
+          "#4b6b9e",
+          "#7a97c9",
+          "#a4c2f4",
+          "#c8dcfa",
+          "#eef4ff"
+        ]
+      },
+      "background": {
+        "role": "neutral",
+        "displayName": "Background",
+        "canonical": "#1a1a1a",
+        "tonalRamp": [
+          "#090909",
+          "#1a1a1a",
+          "#262626",
+          "#3a3a3a",
+          "#555555",
+          "#757575",
+          "#a0a0a0",
+          "#d9d9d9"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Panel",
+        "canonical": "#242424",
+        "tonalRamp": [
+          "#0e0e0e",
+          "#242424",
+          "#333333",
+          "#484848",
+          "#626262",
+          "#818181",
+          "#adadad",
+          "#e3e3e3"
+        ]
+      },
+      "danger": {
+        "role": "tertiary",
+        "displayName": "Danger",
+        "canonical": "#ff8a8a",
+        "tonalRamp": [
+          "#3d1111",
+          "#5e1a1a",
+          "#7f2323",
+          "#a02c2c",
+          "#c83535",
+          "#e85d5d",
+          "#ff8a8a",
+          "#ffd0d0"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "body": {
+        "displayName": "Body",
+        "purpose": "Chat prose, rail labels, and form text."
+      },
+      "label-mono": {
+        "displayName": "Label Mono",
+        "purpose": "Ids, timestamps, status labels, and tool metadata."
+      },
+      "brand": {
+        "displayName": "Brand",
+        "purpose": "The single pi-web wordmark."
+      }
+    },
+    "shadows": [
+      {
+        "name": "panel-popover",
+        "value": "0 10px 30px rgb(0 0 0 / 35%)",
+        "purpose": "Lifts the floating Model panel and sheet panels above the shell."
+      }
+    ],
+    "motion": [
+      {
+        "name": "control-transition",
+        "value": "120ms ease",
+        "purpose": "Hover background and border on generic controls."
+      },
+      {
+        "name": "dialog-transition",
+        "value": "180ms cubic-bezier(0.2, 0, 0, 1)",
+        "purpose": "Sheet and dialog entry; reduced motion removes it."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "mobile",
+        "value": "767px"
+      },
+      {
+        "name": "desktop",
+        "value": "768px"
+      },
+      {
+        "name": "wide-split",
+        "value": "1600px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Rail Item",
+      "kind": "card",
+      "refersTo": "rail-item",
+      "description": "A dense session row in the workspace rail.",
+      "html": "<a class=\"ds-rail-item\" aria-current=\"page\"><span class=\"ds-dot\"></span><span class=\"ds-title\">Fix terminal barrier</span><span class=\"ds-meta\">working</span></a>",
+      "css": ".ds-rail-item { display:flex; align-items:center; gap:8px; min-height:40px; padding:6px 8px; border-radius:8px; background:#1a1a1a; color:#e8e8e8; text-decoration:none; } .ds-rail-item[aria-current=\"page\"] { background:#383838; } .ds-dot { width:8px; height:8px; border-radius:50%; background:#a4c2f4; } .ds-meta { margin-left:auto; color:#b7b7b7; font:600 11px ui-monospace,Consolas,monospace; }"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The single primary action, used for Send and confirmation.",
+      "html": "<button class=\"ds-btn-primary\">Send</button>",
+      "css": ".ds-btn-primary { min-height:44px; min-width:44px; padding:8px 14px; border:1px solid #a4c2f4; border-radius:10px; background:#a4c2f4; color:#182234; font:700 14px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; cursor:pointer; } .ds-btn-primary:hover { background:#c3d8fa; border-color:#c3d8fa; } .ds-btn-primary:focus-visible { outline:2px solid #a4c2f4; outline-offset:2px; } .ds-btn-primary:disabled { opacity:.42; cursor:not-allowed; }"
+    },
+    {
+      "name": "Composer",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "The prompt composer with one control row and collapsed secondary actions.",
+      "html": "<section class=\"ds-composer\"><textarea aria-label=\"Prompt\">Check the late replay case.</textarea><div class=\"ds-composer-row\"><button>Model</button><button class=\"ds-btn-quiet\">More</button><span class=\"ds-spacer\"></span><button class=\"ds-btn-primary\">Send</button></div></section>",
+      "css": ".ds-composer { padding:6px; border:1px solid #454545; border-radius:10px; background:#242424; color:#e8e8e8; } .ds-composer textarea { display:block; width:100%; min-height:52px; padding:11px 12px; border:1px solid #454545; border-radius:10px; background:#1a1a1a; color:#e8e8e8; font:16px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; } .ds-composer-row { display:flex; align-items:center; gap:8px; padding:6px 0 0; } .ds-spacer { flex:1; } .ds-btn-quiet { min-height:44px; padding:8px 14px; border:1px solid #454545; border-radius:10px; background:#242424; color:#e8e8e8; }"
+    },
+    {
+      "name": "Model Panel",
+      "kind": "custom",
+      "refersTo": "model-panel",
+      "description": "The floating Model picker anchored above or below its button.",
+      "html": "<div class=\"ds-model-panel\" role=\"listbox\" aria-label=\"Models\"><div role=\"option\" aria-selected=\"true\">muse-glimmer-1.5</div><div role=\"option\" aria-selected=\"false\">qwen4-35b-a3b</div></div>",
+      "css": ".ds-model-panel { position:fixed; z-index:1000; min-width:min(220px, calc(100vw - 16px)); max-height:min(360px, 50vh); overflow-y:auto; padding:4px; border:1px solid #454545; border-radius:10px; background:#242424; color:#e8e8e8; box-shadow:0 10px 30px rgb(0 0 0 / 35%); } .ds-model-panel [role=\"option\"] { min-height:44px; display:flex; align-items:center; padding:6px 10px; border-radius:8px; } .ds-model-panel [role=\"option\"][aria-selected=\"true\"] { background:#383838; }"
+    },
+    {
+      "name": "Sheet Panel",
+      "kind": "custom",
+      "refersTo": "sheet-panel",
+      "description": "A Radix-backed dialog panel used for confirms and new sessions.",
+      "html": "<section class=\"ds-sheet-panel\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Abort this run?\"><h2>Abort this run?</h2><button class=\"ds-btn-primary\">Abort</button></section>",
+      "css": ".ds-sheet-panel { padding:16px; border:1px solid #454545; border-radius:10px 10px 0 0; background:#242424; color:#e8e8e8; box-shadow:0 -12px 30px rgb(0 0 0 / 30%); } .ds-sheet-panel h2 { margin:0 0 8px; font:700 16px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Workspace Standard",
+    "overview": "pi-web is a category-standard IDE dashboard for a personal operator supervising herdr-hosted Pi sessions. It keeps the familiar web IDE shell: a topbar for workspace and tab navigation, a dense session rail, a readable chat transcript as the main reading surface, a compact composer at the bottom, and a utility sidebar for Files and Terminal. The craft bar is VS Code.\n\nThis is a deliberate canon direction, not a decorative visual world. Conventions are embraced without irony: standard controls, standard navigation, clear hierarchy, dense-but-readable data, and predictable keyboard behavior. The only distinctive gesture is precision: every control uses the active theme's semantic tokens, and the Model picker floats as an anchored panel rather than disturbing the composer.",
+    "keyCharacteristics": [
+      "Clean dark IDE surfaces with semantic theme tokens.",
+      "A conventional session rail with status, cwd, remote, and waiting indicators.",
+      "One primary Send action using --accent and --accent-contrast.",
+      "A floating, keyboard-accessible Model dropdown anchored to its button.",
+      "All 13 theme ids remain intact; light and dark themes share the same structure."
+    ],
+    "rules": [
+      {
+        "name": "The Token-Only Rule",
+        "body": "Use semantic theme tokens for every surface, border, and text color. Never hardcode a blue or gray that bypasses the active theme.",
+        "section": "colors"
+      },
+      {
+        "name": "The Contrast Rule",
+        "body": "Primary button text must meet 4.5:1 against both the accent and accent-hover colors in all 13 themes.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do use semantic theme tokens for every surface and state.",
+      "Do keep the transcript as the only scrolling reading region and keep the composer in view.",
+      "Do preserve all 13 theme ids/labels and the existing --bg/--text/--accent theme values.",
+      "Do keep the composer's primary Send action singular and contrast-checked.",
+      "Do keep the Model picker as a floating anchored portal with keyboard and outside-click dismissal.",
+      "Do keep standard accessible names and 44px touch targets.",
+      "Do make the enlarged terminal an in-browser overlay using the existing herdr runtime."
+    ],
+    "donts": [
+      "Don't reintroduce decorative world metaphors or catalog/manila/oak styling.",
+      "Don't hardcode a primary button color outside the active theme tokens.",
+      "Don't render the Model list inline in the composer or let it float over a hidden/inert chat.",
+      "Don't unmount the terminal panels when switching tabs; keep forceMount and hidden/inert state.",
+      "Don't invent a shell picker: the terminal channel uses the host default shell through herdr tab.create.",
+      "Don't add raster imagery; this system ships no raster assets, so no raster provenance is required."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "d2957fd858961af31b01ce6900b69539c06b554b8ee20dc19da8cb497c536027"
+  }
+}

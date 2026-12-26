@@ -23,12 +23,15 @@ const xtermMocks = vi.hoisted(() => {
     attachCustomKeyEventHandler(cb: any) { this.keyHandler = cb; }
     focus() {}
   }
+  const fitInstances: any[] = [];
   class MockFitAddon {
+    constructor() { fitInstances.push(this); }
     disposed = false;
-    fit() {}
+    fitCalls = 0;
+    fit() { this.fitCalls++; }
     dispose() { this.disposed = true; }
   }
-  return { instances, MockTerminal, MockFitAddon };
+  return { instances, fitInstances, MockTerminal, MockFitAddon };
 });
 
 vi.mock("@xterm/xterm", () => ({ Terminal: xtermMocks.MockTerminal }));
@@ -81,6 +84,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   xtermMocks.instances.length = 0;
+  xtermMocks.fitInstances.length = 0;
 });
 
 describe("TerminalPane", () => {
@@ -304,5 +308,30 @@ describe("TerminalPane", () => {
     expect(first.writes).not.toContain("for-new");
   });
 
+  test("header renders the Bash/PowerShell label and enlarge toggle", () => {
+    const store = createTerminalStore(4);
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} onToggleEnlarge={vi.fn()} />);
+    expect(screen.getByText("Bash / PowerShell")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^enlarge terminal$/i })).toBeInTheDocument();
+  });
+
+  test("ResizeObserver callback re-fits xterm", async () => {
+    let roCallback: ((entries: unknown[]) => void) | null = null;
+    vi.stubGlobal("ResizeObserver", class { constructor(cb: (entries: unknown[]) => void) { roCallback = cb; } observe() {} disconnect() {} });
+    const store = createTerminalStore(4);
+    store.retain(terminalKey(terminalIdentityFromPane(pane())));
+    const runtime = makeRuntime();
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })));
+    render(<TerminalPane pane={pane()} store={store} runtime={runtime as any} onEscape={vi.fn()} />);
+    await waitFor(() => expect(xtermMocks.fitInstances).toHaveLength(1));
+    const fit = xtermMocks.fitInstances[0]!;
+    const before = fit.fitCalls;
+    expect(roCallback).not.toBeNull();
+    roCallback!([{ target: document.querySelector(".terminal-canvas") }]);
+    expect(fit.fitCalls).toBeGreaterThan(before);
+  });
 
 });
