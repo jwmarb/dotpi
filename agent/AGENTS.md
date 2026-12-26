@@ -11,73 +11,36 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
 
 | Question | Answer |
 |---|---|
-| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here |
+| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here. Skill-shipped agents also live in `skills/<category>/<leaf>/agents/*.md` (3 under `technical-analysis`, each declaring `callable_by`, pinned by `subagent-herdr/lib.test.ts:4145-4149`) |
 | Which skills exist / are slash-only | `find agent/skills -name SKILL.md`; `grep -rl 'disable-model-invocation: true' agent/skills` — count with the grep, never keep a number here. Category dirs are whatever `ls agent/skills` shows; `skills/other/` is the personal-identity slot, absent on this host (measured 2026-12-07) — the `.gitignore` rule `*/skills/other/uarizona-hpc/` ignores that one skill, not the directory |
-| Skill with its own tool/agents | `technical-analysis` alone (`tools: trade_journal`, 3 `agents/*.md`, no `openai.yaml`); `automate-browser` has `allowed-tools:` + `hidden: true`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
+| Skill with its own tool/agents | `technical-analysis` is the only skill declaring `tools: trade_journal` (3 `agents/*.md`, no `openai.yaml`); `automate-browser` declares `allowed-tools:` + `hidden: true` — its directory is `research/agent-browser`, so leaf dir ≠ frontmatter `name:`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
 | Prompt templates | `prompts/git-commit.md` (`name: git-commits`) |
-| Builtins / packages / router | `settings.json`: `+builtin:mcp`, `+codemode`, `-llama.cpp`, `-herdr`; `defaultProvider/defaultModel` = `fallback/auto`; `modelFallback.*`; `packages`; `piBolt.*` |
+| Builtins / packages / router | `settings.json`: `extensions` = `+builtin:mcp`, `+builtin:codemode`, `-builtin:llama.cpp`, `-builtin:herdr`; `defaultProvider/defaultModel` = `fallback/auto`; `defaultThinkingLevel: xhigh`; `modelFallback.*`; `remoteAgent`; `subagentCategories`; `packages`; `piBolt.*`; `startupFetch` |
 | Provider overrides | `models.json` — `providers.<name>.{baseUrl, api, apiKey, models[{id, contextWindow, maxTokens}]}`; `eagle` → `http://eagle.lan:8080/v1` (LAN host, not portable) |
-LjpS│| MCP servers | `mcp.json`: `robinhood` (OAuth + a 4-getter `toolExposure` pin — `get_accounts`, `get_equity_quotes`, `get_equity_positions`, `get_portfolio` direct) and `github` (static `Authorization: Bearer ${GITHUB_TOKEN}` header + a 4-tool `toolExposure` pin — `issue_read`, `list_issues`, `pull_request_read`, `get_file_contents` direct) |
+| MCP servers | `mcp.json`: `robinhood` (`oauth: {clientName}` + a 4-getter `toolExposure` pin — `get_accounts`, `get_equity_quotes`, `get_equity_positions`, `get_portfolio` direct) and `github` (static `Authorization: Bearer ${GITHUB_TOKEN}` header + a 4-tool `toolExposure` pin — `issue_read`, `list_issues`, `pull_request_read`, `get_file_contents` direct); both carry `description` and `timeout` |
 | Secret key names | `.env.example` (`LITELLM_API_KEY`, `LITELLM_BASE_URL`, `FIRECRAWL_API_URL`, `GITHUB_TOKEN`); real `.env` is ignored |
-| Theme keys | `themes/tokyo-night.json` (`$schema` → pi's bundled `theme-schema.json`) |
-| Verifier container | `docker/verify-base.Dockerfile` — `node:24-slim`, `AGENT_BROWSER_VERSION=0.38.1`, no CMD/ENTRYPOINT; parent of generated `verify-images/<proj>-<hash>/` |
+| Theme keys | `themes/tokyo-night.json` — `colors` values are `vars` names, empty string = unset; its `$schema` escapes the repo to the global pi package's `theme-schema.json` (while `settings.json` uses the in-repo `../schemas/pi-settings.schema.json`) |
+| Verifier container | `docker/verify-base.Dockerfile` — `node:24-slim`, `AGENT_BROWSER_VERSION=0.38.1`, `WORKDIR /project`, world-writable `/artifacts`, build-time smoke test (`:89`), no CMD/ENTRYPOINT; parent of generated `verify-images/<projectSlug>/` (slug = sanitized 32 chars + sha256(cwd)[:8], `ralph-loop/image.ts:406-414`) |
 
 ## CONVENTIONS
 
-- **`settings.json` load-bearing keys:** `fallback/auto` (a real model disables the router),
-  `retry.provider.maxRetries: 0` (provider retry fights the router), `modelFallback.*`,
-  `extensions`, `packages` (object form `extensions: ["-…"]` excludes a package extension),
-  `piBolt.packagesOverlay` (boolean; keeps `opensec-pi-fff` out of plain pi). `-builtin:herdr` matters:
-  Pi-Bolt's reporter labels the pane `pi-bolt`, so `herdr agent start --kind pi` fails `agent_kind_mismatch`.
-- **MCP is pi's built-in extension** (`+builtin:mcp`); no local `extensions/mcp/`. `${VAR}` expands
-  in `headers`/`env` only — `url` is validated before expansion, so a secret URL needs
-  `pi.registerMcpServer()` from an extension. OAuth tokens land in ignored `mcp-auth.json`
-  (`mcp-auth/` is old leftovers). Manage with `/mcp`. The forced orchestrator prompt
-  suppresses core's sections, so `dynamic-prompt.ts` synthesizes the
-  indirect-MCP-servers note from `mcp.json` at prompt time
-  (`extensions/lib/mcp-config.ts`).
-  What is NOT in `extensions` is load-bearing too: there is no `-builtin:tool-search`, so
-  `tool_search` registers — disable that builtin and a `deferred` server's tools become
-  unreachable (pi warns "they cannot be called") and this note advertises a route that does
-  not exist. The price of keeping it is `tool_search`'s schema declared in every prompt.
-- **Agent frontmatter vocabulary** (parsed only by `extensions/lib/agents.ts`): `name`,
-  `description`, `tools`, `model`, `fallback_models`, `skills`, `callable_by`. snake_case —
-  a camelCase key silently never matches. Body = child system prompt verbatim (+ skills catalogue).
-- **`description` is the routing signal** ("use me when…"). **`tools` is an allowlist and the
-  read-only agents' enforcement** — never widen one; add a new definition.
-- **`skills:` is the only way a child sees skills**; it also needs `read`/`read_skill`. Identity is
-  the leaf dir name (category is path only); skill-tree lookup belongs to `extensions/lib/skill-tree.ts`.
-- **`callable_by` is the delegation graph; absent = orchestrator-only.** Sentinels `orchestrator`
-  and `any` (unused). Live edges: `worker → librarian` (its `reviewer, verifier` edges are an
-  unused capability — `worker.md` grades nothing and the orchestrator grades once per deliverable;
-  to enforce that, drop `worker` from their `callable_by` and from `EXPECTED`, and
-  `lineageRejection` refuses the spawn); `reviewer, verifier,
-  spiker, advisor → librarian`; `librarian → summarizer, spiker, explorer`. Adding an edge = callee's
-  `callable_by` + caller's body + `EXPECTED` in `subagent-herdr/lib.test.ts`. Enforced by
-  `lineageRejection`/`delegationRoster` in `extensions/lib/agents.ts`.
-- **`fallback_models` feeds the child's router**: `childFallbackChain` (`subagent-herdr/lib.ts`) →
-  `PI_FALLBACK_CHAIN`, child always on `fallback/auto`. Entries may pin `ref|level`
-  (`off|minimal|low|medium|high|xhigh|max`; grammar in `model-fallback/lib.ts` `parseChainItem`).
-  An explicit delegation `model` yields a singleton chain. Verify refs on the gateway
-  (`/model_group/info`) — an unreachable tail degrades a running child.
-- **Searching agents declare `ffgrep`/`fffind`**; never `fff-multi-grep` (needs `PI_FFF_MULTIGREP=1`).
-  **Spawning agents declare `subagent_tasks`** and pass `cwd` when the grandchild must read another tree.
-- **`healthcheck` is spawned only by `subagent-herdr`** (`requestHealthCheck`); it lacks `subagent`
-  tools, which blocks recursive health checks.
-- **Mentioning `<result>` in a prompt makes it a runtime contract**: the child cannot complete until
-  it writes a full `<result>…</result>` as visible text (not reasoning, not a `subagent_done` argument).
+- **`settings.json` load-bearing keys:** `fallback/auto` (a real model disables the router), `retry.provider.maxRetries: 0` (provider retry fights the router), `modelFallback.*`, `extensions`, `packages` (object form `extensions: ["-…"]` excludes a package extension), `piBolt.packagesOverlay` (boolean; keeps `opensec-pi-fff` out of plain pi). `-builtin:herdr` matters: Pi-Bolt's reporter labels the pane `pi-bolt`, so `herdr agent start --kind pi` fails `agent_kind_mismatch`.
+- **MCP is pi's built-in extension** (`+builtin:mcp`); no local `extensions/mcp/`. `${VAR}` expands in `headers`/`env` only — `url` is validated before expansion, so a secret URL needs `pi.registerMcpServer()` from an extension. OAuth tokens land in ignored `mcp-auth.json` (`mcp-auth/` is old leftovers). Manage with `/mcp`. The forced orchestrator prompt suppresses core's sections, so `dynamic-prompt.ts` synthesizes the indirect-MCP-servers note from `mcp.json` at prompt time (`extensions/lib/mcp-config.ts`). What is NOT in `extensions` is load-bearing too: there is no `-builtin:tool-search`, so `tool_search` registers — disable that builtin and a `deferred` server's tools become unreachable (pi warns "they cannot be called") and this note advertises a route that does not exist. The price of keeping it is `tool_search`'s schema declared in every prompt.
+- **Agent frontmatter vocabulary** (parsed only by `extensions/lib/agents.ts`): `name`, `description`, `tools`, `model`, `fallback_models`, `skills`, `callable_by`. snake_case — a camelCase key silently never matches. Body = child system prompt verbatim (+ skills catalogue).
+- **`description` is the routing signal** ("use me when…"). **`tools` is an allowlist and the read-only agents' enforcement** — never widen one; add a new definition.
+- **`skills:` is the only way a child sees skills**; it also needs `read`/`read_skill`. Identity is the leaf dir name (category is path only; a SKILL.md's frontmatter `name:` may differ — e.g. `research/agent-browser` declares `name: automate-browser`); skill-tree lookup belongs to `extensions/lib/skill-tree.ts`.
+- **`callable_by` is the delegation graph; absent = orchestrator-only.** Sentinels `orchestrator` and `any` (unused). Live edges: `worker → librarian` (its `reviewer, verifier` edges are an unused capability — `worker.md` grades nothing and the orchestrator grades once per deliverable; to enforce that, drop `worker` from their `callable_by` and from `EXPECTED`, and `lineageRejection` refuses the spawn); `reviewer, verifier, spiker, advisor → librarian`; `librarian → summarizer, spiker, explorer`. Adding an edge = callee's `callable_by` + caller's body + `EXPECTED` in `subagent-herdr/lib.test.ts`. Enforced by `lineageRejection`/`delegationRoster` in `extensions/lib/agents.ts`.
+- **`fallback_models` feeds the child's router**: `childFallbackChain` (`subagent-herdr/lib.ts`) → `PI_FALLBACK_CHAIN`, child always on `fallback/auto`. Entries may pin `ref|level` (`off|minimal|low|medium|high|xhigh|max`; grammar in `model-fallback/lib.ts` `parseChainItem`). An explicit delegation `model` yields a singleton chain. Verify refs on the gateway (`/model_group/info`) — an unreachable tail degrades a running child.
+- **Searching agents declare `ffgrep`/`fffind`**; never `fff-multi-grep` (needs `PI_FFF_MULTIGREP=1`). **Spawning agents declare `subagent_tasks`** and pass `cwd` when the grandchild must read another tree.
+- **`healthcheck` is spawned only by `subagent-herdr`** (`requestHealthCheck`); it lacks `subagent` tools, which blocks recursive health checks.
+- **Mentioning `<result>` in a prompt makes it a runtime contract**: the child cannot complete until it writes a full `<result>…</result>` as visible text (not reasoning, not a `subagent_done` argument).
 - **Slash-only skills** (`disable-model-invocation: true`) need a human; `argument-hint` prefills.
 - **Personal-identity skills stay untracked** via a `.gitignore` path (`skills/other/uarizona-hpc/`), not placeholders.
-- **The superpowers bootstrap extension is excluded** (`-.pi/extensions/superpowers.ts`): its every-turn
-  mandate pressures slash-only skills and its tool mapping is wrong here. `pi list` shows `(filtered)`.
+- **The superpowers bootstrap extension is excluded** (`-.pi/extensions/superpowers.ts`): its every-turn mandate pressures slash-only skills and its tool mapping is wrong here. `pi list` shows `(filtered)`.
 
 ## ANTI-PATTERNS
 
-- Hand-editing gitignored state: `sessions/`, `subagent-runs/`, `verify-images/`, `fff/`, `npm/`,
-  `git/`, `cache/`, `.firecrawl/`, `pi-blackhole/*`, `auth.json`, `models-store.json`, `mcp-auth.json`,
-  `trust.json`, `run-history.jsonl`, `settings.json.bak`, `*.log`. **Exception:** tracked
-  `pi-blackhole/pi-blackhole-config.json` (edit directly or `/blackhole settings`). Ignore shapes differ
-  (contents vs path); check `git check-ignore -v <path>`.
+- Hand-editing gitignored state: `sessions/`, `subagent-runs/`, `verify-images/`, `fff/`, `npm/`, `git/`, `cache/`, `.firecrawl/`, `pi-blackhole/*`, `auth.json`, `models-store.json`, `mcp-auth.json`, `trust.json`, `run-history.jsonl`, `settings.json.bak`, `crashes.json`, `logs/`, `analytics/`, `*.log`. **Exception:** tracked `pi-blackhole/pi-blackhole-config.json` (edit directly or `/blackhole settings`). Ignore shapes differ (contents vs path); check `git check-ignore -v <path>`.
 - `du`/`grep -r` over all of `agent/` (~1.9 GB: runs, sessions, skill `node_modules`, npm).
 - Following `git/github.com/obra/superpowers/AGENTS.md` — the vendored package's guide, not this repo's.
 - Editing `docker/verify-base.Dockerfile` without building and running it; every line was a bug first.

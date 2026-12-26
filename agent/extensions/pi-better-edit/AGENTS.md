@@ -4,24 +4,32 @@ Vendored copy of [`github.com/Rianico/pi-better-edit`](https://github.com/Rianic
 v2.22.3 (MIT, `LICENSE` kept), copied from the installed npm tarball — deliberately **not**
 GitHub HEAD: the tarball ships no test suites, which `scripts/check.sh` would otherwise
 discover and run. This directory replaced the former `npm:pi-better-edit` package (removed
-from `agent/settings.json` in the same deployment): the ownership probe measured that
+from `agent/settings.json`'s loaded packages in the same deployment; only a `extensionChangelogVersions`
+bookkeeping string naming it survives at `agent/settings.json:107`): the ownership probe measured that
 co-registering a package-owned name (`read`/`edit`/`undo_last_edit`) locally is a **fatal**
 load error (pi exits 1 machine-wide, before `session_start`), so the two copies must never
 both be in a load path at once.
 
 ## The remote seam — the locally modified files
 
-Upstream is unmodified except for these files (plan Task 11,
-`docs/superpowers/plans/2026-12-12-pi-remote.md`):
+Upstream files modified for the seam (plan Task 11,
+`docs/superpowers/plans/2026-12-12-pi-remote.md`) — the table below plus Task 11/14 hunks in `index.ts`,
+`src/cut-repair.ts`, `src/file-content/detection.ts`, `src/lifecycle-hooks/index.ts`,
+`src/mutation-engine/edit-source.ts`, `src/served-session/session.ts`, `src/validation.ts`, `src/write-hook.ts`:
 
 | File | What the seam adds |
 |---|---|
-| `src/remote-ops.ts` | NEW — the whole seam: `setRemoteOps`/`remoteOps`/`remoteEnabled`/`withHost`/`activeHost`/`fileKey`/`unfileKey`/`hostOfKey`/`hostParamSchema`/`stampEnvLine`, over `lib/remote-tunnel.ts` (`opsFor`, `remoteConfig`, `remoteCwds`), `lib/remote-env.ts` (`currentEnvHost`, `LOCAL_ENV`, `envLabel`) and `lib/remote-protocol.ts` (`RemoteOps`, `SENTINEL`). The environment axis (plan 2026-12-13): `remoteEnabled()` is configured AND the current environment routes remotely; `activeHost()` resolves the per-call `host` override (which never moves the environment) over the environment's host; `stampEnvLine` appends the `[env …]` line (decision 4). |
+| `src/remote-ops.ts` | NEW — the whole seam: `setRemoteOps`/`remoteOps`/`remoteEnabled`/`withHost`/`activeHost`/`fileKey`/`unfileKey`/`hostOfKey`/`hostParamSchema`/`stampEnvLine`, over `../lib/remote-tunnel.ts` (`opsFor`, `remoteConfig`, `remoteCwds`, `hostNames`), `../lib/remote-env.ts` (`currentEnvHost`, `LOCAL_ENV`, `envLabel`) and `../lib/remote-protocol.ts` (`RemoteOps` only — each tool module imports `SENTINEL` directly). The environment axis (plan 2026-12-13): `remoteEnabled()` is configured AND the current environment routes remotely; `activeHost()` resolves the per-call `host` override (which never moves the environment) over the environment's host; `stampEnvLine` appends the `[env …]` line (decision 4). |
 | `src/fs-write.ts` | `readBytes`/`writeAtomic` delegate to `remoteOps()` (`readFile`/`mkdir`+`writeFile`); `resolveTarget` returns the path unchanged in remote mode, because the tunnel applies the path policy and a local `lstat` walk would resolve a remote path against the local tree. |
-| `src/read.ts`, `src/edit.ts`, `src/edit-undo.ts` | `host` schema parameter (declared only in remote mode), `SENTINEL` appended to the tool description, `execute` wrapped in `withHost(params.host, …)` and its result stamped with the `[env …]` line (`stampEnvLine`, decision 4 — the routing is otherwise silent); the edit adapter lifts `host` out before the strict payload admission and the presenter. |
-| `src/undo-store.ts` | undo rows keyed `(host, path)` at `upsertUndo`/`getUndoEntry`/`deleteUndo` (the three primitives `readUndo`/`writeUndo`/`removeUndo` route through); transaction rows are unkeyed in `parseUndoRows`, where the stored path feeds file I/O back. |
-| `src/snapshot-store/index.ts` | the per-path hash-anchor store keyed `(host, path)` at its public entry points — the single layer both `snapshotIOFor` (the `hashesFor` path) and the direct callers go through. |
-| `package.json`, `tsconfig.json` | manifest for a directory extension (`pi.extensions: ["./index.ts"]`, no `main`/`dist`, runtime deps only) and the typecheck scope. |
+| `src/read.ts`, `src/edit.ts`, `src/edit-undo.ts` | `host` schema parameter (declared only in remote mode; `edit.ts:91-100` rebuilds the whole `Type.Object`), `SENTINEL` appended to all three descriptions even in local mode (a local-booting session can switch), `execute` wrapped in `withHost(params.host, …)` and its result stamped with the `[env …]` line (`stampEnvLine`, decision 4 — the routing is otherwise silent); the edit adapter lifts `host` out before the strict payload admission and the presenter. |
+| `src/undo-store.ts` | undo rows keyed `(host, path)` at `upsertUndo`/`getUndoEntry`/`deleteUndo` (the three primitives `readUndo`/`writeUndo`/`removeUndo` route through); cut-intent rows are keyed too (`intentUpsert(txnId, fileKey(targetPath), …)`); `deleteUndoForPath` takes an already-keyed path and applies no `fileKey` (its caller `pruneMissing` passes keyed rows). Transaction rows are unkeyed in `parseUndoRows`, where the stored path feeds file I/O back. |
+| `src/snapshot-store/index.ts` | the per-path hash-anchor store keyed `(host, path)` at its public entry points — `fileKey`/`unfileKey`/`hostOfKey` + `withHost` are also applied in `src/served-session/session.ts` and `src/cut-repair.ts`, so keying is not confined to this layer. |
+| `package.json`, `tsconfig.json` | manifest for a directory extension (`pi.extensions: ["./index.ts"]`, no `main`/`dist`, runtime deps `diff`, `file-type`, `unbash`, `xxhash-wasm` plus optional `web-tree-sitter` — grammars are `.wasm` fetched on first use, sha256-verified, and the provider reports `runtimeAbsent` without it) and the typecheck scope. |
+| `src/config-dir.ts` | The only module naming any path: settings root (agent tree or `PI_BETTER_EDIT_CONFIG_DIR`, must be absolute) vs XDG state root, plus the retired-path adoption ladder |
+| `src/integrations/pi-lens/*` | The pi-lens io-bridge (`io-bridge.ts:18-21`, `IO_BRIDGE_VERSION = 2`; the only module that knows the mount exists) and `registerLensCommand` (`command.ts:561`) |
+| `src/read-expansion/*` | The AST/Markdown/paragraph/bash span provider (`createReadSpanProvider`, `read-provider.ts:45`) behind `read`'s expansion; contract in `provider-contract.ts:47` |
+| `src/store-kernel/`, `src/store-janitor.ts`, `src/served-session/`, `src/snapshot-store/` | Open gate/busy retry; pruning janitor; session-bound served state; hash snapshots (`node:sqlite`'s `DatabaseSync` is a hard runtime requirement) |
+| `prompts/` + `src/prompts.ts` | Tool prompt text as data (`loadP`/`loadGuide`) with compiled-in fallbacks in `src/payload-contract.ts` |
 
 Inert without configuration (the Global Constraint): with no `remoteAgent` settings every
 seam function is the npm package's behaviour — no `host` parameter, plain-path store keys,

@@ -2,14 +2,14 @@
 
 pi loads every top-level `*.ts` here as an independent extension. There is no manifest: `settings.json`
 `extensions` only toggles builtins. pi enters a subdirectory only through its `index.ts`. `lib/` has none, so it is the
-shared helper layer and never an extension. `kanban/`, `model-fallback/`, `ralph-loop/` and `subagent-herdr/` each
+shared helper layer and never an extension. `kanban/`, `model-fallback/`, `ralph-loop/`, `subagent-herdr/`, `pi-better-edit/` and `pi-remote/` each
 have their own AGENTS.md.
 
 ## WHERE TO LOOK
 
 | File | Registers / owns |
 |---|---|
-| `analytics.ts` | `/analytics`: the engine's compact in-session summary — sample size + cost, the top wall-time segments, the opportunities (open/closed/fresh from the sidecar diff — the first 3 live findings listed, the rest pointed at the report), the report path. Runs the driver (`scripts/analytics-report.ts`'s `generateReport`) every invocation; `--report` is the artifact-writing form (`writeArtifacts: true`) — a plain lookup writes nothing, leaving the sidecar's baseline untouched. The fixture gate (`lib/analytics-gate.ts` + `lib/analytics-fixtures.ts`) validates candidates on the wake-grammar task-count distance only (v1 scope — `segmentTime`'s segments are carried by the spec, not measured). **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:142` — the inverse of `todo.ts`) |
+| `analytics.ts` | `/analytics`: the engine's compact in-session summary — sample size + cost, the top wall-time segments, the opportunities (open/closed/fresh from the sidecar diff — the first 3 live findings listed, the rest pointed at the report), the report path. Runs the driver (`scripts/analytics-report.ts`'s `generateReport`) every invocation; `--report` is the artifact-writing form (`writeArtifacts: true`) — a plain lookup writes nothing, leaving the sidecar's baseline untouched. The fixture gate (`lib/analytics-gate.ts` + `lib/analytics-fixtures.ts`) validates candidates on the wake-grammar task-count distance only (v1 scope — `segmentTime`'s segments are carried by the spec, not measured). **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:149` — the inverse of `todo.ts`) |
 | `ask-user.ts` | `questionnaire` tool: TUI option list + free-text fallback |
 | `changed-files.ts` | `/changed-files`, `/diff`: session change widget (emits the event kanban listens to) |
 | `display-file.ts` | `display_file` tool: spawns the platform opener detached |
@@ -17,7 +17,7 @@ have their own AGENTS.md.
 | `enforcements.ts` | `tool_call` guard for `bash`/`powershell`/`on_halt` (fail closed per enabled rule; subagents pause via `<runDir>/enforcement-paused.json` and notify root orchestrator via `report` — a failed marker write or report hook still blocks with pause guidance naming the failure, never a raw exception), plus orchestrator-only `enforcement` tool (`list`/`upsert`/`enable`/`disable`/`remove`/`test`) and `/enforcements` command (skipped when `PI_SUBAGENT_RUN_ID` is set). Logic in `lib/enforcements.ts`; the `test` op and the guard share that module's `ENFORCEMENT_HELPERS` and `isStrictVerdict`, so both evaluation paths judge a rule identically. |
 | `firecrawl-cli.ts` | `tool_call` guard that refuses, before the shell sees them, a keyless `firecrawl search` with no `--sources` and the positional `firecrawl search alexandria "…"` (`bash` and `powershell`; allow-when-uncertain, never a rewrite). The `loadDotenv` + `FIRECRAWL_API_URL`/quiet-defaults plumbing is why the file exists at all. The decision is the pure `guardFirecrawlSearch` in `lib/firecrawl-search.ts`. Registers no tool. |
 | `git-hooks.ts` | On the `session_start` reason `startup` only (`:37`): arms `core.hooksPath`, then runs `setup-deps.ps1` on Windows or `setup-deps.sh` |
-| `harness-loop.ts` | `/harness-loop`: the meta-harness loop's orchestrator-only driver — the arg splits on whitespace into argv, the CLI's `parseCliArgs` validates it (`run | status | rollback <id> | audit | fixtures`; a bad invocation notifies the CLI usage line in command form), and the driver's text (`scripts/harness-loop.ts`'s `runCli`, the default driver) is notified on success — `harness-loop: <message>` plus the loop-state location on a rejection, never a throw. **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:68` — the inverse of `todo.ts`) |
+| `harness-loop.ts` | `/harness-loop`: the meta-harness loop's orchestrator-only driver — the arg splits on whitespace into argv, the CLI's `parseCliArgs` validates it (`run | status | rollback <id> | audit | fixtures`; a bad invocation notifies the CLI usage line in command form), and the driver's text (`scripts/harness-loop.ts`'s `runCli`, the default driver) is notified on success — `harness-loop: <message>` plus the loop-state location on a rejection, never a throw. **Registered only in the orchestrator** (bails on `PI_SUBAGENT_RUN_ID`, `:70` — the inverse of `todo.ts`) |
 | `init.ts` | `/init`: deterministic AGENTS.md tiering. Its `NESTED_LINE_RANGE` constant is the line budget these files obey |
 | `litellm.ts` | `async`. Fetches the model catalog at load and registers nothing if the host is unreachable. Exports `fetchProxyResponses`/`LiteLLMModelRecord` — the two proxy responses and the record shape the analytics driver's host map reads — and reads `model_info.served_by` (the serving host the updating-gen-config skill writes) into the record's `servedBy`. Exports `proxyOriginHost` (the proxy's origin hostname from `LITELLM_BASE_URL`) — `scripts/analytics-report.ts` imports it and passes it to the renderer's `proxyHost` for the self-hosted host-role arm. The pure `buildModels`/`thinkingLevelMapFor` are tested in `lib/litellm.test.ts`, and a reply with no `data` now warns |
 | `local.ts` | Host shim: re-points the builtin `openai` provider at a LAN host. It is tracked and loads on every machine |
@@ -88,35 +88,14 @@ test top-level files through `../<name>.js`.
 
 ## CONVENTIONS
 
-- **Default export is the entry point**: `export default function (pi: ExtensionAPI) { … }`. All registration goes
-  inside it. A directory extension splits `lib.ts` (pure, tested) from `index.ts` (wiring). Make it a directory for
-  interface or locality, not merely to get a test, because `lib/` can already host one.
-- **Import siblings with `.js`** (`./lib/widget.js`), as `moduleResolution: "bundler"` expects.
-  `lib/startup-fetch.test.ts`'s `.ts` imports are the lone outlier.
-- **No hand-maintained totals in these files.** A count nobody checks is a lie with a stale
-  date: point at the discovery command instead (`ls agent/extensions/lib/*.ts`,
-  `find agent/extensions -name '*.test.ts'`, `wc -l`). A numeral is welcome only where it is
-  the contract itself, and then it is name-referenced to the constant that owns it.
-- **`lib/` imports no pi package.** `widget.ts` → `pi-tui` is the one exception. A throw there is a startup failure
-  with no diagnostic, so `layout.ts` never throws and `dotenv.ts` defers `requireEnv`.
-- **Registration happens at load, before the session API exists.** A setting a registration depends on is read from
-  disk at import. `getActiveTools`/`setActiveTools` are not on every event's API (`dynamic-prompt.ts:134-140`), a tool
-  gained mid-run appears on the **next** run, and there is **no `unregisterTool`**.
-- **`dynamic-prompt.ts` states grading exactly once per install.** With a grader installed that statement
-  lives in `## Quality Pass` (one pass per deliverable), and the planning and delegation sections only point
-  at it. In a no-grader install there is no Quality Pass, so the single statement is the delegation
-  section's "No child's diff comes graded in this install…" The receipt-meaning clause (a receipt is
-  evidence, never a verdict) moves with the install: Quality Pass when it is emitted, the delegation
-  paragraph when it is not. No agent body self-grades (pinned in `subagent-herdr/lib.test.ts`); every
-  grader phrase derives from the filtered `graders` roster, and every `worker`/receipt phrase is gated on
-  `hasWorker`.
+- **Default export is the entry point**: `export default function (pi: ExtensionAPI) { … }`. All registration goes inside it. A directory extension splits `lib.ts` (pure, tested) from `index.ts` (wiring). Make it a directory for interface or locality, not merely to get a test, because `lib/` can already host one.
+- **Import siblings with `.js`** (`./lib/widget.js`), as `moduleResolution: "bundler"` expects. `lib/startup-fetch.test.ts`'s `.ts` imports are the lone outlier.
+- **No hand-maintained totals in these files.** A count nobody checks is a lie with a stale date: point at the discovery command instead (`ls agent/extensions/lib/*.ts`, `find agent/extensions -name '*.test.ts'`, `wc -l`). A numeral is welcome only where it is the contract itself, and then it is name-referenced to the constant that owns it.
+- **`lib/` imports no pi package.** `widget.ts` → `pi-tui` is the one exception. A throw there is a startup failure with no diagnostic, so `layout.ts` never throws and `dotenv.ts` defers `requireEnv`.
+- **Registration happens at load, before the session API exists.** A setting a registration depends on is read from disk at import. `getActiveTools`/`setActiveTools` are not on every event's API (the guard is `dynamic-prompt.ts:143`), a tool gained mid-run appears on the **next** run, and there is **no `unregisterTool`**.
+- **`dynamic-prompt.ts` states grading exactly once per install.** With a grader installed that statement lives in `## Quality Pass` (one pass per deliverable), and the planning and delegation sections only point at it. In a no-grader install there is no Quality Pass, so the single statement is the delegation section's "No child's diff comes graded in this install…" The receipt-meaning clause (a receipt is evidence, never a verdict) moves with the install: Quality Pass when it is emitted, the delegation paragraph when it is not. No agent body self-grades (pinned in `subagent-herdr/lib.test.ts`); every grader phrase derives from the filtered `graders` roster, and every `worker`/receipt phrase is gated on `hasWorker`.
 - **Sibling imports resolve through the realpath.**
-- **Typecheck:** `tsconfig.json`'s `include` is `*.ts` + `lib/*.ts`, so no subdirectory is named there — but tsc still
-  checks what an included file imports: `startup-fetch.ts` pulls `auto-update/index.ts` and `auto-update/status.ts`
-  into the program, while `trade-journal/index.ts`, imported by nothing, is genuinely unchecked. The check is
-  `tsc -p tsconfig.json --listFilesOnly`, not this sentence. Its `paths` is a literal relative
-  `../../../../.bun/install/global/…` — a climb that misses at the current depth, so what resolves is the
-  repo-root link (root `AGENTS.md` › COMMANDS measures it); `typeRoots` borrows `subagent-herdr/node_modules/@types`.
+- **Typecheck:** `tsconfig.json`'s `include` is `*.ts` + `lib/*.ts`, so no subdirectory is named there — but tsc still checks what an included file imports: `startup-fetch.ts` pulls `auto-update/index.ts` and `auto-update/status.ts` into the program, while `trade-journal/index.ts`, imported by nothing, is genuinely unchecked. The check is `tsc -p tsconfig.json --listFilesOnly`, not this sentence. Its `paths` is a literal relative `../../../../.bun/install/global/…` — a climb that misses at the current depth, so what resolves is the repo-root link (root `AGENTS.md` › COMMANDS measures it); `typeRoots` borrows `subagent-herdr/node_modules/@types`.
 
 ## ANTI-PATTERNS
 
