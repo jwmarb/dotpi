@@ -2,13 +2,14 @@
  * Event-driven prompt readiness for herdr-backed subagents.
  *
  * Measured contract (herdr 0.9.x):
- * - `agent start` can report `agent_status: "idle"` and `interactive_ready: true`
- *   before pi's startup submit handler is ready; prompting then stalls.
- * - `pane.agent_status_changed` with `idle` is also premature.
- * - Subscribing to `pane.updated` before `startAgent` and probing `agent.get`
- *   for the target pane until `result.agent.screen_detection_skipped === true`
- *   and `result.agent.agent_session.value` is a non-empty string is the measured
- *   readiness cue.
+ * - On Windows, `agent start` can report `agent_status: "idle"` and
+ *   `interactive_ready: true` before pi's startup submit handler is ready;
+ *   `pane.agent_status_changed` with `idle` is also premature.
+ * - Windows readiness requires `screen_detection_skipped === true` and a
+ *   non-empty `agent_session.value`, observed through `pane.updated`.
+ * - Linux herdr 0.9.0 instead reports `idle` + `interactive_ready: true`
+ *   without those Windows-only fields and emits `pane.agent_status_changed`.
+ *   The controller subscribes to that pane-scoped event and probes `agent.get`.
  *
  * Reuses `scripts/pi-web/endpoint.ts` and `scripts/pi-web/herdr-socket.ts` — no
  * second NDJSON/event parser and no silent fallback to CLI-only or fixed sleep.
@@ -23,7 +24,7 @@ import { createHerdrSocket, type HerdrEvent, type HerdrSocket, type SocketReply 
 /** Deadline for waiting on a launched pi pane to become ready for its first prompt. */
 export const PROMPT_READINESS_TIMEOUT_MS = 180_000;
 
-/** Deadline for establishing the herdr `pane.updated` subscription before `startAgent`. */
+/** Deadline for establishing the herdr readiness subscription before `startAgent`. */
 export const PROMPT_READINESS_ATTACH_TIMEOUT_MS = 10_000;
 
 const DEFAULT_ATTACH_POLL_MS = 10;
@@ -40,9 +41,10 @@ export type ReadinessWaitResult =
 
 export interface PromptReadiness {
   /**
-   * Resolves the herdr pipe endpoint, subscribes to `pane.updated`, and awaits
-   * subscription startup before `startAgent` runs. Cleans up partial setup on
-   * failure.
+   * Resolves the herdr pipe endpoint, subscribes to the platform's readiness
+   * events (`pane.updated`, plus pane-scoped `pane.agent_status_changed` on
+   * Linux), and awaits subscription startup before `startAgent` runs. Cleans up
+   * partial setup on failure.
    */
   attach(signal?: AbortSignal): Promise<AttachResult>;
   /**
@@ -86,25 +88,38 @@ function defaultReadLockFile(path: string): string | null {
 /**
  * Pure readiness predicate over an `agent.get` reply.
  *
- * Accepts ONLY `result.agent.screen_detection_skipped === true` paired with a
- * non-empty `result.agent.agent_session.value`. Status-only replies (including
- * `agent_status: "idle"`), malformed payloads, and transport/herdr errors are
- * treated as not ready.
+ * Windows accepts ONLY `result.agent.screen_detection_skipped === true` paired
+ * with a non-empty `result.agent.agent_session.value`. Linux herdr 0.9.0 accepts
+ * the measured `idle` + `interactive_ready: true` pair when those Windows-only
+ * fields are absent. Status-only, malformed, and transport/herdr errors are not
+ * ready.
  */
-export function isAgentPromptReady(reply: SocketReply): boolean {
+export function isAgentPromptReady(reply: SocketReply, platform: string = process.platform): boolean {
   const outer = asRecord(reply);
   if (!outer || outer.ok !== true) return false;
   const result = asRecord(outer.result);
   if (!result) return false;
   const agent = asRecord(result.agent);
   if (!agent) return false;
-  if (agent.screen_detection_skipped !== true) return false;
-  const session = asRecord(agent.agent_session);
-  if (!session) return false;
-  return typeof session.value === "string" && session.value.trim().length > 0;
+  if (agent.screen_detection_skipped === true) {
+    const session = asRecord(agent.agent_session);
+    return session !== undefined && typeof session.value === "string" && session.value.trim().length > 0;
+  }
+  if (platform !== "linux") return false;
+
+  // Linux herdr 0.9.0 omits the Windows-only fields above and exposes the
+  // measured readiness pair instead. Do not override a contradictory payload
+  // that does carry either Windows-only field.
+  return agent.agent_status === "idle" &&
+    agent.interactive_ready === true &&
+    agent.screen_detection_skipped === undefined &&
+    agent.agent_session === undefined;
 }
 
 function paneIdFromEvent(event: HerdrEvent): string | undefined {
+  if (event.name === "pane.agent_status_changed") {
+    return typeof event.data.pane_id === "string" ? event.data.pane_id : undefined;
+  }
   if (event.name !== "pane.updated") return undefined;
   const pane = asRecord(event.data.pane);
   return typeof pane?.pane_id === "string" ? pane.pane_id : undefined;
@@ -162,7 +177,7 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
             reply = { ok: false, code: "probe_error" };
           }
           if (closed || ready) break;
-          if (isAgentPromptReady(reply)) {
+          if (isAgentPromptReady(reply, platform)) {
             markReady();
             break;
           }
@@ -305,14 +320,17 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
       }
       const activeSocket = createSocket(endpoint);
       socket = activeSocket;
-      const sub = activeSocket.subscribe([{ type: "pane.updated" }]);
+      const subscriptions = platform === "linux"
+        ? [{ type: "pane.updated" }, { type: "pane.agent_status_changed", pane_id: paneId }]
+        : [{ type: "pane.updated" }];
+      const sub = activeSocket.subscribe(subscriptions);
       if (sub.rejected.length > 0 || sub.accepted === 0) {
         const reason = sub.rejected[0]?.reason ?? "subscription not accepted";
         await close();
         return {
           ok: false,
           code: "subscribe_rejected",
-          error: `herdr pane.updated subscription rejected: ${reason}`,
+          error: `herdr prompt-readiness subscription rejected: ${reason}`,
         };
       }
       unsubscribe = activeSocket.onEvent((event) => {

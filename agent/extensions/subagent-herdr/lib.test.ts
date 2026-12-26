@@ -2847,7 +2847,7 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
       isAgentPromptReady({
         ok: true,
         result: { agent: { agent_status: "idle", interactive_ready: true } },
-      }),
+      }, "win32"),
     ).toBe(false);
     expect(
       isAgentPromptReady({
@@ -2879,6 +2879,70 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
         },
       }),
     ).toBe(true);
+  });
+
+  test("resolves on Linux interactive_ready replies without Windows-only fields", async () => {
+    const fake = makeFakeSocket({
+      callImpl: async () => ({
+        ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true } },
+      }),
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "/tmp/herdr-test.sock" },
+      platform: "linux",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 30,
+    });
+    try {
+      expect(await readiness.attach()).toEqual({ ok: true });
+      expect(await readiness.wait()).toEqual({ status: "ready" });
+    } finally {
+      await readiness.close();
+    }
+  });
+
+  test("follows Linux pane.agent_status_changed events and subscribes for them", async () => {
+    let releaseFirst!: (reply: SocketReply) => void;
+    let probeCount = 0;
+    const fake = makeFakeSocket({
+      callImpl: () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return new Promise<SocketReply>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          result: { agent: { agent_status: "idle", interactive_ready: true } },
+        });
+      },
+    });
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "/tmp/herdr-test.sock" },
+      platform: "linux",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 100,
+    });
+    try {
+      expect(await readiness.attach()).toEqual({ ok: true });
+      const waiting = readiness.wait();
+      fake.emit({
+        name: "pane.agent_status_changed",
+        rawName: "pane.agent_status_changed",
+        data: { pane_id: "w9:p1", agent_status: "idle" },
+      });
+      releaseFirst({ ok: true, result: { agent: { agent_status: "unknown" } } });
+      expect(await waiting).toEqual({ status: "ready" });
+      expect(probeCount).toBe(2);
+      expect(fake.subscribedSpecs()).toEqual([
+        { type: "pane.updated" },
+        { type: "pane.agent_status_changed", pane_id: "w9:p1" },
+      ]);
+    } finally {
+      await readiness.close();
+    }
   });
 
   test("fails with endpoint_unavailable when only a CLI endpoint is resolvable", async () => {
