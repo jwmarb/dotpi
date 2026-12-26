@@ -1,0 +1,22 @@
+[
+  {
+    "timestamp": "2026-12-11T21:05:52.200Z",
+    "version": "1.9.0",
+    "kind": "terminal_lost",
+    "message": "EIO: i/o error, write",
+    "stack": "Error: EIO: i/o error, write\n    at write (unknown)\n    at writeFast (internal:fs/streams:399:38)\n    at write (/$bunfs/root/entry-150nj15f.js:14740:25)\n    at doRender (/$bunfs/root/entry-150nj15f.js:17373:24)\n    at renderFrame (/$bunfs/root/entry-150nj15f.js:5842:18)\n    at renderTimedFrame (/$bunfs/root/entry-150nj15f.js:6353:21)",
+    "sessionFile": "/home/joseph/.pi/agent/subagent-runs/sub-6d77/2026-12-11T21-04-15-224Z_sub-6d77.jsonl",
+    "cwd": "/home/joseph/agentic-trading",
+    "notified": true
+  },
+  {
+    "timestamp": "2026-12-26T06:17:48.887Z",
+    "version": "1.10.0",
+    "kind": "uncaught_exception",
+    "message": "EACCES: permission denied, posix_spawn '/home/joseph/.pi/agent/cache/pi-bolt-host/dist/cli.js'",
+    "stack": "Error: EACCES: permission denied, posix_spawn '/home/joseph/.pi/agent/cache/pi-bolt-host/dist/cli.js'\n    at spawn (unknown)\n    at spawn (node:child_process:727:35)\n    at spawn (node:child_process:22:39)\n    at defaultSpawn (/$bunfs/root/index-sjggtvy4.js:137:22)\n    at maybeStartDaemon (/$bunfs/root/index-sjggtvy4.js:177:18)\n    at <anonymous> (/$bunfs/root/index-sjggtvy4.js:188:21)\n    at emit (/$bunfs/root/entry-kfnaazkg.js:2111:46)\n    at bindExtensions (/$bunfs/root/entry-r0z4123s.js:20791:37)\n    at bindCurrentSessionExtensions (/$bunfs/root/entry-xj1hwv2q.js:9981:38)\n    at rebindCurrentSession (/$bunfs/root/entry-xj1hwv2q.js:10123:44)\n    at async run (/$bunfs/root/entry-xj1hwv2q.js:9319:20)\n    at async main (/$bunfs/root/entry-7sweh1hh.js:4086:30)",
+    "sessionFile": "/home/joseph/.pi/agent/sessions/--home-joseph-dotfiles--/2026-12-26T06-17-47-784Z_01a2b0ff-8e05-75ab-9531-be42f448d58d.jsonl",
+    "cwd": "/home/joseph/dotfiles",
+    "notified": true
+  }
+]

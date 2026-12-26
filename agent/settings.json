@@ -1,6 +1,6 @@
 {
   "$schema": "../schemas/pi-settings.schema.json",
-  "lastChangelogVersion": "1.10.0",
+  "lastChangelogVersion": "1.11.0",
   "defaultProvider": "fallback",
   "defaultModel": "auto",
   "defaultThinkingLevel": "xhigh",
@@ -35,9 +35,18 @@
     "kernels": {
       "description": "Implementation of low-level code such as kernels that require an in-depth understanding of hardware",
       "chain": [
-        { "model": "deepseek/deepseek-v4-flash", "thinking": "max" },
-        { "model": "meta/muse-glimmer-1.5", "thinking": "xhigh" },
-        { "model": "mistralai/mistral-5-nano", "thinking": "xhigh" }
+        {
+          "model": "deepseek/deepseek-v4-flash",
+          "thinking": "max"
+        },
+        {
+          "model": "meta/muse-glimmer-1.5",
+          "thinking": "xhigh"
+        },
+        {
+          "model": "mistralai/mistral-5-nano",
+          "thinking": "xhigh"
+        }
       ]
     }
   },
