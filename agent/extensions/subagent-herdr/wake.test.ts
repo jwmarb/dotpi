@@ -85,7 +85,8 @@ import type {
   WAKE_PROBE_TIMEOUT_MS as WakeProbeTimeoutMs,
 } from "./index.js";
 import { LIVENESS_BACKSTOP_MS, NOTICE_COALESCE_MS } from "./release-ledger.js";
-import type { AttachResult, PromptReadiness, ReadinessWaitResult } from "./prompt-readiness.js";
+import type { AttachResult, PromptReadiness, PromptReadinessDeps, ReadinessWaitResult } from "./prompt-readiness.js";
+import * as realPromptReadiness from "./prompt-readiness.js";
 // ---------------------------------------------------------------------------
 // herdr CLI mock
 // ---------------------------------------------------------------------------
@@ -140,18 +141,29 @@ mock.module("./herdr.js", () => ({
 }));
 
 const readinessState = {
+  enabled: false,
   attach: async (_paneId: string, _signal?: AbortSignal): Promise<AttachResult> => ({ ok: true }),
   wait: async (_paneId: string, _signal?: AbortSignal): Promise<ReadinessWaitResult> => ({ status: "ready" }),
   close: async (_paneId: string): Promise<void> => undefined,
 };
 
+const realPromptReadinessExports = { ...realPromptReadiness };
 mock.module("./prompt-readiness.js", () => ({
-  createPromptReadiness: (paneId: string): PromptReadiness => ({
-    attach: (signal?: AbortSignal) => readinessState.attach(paneId, signal),
-    wait: (signal?: AbortSignal) => readinessState.wait(paneId, signal),
-    close: () => readinessState.close(paneId),
-  }),
+  ...realPromptReadinessExports,
+  createPromptReadiness: (paneId: string, deps?: PromptReadinessDeps): PromptReadiness =>
+    readinessState.enabled
+      ? {
+          attach: (signal?: AbortSignal) => readinessState.attach(paneId, signal),
+          wait: (signal?: AbortSignal) => readinessState.wait(paneId, signal),
+          close: () => readinessState.close(paneId),
+        }
+      : realPromptReadinessExports.createPromptReadiness(paneId, deps),
 }));
+test("the prompt-readiness mock preserves real named exports for sibling suites", async () => {
+  const mod = await import("./prompt-readiness.js");
+  expect(typeof mod.isAgentPromptReady).toBe("function");
+  expect(mod.PROMPT_READINESS_TIMEOUT_MS).toBe(180_000);
+});
 
 
 // Invocation-order spy for `lifecycle.cancel`: the real lifecycle defers its
@@ -462,6 +474,7 @@ beforeEach(() => {
   // Before any factory is constructed, so its interval and every coalesce
   // timer are fake.
   jest.useFakeTimers();
+  readinessState.enabled = true;
   herdrState.createChildPane = async () => ({ paneId: "w9:pHC", tabId: "w9:tHC" });
   herdrState.probeAgent = async () => GONE;
   herdrState.paneLabel = async () => undefined;
@@ -480,6 +493,7 @@ afterEach(() => {
   // A failed test must not leak its factory's interval into a sibling.
   jest.clearAllTimers();
   jest.useRealTimers();
+  readinessState.enabled = false;
 });
 
 // ---------------------------------------------------------------------------
