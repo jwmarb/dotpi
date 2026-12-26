@@ -132,6 +132,59 @@ states file's `cwd` (schema v2) is a display mirror only; a v1 reader must not s
 config base as a live cwd. The extension decides the cwd from the command text (`trackCwd`):
 last cd wins, `cd -`/`$VAR`/subshell → untracked + a printed notice, never a guess.
 
+## Restart recovery — endpoint-only reconnect
+
+`lib/remote-tunnel.ts` retries only explicit SSH **endpoint** (transport)
+failures, and only by reinstalling the transport (`ensureMaster` →
+`ensureRemoteBinary` → `openServeChannel`). `isEndpointSignature` /
+`SshEndpointError` accepts connection refused / timeouts, `no route to host`,
+network unreachable, connection reset, the general OpenSSH forms `connection
+closed by ...`, `connection to ... closed by remote host`, `disconnected from ...`, and the active-session `read from remote host ...: connection closed` / `disconnected` forms, broken pipe / `EPIPE` /
+`ECONNRESET`, ControlSocket failures, and the mux-noise
+`mux_client_request_session: read from master failed`. Serve-channel stdin
+errors are also handled: `EPIPE`, `EOF`, and `ERR_STREAM_DESTROYED` fail the
+tunnel and schedule reconnect only when the error is transient. Terminal
+errors and exits fail and detach the channel and reject pending operations immediately. Reconnect classification waits for `close` on readable piped streams, with a bounded drain fallback for other cases, and uses final stderr plus any terminal error. Late non-endpoint stderr cancels only the same generation's reconnect timer; ENOENT and other non-endpoint terminal errors never retry.
+Backoff is `backoffDelayMs`: 1 s, doubling, capped at 30 s, reset by a
+successful `ping`.
+
+**No retry for anything else.** Before matching an endpoint pattern, the
+classifier vetoes `Permission denied` (authentication), host-key failures
+(`Host key verification failed`, remote host identification changed),
+protocol / version mismatch, `cannot build`, and `error frame`. Plain `Error`s
+from those paths — auth / host-key probe failures, version-mismatch and
+protocol-mismatch throws, build failures wrapped by `cannotBuild`, non-endpoint
+push failures, and filesystem errors surfaced during install — stay `down`
+with no timer. `cargo` is not a generic text veto: a host whose target is
+literally `cargo` can still retry a connection refusal; build failures use
+their typed `cannotBuild` path. Only the `not_found`, `bad_request`, `not_a_directory`, and `is_a_directory` coded agent errors are cwd path refusals; an `internal`
+error is not silently adopted as a missing directory. A remote `done` exit
+code, including 255, remains a command result, not a tunnel failure.
+
+**Timers and in-flight installs are generation-owned.** `scheduleReconnect` captures the tunnel generation and records `timerGeneration`; callbacks and `clearReconnect` verify ownership before clearing or installing. `installHost` clears a pending timer on entry, then synchronously detaches any old ready child, rejects its pending operations, and publishes a non-ready state before advancing the generation. Retained `exec` handles carry a child/generation lease and reject after reinstall. `setRefusal`, `stopAll`, and `restartHost` invalidate installs and end serve channels by stdin EOF. None of these kills a shared ControlMaster or runs `ssh -O exit` — idle masters expire via `ControlPersist=1800`.
+
+**Stale `ControlPath` cleanup is gated on an explicit liveness result.** In
+`ensureMaster`, a non-zero first probe (mux path only) is confirmed with
+`controlMasterCheck` (`ssh -O check`, 15 s). The result is tri-state:
+`running` for exit 0, `not_running` only for a completed non-zero exit with an
+endpoint diagnostic, and `unknown` for every other result or a thrown spawn /
+timeout error. A running master is kept, even on noisy mux output. The socket
+file is unlinked only when the first check is endpoint-`not_running` **and** an
+immediate recheck is also explicitly `not_running`; an unknown recheck never
+unlinks. `ENOENT` is ignored, other unlink errors throw. Cleanup never kills
+the master itself. Tests inject `controlPathFor` with a unique temporary path.
+
+**Reconnect is transport-only.** `failTunnel` rejects every pending op with
+the `tunnelUnavailable` grammar and clears the pending set; a reconnect does
+not replay failed operations — callers re-issue them. After a fresh `ping`,
+`openServeChannel` caches `home` and restores the cwd from the mirror: a
+non-empty mirror is replayed as a `cwd` `set`, an empty one adopts the agent's
+`cwd` `get`. Only the coded path refusals above fall back to adoption (recorded
+as a `cwd replay refused` detail on the ready state); an `internal` or other
+non-coded replay / adoption error fails the install instead of reporting a dead
+host ready. The generation checks prevent an invalidated install from publishing
+`ready` after stop or refusal.
+
 ## Subagent policy (rev 5)
 
 Children are separate pi processes loading the same extensions and settings:

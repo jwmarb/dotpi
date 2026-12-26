@@ -72,6 +72,8 @@ const PI_BIN = (() => {
 	return path.join(pkgRoot, bin.pi ?? "dist/bundle/cli.js");
 })();
 /** The harness's spawn seam: every ssh rides the temp ssh config via -F. */
+const sshFailures: { args: string[]; stderr: string }[] = [];
+
 function e2eSpawn(command: string, args: string[], options: Record<string, unknown>): ChildProcess {
 	if (command === "ssh") {
 		const config = process.env.PI_REMOTE_E2E_SSH_CONFIG;
@@ -81,7 +83,14 @@ function e2eSpawn(command: string, args: string[], options: Record<string, unkno
 		// The lib fix landed (83c5f76: sshArgs emits no `-n <file>` pair), so the
 		// strip is now defensive only — remote-config.test.ts pins
 		// `not.toContain("-n")`; keep the strip until the lib is the only writer.
-		return nodeSpawn("ssh", ["-F", config, ...args], options as never);
+		const child = nodeSpawn("ssh", ["-F", config, ...args], options as never);
+		let stderr = "";
+		child.stderr?.on("data", (d) => { stderr += d.toString("utf8"); });
+		child.on("exit", (code) => {
+			if (code !== 0) sshFailures.push({ args, stderr });
+		});
+		child.on("error", (err) => sshFailures.push({ args, stderr: err.message }));
+		return child;
 	}
 	return nodeSpawn(command, args, options as never);
 }
@@ -264,6 +273,7 @@ live("multi-host isolation over the routing hosts", () => {
 	e2eTest("dev's tunnel recovers on its own; prod's tunnel was never touched (its agent pid is unchanged)", async () => {
 		await ensureReady();
 		const prodPidBefore = masterPid(PROD);
+		expect(prodPidBefore).toBeDefined();
 		killMaster(DEV);
 		// The backoff reconnects dev within the cap (1 s → 30 s).
 		let ready = false;
@@ -275,7 +285,66 @@ live("multi-host isolation over the routing hosts", () => {
 		expect(ready).toBe(true);
 		expect((await execCollect(DEV, "echo recovered")).trim()).toBe("recovered");
 		const prodPidAfter = masterPid(PROD);
+		expect(prodPidAfter).toBeDefined();
 		expect(prodPidAfter).toBe(prodPidBefore); // prod's master untouched
+	});
+
+	e2eTest("docker stop/start: dev goes down and fails a reconnect, then recovers on its own; prod's master is untouched", async () => {
+		await ensureReady();
+		expect(await opsFor(DEV).setCwd("/srv/e2e-dev")).toBe("/srv/e2e-dev");
+		const prodPidBefore = masterPid(PROD);
+		expect(prodPidBefore).toBeDefined();
+		// A marker file in the local cwd proves nothing ran locally.
+		const marker = path.join(projectDir, "docker-stop-marker.txt");
+		writeFileSync(marker, "local\n");
+		try {
+			sshFailures.length = 0;
+
+			// The harness's fixed container name (e2e/run.sh): stopping it
+			// kills the sshd the serve channel rides, so the tunnel must go
+			// down and its backoff reconnect must fail against a dead endpoint.
+			execSync("docker stop pi-remote-e2e-dev");
+			killMaster(DEV); // drop any master that outlived the container
+			// Wait for both a down tunnel and a real failed reconnect probe.
+			// The spawn seam records SSH exits, so this is not a timing-only
+			// proxy: ensureMaster's `true` probe or the --version probe must fail.
+			let reconnectAttempted = false;
+			const downDeadline = Date.now() + 20_000;
+			while (Date.now() < downDeadline && !reconnectAttempted) {
+				const state = tunnelStates().find((s) => s.name === DEV)?.state;
+				const failedProbe = sshFailures.some((failure) => {
+					const command = failure.args.at(-1) ?? "";
+					return command === "true" || command.includes("--version");
+				});
+				if (state === "down" && failedProbe) reconnectAttempted = true;
+				if (!reconnectAttempted) await new Promise((r) => setTimeout(r, 250));
+			}
+			expect(reconnectAttempted).toBe(true);
+			let devMessage = "";
+			try {
+				await opsFor(DEV).exec({ command: "echo dev-after-stop", cwd: "." });
+			} catch (error) {
+				devMessage = error instanceof Error ? error.message : String(error);
+			}
+			expect(devMessage).toContain(DEV);
+			expect(devMessage).toContain("tunnel unavailable");
+			// prod keeps serving while dev is down.
+			expect((await execCollect(PROD, "echo prod")).trim()).toBe("prod");
+			// no local run: the marker is untouched.
+			expect(readFileSync(marker, "utf8")).toBe("local\n");
+		} finally {
+			// Recovery is automatic: only the container comes back. No
+			// restartHost, no /reload, no environment switch — the backoff
+			// reconnect replays dev's cwd from the mirror.
+			execSync("docker start pi-remote-e2e-dev");
+			expect(await waitForReady(DEV)).toBe(true);
+			expect((await execCollect(DEV, "pwd")).trim()).toBe("/srv/e2e-dev");
+			expect(await opsFor(DEV).cwd()).toBe("/srv/e2e-dev");
+			const prodPidAfter = masterPid(PROD);
+			expect(prodPidAfter).toBeDefined();
+			expect(prodPidAfter).toBe(prodPidBefore); // prod's master untouched
+			expect(readFileSync(marker, "utf8")).toBe("local\n"); // no local run
+		}
 	});
 
 	e2eTest("undo never crosses hosts: edit on dev, undo with host 'prod' restores nothing", async () => {

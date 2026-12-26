@@ -23,7 +23,7 @@
  *     bash agent/extensions/pi-remote/e2e/run.sh
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -193,6 +193,72 @@ live("the on_halt watch over a real tunnel", () => {
 			if (!ready) await new Promise((r) => setTimeout(r, 250));
 		}
 		expect(ready).toBe(true);
+	});
+
+	e2eTest("a stopped dev container: a new watch fails while down, and only a new watch runs after docker start", async () => {
+		await ensureReady();
+		// The same /tmp path names a file on the Hornet host and on dev. A local
+		// fallback would create it on Hornet; a real remote watch creates it in
+		// the container, so the two observations are independent.
+		const marker = path.join(tmpdir(), `pi-remote-watch-${process.pid}-${Date.now()}.txt`);
+		const remoteCat = () => execSync(
+			`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" agent@dev 'cat ${marker} 2>/dev/null || true'`,
+			{ encoding: "utf8" },
+		);
+		rmSync(marker, { force: true });
+		try {
+			// The harness's fixed container name (e2e/run.sh).
+			execSync("docker stop pi-remote-e2e-dev");
+			const downDeadline = Date.now() + 15_000;
+			let down = false;
+			while (Date.now() < downDeadline && !down) {
+				down = tunnelStates().find((s) => s.name === DEV)?.state !== "ready";
+				if (!down) await new Promise((r) => setTimeout(r, 250));
+			}
+			expect(down).toBe(true);
+			const failed = await watchWith(DEV, `sh -c 'echo ran >> ${marker}; echo failed-watch-should-not-run'`, 5_000);
+			const seen = failed.join("\n");
+			expect(seen).toContain("spawn failed:");
+			expect(seen).toContain(DEV);
+			expect(seen).toContain("(no output)");
+			// No local fallback ran the failed command.
+			expect(existsSync(marker)).toBe(false);
+			// Restart the container and wait for automatic readiness.
+			execSync("docker start pi-remote-e2e-dev");
+			const deadline = Date.now() + 25_000;
+			let ready = false;
+			while (Date.now() < deadline && !ready) {
+				ready = tunnelStates().find((s) => s.name === DEV)?.state === "ready";
+				if (!ready) await new Promise((r) => setTimeout(r, 250));
+			}
+			expect(ready).toBe(true);
+			// The failed command did not leave a remote marker either.
+			expect(remoteCat()).toBe("");
+			// Only a NEW watch executes: its real side effect is on dev, not on
+			// the Hornet host, and its output identifies the successful watch.
+			const woken = await watchWith(DEV, `sh -c 'echo ran2 >> ${marker}; echo recovered-watch-from-dev'`, 10_000);
+			expect(woken.length).toBe(1);
+			expect(woken[0]).toContain("[on_halt] watch");
+			expect(woken[0]).toContain(`on host ${DEV} — success`);
+			expect(woken[0]).toContain("recovered-watch-from-dev");
+			expect(woken[0]).not.toContain("failed-watch-should-not-run");
+			expect(remoteCat()).toBe("ran2\n");
+			expect(existsSync(marker)).toBe(false);
+		} finally {
+			rmSync(marker, { force: true });
+			try {
+				execSync(`ssh -F "${process.env.PI_REMOTE_E2E_SSH_CONFIG}" agent@dev 'rm -f ${marker}'`);
+			} catch {
+				// The container may still be down after an earlier assertion.
+			}
+			// Leave the container up for the next test even if an assertion
+			// above failed before the restart.
+			try {
+				execSync("docker start pi-remote-e2e-dev");
+			} catch {
+				// The main flow owns the failure; this is only a safety net.
+			}
+		}
 	});
 
 	e2eTest("a sleep in progress ends early on the remote watch's [on_halt] steer message", async () => {

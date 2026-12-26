@@ -57,7 +57,7 @@ import {
 import { type StatesFile } from "./tunnel-states.js";
 
 interface FakeChild extends EventEmitter {
-	stdin: {
+	stdin: EventEmitter & {
 		written: Buffer[];
 		write(b: string | Uint8Array): boolean;
 		end(b?: string | Uint8Array): void;
@@ -72,21 +72,28 @@ interface FakeChild extends EventEmitter {
 
 function fakeChild(): FakeChild {
 	const child = new EventEmitter() as FakeChild;
-	child.stdin = {
-		written: [],
-		write(b: string | Uint8Array): boolean {
-			child.stdin.written.push(Buffer.from(b as Uint8Array));
-			return true;
-		},
-		end(b?: string | Uint8Array): void {
-			if (b) child.stdin.written.push(Buffer.from(b as Uint8Array));
-			child.stdinEnded = true;
-			// Real ssh: stdin EOF closes the channel, the agent exits 0, ssh exits.
-			setTimeout(() => child.emit("exit", 0, null), 1);
-		},
+	const emit = child.emit.bind(child);
+	child.emit = (event: string | symbol, ...args: unknown[]): boolean => {
+		const result = emit(event, ...args);
+		if (event === "exit") emit("close", ...args);
+		return result;
 	};
+	const stdin = new EventEmitter() as FakeChild["stdin"];
+	stdin.written = [];
+	stdin.write = (b: string | Uint8Array): boolean => {
+		stdin.written.push(Buffer.from(b as Uint8Array));
+		return true;
+	};
+	stdin.end = (b?: string | Uint8Array): void => {
+		if (b) stdin.written.push(Buffer.from(b as Uint8Array));
+		child.stdinEnded = true;
+		setTimeout(() => child.emit("exit", 0, null), 1);
+	};
+	child.stdin = stdin;
 	child.stdout = new EventEmitter();
 	child.stderr = new EventEmitter();
+	Object.assign(child.stdout, { readable: true });
+	Object.assign(child.stderr, { readable: true });
 	child.pid = 400_000 + pidCounter++;
 	child.kills = [];
 	child.kill = (signal?: string) => {
@@ -112,6 +119,19 @@ function reply(child: FakeChild, frame: Frame): void {
 /** Let queued setTimeout(…, 1) fake events land. */
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 
+/** Real-timer wait (the reconnect backoff is exercised, never faked). */
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Poll `tunnelStates()` until one host reaches `state` or the deadline passes. */
+async function waitForState(name: string, state: string, timeoutMs = 6_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (tunnelStates().find((s) => s.name === name)?.state === state) return true;
+		await sleep(50);
+	}
+	return tunnelStates().find((s) => s.name === name)?.state === state;
+}
+
 interface Env {
 	root: string;
 	agentDir: string;
@@ -127,13 +147,16 @@ interface Env {
 	serveArgs: Map<string, string[]>;
 	mux: { args: string[]; child: FakeChild; options?: SpawnOptions }[];
 	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
-	/** Per-mux-spawn exit codes (the ensureMaster test: 255 then 0). */
 	muxExits: number[];
+	/** Queued stderr for generic mux spawns (ensureMaster probes / version probes),
+	 *  emitted BEFORE the queued exit code so `runTool` collects it. */
+	muxStderrs: string[];
 	/** The `ssh -O check` master-liveness spawns (the controlMasterRunning confirmation). */
 	checks: { args: string[]; child: FakeChild }[];
 	/** Per-`-O check`-spawn exit codes; the default (empty) is NON-ZERO — the master is NOT running. */
-	/** Per-`-O check`-spawn exit codes; the default (empty) is NON-ZERO — the master is NOT running. */
 	controlExits: number[];
+	/** Queued stderr for `ssh -O check` spawns, emitted BEFORE the queued exit code. */
+	controlStderrs: string[];
 	/** Makes every `-O check` spawn REJECT (a timeout / a spawn failure): the total-helper pin's knob. */
 	controlThrows?: boolean;
 	/** Makes every ControlPath-bearing ssh spawn exit 127 with the measured
@@ -145,7 +168,12 @@ interface Env {
 	 *  echoes it), "no-cwd" (a result WITHOUT the cwd field: the mirror stays
 	 *  empty and the gate's not-established path is the only way through), or
 	 *  "refuse-set" (a set answers an error frame — the W3 refused replay). */
-	cwdAnswer?: "auto" | "no-cwd" | "refuse-set" | "silence";
+	cwdAnswer?: "auto" | "no-cwd" | "refuse-set" | "silence" | "internal" | "is-a-directory";
+	serveWriteErrors: Error[];
+	holdPing?: boolean;
+	holdMux?: boolean;
+	heldMux: FakeChild[];
+
 	serve: Map<string, FakeChild[]>;
 	cargoFails: boolean;
 	probeOutputs: string[];
@@ -161,7 +189,7 @@ const DESIGN = {
 	},
 };
 
-function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "pw"; stale?: boolean } = {}): Env {
+function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "pw"; stale?: boolean; exitOnlyServe?: boolean } = {}): Env {
 	const root = mkdtempSync(join(tmpdir(), "remote-tunnel-"));
 	const agentDir = join(root, "agent");
 	const projDir = join(root, "proj");
@@ -211,10 +239,16 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 		serveArgs: new Map(),
 		mux: [],
 		muxExits: [],
+		muxStderrs: [],
 		checks: [],
 		controlExits: [],
+		controlStderrs: [],
 		muxFails: false,
 		serve: new Map(),
+		serveWriteErrors: [],
+		holdPing: false,
+		holdMux: false,
+		heldMux: [],
 		cargoFails: false,
 		probeOutputs: [EXPECTED_VERSION_LINE],
 		pingResult: null,
@@ -277,6 +311,7 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 				return child as unknown as FakeChild;
 			}
 			setTimeout(() => {
+				if (env.controlStderrs.length > 0) child.stderr.emit("data", Buffer.from(env.controlStderrs.shift()!));
 				child.emit("exit", env.controlExits.length > 0 ? env.controlExits.shift()! : 1, null);
 			}, 1);
 			return child as unknown as FakeChild;
@@ -291,11 +326,13 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 			// Auto-answer the install ping; ops frames are answered per test.
 			const write = child.stdin.write.bind(child.stdin);
 			child.stdin.write = (b: string | Uint8Array): boolean => {
+			if (env.serveWriteErrors.length > 0) throw env.serveWriteErrors.shift()!;
 				for (const line of Buffer.from(b as Uint8Array).toString("utf8").split("\n")) {
 					if (!line) continue;
 					const frame = JSON.parse(line) as { id: number; op?: string };
 					child.stdin.written.push(Buffer.from(b as Uint8Array)); // the record: the hook IS the write
 				if (frame.op === "ping") {
+				if (env.holdPing) continue;
 					reply(
 						child,
 						(env.pingResult ?? {
@@ -321,7 +358,12 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 						// W3: no answer at all — the request stays in flight while a test
 						// kills the child, so the replay sees transport death (code-less),
 						// not an error frame's refusal.
-					} else if (env.cwdAnswer === "refuse-set" && frame.set !== undefined) {
+				} else if (env.cwdAnswer === "internal" && frame.set !== undefined) {
+					reply(child, { id: frame.id, type: "error", code: "internal", message: `cwd: ${frame.set}: internal failure` } as Frame);
+				} else if (env.cwdAnswer === "is-a-directory" && frame.set !== undefined) {
+					reply(child, { id: frame.id, type: "error", code: "is_a_directory", message: `cwd: ${frame.set}: exists and is not a directory` } as Frame);
+
+				} else if (env.cwdAnswer === "refuse-set" && frame.set !== undefined) {
 						// W3: the agent refuses the replayed cwd — the directory is
 						// gone. The error frame is what opFrame rejects on.
 						reply(child, { id: frame.id, type: "error", code: "not_found", message: `cwd: ${frame.set}: not found` } as Frame);
@@ -331,10 +373,20 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 				}
 				}
 			};
+			if (opts.exitOnlyServe) {
+				Object.assign(child.stdout, { readable: false });
+				Object.assign(child.stderr, { readable: false });
+			}
+
 			return child as unknown as FakeChild;
 		}
 		env.mux.push({ args, child, options: _options });
 		setTimeout(() => {
+			if (env.holdMux && env.heldMux.length === 0) {
+				env.heldMux.push(child);
+				return;
+			}
+			if (env.muxStderrs.length > 0) child.stderr.emit("data", Buffer.from(env.muxStderrs.shift()!));
 			if (commandLine === `${REMOTE_BINARY} --version`) {
 				const out = env.probeOutputs.length > 1 ? env.probeOutputs.shift()! : env.probeOutputs[0]!;
 				child.stdout.emit("data", Buffer.from(`${out}\n`));
@@ -1227,13 +1279,15 @@ describe("the cwd client (Task 5)", () => {
 		// would report a dead host ready until the backoff lands.
 		env.cwdAnswer = "silence";
 		const installing = startAll(() => {});
-		await tick();
+		const serveDeadline = Date.now() + 1_000;
+		while (!env.serve.get("u@d")?.length && Date.now() < serveDeadline) await tick();
 		const serve = serveOf(env, "u@d");
 		serve.emit("exit", 255, null);
 		await installing;
 		const state = tunnelStates()[0]!;
 		expect(state.state).toBe("down");
 		expect(state.detail).toContain("agent channel closed");
+		expect(state.detail).not.toContain("tunnel unavailable");
 		expect(remoteCwdOf("d") ?? "").toBe(""); // the mirror was never established
 	});
 
@@ -1284,4 +1338,557 @@ describe("the cwd client (Task 5)", () => {
 		expect(remoteCwdOf("d")).toBe("/srv/moved");
 		expect(tunnelStates()[0]!.cwd).toBe("/srv/moved");
 	});
+});
+
+// ── Remote-restart regression coverage (planner step 1, test-first) ──────────
+// These pin the outage / classification / cancellation / stale-ControlPath /
+// cwd-replay behaviours whose production fix lands in a later step. Several
+// already pass (they pin existing non-reconnect behaviour); the retry,
+// startAll-cancellation, stale-path and failed-reconnect-replay cases are
+// expected RED until the fix.
+const CONNECTION_REFUSED = "ssh: connect to host d port 22: Connection refused\n";
+const ensureMasterProbes = (e: Env): number => e.mux.filter((m) => m.args.at(-1) === "true").length;
+
+describe("remote-restart regression: endpoint outage retries install", () => {
+	test("an SSH endpoint outage retries install until ready: two connection-refused probes, then success, no restartHost", async () => {
+		env = makeEnv({ withConfig: "list" });
+		// First two ensureMaster probes: exit 255 + connection refused (stderr
+		// emitted before the exit, via the queued-stderr harness). The -O check
+		// likewise reports no master. A later probe succeeds.
+		env.muxExits = [255, 255, 0, 0];
+		env.muxStderrs = [CONNECTION_REFUSED, CONNECTION_REFUSED];
+		env.controlExits = [1, 1];
+		env.controlStderrs = [CONNECTION_REFUSED, CONNECTION_REFUSED];
+		await startAll(() => {});
+		// The initial install failed; the retry must come from the real backoff
+		// timer (1 s, then 2 s), not from a manual restartHost call.
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		expect(ensureMasterProbes(env)).toBeGreaterThanOrEqual(3);
+		expect(env.checks.length).toBeGreaterThanOrEqual(2);
+		expect(env.serve.get("u@d")?.length).toBe(1);
+	});
+});
+
+describe("remote-restart regression: non-transient failures do not schedule reconnect", () => {
+	test("an authentication failure does not schedule reconnect", async () => {
+		env = makeEnv({ withConfig: "pw" });
+		// Key probe and password probe both fail on authentication.
+		env.muxExits = [255, 255];
+		env.muxStderrs = ["Permission denied (publickey,password).\n", "Permission denied (publickey,password).\n"];
+		await startAll(() => {});
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(tunnelStates()[0]!.detail).toContain("Permission denied");
+		const muxCount = env.mux.length;
+		await sleep(1_200); // past the first backoff: a scheduled reconnect would have re-probed
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(env.mux.length).toBe(muxCount);
+		expect(env.serve.size).toBe(0);
+	});
+
+	test("a host-key failure does not schedule reconnect", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.muxExits = [255];
+		env.muxStderrs = ["Host key verification failed.\n"];
+		await startAll(() => {});
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(tunnelStates()[0]!.detail).toContain("Host key verification failed");
+		const muxCount = env.mux.length;
+		await sleep(1_200);
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(env.mux.length).toBe(muxCount);
+		expect(env.serve.size).toBe(0);
+	});
+
+	test("a protocol mismatch does not schedule reconnect", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
+		await startAll(() => {});
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(env.serve.get("u@d")?.[0]?.stdinEnded).toBe(true);
+		const muxCount = env.mux.length;
+		const serveCount = env.serve.get("u@d")?.length ?? 0;
+		await sleep(1_200);
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(env.mux.length).toBe(muxCount);
+		expect(env.serve.get("u@d")?.length ?? 0).toBe(serveCount);
+	});
+
+	test("a coded agent error does not schedule reconnect: the tunnel stays ready", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const serve = serveOf(env, "u@d");
+		const p = opsFor("d").exec({ command: "x", cwd: env.projDir, onData: () => {} });
+		await tick();
+		const frame = writtenFrames(serve).filter((f) => f.op === "exec").at(-1)! as { id: number };
+		reply(serve, { id: frame.id, type: "error", code: "permission", message: "head: secret.txt: Permission denied" });
+		await expect(p).rejects.toThrow(/Permission denied/);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		await sleep(1_200);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		expect(env.serve.get("u@d")?.length).toBe(1);
+	});
+
+	test("a remote done exit code 255 remains a command result, not a tunnel failure", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const serve = serveOf(env, "u@d");
+		const p = opsFor("d").exec({ command: "false", cwd: env.projDir, onData: () => {} });
+		await tick();
+		const frame = writtenFrames(serve).filter((f) => f.op === "exec").at(-1)! as { id: number };
+		reply(serve, { id: frame.id, type: "done", exitCode: 255, signal: null, pid: 9, timedOut: false, stdoutBytes: 0 });
+		expect((await p).exitCode).toBe(255);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		await sleep(1_200);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		expect(env.serve.get("u@d")?.length).toBe(1);
+	});
+});
+
+describe("remote-restart regression: pending reconnect cancellation", () => {
+	test("stopAll cancels a pending reconnect: no stale timer starts an install", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const serve = serveOf(env, "u@d");
+		serve.emit("exit", 255, null);
+		await tick();
+		expect(tunnelStates()[0]!.state).toBe("down"); // reconnect scheduled (1 s backoff)
+		const muxCount = env.mux.length;
+		await stopAll();
+		expect(tunnelStates()[0]!.state).toBe("idle");
+		await sleep(1_200); // past the cancelled timer
+		expect(env.mux.length).toBe(muxCount);
+		expect(env.serve.get("u@d")?.length).toBe(1);
+		expect(tunnelStates()[0]!.state).toBe("idle");
+	});
+
+	test("a manual startAll cancels a pending reconnect: no stale timer starts an unexpected install", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const first = serveOf(env, "u@d");
+		first.emit("exit", 255, null);
+		await tick();
+		expect(tunnelStates()[0]!.state).toBe("down"); // reconnect scheduled (1 s backoff)
+		await startAll(() => {}); // the manual install must supersede the pending timer
+		expect(tunnelStates()[0]!.state).toBe("ready");
+		const muxCount = env.mux.length;
+		const serveCount = env.serve.get("u@d")?.length;
+		await sleep(1_200); // past the superseded timer
+		expect(env.mux.length).toBe(muxCount);
+		expect(env.serve.get("u@d")?.length).toBe(serveCount);
+		expect(tunnelStates()[0]!.state).toBe("ready");
+	});
+});
+
+describe("remote-restart regression: stale ControlPath", () => {
+	const useControlPath = (config: "pw" | "list") => {
+		env = makeEnv({ withConfig: config });
+		const dir = mkdtempSync(join(tmpdir(), "pi-remote-ctrl-"));
+		const controlPath = join(dir, "master.sock");
+		setTunnelDepsForTesting({ controlPathFor: () => controlPath });
+		return { dir, controlPath };
+	};
+
+	test.skipIf(process.platform === "win32")("a failed master check removes a stale ControlPath before the password retry", async () => {
+		const { dir, controlPath } = useControlPath("pw");
+		try {
+			writeFileSync(controlPath, "stale");
+			env.muxExits = [255, 0];
+			env.muxStderrs = [CONNECTION_REFUSED];
+			env.controlExits = [1, 1];
+			env.controlStderrs = [CONNECTION_REFUSED, CONNECTION_REFUSED];
+			await startAll(() => {});
+			expect(tunnelStates()[0]!.state).toBe("ready");
+			expect(existsSync(controlPath)).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("a successful master check leaves the ControlPath and shared master untouched", async () => {
+		const { dir, controlPath } = useControlPath("list");
+		try {
+			writeFileSync(controlPath, "live-master");
+			env.muxExits = [255];
+			env.controlExits = [0];
+			await startAll(() => {});
+			expect(tunnelStates()[0]!.state).toBe("ready");
+			expect(env.checks).toHaveLength(1);
+			expect(existsSync(controlPath)).toBe(true);
+			expect(readFileSync(controlPath, "utf8")).toBe("live-master");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("an unknown master recheck leaves the ControlPath untouched", async () => {
+		const { dir, controlPath } = useControlPath("pw");
+		try {
+			writeFileSync(controlPath, "live-master");
+			env.muxExits = [255, 0];
+			env.muxStderrs = [CONNECTION_REFUSED];
+			env.controlExits = [1, 1];
+			env.controlStderrs = [CONNECTION_REFUSED, "master check unknown"];
+			await startAll(() => {});
+			expect(tunnelStates()[0]!.state).toBe("ready");
+			expect(env.checks).toHaveLength(2);
+			expect(readFileSync(controlPath, "utf8")).toBe("live-master");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("remote-restart regression: failed reconnect still replays the saved cwd", () => {
+	test("a failed reconnect replays the pre-drop cwd and reaches ready only after replay", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		// Move the mirror away from the adopted cwd, then drop the channel.
+		await opsFor("d").setCwd("/srv/moved");
+		expect(remoteCwdOf("d")).toBe("/srv/moved");
+		const first = serveOf(env, "u@d");
+		// First reconnect probe: connection refused. Second attempt succeeds.
+		env.muxExits = [255, 0, 0];
+		env.muxStderrs = [CONNECTION_REFUSED];
+		env.controlExits = [1];
+		env.controlStderrs = [CONNECTION_REFUSED];
+		first.emit("exit", 255, null);
+		await tick();
+		expect(tunnelStates()[0]!.state).toBe("down");
+		// Past the first backoff (1 s): the failed attempt must not have
+		// brought a channel up, and must have scheduled a second attempt.
+		await sleep(1_200);
+		expect(tunnelStates()[0]!.state).toBe("down");
+		expect(env.serve.get("u@d")?.length).toBe(1);
+		expect(await waitForState("d", "ready", 3_000)).toBe(true);
+		expect(remoteCwdOf("d")).toBe("/srv/moved");
+		const second = serveOf(env, "u@d");
+		expect(second).not.toBe(first);
+		const cwdFrames = writtenFrames(second).filter((f) => "op" in f && f.op === "cwd") as { set?: string }[];
+		expect(cwdFrames.some((f) => f.set === "/srv/moved")).toBe(true);
+	});
+});
+
+
+describe("remote-restart reviewer regressions", () => {
+	const retryDiagnostic = async (diagnostic: string) => {
+		env = makeEnv({ withConfig: "list" });
+		env.muxExits = [255, 0, 0];
+		env.muxStderrs = [diagnostic];
+		env.controlExits = [1];
+		env.controlStderrs = [diagnostic];
+		await startAll(() => {});
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+	};
+
+	test("OpenSSH connection-closed-by-IP diagnostics retry install", async () => {
+		await retryDiagnostic("Connection closed by 127.0.0.1 port 22\n");
+	});
+
+	test("OpenSSH disconnected-from-IP diagnostics retry install", async () => {
+		await retryDiagnostic("Disconnected from 127.0.0.1 port 22\n");
+	});
+	test("OpenSSH connection-to-host closed diagnostics retry install", async () => {
+		await retryDiagnostic("Connection to hornet.lan closed by remote host\n");
+	});
+	test("OpenSSH active-session connection-closed diagnostics retry install", async () => {
+		await retryDiagnostic("Read from remote host u@d: Connection closed\n");
+	});
+
+	test("OpenSSH active-session disconnected diagnostics retry install", async () => {
+		await retryDiagnostic("Read from remote host u@d: disconnected\n");
+	});
+
+
+
+
+
+	test("runTool waits for close to collect probe stderr", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.holdMux = true;
+		const starting = startAll(() => {}).catch((err) => err);
+		await tick();
+		const held = env.heldMux[0]!;
+		EventEmitter.prototype.emit.call(held, "exit", 255, null);
+		await tick();
+		held.stderr.emit("data", Buffer.from(CONNECTION_REFUSED));
+		held.emit("close", 255, null);
+		await Promise.race([starting, sleep(250)]);
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+	});
+
+
+	const expectStdinError = async (code: string) => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const pending = opsFor("dev").exec({ command: "x", cwd: env.projDir, onData: () => {} }).catch((err) => err);
+		await tick();
+		const error = Object.assign(new Error(code), { code });
+		expect(() => serve.stdin.emit("error", error)).not.toThrow();
+		const failure = await pending;
+		expect(String(failure)).toContain("tunnel unavailable");
+		expect(await waitForState("dev", "ready", 4_500)).toBe(true);
+	};
+
+	test("stdin EPIPE is handled and reconnects", async () => {
+		await expectStdinError("EPIPE");
+	});
+
+	test("stdin EOF is handled and reconnects", async () => {
+		await expectStdinError("EOF");
+	});
+
+	test("serve authentication exit does not schedule reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		serve.emit("exit", 255, null);
+		await tick();
+		const count = env.mux.length;
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+	test("serve stderr arriving after exit vetoes reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		// Model Node's exit -> final stderr -> close ordering explicitly.
+		EventEmitter.prototype.emit.call(serve, "exit", 255, null);
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		serve.emit("close", 255, null);
+		await tick();
+		const count = env.mux.length;
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+
+
+	test("stdin error after auth stderr does not reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		serve.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+		await tick();
+		const count = env.mux.length;
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+
+	test("readable serve exit rejects pending work before close", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const pending = opsFor("dev").exec({ command: "x", cwd: env.projDir, onData: () => {} }).catch((err) => err);
+		await tick();
+		EventEmitter.prototype.emit.call(serve, "exit", 255, null);
+		const outcome = await Promise.race([pending, sleep(250).then(() => "timeout")]);
+		expect(outcome).not.toBe("timeout");
+		expect(String(outcome)).toContain("tunnel unavailable");
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+		expect(() => opsFor("dev")).toThrow(/tunnel unavailable/);
+		serve.emit("close", 255, null);
+	});
+
+	test("stdin error before auth stderr does not reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const count = env.mux.length;
+		serve.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		EventEmitter.prototype.emit.call(serve, "exit", 255, null);
+		serve.emit("close", 255, null);
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+	test("child error before auth stderr does not reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const count = env.mux.length;
+		serve.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		serve.emit("close", 255, null);
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+	test("exit-only double with late auth cancels provisional reconnect", async () => {
+		env = makeEnv({ exitOnlyServe: true });
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const count = env.mux.length;
+		EventEmitter.prototype.emit.call(serve, "exit", 255, null);
+		await sleep(150);
+		serve.stderr.emit("data", Buffer.from("Permission denied (publickey)\n"));
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+	test("ENOENT followed by empty close does not reconnect", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const count = env.mux.length;
+		serve.emit("error", new Error("spawn ssh ENOENT"));
+		serve.emit("close", 255, null);
+		await sleep(1_200);
+		expect(env.mux.length).toBe(count);
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+
+	const installServeExitRetry = async (stderrText?: string) => {
+		env = makeEnv({ withConfig: "list" });
+		env.holdPing = true;
+		const installing = startAll(() => {}).catch((err) => err);
+		const serveDeadline = Date.now() + 1_000;
+		while (!env.serve.get("u@d")?.length && Date.now() < serveDeadline) await tick();
+		const serve = serveOf(env, "u@d");
+		// Keep the raw exit -> microtask -> late stderr -> close ordering.
+		serve.stdin.end = () => {};
+		env.holdPing = false;
+		EventEmitter.prototype.emit.call(serve, "exit", 255, null);
+		await tick();
+		if (stderrText !== undefined) serve.stderr.emit("data", Buffer.from(stderrText));
+		serve.emit("close", 255, null);
+		await Promise.race([installing, sleep(250)]);
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+	};
+
+	test("install-phase serve exit with endpoint stderr retries", async () => {
+		await installServeExitRetry("ssh: connect to host d port 22: Connection refused\n");
+	});
+
+	test("install-phase silent serve exit retries", async () => {
+		await installServeExitRetry();
+	});
+
+	test("cwd is_a_directory refusal adopts and stays ready", async () => {
+		const saved = process.env.PI_REMOTE_CWD;
+		process.env.PI_REMOTE_CWD = JSON.stringify({ d: "/srv/x" });
+		try {
+			env = makeEnv({ withConfig: "list" });
+			env.cwdAnswer = "is-a-directory";
+			await startReady(env);
+			expect(tunnelStates()[0]!.state).toBe("ready");
+			expect(tunnelStates()[0]!.detail).toContain("cwd replay refused");
+			expect(remoteCwdOf("d")).toBe("/srv/a");
+		} finally {
+			if (saved === undefined) delete process.env.PI_REMOTE_CWD;
+			else process.env.PI_REMOTE_CWD = saved;
+		}
+	});
+
+
+	test("install-phase stdin EPIPE retries without a child exit", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.serveWriteErrors = [Object.assign(new Error("write EPIPE"), { code: "EPIPE" })];
+		await startAll(() => {});
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+	});
+
+	test("cwd internal error is not treated as a path refusal", async () => {
+		env = makeEnv();
+		env.cwdAnswer = "internal";
+		await startAll(() => {});
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("down");
+	});
+
+	test("manual reinstall quiesces old channel and retained exec", async () => {
+		env = makeEnv({ withConfig: "list" });
+		await startReady(env);
+		const oldOps = opsFor("d");
+		const oldChild = serveOf(env, "u@d");
+		env.holdMux = true;
+		const installing = startAll(() => {}).catch((err) => err);
+		await tick();
+		expect(oldChild.stdinEnded).toBe(true);
+		expect(() => opsFor("d")).toThrow(/tunnel unavailable/);
+		const oldResult = await Promise.race([
+			oldOps.exec({ command: "echo old", cwd: env.projDir, onData: () => {} }).catch((err) => err),
+			sleep(250).then(() => "timeout"),
+		]);
+		expect(oldResult).not.toBe("timeout");
+		expect(String(oldResult)).toContain("tunnel unavailable");
+		const held = env.heldMux[0]!;
+		held.emit("exit", 0, null);
+		await installing;
+		expect(await waitForState("d", "ready", 4_500)).toBe(true);
+		const newChild = serveOf(env, "u@d");
+		expect(newChild).not.toBe(oldChild);
+		oldChild.emit("exit", 255, null);
+		await tick();
+		expect(tunnelStates()[0]?.state).toBe("ready");
+		const after = await Promise.race([
+			oldOps.exec({ command: "echo retained", cwd: env.projDir, onData: () => {} }).catch((err) => err),
+			sleep(250).then(() => "timeout"),
+		]);
+		expect(after).not.toBe("timeout");
+		expect(String(after)).toContain("tunnel unavailable");
+		expect(writtenFrames(newChild).some((f) => "op" in f && f.op === "exec")).toBe(false);
+	});
+
+
+	test("stopAll during a held install cannot be overwritten by ready", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.holdMux = true;
+		const starting = startAll(() => {}).catch((err) => err);
+		await tick();
+		const held = env.heldMux[0]!;
+		await stopAll();
+		held.emit("exit", 0, null);
+		await Promise.race([starting, sleep(250)]);
+		expect(tunnelStates()[0]?.state).toBe("idle");
+		expect(env.serve.size).toBe(0);
+	});
+
+	test("refusal during a held install cannot be overwritten by ready", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.holdMux = true;
+		const starting = startAll(() => {}).catch((err) => err);
+		await tick();
+		try {
+			setRefusal("owned by another extension");
+			const held = env.heldMux[0]!;
+			held.emit("exit", 0, null);
+		await Promise.race([starting, sleep(250)]);
+			expect(tunnelStates()[0]?.state).toBe("refused");
+			expect(env.serve.size).toBe(0);
+		} finally {
+			setRefusal(undefined);
+		}
+	});
+	test("an old install failure cannot end a restarted channel", async () => {
+		env = makeEnv({ withConfig: "list" });
+		env.holdMux = true;
+		const starting = startAll(() => {}).catch((err) => err);
+		await tick();
+		const held = env.heldMux[0]!;
+		await restartHost("d");
+		env.heldMux.shift();
+		const current = serveOf(env, "u@d");
+		expect(tunnelStates()[0]?.state).toBe("ready");
+		held.stderr.emit("data", Buffer.from(CONNECTION_REFUSED));
+		held.emit("exit", 255, null);
+		await Promise.race([starting, sleep(250)]);
+		expect(tunnelStates()[0]?.state).toBe("ready");
+		expect(current.stdinEnded).toBe(false);
+		expect(env.serve.get("u@d")?.length).toBe(1);
+	});
+
+
 });

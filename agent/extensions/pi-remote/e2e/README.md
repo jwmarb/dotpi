@@ -46,7 +46,16 @@ That is the whole interface. The harness:
 
 ## Requirements
 
-- a running Docker daemon, `bun`, `ssh`/`ssh-keygen` clients;
+- a running Docker daemon **and** the `docker` CLI (`run.sh` builds and
+  starts the containers, and the reboot-style test drives `docker stop` /
+  `docker start` on the fixed `pi-remote-e2e-dev` container name), `bun`,
+  `ssh`/`ssh-keygen` clients with ControlMaster/`ControlPath` support;
+- a **POSIX host** for the harness and the reboot-style test: `run.sh` is
+  bash, the suites use `pgrep`/`pkill` on `ControlPath` sockets
+  (`/tmp/pi-remote-*.sock`) and `execSync("docker …")` — Windows has no
+  `pgrep`/`pkill` or POSIX socket cleanup (the unit-level stale-`ControlPath`
+  pins are `skipIf(process.platform === "win32")` for the same reason), so
+  this test does not run there;
 - free ports 2222–2226 on 127.0.0.1;
 - cargo with the `x86_64-unknown-linux-musl` target — only consulted when the
   agent binary is missing or stale.
@@ -88,12 +97,28 @@ That is the whole interface. The harness:
   (two pi processes, one host, own tunnels, own wakes), and the dynamic base:
   the mirror agrees with the agent's pwd, and a move on one host leaves the
   other's untouched.
+  The reboot-style test (`docker stop/start`) moves `dev` to
+  `/srv/e2e-dev`, stops `pi-remote-e2e-dev` (dropping any outlived master),
+  and requires both `dev` to be `down` and a real failed SSH `true` or
+  `--version` probe observed at the spawn seam; it does not infer a reconnect
+  from elapsed time alone. It also asserts `dev` calls reject as `tunnel
+  unavailable`, `prod` keeps serving, and nothing ran locally; `docker start`
+  alone then recovers `dev` — no `restartHost`, `/reload`, or environment
+  switch — with the backoff reconnect replaying the moved cwd. Both prod master
+  pid observations are required to be defined and equal. A container stop/start
+  **simulates** an endpoint going away and coming back, but it does not prove a
+  real system reboot: `docker start` resumes the same container, filesystem,
+  image, host keys, and pushed agent binary, so it exercises the transport
+  reconnect, not OS/init, kernel, service, or host-key regeneration.
 - `better-edit.test.ts` — the vendored extension driven for real: remote
   anchors, stable anchors across an edit, stale-anchor refusal, `undo_last_edit`
   restoring remote bytes, and the unconfigured local path.
 - `halt-wake.test.ts` — remote `on_halt` watches: the wake names the host,
   timeout/kill classification, bounded capture, the down-host error, early
-  sleep wake on a remote steer, cancel/kill.
+  sleep wake on a remote steer, cancel/kill. The stopped-dev-container case
+  uses a unique `/tmp` marker on both filesystems: the failed watch must not
+  create it on Hornet or dev, and the recovered watch must create `ran2` on dev
+  while the Hornet-side marker remains absent.
 - `cwd.test.ts` — Task 11, the dynamic-cwd revision's behaviour as live
   assertions: `opsFor(host).cwd()` after connect is the launch dir (and the
   exec pwd agrees), a `cd` moves it (and a path op maps into the new base),

@@ -125,6 +125,7 @@ type SpawnFn = (command: string, args: string[], options: SpawnOptions) => Child
 /** Injected effects (the test seam; production wires node:child_process + paths). */
 export interface TunnelDeps {
 	spawn: SpawnFn;
+	controlPathFor: (host: RemoteHostConfig) => string;
 	cwd: string;
 	rustDir: string;
 	binFile: string;
@@ -136,6 +137,7 @@ export interface TunnelDeps {
 const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DEPS: TunnelDeps = {
 	spawn: (command, args, options) => nodeSpawn(command, args, options),
+	controlPathFor,
 	cwd: process.cwd(),
 	rustDir: path.join(LIB_DIR, "..", "pi-remote", "rust"),
 	binFile: path.join(LIB_DIR, "..", "pi-remote", "bin", "pi-remote-agent"),
@@ -180,7 +182,9 @@ interface HostTunnel {
 	pending: Map<number, Pending>;
 	attempt: number;
 	timer?: ReturnType<typeof setTimeout>;
+	timerGeneration?: number;
 	stopping: boolean;
+	generation: number;
 	installing?: Promise<void>;
 	/** The agent's live cwd — the mirror's master (T5): replay on reconnect. */
 	cwd?: string;
@@ -205,7 +209,7 @@ export function setTunnelDepsForTesting(next: Partial<TunnelDeps> | undefined): 
 	muxDisabled = false;
 	for (const t of tunnels.values()) {
 		t.stopping = true;
-		if (t.timer) clearTimeout(t.timer);
+		clearReconnect(t);
 	}
 	tunnels.clear();
 }
@@ -395,6 +399,7 @@ function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 			pending: new Map(),
 			attempt: 0,
 			stopping: false,
+			generation: 0,
 			// Seed order: the descendant-inherit env (decision 3) beats the legacy
 			// map's seed (decision 1); neither beats the adopt — a child that sees
 			// no PI_REMOTE_CWD entry seeds nothing and adopts the launch dir.
@@ -405,6 +410,18 @@ function ensureTunnel(h: RemoteHostConfig): HostTunnel {
 	return t;
 }
 
+function invalidateInstall(t: HostTunnel): void {
+	t.generation++;
+	t.installing = undefined;
+	clearReconnect(t);
+}
+
+function assertInstallCurrent(t: HostTunnel, generation: number): void {
+	if (t.generation !== generation || t.stopping || refusal !== undefined) {
+		throw new Error("install cancelled");
+	}
+}
+
 /**
  * Record the ownership refusal (Task 9's self-check). While set,
  * `opsFor` throws for every host — a partial remote mode is the failure
@@ -412,6 +429,18 @@ function ensureTunnel(h: RemoteHostConfig): HostTunnel {
  */
 export function setRefusal(reason: string | undefined): void {
 	refusal = reason;
+	if (reason !== undefined) {
+		for (const t of tunnels.values()) {
+			invalidateInstall(t);
+			const child = t.child;
+			t.child = undefined;
+			try { child?.stdin?.end(); } catch {}
+			const err = new Error(tunnelUnavailable(t.host.name, reason));
+			for (const p of t.pending.values()) p.reject(err);
+			t.pending.clear();
+			clearReconnect(t);
+		}
+	}
 	const cfg = remoteConfig();
 	if (cfg && reason !== undefined) {
 		for (const h of Object.values(cfg.hosts)) {
@@ -450,6 +479,40 @@ function firstLine(text: string, pattern?: RegExp): string {
 	const lines = text.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
 	const hit = pattern ? lines.find((l) => pattern.test(l)) : undefined;
 	return (hit ?? lines[0] ?? "(no output)").slice(0, 300);
+}
+
+class SshEndpointError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SshEndpointError";
+	}
+}
+
+
+function hasNonEndpointFailureSignature(text: string): boolean {
+	return /permission denied|host key verification failed|remote host identification has changed|protocol .*mismatch|version mismatch|cannot build|error frame/.test(text.toLowerCase());
+}
+function isEndpointSignature(text: string): boolean {
+	const normalized = text.toLowerCase();
+	if (hasNonEndpointFailureSignature(normalized)) return false;
+	return /connection refused|connection timed out|connection timeout|operation timed out|timed out|no route to host|network is unreachable|connection reset|closed by remote host|connection closed by|disconnected from|read from remote host .*connection closed|read from remote host .*disconnected|broken pipe|epipe|econnreset|controlsocket connect|control socket connect|mux_client_request_session: read from master failed/.test(normalized);
+}
+
+function sshFailure(run: { stderr: string }, fallback: string): Error {
+	return isEndpointSignature(run.stderr) ? new SshEndpointError(fallback) : new Error(fallback);
+}
+
+function endpointErrorFromUnknown(err: unknown): Error {
+	if (err instanceof SshEndpointError) return err;
+	const message = errMessage(err);
+	if (isEndpointSignature(message)) return new SshEndpointError(message);
+	return err instanceof Error ? err : new Error(message);
+}
+
+function isTransientPipeError(err: unknown): boolean {
+	const code = (err as { code?: unknown } | null)?.code;
+	const message = errMessage(err).toLowerCase();
+	return code === "EPIPE" || code === "EOF" || code === "ERR_STREAM_DESTROYED" || /epipe|\beof\b|err_stream_destroyed|econnreset/.test(message);
 }
 
 /** newest mtime among `rust/src/**.rs` + `Cargo.toml`; 0 when the crate is absent. */
@@ -534,7 +597,12 @@ function runTool(
 			stderr += d.toString("utf8");
 		});
 		child.on("error", (err) => settle(() => reject(err)));
-		child.on("exit", (code) => settle(() => resolve({ stdout, stderr, code: code ?? -1 })));
+		const onExit = (code: number | null): void => settle(() => resolve({ stdout, stderr, code: code ?? -1 }));
+		if (child.stdout?.readable === true && child.stderr?.readable === true) {
+			child.on("close", onExit);
+		} else {
+			child.on("exit", onExit);
+		}
 		if (opts.stdinFile !== undefined) {
 			let bytes: Buffer;
 			try {
@@ -620,26 +688,40 @@ function muxUnsupported(run: { code: number; stderr: string }): boolean {
  * this helper's own ssh call carries the very options a mux-unsupported ssh
  * fails on.
  */
-async function controlMasterRunning(host: RemoteHostConfig, controlPath: string): Promise<boolean> {
+interface MasterCheck {
+	status: "running" | "not_running" | "unknown";
+	endpoint: boolean;
+}
+
+async function controlMasterCheck(host: RemoteHostConfig, controlPath: string): Promise<MasterCheck> {
 	try {
 		const run = await runTool("ssh", ["-o", `ControlPath=${controlPath}`, "-O", "check", host.target], { timeoutMs: 15_000 });
-		return run.code === 0;
-	} catch {
-		return false;
+		const endpoint = isEndpointSignature(run.stderr);
+		if (run.code === 0) return { status: "running", endpoint };
+		return { status: endpoint ? "not_running" : "unknown", endpoint };
+	} catch (err) {
+		return { status: "unknown", endpoint: isEndpointSignature(errMessage(err)) };
 	}
 }
 
+
 /** Install step 2: the ControlMaster probe — key first, the DIRECT-ssh fallback when the ssh binary cannot do ControlMaster (127 + "getsockname failed"), the master-liveness confirmation on a noisy failure, the askpass pair on 255. */
-async function ensureMaster(t: HostTunnel): Promise<void> {
-	const controlPath = controlPathFor(t.host);
+async function ensureMaster(t: HostTunnel, generation: number): Promise<void> {
+	assertInstallCurrent(t, generation);
+	const controlPath = deps.controlPathFor(t.host);
 	const probe = async (auth?: "key" | "password") => {
 		const args = sshArgs(t.host, "mux", { controlPath, remoteCommand: "true", mux: !muxDisabled, ...(auth === "password" ? { auth } : {}) });
-		return runTool("ssh", args, {
-			timeoutMs: 60_000,
-			...(auth === "password" ? { env: askpassEnv(t.host, askpassDir()).env } : {}),
-		});
+		try {
+			return await runTool("ssh", args, {
+				timeoutMs: 60_000,
+				...(auth === "password" ? { env: askpassEnv(t.host, askpassDir()).env } : {}),
+			});
+		} catch (err) {
+			throw endpointErrorFromUnknown(err);
+		}
 	};
 	let first = await probe();
+	assertInstallCurrent(t, generation);
 	if (muxUnsupported(first)) {
 		// Measured (Windows OpenSSH 9.5p2): ANY ControlMaster use fails with
 		// "getsockname failed: Not a socket" — the direct-ssh fallback: every
@@ -649,14 +731,30 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 		// probe retries direct, the flag is idempotent.)
 		muxDisabled = true;
 		first = await probe();
+		assertInstallCurrent(t, generation);
 	}
 	if (first.code === 0) return;
 	// The Windows OpenSSH mux noise: the first probe can print
 	// "mux_client_request_session: read from master failed" and exit non-zero
 	// while the master it started survives. Confirm before failing. The
-	// DIRECT path has no master to confirm — controlMasterRunning's own ssh
+	// DIRECT path has no master to confirm — controlMasterCheck's own ssh
 	// carries the very ControlPath options a mux-unsupported ssh fails on.
-	if (!muxDisabled && first.code !== 0 && (await controlMasterRunning(t.host, controlPath))) return;
+	if (!muxDisabled && first.code !== 0) {
+		const check = await controlMasterCheck(t.host, controlPath);
+		assertInstallCurrent(t, generation);
+		if (check.status === "running") return;
+		if (check.status === "not_running" && check.endpoint) {
+			const recheck = await controlMasterCheck(t.host, controlPath);
+			assertInstallCurrent(t, generation);
+			if (recheck.status === "not_running") {
+				try {
+					unlinkSync(controlPath);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+				}
+			}
+		}
+	}
 	if (first.code === 255 && t.host.password !== undefined) {
 		// Key-then-password: write the askpass pair (0700/0600, never /tmp), retry.
 		// The states dir may not exist yet — installs run in parallel and the
@@ -669,10 +767,11 @@ async function ensureMaster(t: HostTunnel): Promise<void> {
 		writeFileSync(ap.script, `#!/bin/sh\ncat ${ap.passFile}\n`, { mode: 0o700 });
 		writeFileSync(ap.passFile, `${t.host.password}\n`, { mode: 0o600 });
 		const second = await probe("password");
+		assertInstallCurrent(t, generation);
 		if (second.code === 0) return;
-		throw new Error(firstLine(second.stderr));
+		throw sshFailure(second, firstLine(second.stderr));
 	}
-	throw new Error(firstLine(first.stderr));
+	throw sshFailure(first, firstLine(first.stderr));
 }
 
 /** Where the states family lives (never /tmp — the runtime.ts rule). */
@@ -702,23 +801,35 @@ function cannotBuild(why?: string): string {
 }
 
 /** Install step 3: probe `--version` over the mux (or DIRECT once the mux is unsupported — `muxDisabled`); on mismatch build the artifact LAZILY (this mismatch arm is the build's only caller), push it, and re-probe. */
-async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
-	const controlPath = controlPathFor(t.host);
+async function ensureRemoteBinary(t: HostTunnel, generation: number): Promise<void> {
+	assertInstallCurrent(t, generation);
+	const controlPath = deps.controlPathFor(t.host);
 	const probe = async (): Promise<string> => {
-		const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version`, mux: !muxDisabled }), {
-			timeoutMs: 60_000,
-		});
-		return run.stdout;
+		try {
+			const run = await runTool("ssh", sshArgs(t.host, "mux", { controlPath, remoteCommand: `${REMOTE_BINARY} --version`, mux: !muxDisabled }), {
+				timeoutMs: 60_000,
+			});
+			if (isEndpointSignature(run.stderr)) {
+				throw new SshEndpointError(firstLine(run.stderr));
+			}
+			return run.stdout;
+		} catch (err) {
+			throw endpointErrorFromUnknown(err);
+		}
 	};
 	setState(t, "connecting");
 	let out = await probe();
+	assertInstallCurrent(t, generation);
 	if (!versionLineMatches(out, EXPECTED_VERSION_LINE)) {
+		assertInstallCurrent(t, generation);
+
 		setState(t, "installing");
 		// The LAZY build: the artifact is built ONLY here — the push is its only
 		// consumer. A host that cannot build (Windows: no cargo, no musl linker)
 		// is told the remedy, never a raw `spawn cargo ENOENT`.
 		try {
 			await buildIfStale(t);
+			assertInstallCurrent(t, generation);
 		} catch (err) {
 			throw new Error(cannotBuild(errMessage(err)));
 		}
@@ -731,11 +842,18 @@ async function ensureRemoteBinary(t: HostTunnel): Promise<void> {
 			"ssh",
 			sshArgs(t.host, "mux", { controlPath, remoteCommand: pushCommandFor(REMOTE_BINARY), mux: !muxDisabled }),
 			{ stdinFile: deps.binFile, timeoutMs: 300_000 },
-		);
+		).catch((err) => {
+			throw endpointErrorFromUnknown(err);
+		});
+		assertInstallCurrent(t, generation);
 		if (push.code !== 0) {
+			if (isEndpointSignature(push.stderr)) {
+				throw new SshEndpointError(`push to ${t.host.name} failed (exit ${push.code}): ${firstLine(push.stderr)}`);
+			}
 			throw new Error(`push to ${t.host.name} failed (exit ${push.code}): ${firstLine(push.stderr)}`);
 		}
 		out = await probe();
+		assertInstallCurrent(t, generation);
 		if (!versionLineMatches(out, EXPECTED_VERSION_LINE)) {
 			throw new Error(
 				`remote agent version mismatch — expected "${EXPECTED_VERSION_LINE}" (AGENT_VERSION ${AGENT_VERSION}), got "${firstLine(out)}"`,
@@ -756,7 +874,7 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 			timeoutMs !== undefined
 				? setTimeout(() => {
 						t.pending.delete(id);
-						reject(new Error(`request "${frame.op}" timed out after ${Math.round(timeoutMs / 1000)}s`));
+						reject(endpointErrorFromUnknown(new Error(`request \"${frame.op}\" timed out after ${Math.round(timeoutMs / 1000)}s`)));
 					}, timeoutMs)
 				: undefined;
 		t.pending.set(id, {
@@ -779,7 +897,7 @@ function request(t: HostTunnel, frame: RequestSpec, timeoutMs?: number, onData?:
 		} catch (err) {
 			t.pending.delete(id);
 			if (timer) clearTimeout(timer);
-			reject(new Error(tunnelUnavailable(t.host.name, errMessage(err))));
+			reject(endpointErrorFromUnknown(new Error(tunnelUnavailable(t.host.name, errMessage(err)))));
 		}
 	});
 }
@@ -815,21 +933,32 @@ export function backoffDelayMs(attempt: number): number {
 	return Math.min(1000 * 2 ** Math.max(0, attempt), 30_000);
 }
 
-function scheduleReconnect(t: HostTunnel): void {
-	if (t.stopping || t.timer) return;
+function clearReconnect(t: HostTunnel, generation?: number): void {
+	if (generation !== undefined && t.timerGeneration !== generation) return;
+	if (t.timer) clearTimeout(t.timer);
+	t.timer = undefined;
+	t.timerGeneration = undefined;
+}
+
+function scheduleReconnect(t: HostTunnel, generation = t.generation): void {
+	if (t.stopping || t.timer || refusal !== undefined || t.generation !== generation) return;
 	const delay = backoffDelayMs(t.attempt++);
 	appendLog(`${t.host.name}: reconnect in ${delay}ms (attempt ${t.attempt})`);
 	t.timer = setTimeout(() => {
-		t.timer = undefined;
+		if (t.timerGeneration !== generation || t.generation !== generation) return;
+		clearReconnect(t, generation);
+		if (t.stopping || refusal !== undefined) return;
 		void installHost(t.host).catch(() => {
 			// failTunnel already recorded the state
 		});
 	}, delay);
+	t.timerGeneration = generation;
 	t.timer.unref?.();
 }
 
 /** Install step 4: the serve channel — spawn, frame reader, ping, ready. */
-async function openServeChannel(t: HostTunnel): Promise<void> {
+async function openServeChannel(t: HostTunnel, generation: number): Promise<void> {
+	assertInstallCurrent(t, generation);
 	setState(t, "connecting");
 	// A replacement channel (a second startAll on a ready tunnel) inherits
 	// nothing: the previous channel's stdin gets the same EOF discipline
@@ -847,13 +976,80 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	}
 	const child = deps.spawn(
 		"ssh",
-		sshArgs(t.host, "serve", { controlPath: controlPathFor(t.host), remoteCommand: `${REMOTE_BINARY} serve`, mux: !muxDisabled }),
+		sshArgs(t.host, "serve", { controlPath: deps.controlPathFor(t.host), remoteCommand: `${REMOTE_BINARY} serve`, mux: !muxDisabled }),
 		{ stdio: ["pipe", "pipe", "pipe"] },
 	);
 	t.child = child;
+	let serveStderr = "";
+	let terminalError: { message: string; endpoint: boolean } | undefined;
+	let livenessFailed = false;
+	let finalized = false;
+	let drainTimer: ReturnType<typeof setTimeout> | undefined;
+	let exitCode: number | null | undefined;
+	let exitSignal: NodeJS.Signals | null | undefined;
+	let exitDetail: string | undefined;
+	const current = (): boolean => t.generation === generation && !t.stopping && refusal === undefined;
+	const clearDrain = (): void => {
+		if (drainTimer) clearTimeout(drainTimer);
+		drainTimer = undefined;
+	};
+	const finalize = (code?: number | null, signal?: NodeJS.Signals | null): void => {
+		if (finalized) return;
+		finalized = true;
+		clearDrain();
+		if (t.child === child) t.child = undefined;
+		if (!current()) return;
+		if (!livenessFailed) {
+			livenessFailed = true;
+			const detail = exitDetail ?? `agent channel closed (exit ${code ?? `signal ${signal ?? "unknown"}`})`;
+			failTunnel(t, detail);
+		}
+		if (t.stopping) {
+			setState(t, "idle");
+			return;
+		}
+		if (refusal !== undefined) return;
+		const stderrEndpoint = isEndpointSignature(serveStderr);
+		const stderrNonEndpoint = hasNonEndpointFailureSignature(serveStderr);
+		const terminalNonEndpoint = terminalError !== undefined && !terminalError.endpoint;
+		const nonEndpoint = stderrNonEndpoint || (terminalNonEndpoint && !stderrEndpoint);
+		const retry = stderrEndpoint || terminalError === undefined || terminalError.endpoint;
+		if (!nonEndpoint && retry) scheduleReconnect(t, generation);
+	};
+	const armDrain = (delayMs: number): void => {
+		if (finalized || drainTimer !== undefined || !current()) return;
+		drainTimer = setTimeout(() => {
+			drainTimer = undefined;
+			finalize(exitCode, exitSignal);
+		}, delayMs);
+		drainTimer.unref?.();
+	};
+	const failTerminal = (detail: string): void => {
+		if (!current() || livenessFailed) return;
+		livenessFailed = true;
+		if (t.child === child) {
+			t.child = undefined;
+			try { child.stdin?.end(); } catch {}
+		}
+		failTunnel(t, detail);
+	};
+	const onTerminalError = (err: unknown): void => {
+		if (!current() || livenessFailed) return;
+		const message = errMessage(err);
+		terminalError = { message, endpoint: isTransientPipeError(err) || isEndpointSignature(message) };
+		exitDetail = message;
+		failTerminal(message);
+		armDrain(100);
+	};
+	const failInstall = (err: unknown): never => {
+		onTerminalError(err);
+		throw err;
+	};
+	child.stdin?.on?.("error", onTerminalError);
 	t.reader = createFrameReader();
 	child.stdout!.on("data", (d: Buffer) => {
 		let frames: Frame[];
+		if (t.child !== child || t.generation !== generation) return;
 		try {
 			frames = t.reader(d);
 		} catch (err) {
@@ -868,37 +1064,43 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 		for (const f of frames) dispatch(t, f);
 	});
 	child.stderr!.on("data", (d: Buffer) => {
+		serveStderr = (serveStderr + d.toString("utf8")).slice(-16_000);
 		appendLog(`${t.host.name}: ${d.toString("utf8").trimEnd()}`);
-	});
-	child.on("error", (err) => {
-		if (t.child === child) failTunnel(t, errMessage(err));
-	});
-	child.on("exit", (code, signal) => {
-		if (t.child !== child) return; // a stale channel from a restart
-		t.child = undefined;
-		const detail = t.stopping
-			? "stopped"
-			: `agent channel closed (exit ${code ?? `signal ${signal ?? "unknown"}`})`;
-		failTunnel(t, detail);
-		if (t.stopping) {
-			setState(t, "idle");
-			return;
+		if (hasNonEndpointFailureSignature(serveStderr) && t.generation === generation) {
+			clearReconnect(t, generation);
+			if (livenessFailed) finalize();
 		}
-		scheduleReconnect(t);
 	});
-	const ping = await request(t, { op: "ping" }, PING_TIMEOUT_MS);
+	child.on("error", onTerminalError);
+	child.on("exit", (code, signal) => {
+		if (!current()) return;
+		exitCode = code;
+		exitSignal = signal;
+		const detail = `agent channel closed (exit ${code ?? `signal ${signal ?? "unknown"}`})`;
+		exitDetail = detail;
+		failTerminal(detail);
+		armDrain(child.stdout!.readable === true && child.stderr!.readable === true ? PING_TIMEOUT_MS : 100);
+	});
+	child.on("close", (code, signal) => {
+		exitCode = code;
+		exitSignal = signal;
+		clearDrain();
+		finalize(code, signal);
+	});
+	const ping = await request(t, { op: "ping" }, PING_TIMEOUT_MS).catch((err) => failInstall(err));
+	assertInstallCurrent(t, generation);
 	if (!("type" in ping) || ping.type !== "result") {
 		const message =
 			"type" in ping && ping.type === "error"
 				? ping.message
 				: `unexpected ping response: ${"type" in ping ? ping.type : "request frame"}`;
-		throw new Error(message);
+		throw failInstall(new Error(message));
 	}
 	const result = ping;
 	if (result.protocol !== PROTOCOL_VERSION) {
-		throw new Error(
+		throw failInstall(new Error(
 			`agent speaks protocol ${String(result.protocol)}, extension speaks protocol ${PROTOCOL_VERSION} — rebuild the agent`,
-		);
+		));
 	}
 	t.attempt = 0;
 	// The cwd client (T5): cache the agent's home (the ping's answer) — the `~`
@@ -917,39 +1119,59 @@ async function openServeChannel(t: HostTunnel): Promise<void> {
 	let cwdDetail: string | undefined;
 	const adopt = async (): Promise<void> => {
 		const frame = await opFrame(t, { op: "cwd" }, { timeoutMs: PING_TIMEOUT_MS });
+		assertInstallCurrent(t, generation);
 		if (frame.type === "result" && typeof frame.cwd === "string") t.cwd = frame.cwd;
 	};
 	if (t.cwd !== undefined && t.cwd !== "") {
 		try {
 			const frame = await opFrame(t, { op: "cwd", set: t.cwd }, { timeoutMs: PING_TIMEOUT_MS });
+			assertInstallCurrent(t, generation);
 			if (frame.type === "result" && typeof frame.cwd === "string") t.cwd = frame.cwd;
 		} catch (err) {
-			if (!isAgentRefusal(err)) throw err;
+			if (!isAgentRefusal(err)) throw failInstall(err);
 			cwdDetail = `cwd replay refused (${t.cwd}): ${errMessage(err)}`;
 			appendLog(`${t.host.name}: ${cwdDetail} — adopting the agent's cwd instead`);
 			try {
 				await adopt();
+				assertInstallCurrent(t, generation);
 			} catch (adoptErr) {
-				if (!isAgentRefusal(adoptErr)) throw adoptErr;
+				if (!isAgentRefusal(adoptErr)) throw failInstall(adoptErr);
 				t.cwd = undefined; // even the get was refused: the mirror stays unestablished
 			}
 		}
 	} else {
 		try {
 			await adopt();
+			assertInstallCurrent(t, generation);
 		} catch (err) {
-			if (!isAgentRefusal(err)) throw err;
+			if (!isAgentRefusal(err)) throw failInstall(err);
 			t.cwd = undefined;
 		}
 	}
+	assertInstallCurrent(t, generation);
+
 	setState(t, "ready", { version: result.version, ...(cwdDetail !== undefined ? { detail: cwdDetail } : {}) });
 }
 
 /** The per-host install flow, run once per host, isolated: one failure marks one host down. */
 async function installHost(h: RemoteHostConfig): Promise<void> {
 	const t = ensureTunnel(h);
+	clearReconnect(t);
+	if (refusal !== undefined) return;
 	if (t.installing) return t.installing;
+	const oldChild = t.child;
+	if (oldChild || t.current.state === "ready") {
+		t.child = undefined;
+		const err = new Error(tunnelUnavailable(t.host.name, "reinstalling"));
+		for (const p of t.pending.values()) p.reject(err);
+		t.pending.clear();
+		setState(t, "connecting");
+	}
+	const generation = ++t.generation;
 	t.stopping = false;
+	if (oldChild) {
+		try { oldChild.stdin?.end(); } catch {}
+	}
 	t.installing = (async () => {
 		try {
 			// The ControlMaster probe runs FIRST (plan T5): a key host is up with
@@ -957,10 +1179,13 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 			// serve channel never authenticates. The build is LAZY: it rides
 			// ensureRemoteBinary's version-mismatch arm — the push is its only
 			// consumer, and a matching remote version is adopted, never rebuilt.
-			await ensureMaster(t);
-			await ensureRemoteBinary(t);
-			await openServeChannel(t);
+			await ensureMaster(t, generation);
+			assertInstallCurrent(t, generation);
+			await ensureRemoteBinary(t, generation);
+			assertInstallCurrent(t, generation);
+			await openServeChannel(t, generation);
 		} catch (err) {
+			if (t.generation !== generation) return;
 			if (t.child) {
 				try {
 					t.child.stdin?.end();
@@ -969,9 +1194,21 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
 				}
 				t.child = undefined;
 			}
-			failTunnel(t, errMessage(err));
+			if (t.stopping) {
+				setState(t, "idle");
+				return;
+			}
+			if (refusal !== undefined) {
+				setState(t, "refused", { detail: refusal });
+				return;
+			}
+			let detail = errMessage(err);
+			const prefix = `tunnel unavailable for host "${t.host.name}": `;
+			while (detail.startsWith(prefix)) detail = detail.slice(prefix.length);
+			failTunnel(t, detail);
+			if (err instanceof SshEndpointError) scheduleReconnect(t, generation);
 		} finally {
-			t.installing = undefined;
+			if (t.generation === generation) t.installing = undefined;
 		}
 	})();
 	return t.installing;
@@ -1006,10 +1243,8 @@ export async function stopAll(): Promise<void> {
 	const exits: Promise<void>[] = [];
 	for (const t of tunnels.values()) {
 		t.stopping = true;
-		if (t.timer) {
-			clearTimeout(t.timer);
-			t.timer = undefined;
-		}
+		invalidateInstall(t);
+		clearReconnect(t);
 		if (t.child) {
 			const child = t.child;
 			t.child = undefined;
@@ -1050,10 +1285,8 @@ export async function restartHost(name: string): Promise<void> {
 	const t = tunnels.get(name);
 	if (t) {
 		t.stopping = true;
-		if (t.timer) {
-			clearTimeout(t.timer);
-			t.timer = undefined;
-		}
+		invalidateInstall(t);
+		clearReconnect(t);
 		if (t.child) {
 			const child = t.child;
 			t.child = undefined;
@@ -1127,14 +1360,20 @@ function shellQuote(p: string): string {
 
 async function tunnelExec(
 	t: HostTunnel,
+	expectedChild: ChildProcess,
+	expectedGeneration: number,
 	req: { command: string; cwd: string; timeoutSec?: number; signal?: AbortSignal; onData: (b: Buffer) => void; onStderr?: (b: Buffer) => void },
 ): Promise<RemoteExecResult> {
+	if (t.child !== expectedChild || t.generation !== expectedGeneration || t.current.state !== "ready") {
+		throw new Error(tunnelUnavailable(t.host.name, t.current.detail ?? "channel changed"));
+	}
+
 	const id = ++t.nextId;
 	const terminal = new Promise<ResponseFrame>((resolve, reject) => {
 		t.pending.set(id, { resolve, reject, onData: req.onData, onStderr: req.onStderr });
 	});
 	try {
-		t.child!.stdin!.write(
+		expectedChild.stdin!.write(
 			encodeFrame({
 				id,
 				op: "exec",
@@ -1206,7 +1445,9 @@ async function opFrame(
 
 /** W3's discriminator: an error frame carries a code; transport death and a timeout do not. */
 function isAgentRefusal(err: unknown): boolean {
-	return typeof err === "object" && err !== null && typeof (err as { code?: unknown }).code === "string";
+	if (typeof err !== "object" || err === null) return false;
+	const code = (err as { code?: unknown }).code;
+	return typeof code === "string" && ["not_found", "bad_request", "not_a_directory", "is_a_directory"].includes(code);
 }
 
 /** The wire's cancel frame for one request id (W11: abort ⇒ cancel). */
@@ -1421,6 +1662,8 @@ function localGlob(pattern: string, cwd: string, opts: { ignore: string[]; limit
 
 /** Assemble the gated ops for one ready tunnel. */
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
+	const child = t.child!;
+	const generation = t.generation;
 	const gate = (p: string): { remote: string } | { local: true } => {
 		const d = mapPath(cfg, h, p, t.cwd ?? "");
 		if (d.kind === "error") throw new Error(d.message);
@@ -1431,7 +1674,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		exec: async (req) => {
 			const g = gate(req.cwd);
 			if ("local" in g) return localExec(req);
-			return tunnelExec(t, { ...req, cwd: g.remote });
+			return tunnelExec(t, child, generation, { ...req, cwd: g.remote });
 		},
 		readFile: async (p) => {
 			const g = gate(p);
