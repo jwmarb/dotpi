@@ -5,7 +5,7 @@
   "showPreCompactionMessage": true,
   "compactionSummaryMode": "default",
   "midRunCompaction": "resume",
-  "compactAfterRatio": 0.8,
+  "compactAfterRatio": 0.6,
   "compactAfterPreset": "default",
   "compactAfterPresets": {
     "default": [
