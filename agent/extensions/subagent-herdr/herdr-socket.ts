@@ -1,23 +1,20 @@
 /**
  * herdr-socket — the herdr access layer: NDJSON framing, RPC, push, CLI fallback.
  *
- * The connection model here is **measured, not assumed** — the protocol doc
- * (`docs/pi-web-herdr-protocol.md` §2–§3) is authoritative and unusual:
+ * The connection model here is **measured, not assumed** and unusual:
  *
  *   - **RPC is one-shot per connection.** The server replies, then closes. A
  *     second request on the same connection gets `EPIPE`. So every `call()`
  *     opens its own connection; there is no pool, no keep-alive, no multiplexing
- *     (design D8's "one connection, multiplex" is the deviation the spikes
- *     overturned).
  *   - **`events.subscribe` is the exception, and it is push-only.** Its reply
  *     arrives, the connection stays open, and events stream forever after — but
  *     a *request* sent on that connection gets **no reply at all** (measured:
- *     timeout). So the daemon keeps exactly two kinds of connection: one
+ *     timeout). So callers keep exactly two kinds of connection: one
  *     persistent subscription connection (events in, nothing else), and
  *     one-shot request connections.
  *   - **The CLI is the fallback arm.** `herdr api <method> <json>` does not
- *     exist (§6); the fallback is the verb surface, reached through
- *     `herdr()` from `agent/extensions/subagent-herdr/herdr.ts` — the repo's
+ *     exist; the fallback is the verb surface, reached through
+ *     `herdr()` from `./herdr.ts` — the repo's
  *     one herdr seam, which never throws and already parses both reply shapes.
  *     `cliArgsFor` is the method→verb map; a method it does not name has no
  *     CLI arm and says so (`cli_unsupported`) instead of guessing.
@@ -26,25 +23,23 @@
  * `normalizeEventName`): the byte-level facts — frames split across chunk
  * boundaries, malformed lines, ids nobody is waiting on, push names that arrive
  * dotted for `pane.agent_status_changed` and underscored for
- * `pane_agent_detected`/`pane_exited`/`pane_closed` (§5, route on both) — are
- * pinned by unit tests, and the live probe exercises them once against the real
- * server.
+ * `pane_agent_detected`/`pane_exited`/`pane_closed` — are pinned by unit tests.
  *
  * Reconnect: exponential backoff (base 500 ms, cap 30 s), and a reconnect is
  * **not** complete until the maintained subscription set has been re-sent on
- * the new connection — a daemon that reconnects quietly deaf is the failure
+ * the new connection — a caller that reconnects quietly deaf is the failure
  * this exists to prevent.
  *
  * Effects are injectable (`connect`, `cliCall`, timers), so the correlation and
  * reconnect logic is unit-tested with fake sockets and a manual scheduler — no
  * live herdr, no real timers in the suite.
  *
- * @module scripts/pi-web/herdr-socket
+ * @module subagent-herdr/herdr-socket
  */
 import net from "node:net";
 
-import { herdr } from "../../agent/extensions/subagent-herdr/herdr.js";
-import type { HerdrCall } from "../../agent/extensions/subagent-herdr/herdr.js";
+import { herdr } from "./herdr.js";
+import type { HerdrCall } from "./herdr.js";
 import type { HerdrEndpoint } from "./endpoint.js";
 
 // ---------------------------------------------------------------------------
@@ -76,7 +71,7 @@ export function splitFrames(buffer: string): { frames: string[]; rest: string } 
 	return { frames, rest };
 }
 
-/** herdr's error shape: a machine-readable `code` (§2). */
+/** herdr's error shape: a machine-readable `code`. */
 export interface HerdrError {
 	code: string;
 	message: string;
@@ -86,7 +81,7 @@ export interface HerdrError {
 export type Frame =
 	/** A reply correlating to a request by `id`; success iff `result` is set. */
 	| { kind: "reply"; id: string; result?: Record<string, unknown>; error?: HerdrError }
-	/** A server push: no `id` (§2), name routed through {@link normalizeEventName}. */
+	/** A server push: no `id`, name routed through {@link normalizeEventName}. */
 	| { kind: "event"; name: string; rawName: string; data: Record<string, unknown> }
 	/** Not a JSON object, no `id` and no `event`: counted and dropped, never thrown. */
 	| { kind: "malformed"; raw: string };
@@ -159,7 +154,7 @@ export const EVENT_NAMES: readonly string[] = [
 const EVENT_SET = new Set(EVENT_NAMES);
 
 /**
- * Route a push name to its canonical dotted form, on BOTH spellings (§5).
+ * Route a push name to its canonical dotted form, on BOTH spellings.
  *
  * Measured: the subscription type is dotted (`pane.agent_status_changed`) while
  * several *pushes* arrive underscored (`pane_agent_detected`, `pane_exited`,
@@ -246,11 +241,11 @@ const str = (params: Record<string, unknown>, key: string): string | null =>
 	typeof params[key] === "string" && (params[key] as string).length > 0 ? (params[key] as string) : null;
 
 /**
- * Map a socket method onto the CLI verb surface (protocol doc §6). `null` =
+ * Map a socket method onto the CLI verb surface. `null` =
  * this method has no CLI arm; `cliCall` then reports `cli_unsupported` rather
- * than inventing a command. Deliberately narrow: the verbs the daemon's phases
- * need, with the measured spellings — `pane.send_keys` maps to the **agent**
- * verb because the CLI arm is the one whose Enter lands (spikes §Headline).
+ * than inventing a command. Deliberately narrow: the verbs callers need, with
+ * the measured spellings — `pane.send_keys` maps to the **agent** verb because
+ * the CLI arm is the one whose Enter lands.
  */
 export function cliArgsFor(method: string, params: Record<string, unknown>): string[] | null {
 	switch (method) {
@@ -273,7 +268,7 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 			return paneId ? ["pane", "get", paneId] : null;
 		}
 		case "pane.read": {
-			// Spike-gated (Task 0): CLI `--source` uses dashes —
+			// CLI `--source` uses dashes —
 			// `recent-unwrapped`, where the socket enum is `recent_unwrapped`.
 			// Any other spelling has no CLI arm, rather than a guessed one.
 			const paneId = str(params, "pane_id");
@@ -392,8 +387,8 @@ export interface SubscriptionSpec {
 /**
  * The pane-scoped subscription variants (schema-confirmed, live-confirmed:
  * omitting a required field is an `invalid_request` **and closes the
- * connection**). There is no global status firehose — the daemon holds one
- * `pane.agent_status_changed` per tracked pane (design D3/D5).
+ * connection**). There is no global status firehose — callers hold one
+ * `pane.agent_status_changed` per tracked pane.
  */
 export const PANE_SCOPED_SUBSCRIPTIONS: readonly string[] = [
 	"pane.agent_status_changed",
@@ -423,10 +418,10 @@ export interface HerdrEvent {
 }
 
 // ---------------------------------------------------------------------------
-// The daemon seam
+// The socket seam
 // ---------------------------------------------------------------------------
 
-/** The socket surface the daemon uses (a `net.Socket` satisfies it). */
+/** The socket surface callers use (a `net.Socket` satisfies it). */
 export interface SocketLike {
 	write(data: string): void;
 	destroy(): void;
@@ -463,7 +458,7 @@ const realEffects: HerdrEffects = {
 	log: (message) => console.error(`[herdr-socket] ${message}`),
 };
 
-/** The control surface the daemon (steps 14–27) is built on. */
+/** The control surface callers build on. */
 export interface HerdrSocket {
 	/** Open (and keep open) the subscription connection. Idempotent. */
 	start(): void;
@@ -492,9 +487,9 @@ export interface HerdrSocket {
 	subscribe(specs: readonly SubscriptionSpec[]): { accepted: number; rejected: { spec: SubscriptionSpec; reason: string }[] };
 	/**
 	 * Make the maintained set EXACTLY these specs (W3): a pane-scoped spec whose
-	 * pane left the snapshot is DROPPED here, not kept for the daemon's lifetime.
-	 * A stale spec is re-sent on every re-handshake, and §4.9 measured an
-	 * `invalid_request` subscription as CLOSING the connection — so a spec herdr
+	 * pane left the snapshot is DROPPED here, not retained indefinitely.
+	 * A stale spec is re-sent on every re-handshake, and an `invalid_request`
+	 * subscription closes the connection — so a spec herdr
 	 * no longer accepts could get the push connection refused over and over. A
 	 * change while connected re-handshakes on a fresh connection with the new
 	 * full set (same arm as {@link subscribe}: the set, never a delta). An
@@ -505,7 +500,7 @@ export interface HerdrSocket {
 	replace(specs: readonly SubscriptionSpec[]): { accepted: number; removed: number; rejected: { spec: SubscriptionSpec; reason: string }[] };
 	/** Observe pushes (names canonicalised). Returns the unsubscribe. */
 	onEvent(handler: (event: HerdrEvent) => void): () => void;
-	/** Counters for the daemon log. Never throws. */
+	/** Counters for the caller's log. Never throws. */
 	status(): {
 		endpoint: HerdrEndpoint["kind"];
 		subscribed: boolean;
@@ -523,14 +518,14 @@ export interface HerdrSocket {
  *
  * `endpoint.kind === "cli"` (no pipe evidence) makes every `call` go straight
  * through the CLI verbs; the subscription arm simply never opens — push is a
- * socket-only capability, and a CLI-only daemon polls (step 13's snapshot
+ * socket-only capability, and a CLI-only caller polls (snapshot
  * accessors are its tree source).
  */
 export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<HerdrEffects> = {}): HerdrSocket {
 	const eff: HerdrEffects = { ...realEffects, ...effects };
 
 	let seq = 0;
-	const nextId = (what: string): string => `pi-web:${what}:${++seq}`;
+	const nextId = (what: string): string => `herdr:${what}:${++seq}`;
 
 	const handlers = new Set<(event: HerdrEvent) => void>();
 	const subscriptions = new Map<string, SubscriptionSpec>();

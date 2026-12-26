@@ -93,18 +93,10 @@ bun.lockb
 # state and `debug.ndjson`.
 */pi-blackhole/*
 !*/pi-blackhole/pi-blackhole-config.json
-# pi-web's daemon state dir: the single-instance pid, its heartbeat, the bearer
-# token, the enrollment codes, the live config and the log — all machine state, and
-# the token is root-equivalent (design D2), so it must never reach git. Same shape
-# as pi-blackhole above: the rule ignores the directory's *contents* rather than the
-# directory itself, which is what keeps the tracked template's negation reachable.
-#
-# Note the anchor. `*/pi-web/` would also match `scripts/pi-web/` — the daemon's
-# SOURCE, which is committed — and `node_modules/`-style patterns match at any
-# depth, so the rule is pinned to `agent/` deliberately. The one tracked file is
-# the config template, beside the state it templates.
+# Legacy protection: older clones may still have pi-web state here, including a
+# root-equivalent bearer token and enrollment codes. Keep its contents ignored
+# even after the feature itself has been removed.
 agent/pi-web/*
-!agent/pi-web/config.example.json
 # Plans are per-session working state keyed by session id, and the archive grows
 # without bound. The decisions worth keeping end up in docs/adr and CONTEXT.md.
 /*/plans/
@@ -137,9 +129,6 @@ stage-tag.js
 # pi-remote: the built agent (rebuilt by the extension) and the cargo target dir.
 agent/extensions/pi-remote/bin/
 agent/extensions/pi-remote/rust/target/
-
-# pi-web's Vite-built SPA; rebuild with `bun run build` in scripts/pi-web/web.
-scripts/pi-web/web/dist/
 
 # Derived skill files regenerated from <id>.ts enforcement rules.
 agent/enforcements/generated-skills/

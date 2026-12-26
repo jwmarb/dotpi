@@ -39,15 +39,9 @@
  * lookup key). All three are kept when present, as optional fields on their
  * variants.
  *
- * NOTE: the `message` variant's `thinking` and the `tool_result` variant's
- * `toolName`/`content`/`isError`/`diff`/`contentTruncated` feed the pi-web
- * transcript payload — the UI overhaul's payload-enrichment phase: the
- * analytics engine ignores them all, and `MAX_RESULT_TEXT` caps one tool
- * result so a 200-entry payload cannot grow unboundedly.
- *
  * NOTE: every variant carries the record's tree link — `id` and `parentId` —
  * when the record has them, because a session file is a tree (design D9) and the
- * active-branch walk keys on both. `unknown` carries the link too when the line
+ * tree walk keys on both. `unknown` carries the link too when the line
  * parsed as JSON: an out-of-union type is still a node in the tree. Measured over
  * this agent dir's 83 sessions, 217 entries hang off a `thinking_level_change`
  * or `context_edit` parent, and dropping those ids cost the walk 57% of every
@@ -98,8 +92,7 @@ export interface ToolCallRef {
  *
  * Every variant except `unknown` carries the record's `timestamp` as `ts`, and
  * every variant carries the tree link (`id`, `parentId`) when the record has one:
- * a session file is a tree, and the active-branch walk in
- * `scripts/pi-web/branch.ts` keys on both.
+ * a session file is a tree, and the tree walk keys on both.
  */
 export type TranscriptEntry =
 	| { kind: "session"; ts: string; id?: string; parentId?: string; cwd?: string }
@@ -111,7 +104,6 @@ export type TranscriptEntry =
 			parentId?: string;
 			role: string;
 			text?: string;
-			thinking?: string;
 			provider?: string;
 			model?: string;
 			usage?: Usage;
@@ -119,7 +111,7 @@ export type TranscriptEntry =
 			stopReason?: string;
 			toolCalls?: readonly ToolCallRef[];
 	  }
-	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; runId?: string; toolName?: string; content?: string; isError?: boolean; diff?: string; contentTruncated?: true }
+	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; runId?: string }
 	| { kind: "compaction"; ts: string; id?: string; parentId?: string }
 	| { kind: "custom"; ts: string; id?: string; parentId?: string; customType: string }
 	| { kind: "unknown"; line: string; id?: string; parentId?: string };
@@ -209,12 +201,6 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 		const durationMs = num(message["durationMs"]);
 		const toolCallId = str(message["toolCallId"]);
 		const runId = runIdOf(message["details"]);
-		const toolName = str(message["toolName"]);
-		const contentRaw = textOf(message["content"]);
-		const content = contentRaw !== undefined && contentRaw.length > MAX_RESULT_TEXT ? contentRaw.slice(0, MAX_RESULT_TEXT) : contentRaw;
-		const contentTruncated: true | undefined = contentRaw !== undefined && contentRaw.length > MAX_RESULT_TEXT ? true : undefined;
-		const isError = bool(message["isError"]);
-		const diff = diffOf(message["details"]);
 		return {
 			kind: "tool_result",
 			ts,
@@ -222,11 +208,6 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 			...(durationMs !== undefined ? { durationMs } : {}),
 			...(toolCallId !== undefined ? { toolCallId } : {}),
 			...(runId !== undefined ? { runId } : {}),
-			...(toolName !== undefined ? { toolName } : {}),
-			...(content !== undefined ? { content } : {}),
-			...(contentTruncated !== undefined ? { contentTruncated } : {}),
-			...(isError !== undefined ? { isError } : {}),
-			...(diff !== undefined ? { diff } : {}),
 		};
 	}
 	const provider = str(message["provider"]);
@@ -235,14 +216,12 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 	const stopReason = str(message["stopReason"]);
 	const usage = usageOf(message);
 	const toolCalls = toolCallsOf(message["content"]);
-	const thinking = role === "assistant" ? thinkingOf(message["content"]) : undefined;
 	return {
 		kind: "message",
 		ts,
 		...link,
 		role,
 		...(text !== undefined ? { text } : {}),
-		...(thinking !== undefined ? { thinking } : {}),
 		...(provider !== undefined ? { provider } : {}),
 		...(model !== undefined ? { model } : {}),
 		...(usage !== undefined ? { usage } : {}),
@@ -288,7 +267,7 @@ function usageOf(message: Record<string, unknown>): Usage | undefined {
 
 /** The text of a message's content: every `text` block, joined by
  * newlines. The wake grammar (`WAKE_PREFIXES`) reads it for user messages;
- * the pi-web transcript payload renders it for user and assistant alike. */
+ * assistant messages keep it as `text` too. */
 function textOf(raw: unknown): string | undefined {
 	if (typeof raw === "string") return raw;
 	if (!Array.isArray(raw)) return undefined;
@@ -304,22 +283,6 @@ function textOf(raw: unknown): string | undefined {
 	return texts.length > 0 ? texts.join("\n") : undefined;
 }
 
-/** The thinking of an assistant message's content: every `thinking` block's
- * `thinking` string — the block's key is `thinking`, not `text`, so `textOf`
- * never sees it — joined by blank lines. `undefined` when there are none. */
-function thinkingOf(raw: unknown): string | undefined {
-	if (!Array.isArray(raw)) return undefined;
-	const blocks: string[] = [];
-	for (const block of raw) {
-		if (typeof block !== "object" || block === null) continue;
-		const b = block as Record<string, unknown>;
-		if (b["type"] === "thinking") {
-			const thinking = str(b["thinking"]);
-			if (thinking !== undefined) blocks.push(thinking);
-		}
-	}
-	return blocks.length > 0 ? blocks.join("\n\n") : undefined;
-}
 
 /** A message's toolCall refs: `{id, name, arguments}` per `toolCall` content block, kept when at least one exists. */
 function toolCallsOf(content: unknown): ToolCallRef[] | undefined {
@@ -344,12 +307,6 @@ function runIdOf(raw: unknown): string | undefined {
 	return str((raw as Record<string, unknown>)["task"]);
 }
 
-/** A toolResult's diff: its `details.diff`, kept only when it is a string —
- * the observed `details` for non-edit tools is `{}`. */
-function diffOf(raw: unknown): string | undefined {
-	if (typeof raw !== "object" || raw === null) return undefined;
-	return str((raw as Record<string, unknown>)["diff"]);
-}
 
 const str = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : undefined;
@@ -377,10 +334,6 @@ const bool = (value: unknown): boolean | undefined =>
  */
 export const WAKE_PREFIXES: readonly string[] = ["[subagent update", "[on_halt]", "[RALPH LOOP", "ultrawork — MAXIMUM INTENSITY MODE"];
 
-/** The cap on one tool result's carried text (the pi-web payload): a 200-entry
- * payload must not grow unboundedly, so the parser cuts the result at 16 KB
- * and flags it `contentTruncated`. */
-const MAX_RESULT_TEXT = 16_000;
 
 /** The `customType` of the kanban nudge: an injected wake, never a task start. */
 const KANBAN_WAKE_TYPE = "kanban-reminder";

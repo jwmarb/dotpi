@@ -1,14 +1,12 @@
 /**
- * endpoint — where herdr's control plane lives, decided from evidence (D8).
+ * endpoint — where herdr's control plane lives, decided from measured evidence.
  *
- * Spike 2 (`docs/pi-web-spikes.md` §Step 2, all three arms PASS on this host)
- * measured the facts this module encodes; `docs/pi-web-herdr-protocol.md` §1
- * is the record. In order of trust:
+ * The facts this module encodes are measured. In order of trust:
  *
  *   1. **env.** herdr injects `HERDR_SOCKET_PATH` into every process it launches,
- *      so a daemon spawned from a pi session inherits it. The value is a *bare
+ *      so a process spawned from a pi session inherits it. The value is a *bare
  *      name* (`herdr-ctl-…`); on Windows the endpoint is the named pipe
- *      `\\.\pipe\` + that value. A daemon restarted by a scheduler has no env and
+ *      `\\.\pipe\` + that value. A process restarted by a scheduler has no env and
  *      falls through.
  *   2. **lock file.** `%APPDATA%\herdr\herdr.sock` (POSIX: `$XDG_CONFIG_HOME`/
  *      `~/.config/herdr/herdr.sock`) is a **lock file** whose body is
@@ -18,21 +16,20 @@
  *      an endpoint, and the resolver falls through to the CLI arm.
  *   3. **CLI.** No pipe evidence: `herdr-socket.ts` routes every call through the
  *      CLI verb surface (`herdr agent/pane/tab …`). Measured: `herdr api
- *      <method> <json>` **does not exist** (protocol doc §6) — `api` is
+ *      <method> <json> **does not exist** — `api` is
  *      `snapshot` + `schema` only — so the CLI arm is verbs, not generic RPC.
  *
  * The anti-guessing rule this module exists to enforce: **never connect to the
  * `.sock` path directly.** It is a lock file; a direct connect fails
- * `ECONNREFUSED` (measured; the design's `ENOTSOCK` prediction was off, the
- * conclusion stands). `pipeName` is the only connectable thing this module
- * produces, and it always carries the `\\.\pipe\` prefix on Windows.
+ * `ECONNREFUSED` (measured). `pipeName` is the only connectable thing this
+ * module produces, and it always carries the `\\.\pipe\` prefix on Windows.
  *
  * Pure: takes `env`, the lock file's *text*, and the platform as data, so the
  * ladder is pinned by unit tests on any host — a Linux CI can pin the Windows
  * pipe spelling. Reading the file and resolving `$APPDATA` are the caller's job;
  * `lockFilePath` gives them the name to read.
  *
- * @module scripts/pi-web/endpoint
+ * @module subagent-herdr/endpoint
  */
 
 /** The env var herdr injects into processes it launches. */
@@ -41,7 +38,7 @@ export const HERDR_SOCKET_PATH_ENV = "HERDR_SOCKET_PATH";
 /** The lock file's name inside herdr's config dir. */
 export const LOCK_FILE_NAME = "herdr.sock";
 
-/** Windows named-pipe namespace prefix (`docs/pi-web-herdr-protocol.md` §1). */
+/** Windows named-pipe namespace prefix. */
 export const NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
 
 /** The resolved control endpoint. */
@@ -51,7 +48,7 @@ export type HerdrEndpoint =
 	/** No pipe evidence: every call goes through the CLI verb surface. */
 	| { kind: "cli" };
 
-/** The lock file's body: `pid:timestamp`, measured (spike 2 arm (b)). */
+/** The lock file's body: `pid:timestamp`, measured. */
 const LOCK_BODY = /^(\d+):(\d+)$/;
 
 /** POSIX separator join — this module resolves paths for a *named* platform,
@@ -122,7 +119,7 @@ export function resolveHerdrEndpoint(opts: {
 		// A well-formed lock body without a resolvable lock path means the
 		// caller supplied text read from a path this function cannot name —
 		// pass the endpoint the text implies via the env arm's caller contract:
-		// there is none, so this is the CLI arm. (In practice the daemon reads
+		// there is none, so this is the CLI arm. (In practice the caller reads
 		// the path this module names, so the pair always travels together.)
 		if (path) return { kind: "pipe", pipeName: toPipeName(path, platform), source: "lock" };
 	}

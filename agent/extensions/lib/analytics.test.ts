@@ -178,7 +178,6 @@ describe("parseTranscript", () => {
 			parentId: "a49036b9",
 			durationMs: 33,
 			toolCallId: "call_67cd67bb2d9b4f4fb05906e1",
-			toolName: "bash",
 		});
 		expect(entries[4]).toEqual({
 			kind: "compaction",
@@ -219,7 +218,7 @@ describe("parseTranscript", () => {
 	});
 	});
 
-	test("an assistant block array carries its text AND its thinking", () => {
+	test("an assistant block array carries its text and toolCalls, not its thinking blocks", () => {
 		const path = fixture("assistant-blocks", [
 			JSON.stringify({
 				type: "message",
@@ -241,7 +240,8 @@ describe("parseTranscript", () => {
 		const entries = parseTranscript(path);
 
 		expect(entries).toHaveLength(1);
-		// toStrictEqual: a `text: undefined` or `thinking: undefined` key must not pass.
+		// toStrictEqual: a `text: undefined` key must not pass, and the thinking
+		// blocks carry no key at all.
 		expect(entries[0]).toStrictEqual({
 			kind: "message",
 			ts: "2026-12-01T00:00:01.000Z",
@@ -249,12 +249,11 @@ describe("parseTranscript", () => {
 			parentId: "s1",
 			role: "assistant",
 			text: "the answer",
-			thinking: "let me think\n\nand again",
 			toolCalls: [{ id: "c1", name: "bash", arguments: {} }],
 		});
 	});
 
-	test("a toolResult carries its toolName, content, isError, and diff", () => {
+	test("a toolResult carries its durationMs, toolCallId, and runId", () => {
 		const path = fixture("tool-result", [
 			JSON.stringify({
 				type: "message",
@@ -284,15 +283,11 @@ describe("parseTranscript", () => {
 			durationMs: 42,
 			toolCallId: "call_1",
 			runId: "sub-ab12",
-			toolName: "edit",
-			content: "edited 2 files",
-			isError: true,
-			diff: "--- a\n+++ b\n",
 		});
 	});
 
-	test("an over-cap tool result is cut to MAX_RESULT_TEXT and flagged contentTruncated", () => {
-		const path = fixture("tool-result-cap", [
+	test("a long toolResult carries no content, however long its text", () => {
+		const path = fixture("tool-result-long", [
 			JSON.stringify({
 				type: "message",
 				id: "t2",
@@ -315,13 +310,10 @@ describe("parseTranscript", () => {
 			id: "t2",
 			parentId: "s1",
 			toolCallId: "call_2",
-			toolName: "read",
-			content: "x".repeat(16_000),
-			contentTruncated: true,
 		});
 	});
 
-	test("a toolResult with empty content and no error flag carries none of the new keys", () => {
+	test("a toolResult with empty content carries only its toolCallId", () => {
 		const path = fixture("tool-result-empty", [
 			JSON.stringify({
 				type: "message",
@@ -334,7 +326,7 @@ describe("parseTranscript", () => {
 
 		const entries = parseTranscript(path);
 
-		// toStrictEqual: a `content: undefined` or `isError: undefined` key must not pass either.
+		// toStrictEqual: a `durationMs: undefined` or `runId: undefined` key must not pass either.
 		expect(entries[0]).toStrictEqual({
 			kind: "tool_result",
 			ts: "2026-12-01T00:00:01.000Z",

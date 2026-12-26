@@ -1,11 +1,11 @@
 /**
- * Tests for scripts/pi-web/endpoint.ts — the endpoint ladder (D8, spike 2).
+ * Tests for subagent-herdr/endpoint.ts — the endpoint ladder.
  *
  * The ladder is pure data in / data out, so every arm is pinned on any host:
  * the Windows pipe spelling is asserted as a *string*, not produced by the
  * host's path module — which is the point of passing `platform` in.
  *
- * Table pinned here, straight from `docs/pi-web-herdr-protocol.md` §1 + §6:
+ * Table pinned here:
  *
  *   - env wins over the lock file (source: "env");
  *   - a `pid:timestamp` lock body derives the pipe from the lock file's PATH
@@ -14,7 +14,7 @@
  *   - the `.sock` path is never handed out bare: on Windows every pipe name
  *     carries the `\\.\pipe\` prefix, exactly once.
  *
- * Run from the repo root: `bun test scripts/pi-web/endpoint.test.ts`
+ * Run from the repo root: `bun test agent/extensions/subagent-herdr/endpoint.test.ts`
  */
 import { describe, expect, test } from "bun:test";
 
@@ -63,8 +63,8 @@ describe("resolveHerdrEndpoint — the lock arm", () => {
 			pipeName: `\\\\.\\pipe\\${WIN_ENV.APPDATA}\\herdr\\${LOCK_FILE_NAME}`,
 			source: "lock",
 		});
-		// The pipe never IS the bare .sock path (the anti-goal spike 2 arm (c)
-		// measured: connecting to it directly gives ECONNREFUSED).
+		// The pipe never IS the bare .sock path: connecting to it directly gives
+		// ECONNREFUSED (measured).
 		expect(ep.kind === "pipe" && ep.pipeName).not.toBe(`${WIN_ENV.APPDATA}\\herdr\\herdr.sock`);
 	});
 
@@ -105,8 +105,8 @@ describe("lockFilePath", () => {
 	});
 
 	test("the env arm's value and the lock arm's path are the same string on this host", () => {
-		// Spike 2 measured arms (a) and (b) returning the *same* snapshot: the env
-		// var carries the lock file's path. Pin that relation for the win32 shape.
+		// The env and lock arms return the *same* endpoint: the env var
+		// carries the lock file's path. Pin that relation for the win32 shape.
 		const appdata = "C:\\Users\\diept\\AppData\\Roaming";
 		const fromLock = resolveHerdrEndpoint({ env: { APPDATA: appdata }, lockFileText: "1:2", platform: "win32" });
 		const fromEnv = resolveHerdrEndpoint({ env: { APPDATA: appdata, [HERDR_SOCKET_PATH_ENV]: lockFilePath({ APPDATA: appdata }, "win32")! }, platform: "win32" });

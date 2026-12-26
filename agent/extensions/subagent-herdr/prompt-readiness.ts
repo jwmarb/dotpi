@@ -11,15 +11,15 @@
  *   without those Windows-only fields and emits `pane.agent_status_changed`.
  *   The controller subscribes to that pane-scoped event and probes `agent.get`.
  *
- * Reuses `scripts/pi-web/endpoint.ts` and `scripts/pi-web/herdr-socket.ts` — no
+ * Reuses local `endpoint.ts` and `herdr-socket.ts` — no
  * second NDJSON/event parser and no silent fallback to CLI-only or fixed sleep.
  *
  * @module subagent-herdr/prompt-readiness
  */
 import { readFileSync } from "node:fs";
 
-import { lockFilePath, resolveHerdrEndpoint, type HerdrEndpoint } from "../../../scripts/pi-web/endpoint.js";
-import { createHerdrSocket, type HerdrEvent, type HerdrSocket, type SocketReply } from "../../../scripts/pi-web/herdr-socket.js";
+import { lockFilePath, resolveHerdrEndpoint, type HerdrEndpoint } from "./endpoint.js";
+import { createHerdrSocket, type HerdrEvent, type HerdrSocket, type SocketReply } from "./herdr-socket.js";
 
 /** Deadline for waiting on a launched pi pane to become ready for its first prompt. */
 export const PROMPT_READINESS_TIMEOUT_MS = 180_000;

@@ -1,22 +1,21 @@
 /**
- * Tests for scripts/pi-web/herdr-socket.ts — framing, correlation, push, fallback.
+ * Tests for subagent-herdr/herdr-socket.ts — framing, correlation, push, fallback.
  *
  * No live herdr and no builtins faked: the transport and the timers are
  * **injected** (the module's effects seam), so the suite drives real
  * correlation logic against fake sockets and a manual scheduler. It keeps the
- * file in check.sh's grouped run, and every measured protocol fact it pins is
- * the protocol doc's, not the implementation's:
+ * file in check.sh's grouped run. It pins the measured protocol facts:
  *
- *   - NDJSON framing, frames split across chunk boundaries (§2);
+ *   - NDJSON framing, frames split across chunk boundaries;
  *   - replies correlate by `id`; a malformed line and a reply whose id nobody
- *     awaits are counted and dropped, never thrown (§2);
+ *     awaits are counted and dropped, never thrown;
  *   - push names route on BOTH spellings — dotted `pane.agent_status_changed`,
- *     underscored `pane_agent_detected`/`pane_exited`/`pane_closed` (§5);
- *   - RPC is one-shot per connection: two calls ⇒ two connections (§3);
+ *     underscored `pane_agent_detected`/`pane_exited`/`pane_closed`;
+ *   - RPC is one-shot per connection: two calls ⇒ two connections;
  *   - transport failure falls back to the CLI verb arm; a structured herdr
- *     refusal does NOT (the CLI must never re-run a verb herdr answered, §6/§7).
+ *     refusal does NOT (the CLI must never re-run a verb herdr answered).
  *
- * Run from the repo root: `bun test scripts/pi-web/herdr-socket.test.ts`
+ * Run from the repo root: `bun test agent/extensions/subagent-herdr/herdr-socket.test.ts`
  */
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
@@ -101,7 +100,7 @@ describe("parseFrame", () => {
 	});
 });
 
-describe("normalizeEventName — route on BOTH spellings (§5)", () => {
+describe("normalizeEventName — route on BOTH spellings", () => {
 	test("measured pushes", () => {
 		expect(normalizeEventName("pane.agent_status_changed")).toBe("pane.agent_status_changed"); // dotted, genuine underscores survive
 		expect(normalizeEventName("pane_agent_detected")).toBe("pane.agent_detected");
@@ -122,7 +121,7 @@ describe("normalizeEventName — route on BOTH spellings (§5)", () => {
 // CLI verb map
 // ---------------------------------------------------------------------------
 
-describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () => {
+describe("cliArgsFor — the verb surface, not `herdr api <method>`", () => {
 	const P: Record<string, Record<string, unknown>> = {
 		snapshot: {},
 		agentList: {},
@@ -133,8 +132,8 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		paneSendKeys: { pane_id: "w5:p1", keys: ["enter"] },
 		paneText: { pane_id: "w5:p1", text: "hi\n\n" },
 		paneClose: { pane_id: "w5:p5" },
-		tabCreate: { workspace_id: "w5", label: "pi-web", cwd: "C:\\x", focus: false },
-		agentStart: { name: "piweb01", kind: "pi", pane_id: "w5:p9", args: ["--approve"] },
+		tabCreate: { workspace_id: "w5", label: "herdr", cwd: "C:\\x", focus: false },
+		agentStart: { name: "herdr01", kind: "pi", pane_id: "w5:p9", args: ["--approve"] },
 	};
 
 	test("measured argv shapes", () => {
@@ -148,11 +147,11 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>` (§6)", () =
 		expect(cliArgsFor("pane.send_text", P.paneText!)).toEqual(["pane", "send-text", "w5:p1", "hi\n\n"]);
 		expect(cliArgsFor("pane.get", P.paneGet!)).toEqual(["pane", "get", "w5:p1"]);
 		expect(cliArgsFor("pane.close", P.paneClose!)).toEqual(["pane", "close", "w5:p5"]);
-		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "pi-web", "--cwd", "C:\\x", "--no-focus"]);
-		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "piweb01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
+		expect(cliArgsFor("tab.create", P.tabCreate!)).toEqual(["tab", "create", "--workspace", "w5", "--label", "herdr", "--cwd", "C:\\x", "--no-focus"]);
+		expect(cliArgsFor("agent.start", P.agentStart!)).toEqual(["agent", "start", "herdr01", "--kind", "pi", "--pane", "w5:p9", "--", "--approve"]);
 	});
 
-	test("pane.read maps the socket source spelling to the CLI spelling (spike)", () => {
+	test("pane.read maps the socket source spelling to the CLI spelling", () => {
 		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "recent_unwrapped" })).toEqual(["pane", "read", "w5:p1", "--source", "recent-unwrapped"]);
 		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "recent" })).toEqual(["pane", "read", "w5:p1", "--source", "recent"]);
 		expect(cliArgsFor("pane.read", { pane_id: "w5:p1", source: "visible" })).toEqual(["pane", "read", "w5:p1", "--source", "visible"]);
@@ -248,7 +247,7 @@ describe("reconnectDelayMs", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The daemon seam, over fake sockets + a manual scheduler
+// The socket seam, over fake sockets + a manual scheduler
 // ---------------------------------------------------------------------------
 
 class FakeSocket extends EventEmitter implements SocketLike {
@@ -321,7 +320,7 @@ function harness(endpoint: HerdrEndpoint = PIPE, opts: { connectThrows?: boolean
 	return { hs, sockets, cliCalls, sched, logs, events };
 }
 
-describe("call — RPC is one-shot per connection (§3)", () => {
+describe("call — RPC is one-shot per connection", () => {
 	test("one connection per request, correlated by id, destroyed after the reply", async () => {
 		const h = harness();
 		const p = h.hs.call("session.snapshot", {});
@@ -584,7 +583,7 @@ describe("subscriptions — the persistent push connection", () => {
 		const first = h.sockets[0]!.lastRequest();
 		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
 
-		h.sockets[0]!.emit("close"); // herdr closes idle connections (measured, §3)
+		h.sockets[0]!.emit("close"); // herdr closes idle connections (measured)
 		expect(h.hs.status().subscribed).toBe(false);
 		expect(h.hs.status().reconnects).toBe(1);
 		expect(h.sched.pending()).toBe(1);
@@ -655,10 +654,10 @@ describe("subscriptions — the persistent push connection", () => {
 		h.sockets[0]!.emitData(`${JSON.stringify({ id: first.id, result: { type: "subscription_started" } })}\n`);
 		expect(h.hs.status().subscriptionCount).toBe(3);
 
-		// p2 closed: the daemon rebuilds the set from the snapshot — the stale
-		// pane-scoped spec must be DROPPED, not kept for the daemon's lifetime
+		// p2 closed: the caller rebuilds the set from the snapshot — the stale
+		// pane-scoped spec must be DROPPED, not kept indefinitely
 		// (a stale spec re-sent on every re-handshake is an invalid_request
-		// waiting to close the push connection, §4.9).
+		// waiting to close the push connection).
 		const r = h.hs.replace([
 			{ type: "pane.closed" },
 			{ type: "pane.agent_status_changed", pane_id: "w5:p1" },

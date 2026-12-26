@@ -51,7 +51,7 @@ import { endedCleanly } from "./child-done.js";
 import { classifyExecFailure, errorPayload, paneRectFrom, probeFromCall, splitArgs, waitArgs, type HerdrCall } from "./herdr.js";
 import factory, { createTerminalResultCache, interruptRun, launchAttempt, type Launcher } from "./index.js";
 import { createPromptReadiness, isAgentPromptReady, PROMPT_READINESS_TIMEOUT_MS, type PromptReadinessFactory } from "./prompt-readiness.js";
-import type { HerdrEvent, HerdrSocket, SocketReply } from "../../../scripts/pi-web/herdr-socket.js";
+import type { HerdrEvent, HerdrSocket, SocketReply } from "./herdr-socket.js";
 import { completionSignal, type RunObservation } from "./run-lifecycle.js";
 import {
   ANCESTRY_ENV,
