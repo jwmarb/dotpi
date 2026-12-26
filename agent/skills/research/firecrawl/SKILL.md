@@ -1,5 +1,5 @@
 ---
-name: scrape-web-as-markdown
+name: firecrawl
 description: "Self-hosted Firecrawl through the `firecrawl` CLI: read a page as markdown, search the web, list a site's URLs, bulk-extract a section, parse a local file. Use when the user mentions firecrawl, scraping, crawling, or wants web pages fetched as clean markdown for research, and when a firecrawl command returns empty, null, or a 500 and you need to know whether this instance supports that feature at all."
 ---
 
@@ -29,12 +29,12 @@ way instead of failing loudly, so exit status proves nothing. Verify the payload
 
 The four hollow cases, all confirmed on this instance:
 
-| Command | Hollow behaviour | Do this instead |
-| --- | --- | --- |
-| `scrape --query "..."` | Returns the page, never an answer. Sets `warning: "Query generation failed after all models."` | `scrape` to a file, then `grep`/`head` it |
-| `scrape --format screenshot` | HTTP 200 with `screenshot: null` | Treat screenshots as unavailable |
-| `search --sources images` or `news` | Returns ordinary web results under `data.web` | Ask for web results and say so |
-| `map --search "term"` | Filter ignored; byte-identical to an unfiltered run | `map`, then filter with `grep` |
+| Command                             | Hollow behaviour                                                                               | Do this instead                           |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `scrape --query "..."`              | Returns the page, never an answer. Sets `warning: "Query generation failed after all models."` | `scrape` to a file, then `grep`/`head` it |
+| `scrape --format screenshot`        | HTTP 200 with `screenshot: null`                                                               | Treat screenshots as unavailable          |
+| `search --sources images` or `news` | Returns ordinary web results under `data.web`                                                  | Ask for web results and say so            |
+| `map --search "term"`               | Filter ignored; byte-identical to an unfiltered run                                            | `map`, then filter with `grep`            |
 
 Check the `warning` field whenever output looks thin:
 
@@ -48,7 +48,7 @@ Report it as an instance limit and name the limit.
 ## Commands
 
 Pass `--sources web` on **every** search. The default sources include `alexandria`, a cloud-only
-index, and without the flag every search dies with *"Alexandria requires a Firecrawl API key."*
+index, and without the flag every search dies with _"Alexandria requires a Firecrawl API key."_
 That error means the flag is missing — not that the topic has no results.
 
 pi enforces that here. With `FIRECRAWL_API_URL` set and `FIRECRAWL_API_KEY` unset, the

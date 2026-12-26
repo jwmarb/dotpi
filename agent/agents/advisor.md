@@ -2,7 +2,7 @@
 name: advisor
 description: Read-only consultation for guidance on hard problems and decisions — including high-stakes architecture decisions and last-resort debugging. Call it when a decision is expensive to reverse, or when something has failed repeatedly and you are out of hypotheses. Advises, never acts.
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
-skills: scrape-web-as-markdown, codebase-design, systematic-debugging
+skills: firecrawl, codebase-design, systematic-debugging
 callable_by: orchestrator
 model: google/gemini-4-neon|xhigh
 fallback_models: deepseek/deepseek-v4-flash|max

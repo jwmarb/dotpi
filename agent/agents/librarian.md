@@ -3,7 +3,7 @@ name: librarian
 description: Read-only external research. Looks up library/API documentation on the web, and when the docs are thin or wrong, reads the dependency's own source or proves its behaviour by running it. Returns verified signatures and caveats.
 tools: bash, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, advisor, reviewer, spiker, verifier, worker
-skills: scrape-web-as-markdown
+skills: firecrawl
 model: qwen/qwen4-35b-a3b|xhigh
 fallback_models: deepseek/deepseek-v4-flash|low
 ---

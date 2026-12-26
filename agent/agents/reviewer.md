@@ -3,7 +3,7 @@ name: reviewer
 description: Read-only code review. Audits a diff or set of files for correctness, security, and convention breaks, and reports findings by severity.
 tools: read, ffgrep, fffind, grep, find, ls, bash, read_skill, subagent, subagent_tasks
 callable_by: orchestrator, worker
-skills: scrape-web-as-markdown, security-hardening, code-review, requesting-code-review
+skills: firecrawl, security-hardening, code-review, requesting-code-review
 model: mistralai/mistral-5-nano|xhigh
 fallback_models: meta/muse-glimmer-1.5|xhigh, deepseek/deepseek-v4-flash|max
 ---
