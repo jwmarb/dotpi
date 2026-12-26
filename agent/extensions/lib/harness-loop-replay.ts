@@ -771,7 +771,6 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 			// a missing definition costs the flag, never the run
 		}
 		args.push("--", `@${promptPath}`);
-		const sinceMs = Date.now();
 		const preSessions = new Set(sessionsUnder(join(liveDir, "sessions")));
 		const env: Record<string, string | undefined> = { ...process.env, ...BE_BUN_ENV, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR ?? liveDir, PI_SUBAGENT_RUN_ID: undefined };
 		// Resolved per call, never stale at construction — matching runReplay's ruling.
@@ -815,9 +814,11 @@ export function piProposer(options: { spawn?: SpawnPi; agent?: string; tools?: r
 			.map((path) => path.slice("agent/".length))
 			.filter(isChangeSetPath)
 			.map((path) => `agent/${path}`);
-		// The child's own spend: the newest live-tree session file it wrote
-		// since the spawn, minus the pre-spawn snapshot — 0 when it wrote none.
-		const childSession = newestSessionFile(liveDir, sinceMs, preSessions);
+		// The child's own spend: the newest live-tree session file absent from the
+		// pre-spawn snapshot — 0 when it wrote none. Path identity, not wall-clock
+		// mtime, is the run boundary: Date.now() and filesystem mtime differ in
+		// precision at the spawn instant.
+		const childSession = newestSessionFile(liveDir, 0, preSessions);
 		const cost = childSession === undefined ? 0 : metricsOfRun(childSession, liveDir).cost;
 		return { mechanism, changed, touched, cost };
 	};
