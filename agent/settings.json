@@ -28,8 +28,19 @@
   "remoteAgent": [
     "joseph@hornet.lan",
     "joseph@eagle.lan",
-    "joseph@litellm.lan"
+    "joseph@litellm.lan",
+    "joseph@firecrawl.lan"
   ],
+  "subagentCategories": {
+    "kernels": {
+      "description": "Implementation of low-level code such as kernels that require an in-depth understanding of hardware",
+      "chain": [
+        { "model": "deepseek/deepseek-v4-flash", "thinking": "max" },
+        { "model": "meta/muse-glimmer-1.5", "thinking": "xhigh" },
+        { "model": "mistralai/mistral-5-nano", "thinking": "xhigh" }
+      ]
+    }
+  },
   "modelFallback": {
     "chain": [
       {
