@@ -100,12 +100,20 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
       finishes.delete(r.runId);
       r.status = to;
       r.finishedAt = now;
+      // Record the lifecycle's settlement effects the way the production
+      // lifecycle performs them for a `done` transition: persist first,
+      // then close the pane. Without this the `close`/`save` counts below
+      // would be vacuous for the owned path.
+      log.push(`save ${r.runId} ${to}`);
+      log.push(`close ${r.paneId}`);
       return { run: r, from: "running", to, cause: "completion-signal", at: now };
     }
     if (r.status === "failed" && revives.has(r.runId)) {
       revives.delete(r.runId);
       r.status = "done";
       r.finishedAt = now;
+      log.push(`save ${r.runId} done`);
+      log.push(`close ${r.paneId}`);
       return { run: r, from: "failed", to: "done", cause: "late-completion", at: now };
     }
     return undefined;
@@ -625,6 +633,40 @@ describe("release ledger: compose-failure fallback", () => {
     expect(next).toContain("=== sub-1005 target answer");
     expect(w.ledger.briefedRunIds.has("sub-1005")).toBe(true);
   });
+
+  test("compose-failure fallback does not brief a foreign record in the same batch", async () => {
+    const w = world([
+      rec({ runId: "sub-1010", status: "done", finishedAt: NOW }),
+      rec({ runId: "hc-1010", agent: "healthcheck", healthCheckOf: "sub-1010", status: "failed", finishedAt: NOW }),
+      rec({ runId: "sub-1011", agent: "advisor", ownerPane: FOREIGN, status: "done", finishedAt: NOW }),
+    ]);
+    w.doneThrows.add("hc-1010");
+    w.results.set("sub-1011", answer("foreign answer"));
+    const text = await w.deliver(done("hc-1010", "healthcheck"), done("sub-1011", "advisor"));
+    expect(text).toBe("FALLBACK fresh=[hc-1010,sub-1011] swept=[] released=[sub-1010:done]");
+    expect(w.ledger.briefedRunIds.has("hc-1010")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("sub-1010")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("sub-1011")).toBe(false);
+    // The foreign record is still deliverable on its own notice.
+    const next = await w.deliver(done("sub-1011", "advisor"));
+    expect(next).toContain("foreign answer");
+  });
+
+  test("compose-failure fallback does not release a foreign health-check pair", async () => {
+    const w = world([
+      rec({ runId: "sub-1012", status: "done", finishedAt: NOW }),
+      rec({ runId: "hc-1012", agent: "healthcheck", healthCheckOf: "sub-1012", status: "failed", finishedAt: NOW }),
+      rec({ runId: "sub-1013", agent: "advisor", ownerPane: FOREIGN, status: "failed", finishedAt: NOW }),
+      rec({ runId: "hc-1013", agent: "healthcheck", ownerPane: FOREIGN, healthCheckOf: "sub-1013", status: "failed", finishedAt: NOW }),
+    ]);
+    w.doneThrows.add("hc-1012");
+    const text = await w.deliver(done("hc-1012", "healthcheck"), done("hc-1013", "healthcheck"));
+    expect(text).toBe("FALLBACK fresh=[hc-1012,hc-1013] swept=[] released=[sub-1012:done]");
+    expect(w.ledger.briefedRunIds.has("hc-1012")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("sub-1012")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("hc-1013")).toBe(false);
+    expect(w.ledger.briefedRunIds.has("sub-1013")).toBe(false);
+  });
 });
 
 describe("release ledger: liveness tick", () => {
@@ -805,8 +847,112 @@ describe("release ledger: ownership", () => {
     const text = await w.deliver({ runId: "sub-9331", agent: "advisor", kind: "report", text: "need a decision" });
     expect(text).toContain("need a decision");
     expect(w.log.some((line) => line === "read sub-9331")).toBe(false);
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+    expect(w.count("extract")).toBe(0);
+    expect(w.count("save")).toBe(0);
     expect(w.find("sub-9331").status).toBe("running");
     expect(w.count("close")).toBe(0);
+  });
+
+  test("a foreign stalled notice renders display-only without a read or a health-check spawn", async () => {
+    const w = world([rec({ runId: "sub-9332", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    const text = await w.deliver({ runId: "sub-9332", agent: "advisor", kind: "stalled", text: "waiting on a review" });
+    expect(text).toContain("sub-9332");
+    expect(text).toContain("stalled");
+    expect(text).toContain("waiting on a review");
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+    expect(w.count("extract")).toBe(0);
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+    expect(w.find("sub-9332").status).toBe("running");
+  });
+
+  test("a foreign done notice for a stale-running record reads its result without lifecycle.read", async () => {
+    const w = world([rec({ runId: "sub-9333", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9333", answer("foreign final answer"));
+    const text = await w.deliver(done("sub-9333", "advisor"));
+    expect(text).toContain("=== sub-9333");
+    expect(text).toContain("foreign final answer");
+    expect(w.count("extract")).toBe(1);
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+    // Display-only: the cached status is not settled by this pane.
+    expect(w.find("sub-9333").status).toBe("running");
+  });
+
+  test("a foreign stale-running no-answer done is not briefed, so a correction arrives", async () => {
+    const w = world([rec({ runId: "sub-9334", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    const first = await w.deliver(done("sub-9334", "advisor"));
+    expect(first).toContain("(no final answer in transcript)");
+    expect(w.ledger.briefedRunIds.has("sub-9334")).toBe(false);
+    w.results.set("sub-9334", answer("late foreign answer"));
+    const second = await w.deliver(done("sub-9334", "advisor"));
+    expect(second).toContain("late foreign answer");
+    expect(w.ledger.briefedRunIds.has("sub-9334")).toBe(true);
+  });
+
+  test("a foreign terminal no-answer result is not briefed, so a later report correction arrives", async () => {
+    const w = world([rec({ runId: "sub-9335", agent: "advisor", ownerPane: FOREIGN, status: "failed", finishedAt: NOW })]);
+    const first = await w.deliver(done("sub-9335", "advisor"));
+    expect(first).toContain("(no final answer in transcript)");
+    expect(w.ledger.briefedRunIds.has("sub-9335")).toBe(false);
+    w.results.set("sub-9335", answer("corrected foreign answer"));
+    const second = await w.deliver({ runId: "sub-9335", agent: "advisor", kind: "report", text: "the answer is ready" });
+    expect(second).toContain("corrected foreign answer");
+    expect(w.ledger.briefedRunIds.has("sub-9335")).toBe(true);
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+  });
+
+  test("a foreign extraction failure renders display-only and leaves the run unbriefed", async () => {
+    const w = world([rec({ runId: "sub-9336", agent: "advisor", ownerPane: FOREIGN, status: "done", finishedAt: NOW })]);
+    w.extractThrows.add("sub-9336");
+    const first = await w.deliver(done("sub-9336", "advisor"));
+    expect(first).toContain("sub-9336");
+    expect(w.ledger.briefedRunIds.has("sub-9336")).toBe(false);
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+    w.extractThrows.delete("sub-9336");
+    w.results.set("sub-9336", answer("recovered foreign answer"));
+    const second = await w.deliver(done("sub-9336", "advisor"));
+    expect(second).toContain("recovered foreign answer");
+  });
+
+  test("a foreign renderer failure renders display-only and leaves the run unbriefed", async () => {
+    const w = world([rec({ runId: "sub-9337", agent: "advisor", ownerPane: FOREIGN, status: "done", finishedAt: NOW })]);
+    w.doneThrows.add("sub-9337");
+    const first = await w.deliver(done("sub-9337", "advisor"));
+    expect(first).toContain("sub-9337");
+    expect(w.ledger.briefedRunIds.has("sub-9337")).toBe(false);
+    w.doneThrows.delete("sub-9337");
+    w.results.set("sub-9337", answer("recovered after render failure"));
+    const second = await w.deliver(done("sub-9337", "advisor"));
+    expect(second).toContain("recovered after render failure");
+  });
+
+  test("mixed ownership: an owned done settles (save + close) while a foreign report stays display-only", async () => {
+    const w = world([
+      rec({ runId: "sub-9338", status: "running" }),
+      rec({ runId: "sub-9339", agent: "advisor", ownerPane: FOREIGN, status: "running" }),
+    ]);
+    w.finishes.set("sub-9338", "done");
+    w.results.set("sub-9338", answer("owned answer"));
+    const text = await w.deliver(
+      { runId: "sub-9339", agent: "advisor", kind: "report", text: "foreign needs a decision" },
+      done("sub-9338"),
+    );
+    expect(text).toContain("owned answer");
+    expect(text).toContain("foreign needs a decision");
+    expect(w.count("read")).toBe(1);
+    expect(w.count("save")).toBe(1);
+    expect(w.count("close")).toBe(1);
+    expect(w.count("spawn")).toBe(0);
+    expect(w.find("sub-9338").status).toBe("done");
+    expect(w.find("sub-9339").status).toBe("running");
   });
 
   test("the stranded-release scan re-drives an owned pair, not foreign or legacy pairs", async () => {
@@ -1146,13 +1292,18 @@ describe("release ledger: reroute notes", () => {
     expect(text!.indexOf("rerouted ---")).toBeLessThan(text!.indexOf("=== sub-9331"));
   });
 
-  test("a rerouted stall that has a health check launching adds no note and no wake", async () => {
+  test("a rerouted foreign stall renders display-only with the note and spawns no health check", async () => {
     const w = world([rec({ runId: "sub-9331", agent: "reviewer", ownerPane: PARENT_PANE })], parentDisk);
-    expect(
-      await w.deliver(
-        withReroute({ runId: "sub-9331", agent: "reviewer", kind: "stalled", text: "phase=tool elapsedMs=600000 tool=bash" }),
-      ),
-    ).toBeUndefined();
+    const text = await w.deliver(
+      withReroute({ runId: "sub-9331", agent: "reviewer", kind: "stalled", text: "phase=tool elapsedMs=600000 tool=bash" }),
+    );
+    expect(text).toContain("rerouted ---");
+    expect(text).toContain("sub-9331 (reviewer) stalled");
+    expect(text).toContain("phase=tool elapsedMs=600000 tool=bash");
+    expect(text!.indexOf("rerouted ---")).toBeLessThan(text!.indexOf("sub-9331 (reviewer) stalled"));
+    expect(w.count("read")).toBe(0);
+    expect(w.count("spawn")).toBe(0);
+    expect(w.find("sub-9331").status).toBe("running");
   });
 
   test("a rerouted notice for an unregistered run says rerouted, not restart", async () => {

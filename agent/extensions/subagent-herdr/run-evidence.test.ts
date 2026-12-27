@@ -60,6 +60,8 @@ function world() {
     answer: NO_ANSWER as RunResult,
     candidates: [] as { rec: RunRecord; dir: string }[],
     now: T0,
+    /** When set, extraction waits on this gate before answering. */
+    extractGate: undefined as Promise<void> | undefined,
     setStamp(dir: string, stamp: string | undefined): void {
       state.stamps.set(dir, stamp);
     },
@@ -82,6 +84,7 @@ function world() {
       return state.stamps.has(dir) ? state.stamps.get(dir) : STAMP;
     },
     extractRunResult: async (_dir, _runId, tailBytes) => {
+      if (state.extractGate) await state.extractGate;
       counts.extract++;
       // The tail cap is part of the contract: the evidence read is bounded.
       expect(typeof tailBytes).toBe("number");
@@ -216,8 +219,10 @@ describe("completionEvidence", () => {
 
     const verdict = await reader.completionEvidence(DIR_A, RUN, "pane-1");
     expect(verdict).toEqual({ finished: false });
-    // The pause is the deps' fourth input, read after the sidecar check.
-    expect(counts.paused).toBe(1);
+    // The pause is the deps' fourth input, read after the sidecar check:
+    // once for the memo comparison and once again after extraction, so the
+    // decision and the memo share the post-extraction snapshot.
+    expect(counts.paused).toBe(2);
     expect(counts.sidecar).toBe(1);
   });
 
@@ -271,6 +276,40 @@ describe("completionEvidence", () => {
     state.held = true;
     expect(await reader.completionEvidence(DIR_A, RUN)).toEqual({ finished: true, from: "sidecar" });
     expect(counts.held).toBe(0);
+  });
+
+  test("a hold appearing during deferred extraction holds the verdict and the memo", async () => {
+    const { counts, state, reader } = world();
+    state.answer = answer();
+    let releaseGate!: () => void;
+    state.extractGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const pending = reader.completionEvidence(DIR_A, RUN, "pane-1");
+    // The hold lands while the transcript read is in flight: the verdict
+    // must rest on the post-extraction snapshot, not the pre-extraction one.
+    state.held = true;
+    releaseGate();
+    expect(await pending).toEqual({ finished: false });
+    // The memo carries that post-extraction snapshot, so a second read with
+    // the hold still active is served without re-extracting.
+    expect(await reader.completionEvidence(DIR_A, RUN, "pane-1")).toEqual({ finished: false });
+    expect(counts.extract).toBe(1);
+  });
+
+  test("a hold released during deferred extraction does not hold the verdict", async () => {
+    const { counts, state, reader } = world();
+    state.answer = answer();
+    state.held = true;
+    let releaseGate!: () => void;
+    state.extractGate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const pending = reader.completionEvidence(DIR_A, RUN, "pane-1");
+    state.held = false;
+    releaseGate();
+    expect(await pending).toEqual({ finished: true, from: "answer", result: state.answer });
+    expect(counts.extract).toBe(1);
   });
 
 });

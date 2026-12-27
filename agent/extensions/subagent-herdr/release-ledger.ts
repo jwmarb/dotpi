@@ -856,25 +856,46 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
       // owner's work. Render display-only from the notice text / a direct
       // result extraction, and leave the record untouched.
       if (!isOwned(rec)) {
-        if (rec.status === "running") {
-          // A foreign stall renders nothing: the owner spawns its own health
-          // check. This pane only surfaces reports / notices from a run that
-          // is still working, worded as the owned running branch words them.
-          if (notice.kind === "stalled") continue;
+        if (notice.kind === "stalled") {
+          // Display-only stall: the owner spawns its own health check.
+          // Render the notice here — no lifecycle read, no extraction, no
+          // health-check spawn — and leave the record untouched.
+          if (alreadyBriefed(rec.runId) && rec.status !== "running") continue;
           pushNoticed(notice, [
-            `--- ${rec.runId} (${notice.agent}) ${notice.kind === "report" ? "sent a mid-run report" : "sent a notice"} ---\n${notice.text || "(no message)"}\n` +
+            `--- ${rec.runId} (${notice.agent}) stalled ---\n${notice.text || "(no detail)"}\n` +
               `It is still working. Reply with subagent_tasks (action "message", ids ["${rec.runId}"]) if it needs an answer or a correction.`,
           ]);
           continue;
         }
-        // Terminal foreign record: render its result directly, without a
-        // lifecycle read, a health check, or a target release. (Running
-        // foreign records above re-render per notice, as the owned running
-        // branch does; a terminal one is briefed once per flush.)
+        if (rec.status === "running" && notice.kind !== "done") {
+          // A foreign report from a run that is still working: surface the
+          // notice text, worded as the owned running branch words them.
+          pushNoticed(notice, [
+            `--- ${rec.runId} (${notice.agent}) sent a mid-run report ---\n${notice.text || "(no message)"}\n` +
+              `It is still working. Reply with subagent_tasks (action "message", ids ["${rec.runId}"]) if it needs an answer or a correction.`,
+          ]);
+          continue;
+        }
+        // A done notice — even when the cached status still says "running"
+        // (the adoption may predate the owner's settlement) — or any notice
+        // for a terminal record: render from a read-only result extraction,
+        // without a lifecycle read, a health check, or a target release.
         if (alreadyBriefed(rec.runId)) continue;
-        const result = await deps.extractRunResult(rec);
-        pushNoticed(notice, [await deps.renderer.done(rec, result)]);
-        composedBriefed.add(rec.runId);
+        try {
+          const result = await deps.extractRunResult(rec);
+          pushNoticed(notice, [await deps.renderer.done(rec, result)]);
+          // Only an answered result retires the run: a no-answer result
+          // may be corrected by a later done/report notice, so it must not
+          // be marked briefed here.
+          if (result.answered) composedBriefed.add(rec.runId);
+        } catch {
+          // A foreign extraction or renderer failure must not fail the
+          // whole compose (which would mark this run in the fallback) or
+          // retire it: surface the notice itself and leave it unbriefed.
+          pushNoticed(notice, [
+            noticeBlock(notice, "Its result could not be read by this pane; the record was left untouched and will be re-read on a later notice."),
+          ]);
+        }
         continue;
       }
       // Read before deciding: a report notice may have arrived while the child
@@ -937,10 +958,17 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
    * checks release, and a running target is never marked — its own done
    * notice will carry its real block. An unregistered target is named by its
    * bare id: there is no record to mark, and the scan could never re-drive it.
+   * Foreign records are never marked and their targets never reported
+   * released here — the fallback names them by id only, so a later notice
+   * can still deliver them display-only.
    */
   const fallbackAfterComposeFailure = (fresh: readonly Notice[], swept: readonly RunObservation[]): string => {
     const releasedTargets: ReleasedTarget[] = [];
     const releaseTargetOf = (check: RunRecord): void => {
+      // Foreign checks release nothing here: retiring their target is the
+      // owner's work, and reporting it as released would suppress the
+      // owner's own delivery.
+      if (!isOwned(check)) return;
       const targetId = healthCheckOfId(check);
       if (!targetId) return;
       // The pair retires on every path that reaches here, including the
@@ -951,18 +979,21 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
         releasedTargets.push({ kind: "unregistered", runId: targetId });
         return;
       }
-      if (target.status === "running") return;
+      if (!isOwned(target) || target.status === "running") return;
       markBriefed(target.runId);
       releasedTargets.push({ kind: "registered", runId: target.runId, agent: target.agent, status: target.status });
     };
     for (const n of fresh) {
       const rec = lookup(n.runId);
-      if (!rec || rec.status === "running") continue;
+      if (!rec || !isOwned(rec) || rec.status === "running") continue;
       markBriefed(rec.runId);
       releaseTargetOf(rec);
     }
     for (const { run } of swept) {
-      // Swept records are terminal by construction.
+      // Swept records are terminal by construction; the sweep is owned-only,
+      // but keep the foreign guard explicit so a foreign record can never
+      // be retired by a failed compose.
+      if (!isOwned(run)) continue;
       markBriefed(run.runId);
       releaseTargetOf(run);
     }

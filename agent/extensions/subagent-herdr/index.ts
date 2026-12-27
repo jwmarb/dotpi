@@ -184,6 +184,7 @@ import {
   pendingSpawnsOf,
   readExitSidecarAt,
   readEnforcementPaused,
+  readRunHold,
   removeEnforcementPauseByPath,
   readRunRecordFromDisk,
   type Notice,
@@ -282,6 +283,10 @@ const evidence = createEvidenceReader({
   // waiting-turn answer is not completion. Read off disk through the dir the
   // caller resolved (adoption-aware), the same source as the lifecycle's effect.
   isEnforcementPaused: (dir) => readEnforcementPaused(dir).paused.length > 0,
+  // The fifth input: a run with an active `run-hold.json` entry is waiting
+  // on its owner, so its clean waiting-turn answer is not completion. Read
+  // off disk through the caller-resolved dir, as the pause read above.
+  isHeld: (dir) => readRunHold(dir).holds.length > 0,
   evidenceStamp,
   extractRunResult,
   // Through a thunk: the candidate scan is declared below with the writers that
