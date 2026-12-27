@@ -20,6 +20,7 @@ import {
   buildChildArgv,
   buildChildEnv,
   childAncestry,
+  childReplyKeys,
   childApproveFlag,
   childTrustDecisionSaved,
   buildHealthCheckTask,
@@ -84,6 +85,8 @@ import {
   requiresResultBlock,
   systemPromptPath,
   type RunRecord,
+  REPLY_KEYS_ENV,
+  parseReplyKeys,
 } from "./rundir.js";
 
 // symlinkSync is denied on Windows without Developer Mode: probe it once so the
@@ -1315,6 +1318,21 @@ describe("buildChildEnv", () => {
     // An empty chain crosses nothing: today's env, byte for byte.
     const bare = buildChildEnv({ runId: "sub-9332", agent: "reviewer" }, "w5:p3", "/runs/sub-9332");
     expect(bare["PI_SUBAGENT_ANCESTRY"]).toBeUndefined();
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const withKeys = buildChildEnv({ runId: "sub-9333", agent: "reviewer" }, "w5:p3", "/runs/sub-9333", undefined, undefined, undefined, ancestry, [{ pane: "w5:p3", runId: "sub-96ba", agent: "worker", publicKey: key }]);
+    expect(withKeys[REPLY_KEYS_ENV]).toBe(`w5:p3|sub-96ba|worker|${key}`);
+    expect(bare[REPLY_KEYS_ENV]).toBeUndefined();
+  });
+
+  test("childReplyKeys prepends this process's public key and passes through without a pane", () => {
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const rootKey = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    expect(childReplyKeys({ HERDR_PANE_ID: "w5:p3", PI_SUBAGENT_RUN_ID: "sub-96ba", PI_SUBAGENT_AGENT: "worker", [REPLY_KEYS_ENV]: `w1:p1|||${rootKey}` } as NodeJS.ProcessEnv, key)).toEqual([
+      { pane: "w5:p3", runId: "sub-96ba", agent: "worker", publicKey: key },
+      { pane: "w1:p1", runId: "", agent: "", publicKey: rootKey },
+    ]);
+    expect(childReplyKeys({ [REPLY_KEYS_ENV]: `w1:p1|||${rootKey}` } as NodeJS.ProcessEnv, key)).toEqual([{ pane: "w1:p1", runId: "", agent: "", publicKey: rootKey }]);
+    expect(parseReplyKeys(`w1:p1|||${rootKey}`)).toEqual([{ pane: "w1:p1", runId: "", agent: "", publicKey: rootKey }]);
   });
   test("carries the runtime fallback chain when the child has one", () => {
     // The chain is what makes a running child hop on error rather than

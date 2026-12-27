@@ -45,7 +45,7 @@
  * @module subagent-herdr/rundir
  */
 
-import { randomBytes } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
@@ -1007,6 +1007,93 @@ export function ancestorLabel(e: AncestorEntry): string {
 	return e.runId === "" ? "orchestrator" : `${e.agent} ${e.runId}`;
 }
 
+/** Env var carrying the per-ancestor ephemeral Ed25519 public keys, alongside {@link ANCESTRY_ENV}. */
+export const REPLY_KEYS_ENV = "PI_SUBAGENT_REPLY_KEYS";
+
+/** One ancestor's reply-signing public key, stamped with its identity. */
+export interface ReplyKeyEntry {
+	pane: string;
+	runId: string;
+	agent: string;
+	/** Lowercase hex of the 32-byte raw Ed25519 public key. */
+	publicKey: string;
+}
+
+export function isReplyPublicKey(value: unknown): value is string {
+	return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+export function formatReplyKeys(entries: readonly ReplyKeyEntry[]): string {
+	return entries.map((e) => `${e.pane}|${e.runId}|${e.agent}|${e.publicKey}`).join(";");
+}
+
+/** Parse {@link REPLY_KEYS_ENV}, dropping malformed entries and truncating to {@link MAX_ANCESTRY}. */
+export function parseReplyKeys(raw: string | undefined): ReplyKeyEntry[] {
+	if (!raw) return [];
+	const out: ReplyKeyEntry[] = [];
+	for (const entry of raw.split(";")) {
+		if (!entry) continue;
+		const [pane, runId, agent, publicKey] = entry.split("|");
+		if (pane === undefined || !/^[A-Za-z0-9:._-]+$/.test(pane)) continue;
+		const r = runId ?? "";
+		const a = agent ?? "";
+		const k = publicKey ?? "";
+		if (!isReplyPublicKey(k)) continue;
+		if (r === "" && a === "") {
+			out.push({ pane, runId: "", agent: "", publicKey: k });
+		} else if (RUN_ID_PATTERN.test(r) && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) {
+			out.push({ pane, runId: r, agent: a, publicKey: k });
+		}
+	}
+	return out.slice(0, MAX_ANCESTRY);
+}
+
+/** The exactly-one key entry for `(pane, runId)`, or `undefined` when absent or ambiguous. */
+export function findReplyKey(keys: readonly ReplyKeyEntry[], pane: string, runId: string): ReplyKeyEntry | undefined {
+	const matches = keys.filter((k) => k.pane === pane && k.runId === runId);
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** A fresh 128-bit CSPRNG nonce, as 32 lowercase hex chars, for one reply-wait hold. */
+export function makeReplyNonce(): string {
+	return randomBytes(16).toString("hex");
+}
+
+export function isReplyNonce(value: unknown): value is string {
+	return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+}
+
+/**
+ * An ephemeral per-process reply-signing keypair. The private key is a
+ * {@link KeyObject} held only in RAM by the owning process: it is never
+ * serialised into env, files, or directives. Only {@link ReplyKeyEntry.publicKey}
+ * crosses to children.
+ */
+export interface ReplyKeyPair {
+	privateKey: KeyObject;
+	publicKey: string;
+}
+
+export function generateReplyKeyPair(): ReplyKeyPair {
+	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+	// `export` with `format: "der"` for the public key yields the SPKI prefix
+	// plus the 32-byte raw key; the raw key is the last 32 bytes.
+	const der = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+	return { privateKey, publicKey: der.subarray(der.length - 32).toString("hex") };
+}
+
+const ED25519_SPKI_DER_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+export function ed25519PublicKeyFromHex(hex: string): KeyObject | undefined {
+	if (!isReplyPublicKey(hex)) return undefined;
+	try {
+		return createPublicKey({ key: Buffer.concat([ED25519_SPKI_DER_PREFIX, Buffer.from(hex, "hex")]), format: "der", type: "spki" });
+	} catch {
+		return undefined;
+	}
+}
+
+
 // ---------------------------------------------------------------------------
 // The answer contract: what counts as a finished subagent's answer
 // ---------------------------------------------------------------------------
@@ -1385,6 +1472,8 @@ export interface RunHold {
 	target: RunHoldTarget;
 	targetPane: string;
 	targetRunId?: string;
+	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
+	nonce?: string;
 }
 
 /** The marker's contents: `{ holds: [...] }`. */
@@ -1432,6 +1521,8 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (typeof h.targetPane !== "string" || h.targetPane.length === 0) return undefined;
 	if (h.ownerRunId !== undefined && !isRunIdOrEmpty(h.ownerRunId)) return undefined;
 	if (h.targetRunId !== undefined && !isRunIdOrEmpty(h.targetRunId)) return undefined;
+	if (h.nonce !== undefined && !isReplyNonce(h.nonce)) return undefined;
+	if (h.kind === "reply-wait" && !isReplyNonce(h.nonce)) return undefined;
 	const hold: RunHold = {
 		kind: h.kind,
 		createdAt: h.createdAt,
@@ -1442,6 +1533,7 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	};
 	if (typeof h.ownerRunId === "string") hold.ownerRunId = h.ownerRunId;
 	if (typeof h.targetRunId === "string") hold.targetRunId = h.targetRunId;
+	if (isReplyNonce(h.nonce)) hold.nonce = h.nonce;
 	return hold;
 }
 
@@ -1543,23 +1635,71 @@ export function upsertRunHold(runDirPath: string, hold: RunHold): RunHoldState {
 	return readRunHold(runDirPath);
 }
 
+/** The owner a hold removal must match: pane always, run id exactly (including absence). */
+export interface RunHoldOwner {
+	ownerPane: string;
+	ownerRunId?: string;
+}
+
 /**
- * Remove the hold(s) of `kind`, and only those whose `target` matches
- * when `target` is given. Returns whether anything was removed; a
- * non-match leaves the file untouched.
+ * Remove the hold(s) of `kind`, and only those whose `target` matches when
+ * `target` is given. When `owner` is given, only holds owned by exactly that
+ * pane/run-id pair are removed — a foreign hold is left untouched. Returns
+ * whether anything was removed; a non-match leaves the file untouched.
  */
 export function removeRunHold(
 	runDirPath: string,
 	kind: RunHoldKind,
 	target?: RunHoldTarget,
+	owner?: RunHoldOwner,
 ): boolean {
 	const current = readRunHold(runDirPath);
 	const remaining = current.holds.filter(
-		(h) => h.kind !== kind || (target !== undefined && h.target !== target),
+		(h) =>
+			h.kind !== kind ||
+			(target !== undefined && h.target !== target) ||
+			(owner !== undefined && (h.ownerPane !== owner.ownerPane || h.ownerRunId !== owner.ownerRunId)),
 	);
 	if (remaining.length === current.holds.length) return false;
 	writeRunHold(runDirPath, { holds: remaining });
 	return true;
+}
+
+/** Owner-only removal: `owner` is required. */
+export function removeRunHoldOwned(
+	runDirPath: string,
+	kind: RunHoldKind,
+	target: RunHoldTarget,
+	owner: RunHoldOwner,
+): boolean {
+	return removeRunHold(runDirPath, kind, target, owner);
+}
+
+/** Holds still in time at `now`; a `NaN` clock fails closed to none. */
+export function activeRunHolds(state: RunHoldState, now: number): RunHold[] {
+	if (Number.isNaN(now)) return [];
+	return state.holds.filter((h) => now < h.timeoutAt);
+}
+
+/**
+ * The active `reply-wait` a sender may answer, or `undefined` when there is
+ * none: kind, target, waiting run (`ownerRunId`), sender pane/run-id
+ * (`targetPane`/`targetRunId`), nonce, and TTL must all match. This is the
+ * one target-matching rule the parent (Task 4) uses before signing.
+ */
+export function findActiveReplyWait(
+	state: RunHoldState,
+	input: { target: RunHoldTarget; targetRunId: string; fromPane: string; fromRunId: string; now: number },
+): RunHold | undefined {
+	return activeRunHolds(state, input.now).find(
+		(h) =>
+			h.kind === "reply-wait" &&
+			h.target === input.target &&
+			h.ownerRunId === input.targetRunId &&
+			h.targetPane === input.fromPane &&
+			h.targetRunId === input.fromRunId &&
+			isReplyNonce(h.nonce),
+	);
 }
 
 /** Remove every hold, deleting the marker. */
@@ -1591,38 +1731,97 @@ export function expiredRunHold(state: RunHoldState, now: number): RunHold | unde
 // ---------------------------------------------------------------------------
 
 /** One parent's reply, released to a child waiting on it. */
-export interface ReplyDirective {
+/** One parent's reply, released to a child waiting on it (unsigned fields). */
+export interface ReplyDirectiveInput {
 	targetRunId: string;
 	fromRunId: string;
 	fromPane: string;
 	text: string;
 }
 
+/** A signed reply directive: the input plus the hold's nonce and an Ed25519 signature. */
+export interface ReplyDirective extends ReplyDirectiveInput {
+	nonce: string;
+	/** Lowercase hex of the 64-byte Ed25519 signature over {@link replyDirectiveCanonicalPayload}. */
+	signature: string;
+}
+
 /** Prefix marking a `subagent_tasks` message as a reply directive. */
 export const REPLY_DIRECTIVE_PREFIX = "[subagent-reply]";
 
 /**
- * Serialise a reply directive as `[subagent-reply] <JSON>` with exactly
- * `{targetRunId, fromRunId, fromPane, text}` — the only shape
- * {@link parseReplyDirective} accepts, so a writer and a reader cannot
- * disagree.
+ * The canonical payload a signature covers: a JSON array (length-prefixed by
+ * construction) binding every field except the signature itself, including
+ * the hold nonce, so a signature cannot be replayed against a different hold.
  */
+export function replyDirectiveCanonicalPayload(d: ReplyDirectiveInput & { nonce: string }): string {
+	return JSON.stringify(["subagent-reply:v1", d.targetRunId, d.fromRunId, d.fromPane, d.nonce, d.text]);
+}
+
+export function signReplyDirective(privateKey: KeyObject, input: ReplyDirectiveInput & { nonce: string }): ReplyDirective {
+	if (!isReplyNonce(input.nonce)) throw new Error("reply directive nonce must be 32 hex chars");
+	const signature = cryptoSign(null, Buffer.from(replyDirectiveCanonicalPayload(input), "utf-8"), privateKey).toString("hex");
+	return { ...input, signature };
+}
+
+export function verifyReplyDirectiveSignature(directive: ReplyDirective, publicKeyHex: string): boolean {
+	if (!isReplyNonce(directive.nonce) || typeof directive.signature !== "string" || !/^[0-9a-f]{128}$/.test(directive.signature)) return false;
+	const key = ed25519PublicKeyFromHex(publicKeyHex);
+	if (!key) return false;
+	try {
+		return cryptoVerify(null, Buffer.from(replyDirectiveCanonicalPayload(directive), "utf-8"), key, Buffer.from(directive.signature, "hex"));
+	} catch {
+		return false;
+	}
+}
+
+/** Verify against the unique key entry for the directive's sender, if any. */
+export function verifySignedReplyDirective(directive: ReplyDirective, keys: readonly ReplyKeyEntry[]): boolean {
+	const entry = findReplyKey(keys, directive.fromPane, directive.fromRunId);
+	return entry !== undefined && verifyReplyDirectiveSignature(directive, entry.publicKey);
+}
+
+/**
+ * Wrap `text` as a signed directive for an active hold, or `undefined` when
+ * the hold carries no usable nonce / does not target this sender. Task 4's
+ * `subagent_tasks` message arm calls this only for a `findActiveReplyWait`
+ * hit; otherwise it sends plain text.
+ */
+export function wrapReplyForHold(
+	privateKey: KeyObject,
+	hold: RunHold,
+	waitingRunId: string,
+	text: string,
+	sender: { pane: string; runId: string },
+): string | undefined {
+	if (hold.kind !== "reply-wait" || !isReplyNonce(hold.nonce) || hold.ownerRunId !== waitingRunId) return undefined;
+	if (hold.targetPane !== sender.pane || hold.targetRunId !== sender.runId) return undefined;
+	return formatReplyDirective(signReplyDirective(privateKey, {
+		targetRunId: waitingRunId,
+		fromRunId: sender.runId,
+		fromPane: sender.pane,
+		text,
+		nonce: hold.nonce,
+	}));
+}
+
+/** Serialise a signed directive with exactly `{targetRunId, fromRunId, fromPane, text, nonce, signature}`. */
 export function formatReplyDirective(d: ReplyDirective): string {
 	return `${REPLY_DIRECTIVE_PREFIX} ${JSON.stringify({
 		targetRunId: d.targetRunId,
 		fromRunId: d.fromRunId,
 		fromPane: d.fromPane,
 		text: d.text,
+		nonce: d.nonce,
+		signature: d.signature,
 	})}`;
 }
 
 /**
- * Parse one reply directive, or `undefined` when the text is not one.
- *
- * Strict on the prefix, the JSON shape, the run-id fields, the pane, and
- * the string text: `undefined` is the safe answer, so ordinary input —
- * including human text that merely starts with the prefix — is passed
- * through untouched rather than swallowed as a hold release.
+ * Parse one signed reply directive, or `undefined` when the text is not one.
+ * Strict on prefix, exact 6-key shape, run-id fields, pane, text, nonce and
+ * signature: unsigned or malformed directives are ordinary input, never a
+ * hold release.
  */
 export function parseReplyDirective(text: string): ReplyDirective | undefined {
 	const prefix = `${REPLY_DIRECTIVE_PREFIX} `;
@@ -1635,18 +1834,16 @@ export function parseReplyDirective(text: string): ReplyDirective | undefined {
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
 	const keys = Object.keys(parsed);
-	if (keys.length !== 4) return undefined;
-	if (!keys.includes("targetRunId") || !keys.includes("fromRunId") || !keys.includes("fromPane") || !keys.includes("text")) {
-		return undefined;
+	if (keys.length !== 6) return undefined;
+	for (const k of ["targetRunId", "fromRunId", "fromPane", "text", "nonce", "signature"]) {
+		if (!keys.includes(k)) return undefined;
 	}
 	const d = parsed as Record<string, unknown>;
-	const targetRunId = d.targetRunId;
-	const fromRunId = d.fromRunId;
-	const fromPane = d.fromPane;
-	const bodyText = d.text;
-	if (typeof targetRunId !== "string" || !RUN_ID_PATTERN.test(targetRunId)) return undefined;
-	if (typeof fromRunId !== "string" || !isRunIdOrEmpty(fromRunId)) return undefined;
-	if (typeof fromPane !== "string" || fromPane.length === 0) return undefined;
-	if (typeof bodyText !== "string") return undefined;
-	return { targetRunId, fromRunId, fromPane, text: bodyText };
+	if (typeof d.targetRunId !== "string" || !RUN_ID_PATTERN.test(d.targetRunId)) return undefined;
+	if (typeof d.fromRunId !== "string" || !isRunIdOrEmpty(d.fromRunId)) return undefined;
+	if (typeof d.fromPane !== "string" || d.fromPane.length === 0) return undefined;
+	if (typeof d.text !== "string") return undefined;
+	if (!isReplyNonce(d.nonce)) return undefined;
+	if (typeof d.signature !== "string" || !/^[0-9a-f]{128}$/.test(d.signature)) return undefined;
+	return { targetRunId: d.targetRunId, fromRunId: d.fromRunId, fromPane: d.fromPane, text: d.text, nonce: d.nonce, signature: d.signature };
 }

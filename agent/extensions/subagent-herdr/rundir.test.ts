@@ -38,6 +38,17 @@ import {
   writeEnforcementPaused,
   resetEnforcementPausedTemp,
   REVIVAL_WINDOW_MS,
+  activeRunHolds,
+  findActiveReplyWait,
+  formatReplyKeys,
+  generateReplyKeyPair,
+  makeReplyNonce,
+  parseReplyKeys,
+  removeRunHoldOwned,
+  signReplyDirective,
+  verifyReplyDirectiveSignature,
+  verifySignedReplyDirective,
+  wrapReplyForHold,
   deferWithin,
   hasExitSidecar,
   isTerminalRecord,
@@ -843,6 +854,7 @@ const hold = (kind, createdAt) => ({
 	ownerPane: "w1:pP",
 	target: "orchestrator",
 	targetPane: "w1:pR",
+	...(kind === "reply-wait" ? { nonce: "0123456789abcdef0123456789abcdef" } : {}),
 });
 const readHolds = () => rundir.readRunHold(runDir).holds;
 const temps = () => real.readdirSync(runDir).filter((n) => n.endsWith(".tmp"));
@@ -886,7 +898,7 @@ describe("run holds and reply directives", () => {
     const dir = mkdtempSync(join(tmpdir(), "rundir-hold-"));
     const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "orchestrator" as const, targetPane: "w1:pRoot" };
     upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
-    upsertRunHold(dir, makeRunHold({ ...base, kind: "reply-wait" }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "reply-wait", nonce: makeReplyNonce() }));
     expect(readRunHold(dir).holds.map((h) => h.kind).sort()).toEqual(["plan-review", "reply-wait"]);
     expect(removeRunHold(dir, "reply-wait", "orchestrator")).toBe(true);
     expect(readRunHold(dir).holds.map((h) => h.kind)).toEqual(["plan-review"]);
@@ -908,10 +920,49 @@ describe("run holds and reply directives", () => {
   });
 
   test("reply directives round-trip multiline text and reject unrelated input", () => {
-    const d = { targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "line one\nline two" };
+    const kp = generateReplyKeyPair();
+    const d = signReplyDirective(kp.privateKey, { targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "line one\nline two", nonce: makeReplyNonce() });
     expect(parseReplyDirective(formatReplyDirective(d))).toEqual(d);
+    expect(verifyReplyDirectiveSignature(d, kp.publicKey)).toBe(true);
+    expect(verifyReplyDirectiveSignature({ ...d, text: "tampered" }, kp.publicKey)).toBe(false);
+    expect(verifyReplyDirectiveSignature(d, generateReplyKeyPair().publicKey)).toBe(false);
     expect(parseReplyDirective("ordinary human input")).toBeUndefined();
     expect(parseReplyDirective("[subagent-reply] {not-json")).toBeUndefined();
+    // Unsigned (4-field) directives are ordinary input, never a release.
+    expect(parseReplyDirective('[subagent-reply] {"targetRunId":"sub-9331","fromRunId":"","fromPane":"w1:p1","text":"x"}')).toBeUndefined();
+    expect(verifySignedReplyDirective(d, [{ pane: "w1:p1", runId: "", agent: "", publicKey: kp.publicKey }])).toBe(true);
+    expect(verifySignedReplyDirective(d, [])).toBe(false);
+  });
+
+  test("reply keys round-trip and wrapReplyForHold signs only target-matching holds", () => {
+    const kp = generateReplyKeyPair();
+    const entries = [{ pane: "w1:p1", runId: "", agent: "", publicKey: kp.publicKey }];
+    expect(parseReplyKeys(formatReplyKeys(entries))).toEqual(entries);
+    expect(parseReplyKeys("w1:p1|||not-a-key;bad pane||" + kp.publicKey)).toEqual([]);
+    const hold = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: "0123456789abcdef0123456789abcdef" });
+    const wrapped = wrapReplyForHold(kp.privateKey, hold, "sub-9331", "approved", { pane: "w1:p1", runId: "" });
+    expect(wrapped).toBeDefined();
+    expect(parseReplyDirective(wrapped!)).toMatchObject({ targetRunId: "sub-9331", fromPane: "w1:p1", nonce: hold.nonce });
+    expect(wrapReplyForHold(kp.privateKey, hold, "sub-9331", "approved", { pane: "w5:p3", runId: "sub-96ba" })).toBeUndefined();
+    expect(wrapReplyForHold(kp.privateKey, { ...hold, nonce: undefined }, "sub-9331", "approved", { pane: "w1:p1", runId: "" })).toBeUndefined();
+  });
+
+  test("owner-only removal and active reply-wait lookup enforce owner, target, nonce and TTL", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-owner-"));
+    const nonce = makeReplyNonce();
+    const hold = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce });
+    upsertRunHold(dir, hold);
+    expect(removeRunHold(dir, "reply-wait", "orchestrator", { ownerPane: "pane-2", ownerRunId: "sub-9331" })).toBe(false);
+    expect(readRunHold(dir).holds).toEqual([hold]);
+    expect(removeRunHoldOwned(dir, "reply-wait", "orchestrator", { ownerPane: "pane-1" })).toBe(false);
+    const state = readRunHold(dir);
+    expect(findActiveReplyWait(state, { target: "orchestrator", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: NOW })).toEqual(hold);
+    expect(findActiveReplyWait(state, { target: "parent", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: NOW })).toBeUndefined();
+    expect(findActiveReplyWait(state, { target: "orchestrator", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: NOW + DEFER_MAX_MS })).toBeUndefined();
+    expect(activeRunHolds(state, NOW + DEFER_MAX_MS - 1)).toEqual([hold]);
+    expect(activeRunHolds(state, NOW + DEFER_MAX_MS)).toEqual([]);
+    expect(removeRunHoldOwned(dir, "reply-wait", "orchestrator", { ownerPane: "pane-1", ownerRunId: "sub-9331" })).toBe(true);
+    expect(readRunHold(dir).holds).toEqual([]);
   });
 
   test("a malformed same-kind upsert throws and preserves the old valid hold", () => {
@@ -959,7 +1010,7 @@ describe("run holds and reply directives", () => {
     };
     const withIds: RunHold = {
       kind: "reply-wait", createdAt: NOW + 1_000, timeoutAt: NOW + 1_000 + DEFER_MAX_MS,
-      ownerPane: "w1:pP", ownerRunId: "sub-9331", target: "parent", targetPane: "w1:pR", targetRunId: "",
+      ownerPane: "w1:pP", ownerRunId: "sub-9331", target: "parent", targetPane: "w1:pR", targetRunId: "", nonce: "0123456789abcdef0123456789abcdef",
     };
     const malformed: RunHold[] = [
       { kind: "bogus", createdAt: NOW, timeoutAt: NOW + 1, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" } as unknown as RunHold,
