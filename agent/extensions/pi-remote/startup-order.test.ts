@@ -25,6 +25,8 @@ let sBridge: AnyModule;
 let kSession: AnyModule;
 let sSession: AnyModule;
 let remoteEnvLib: AnyModule;
+let piRemoteIndex: AnyModule;
+let remoteTunnelLib: AnyModule;
 
 const savedRemoteEnv: string | undefined = process.env.PI_REMOTE_ENV;
 
@@ -48,6 +50,8 @@ beforeAll(async () => {
 	kSession = await import(`${K_ROOT}/agent-session.ts`);
 	sSession = await import(`${S_ROOT}/agent-session.js`);
 	remoteEnvLib = await import("../lib/remote-env.js");
+	piRemoteIndex = await import(INDEX_TS);
+	remoteTunnelLib = await import("../lib/remote-tunnel.js");
 });
 
 afterEach(() => {
@@ -80,6 +84,10 @@ interface Fixture {
 	agentDir: string;
 	aSkillPath: string;
 	globalSkillPath: string;
+	globalPromptPath: string;
+	globalThemePath: string;
+	aPromptPath: string;
+	aThemePath: string;
 }
 
 function makeFixture(): Fixture {
@@ -91,9 +99,20 @@ function makeFixture(): Fixture {
 	writeFile(join(cwd, "AGENTS.md"), "A-CONTEXT");
 	const globalSkillPath = join(agentDir, "skills", "global-skill", "SKILL.md");
 	writeFile(globalSkillPath, skillContent("global-skill", "Global local skill."));
+	const globalPromptPath = join(agentDir, "prompts", "global-prompt.md");
+	writeFile(globalPromptPath, "---\ndescription: Global local prompt.\n---\nGlobal prompt body.\n");
+	const globalThemePath = join(agentDir, "themes", "global-theme.json");
+	// A bare {accent} theme fails token resolution; reuse the repo's real
+	// tokyo-night theme (renamed) so the fixture is a loadable theme.
+	const themeJson = JSON.parse(readFileSync(join(process.cwd(), "agent/themes/tokyo-night.json"), "utf-8")) as AnyModule;
+	writeFile(globalThemePath, JSON.stringify({ ...themeJson, name: "global-theme" }));
 	const aSkillPath = join(cwd, ".pi", "skills", "a-skill", "SKILL.md");
 	writeFile(aSkillPath, skillContent("a-skill", "Project A skill."));
-	return { root, cwd, agentDir, aSkillPath, globalSkillPath };
+	const aPromptPath = join(cwd, ".pi", "prompts", "a-prompt.md");
+	writeFile(aPromptPath, "---\ndescription: Project A prompt.\n---\nA prompt body.\n");
+	const aThemePath = join(cwd, ".pi", "themes", "a-theme.json");
+	writeFile(aThemePath, JSON.stringify({ name: "a-theme", colors: { accent: "#000000" } }));
+	return { root, cwd, agentDir, aSkillPath, globalSkillPath, globalPromptPath, globalThemePath, aPromptPath, aThemePath };
 }
 
 function cleanup(fixture: Fixture): void {
@@ -161,10 +180,17 @@ function makeFakeProvider(fixture: Fixture, options: { failPrepare?: string } = 
 	return { provider, calls, currentSnapshot: () => current };
 }
 
-function makeLoader(loaderModule: AnyModule, fixture: Fixture): AnyLoader {
-	return new loaderModule.DefaultResourceLoader({ cwd: fixture.cwd, agentDir: fixture.agentDir });
+function makeLoader(
+	loaderModule: AnyModule,
+	fixture: Fixture,
+	options: { extensionFactories?: unknown[] } = {},
+): AnyLoader {
+	return new loaderModule.DefaultResourceLoader({
+		cwd: fixture.cwd,
+		agentDir: fixture.agentDir,
+		...(options.extensionFactories ? { extensionFactories: options.extensionFactories } : {}),
+	});
 }
-
 function skillNames(loader: AnyLoader): string[] {
 	return loader.getSkills().skills.map((s: AnyModule) => s.name);
 }
@@ -203,7 +229,7 @@ describe("loadProjectContextFiles includeAncestors (K and S)", () => {
 
 describe("remote startup bootstrap (K and S)", () => {
 	for (const name of ["K", "S"] as const) {
-		test(`${name}: missing provider fails closed before package/resource reads`, async () => {
+		test(`${name}: missing provider after the pre-pass fails closed before the main package/resource resolution`, async () => {
 			const loaderModule = loaderModuleFor(name);
 			const bridge = bridgeFor(name);
 			const fixture = makeFixture();
@@ -225,9 +251,44 @@ describe("remote startup bootstrap (K and S)", () => {
 					return originalPreTrust(...args);
 				};
 				await expect(loader.reload()).rejects.toThrow("remote resource view not bootstrapped");
-				expect(resolveCalls, name).toBe(0);
-				expect(preTrustCalls, name).toBe(0);
+				// The unconditional global-extension pre-pass runs first (it may
+				// register a provider); only then does the fail-closed check throw,
+				// before the main package/resource resolution. The pre-pass itself
+				// resolves once, so exactly one resolve call proves reloadResources /
+				// the shared body never ran.
+				expect(preTrustCalls, name).toBe(1);
+				expect(resolveCalls, name).toBe(1);
 				expect(skillNames(loader), name).toEqual([]);
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
+		test(`${name}: extension factory registering a provider during the pre-pass bootstraps remote reload`, async () => {
+			const loaderModule = loaderModuleFor(name);
+			const bridge = bridgeFor(name);
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				bridge.clearRemoteResourceProvider?.();
+				expect(bridge.getRemoteResourceProvider?.(), name).toBeUndefined();
+				const { provider, calls } = makeFakeProvider(fixture);
+				let factoryCalls = 0;
+				const factory = (): void => {
+					factoryCalls++;
+					bridge.registerRemoteResourceProvider(provider);
+				};
+				const loader = makeLoader(loaderModule, fixture, { extensionFactories: [factory] });
+				await loader.reload();
+				// The factory ran only in the pre-pass (the final set reuses the
+				// preloaded inline extension), and by then the provider existed.
+				expect(factoryCalls, name).toBeGreaterThanOrEqual(1);
+				expect(calls.prepareReasons, name).toEqual(["startup"]);
+				expect(skillNames(loader), name).toContain("global-skill");
+				expect(skillNames(loader), name).toContain("b-skill");
+				expect(skillNames(loader), name).not.toContain("a-skill");
+				expect(agentContexts(loader), name).toContain("B-CONTEXT");
+				expect(agentContexts(loader), name).not.toContain("A-CONTEXT");
 			} finally {
 				cleanup(fixture);
 			}
@@ -260,6 +321,59 @@ describe("remote startup bootstrap (K and S)", () => {
 				expect(agentContexts(loader), name).not.toContain("A-CONTEXT");
 				await loader.reload();
 				expect(calls.prepareReasons, name).toEqual(["startup", "reload"]);
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
+		test(`${name}: stale/mismatched provider snapshot is rejected by getSkills/getAgentsFiles`, async () => {
+			const loaderModule = loaderModuleFor(name);
+			const bridge = bridgeFor(name);
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				const { provider } = makeFakeProvider(fixture);
+				bridge.registerRemoteResourceProvider(provider);
+				const loader = makeLoader(loaderModule, fixture);
+				await loader.reload();
+				expect(skillNames(loader), name).toContain("b-skill");
+				const staleFor = (host: string, cwd: string, marker: string): AnyModule => ({
+					key: `remote\u0000${host}\u0000${cwd}`,
+					cwd,
+					skills: [{ name: "stale-skill", description: "Stale.", filePath: "/stale/SKILL.md", baseDir: "/stale", sourceInfo: {}, disableModelInvocation: false }],
+					contextFiles: [{ path: "/stale/AGENTS.md", content: marker }],
+					skillContents: new Map(),
+					diagnostics: [],
+					projectResourcesPresent: true,
+					remoteAllowedRoots: [],
+					remoteAllowedFiles: [],
+				});
+				// Wrong cwd (provider.currentCwd() is /srv/b/proj).
+				provider.commit(staleFor("devhost", "/srv/other", "STALE-CWD"));
+				expect(skillNames(loader), name).not.toContain("stale-skill");
+				expect(skillNames(loader), name).toContain("b-skill");
+				expect(agentContexts(loader), name).not.toContain("STALE-CWD");
+				expect(agentContexts(loader), name).toContain("B-CONTEXT");
+				// Wrong host, right cwd.
+				provider.commit(staleFor("otherhost", "/srv/b/proj", "STALE-HOST"));
+				expect(skillNames(loader), name).not.toContain("stale-skill");
+				expect(agentContexts(loader), name).not.toContain("STALE-HOST");
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
+		test(`${name}: failed remote refresh does not retain the new extensionsResult`, async () => {
+			const loaderModule = loaderModuleFor(name);
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				const { provider } = makeFakeProvider(fixture, { failPrepare: "tunnel down" });
+				bridgeFor(name).registerRemoteResourceProvider(provider);
+				const loader = makeLoader(loaderModule, fixture);
+				const before = (loader as AnyLoader).extensionsResult;
+				await expect(loader.reload()).rejects.toThrow("tunnel down");
+				expect((loader as AnyLoader).extensionsResult, name).toBe(before);
 			} finally {
 				cleanup(fixture);
 			}
@@ -377,6 +491,54 @@ describe("extendResources guards (K and S)", () => {
 			}
 		});
 
+		test(`${name}: remote extendResources retains approved global prompts/themes, drops A, and dedupes diagnostics on repeat`, async () => {
+			const loaderModule = loaderModuleFor(name);
+			const bridge = bridgeFor(name);
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				const { provider } = makeFakeProvider(fixture);
+				bridge.registerRemoteResourceProvider(provider);
+				const loader = makeLoader(loaderModule, fixture);
+				await loader.reload();
+				const meta = { source: "extension:test", scope: "temporary", origin: "top-level" };
+				const call = (): void =>
+					loader.extendResources({
+						promptPaths: [
+							{ path: fixture.aPromptPath, metadata: meta },
+							{ path: fixture.globalPromptPath, metadata: meta },
+						],
+						themePaths: [
+							{ path: fixture.aThemePath, metadata: meta },
+							{ path: fixture.globalThemePath, metadata: meta },
+						],
+					});
+				call();
+				expect(loader.getPrompts().prompts.map((p: AnyModule) => p.name), name).toContain("global-prompt");
+				expect(loader.getPrompts().prompts.map((p: AnyModule) => p.name), name).not.toContain("a-prompt");
+				expect(loader.getThemes().themes.map((t: AnyModule) => t.name), name).toContain("global-theme");
+				expect(loader.getThemes().themes.map((t: AnyModule) => t.name), name).not.toContain("a-theme");
+				expect((loader as AnyLoader).lastPromptPaths, name).toContain(fixture.globalPromptPath);
+				expect((loader as AnyLoader).lastThemePaths, name).toContain(fixture.globalThemePath);
+				const promptDrops = (): AnyModule[] =>
+					(loader.getPrompts().diagnostics as AnyModule[]).filter((d) => d.path === fixture.aPromptPath);
+				const themeDrops = (): AnyModule[] =>
+					(loader.getThemes().diagnostics as AnyModule[]).filter((d) => d.path === fixture.aThemePath);
+				expect(promptDrops().length, name).toBe(1);
+				expect(promptDrops()[0].type, name).toBe("warning");
+				expect(promptDrops()[0].message, name).toContain("prompt path dropped");
+				expect(themeDrops().length, name).toBe(1);
+				expect(themeDrops()[0].message, name).toContain("theme path dropped");
+				// Repeat call: no diagnostic accumulation, no duplicate retained paths.
+				call();
+				expect(promptDrops().length, name).toBe(1);
+				expect(themeDrops().length, name).toBe(1);
+				expect((loader as AnyLoader).lastPromptPaths.filter((p: string) => p === fixture.globalPromptPath).length, name).toBe(1);
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
 		test(`${name}: local extendResources still loads the added skill`, async () => {
 			const loaderModule = loaderModuleFor(name);
 			const bridge = bridgeFor(name);
@@ -398,13 +560,18 @@ describe("extendResources guards (K and S)", () => {
 });
 
 describe("AgentSession.extendResourcesFromExtensions guard (K and S)", () => {
-	function fakeSession(sessionModule: AnyModule, order: string[], refresh: AnyModule["refreshRemoteSnapshot"]): AnyModule {
+	function fakeSession(
+		sessionModule: AnyModule,
+		order: string[],
+		refresh: AnyModule["refreshRemoteSnapshot"],
+		options: { hasHandlers?: boolean; discovery?: AnyModule; includeRefresh?: boolean } = {},
+	): AnyModule {
 		const session: AnyModule = Object.create(sessionModule.AgentSession.prototype);
 		const runner: AnyModule = {
-			hasHandlers: () => true,
+			hasHandlers: () => options.hasHandlers ?? true,
 			emitResourcesDiscover: async () => {
 				order.push("discover");
-				return {
+				return options.discovery ?? {
 					skillPaths: [{ path: "/ext/skill", extensionPath: "/ext/ext.ts" }],
 					promptPaths: [],
 					themePaths: [],
@@ -422,7 +589,7 @@ describe("AgentSession.extendResourcesFromExtensions guard (K and S)", () => {
 			extendResources: () => {
 				order.push("extendResources");
 			},
-			refreshRemoteSnapshot: refresh,
+			...(options.includeRefresh === false ? {} : { refreshRemoteSnapshot: refresh }),
 		};
 		return session;
 	}
@@ -450,6 +617,73 @@ describe("AgentSession.extendResourcesFromExtensions guard (K and S)", () => {
 			expect(order, name).toEqual(["discover", "extendResources", "rebuild"]);
 		});
 
+		test(`${name}: remote mode with no resources_discover handlers still refreshes and rebuilds`, async () => {
+			setRemoteEnv("devhost");
+			const order: string[] = [];
+			const session = fakeSession(
+				sessionModuleFor(name),
+				order,
+				async (reason: string) => {
+					order.push(`refresh:${reason}`);
+					return { skills: [], contextFiles: [] };
+				},
+				{ hasHandlers: false },
+			);
+			await session.extendResourcesFromExtensions("startup");
+			expect(order, name).toEqual(["refresh:extend", "rebuild"]);
+		});
+
+		test(`${name}: remote mode with empty discovery still refreshes and rebuilds`, async () => {
+			setRemoteEnv("devhost");
+			const order: string[] = [];
+			const session = fakeSession(
+				sessionModuleFor(name),
+				order,
+				async (reason: string) => {
+					order.push(`refresh:${reason}`);
+					return { skills: [], contextFiles: [] };
+				},
+				{ discovery: { skillPaths: [], promptPaths: [], themePaths: [] } },
+			);
+			await session.extendResourcesFromExtensions("startup");
+			expect(order, name).toEqual(["discover", "refresh:extend", "rebuild"]);
+		});
+
+		test(`${name}: local mode with no handlers does neither refresh nor rebuild`, async () => {
+			setRemoteEnv(undefined);
+			const order: string[] = [];
+			const session = fakeSession(
+				sessionModuleFor(name),
+				order,
+				async (reason: string) => {
+					order.push(`refresh:${reason}`);
+					return undefined;
+				},
+				{ hasHandlers: false },
+			);
+			await session.extendResourcesFromExtensions("startup");
+			expect(order, name).toEqual([]);
+		});
+
+		test(`${name}: remote mode with a loader missing refreshRemoteSnapshot fails closed`, async () => {
+			setRemoteEnv("devhost");
+			const order: string[] = [];
+			const session = fakeSession(sessionModuleFor(name), order, async () => undefined, { includeRefresh: false });
+			await expect(session.extendResourcesFromExtensions("startup")).rejects.toThrow("has no refreshRemoteSnapshot");
+			expect(order, name).not.toContain("rebuild");
+		});
+
+		test(`${name}: remote no-handler mode with a loader missing refreshRemoteSnapshot fails closed`, async () => {
+			setRemoteEnv("devhost");
+			const order: string[] = [];
+			const session = fakeSession(sessionModuleFor(name), order, async () => undefined, {
+				hasHandlers: false,
+				includeRefresh: false,
+			});
+			await expect(session.extendResourcesFromExtensions("startup")).rejects.toThrow("has no refreshRemoteSnapshot");
+			expect(order, name).toEqual([]);
+		});
+
 		test(`${name}: a failing extend refresh prevents rebuilding from stale resources`, async () => {
 			setRemoteEnv("devhost");
 			const order: string[] = [];
@@ -464,6 +698,10 @@ describe("AgentSession.extendResourcesFromExtensions guard (K and S)", () => {
 });
 
 describe("extension factory startup seeding", () => {
+	// Cross-reference: session_start calls startAll(onState, { preserveReady: true })
+	// (asserted below) so a tunnel an early ensureReady already started stays up
+	// when the factory-seeded session starts; factory seeding itself is gated
+	// by shouldSeedFactoryEnv, tested behaviorally below.
 	test("pi-remote factory seeds the environment before tool registration and session_start", () => {
 		const source = readFileSync(INDEX_TS, "utf-8");
 		const initIndex = source.indexOf("initEnv(cfg)");
@@ -485,6 +723,48 @@ describe("extension factory startup seeding", () => {
 		remoteEnvLib.publishEnvVar();
 		expect(process.env.PI_REMOTE_ENV).toBe("devhost");
 	});
+
+	test("shouldSeedFactoryEnv predicate: known host only (unknown, unset, local, unconfigured)", () => {
+		const cfg: AnyModule = {
+			default: "devhost",
+			hosts: { devhost: { name: "devhost", target: "user@devhost" } },
+			localCwd: "/tmp/a",
+		};
+		expect(piRemoteIndex.shouldSeedFactoryEnv(cfg, "devhost")).toBe(true);
+		expect(piRemoteIndex.shouldSeedFactoryEnv(cfg, "no-such-host")).toBe(false);
+		expect(piRemoteIndex.shouldSeedFactoryEnv(cfg, undefined)).toBe(false);
+		expect(piRemoteIndex.shouldSeedFactoryEnv(cfg, "")).toBe(false);
+		expect(piRemoteIndex.shouldSeedFactoryEnv(cfg, "local")).toBe(false);
+		expect(piRemoteIndex.shouldSeedFactoryEnv(undefined, "devhost")).toBe(false);
+	});
+
+	test("factory behaviorally seeds only for a known host; unknown/unset leave the var untouched", () => {
+		const realCfg = remoteTunnelLib.remoteConfig?.();
+		if (!realCfg) return; // inert configuration: nothing to seed
+		const knownHost = Object.keys(realCfg.hosts)[0]!;
+		const mockPi: AnyModule = {
+			registerTool: () => {},
+			registerCommand: () => {},
+			on: () => {},
+		};
+		const factory = piRemoteIndex.default as (pi: AnyModule) => void;
+		// Known host: seeded (slot + published var) before registration returns.
+		remoteEnvLib.resetEnvForTesting();
+		setRemoteEnv(knownHost);
+		factory(mockPi);
+		expect(process.env.PI_REMOTE_ENV).toBe(knownHost);
+		expect(remoteEnvLib.currentEnvHost()).toBe(knownHost);
+		// Unknown var: factory must not init/publish — the var is left as-is.
+		remoteEnvLib.resetEnvForTesting();
+		setRemoteEnv("no-such-host-xyz");
+		factory(mockPi);
+		expect(process.env.PI_REMOTE_ENV).toBe("no-such-host-xyz");
+		// Unset: still unset.
+		remoteEnvLib.resetEnvForTesting();
+		setRemoteEnv(undefined);
+		factory(mockPi);
+		expect(process.env.PI_REMOTE_ENV).toBeUndefined();
+	});
 });
 
 describe("S 1.4 parity (no 1.11-only methods invented)", () => {
@@ -495,5 +775,15 @@ describe("S 1.4 parity (no 1.11-only methods invented)", () => {
 		expect(agentSessionSource).not.toContain("_currentBaseSystemPromptOptions");
 		expect(resourceLoaderSource).toContain("refreshRemoteSnapshot");
 		expect(agentSessionSource).toContain("refreshRemoteSnapshot");
+	});
+
+
+	test("S resource-loader.d.ts: refreshRemoteSnapshot required on DefaultResourceLoader, setRemoteRebuildSystemPrompt declared", () => {
+		const dts = readFileSync(`${S_ROOT}/resource-loader.d.ts`, "utf-8");
+		const classSection = dts.slice(dts.indexOf("export declare class DefaultResourceLoader"));
+		expect(classSection).toContain("refreshRemoteSnapshot(reason:");
+		expect(classSection).not.toContain("refreshRemoteSnapshot?:");
+		expect(classSection).toContain("setRemoteRebuildSystemPrompt(rebuild: () => void): void;");
+		expect(classSection).toContain("private remoteRebuildSystemPrompt?;");
 	});
 });

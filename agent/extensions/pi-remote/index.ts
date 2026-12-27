@@ -898,6 +898,22 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 }
 
 
+/**
+ * Whether factory load should seed the environment before tool registration /
+ * any resource reload. Pure (takes the raw var value, defaults to the
+ * process env): true only when `PI_REMOTE_ENV` names a known host — the same
+ * validation `envFromConfig` applies. Unset, `"local"`, and unknown names
+ * return false: the factory then calls neither `initEnv` nor `publishEnvVar`
+ * and leaves the current slot untouched. (That is NOT what `session_start`
+ * does — it calls `initEnv(cfg)` unconditionally, so an unknown var becomes
+ * local there; the factory's restraint is only until then.)
+ */
+export function shouldSeedFactoryEnv(cfg: RemoteConfig | undefined, rawEnv: string | undefined = process.env.PI_REMOTE_ENV): boolean {
+	if (!cfg) return false;
+	if (rawEnv === undefined || rawEnv === "" || rawEnv === LOCAL_ENV) return false;
+	return Object.keys(cfg.hosts).includes(rawEnv);
+}
+
 export default function (pi: ExtensionAPI): void {
 	// Clear a previous load's footer-cwd provider first: an inert reload must
 	// not leave a stale remote cwd behind for the footer to show.
@@ -918,8 +934,9 @@ export default function (pi: ExtensionAPI): void {
 	// run: when PI_REMOTE_ENV names a known host it must already be in force
 	// when the resource loader bootstraps, so remote mode never starts from a
 	// local-first view. An unset/invalid var leaves the current slot alone
-	// (session_start re-seeds from the var and republishes the same values).
-	if (envFromConfig(cfg, Object.keys(cfg.hosts)) !== LOCAL_ENV) {
+	// until session_start re-seeds unconditionally (initEnv -> local for an
+	// unknown/unset var, the host for a known one).
+	if (shouldSeedFactoryEnv(cfg)) {
 		initEnv(cfg);
 		publishEnvVar();
 	}
