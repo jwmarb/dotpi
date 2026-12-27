@@ -51,17 +51,17 @@ import {
 const LIST: string[] = ["joseph@devbox", "ops:s3cr3t@prodbox"];
 const OPTS = { localCwd: "/home/joe/pi", agentDir: "/home/joe/.pi/agent" };
 const DEVBOX: RemoteHostConfig = { name: "devbox", target: "joseph@devbox" };
-
+const PRODBOX: RemoteHostConfig = { name: "prodbox", target: "ops@prodbox" };
 function cfg(): RemoteConfig {
 	const parsed = parseRemoteAgent(LIST, OPTS);
 	expect(parsed.config, parsed.problem).toBeDefined();
 	return parsed.config!;
 }
 
-function snapshotWith(roots: readonly string[], files: readonly string[], error?: string): RemoteResourceSnapshot {
+function snapshotWith(roots: readonly string[], files: readonly string[], error?: string, host = "devbox", cwd = "/srv/a"): RemoteResourceSnapshot {
 	return {
-		key: makeRemoteResourceSnapshotKey("remote", "devbox", "/srv/a"),
-		cwd: "/srv/a",
+		key: makeRemoteResourceSnapshotKey("remote", host, cwd),
+		cwd,
 		skills: [],
 		contextFiles: [],
 		skillContents: new Map<string, string>(),
@@ -85,6 +85,26 @@ function installSnapshot(snapshot: RemoteResourceSnapshot): void {
 		allowLocalResource: () => false,
 		registerGlobalResourceRoot: () => {},
 	});
+}
+
+/** Install `snapshot` and count `current()` fetches, so a decision can be proven to fetch once. */
+function installCountingSnapshot(snapshot: RemoteResourceSnapshot): { calls: number } {
+	const counter = { calls: 0 };
+	registerRemoteResourceProvider({
+		prepare: async () => snapshot,
+		current: () => {
+			counter.calls += 1;
+			return snapshot;
+		},
+		commit: () => {},
+		invalidate: () => {},
+		skillContent: () => undefined,
+		isRemoteRequested: () => true,
+		currentCwd: () => snapshot.cwd,
+		allowLocalResource: () => false,
+		registerGlobalResourceRoot: () => {},
+	});
+	return counter;
 }
 
 function withRemoteEnv<T>(value: string | undefined, fn: () => T): T {
@@ -124,6 +144,19 @@ describe("mapVirtualResourcePath", () => {
 		registerGlobalResourceRoot(c, "relative/pkg");
 		registerGlobalResourceRoot(c, "/home/joe/pi/pkg"); // inside localCwd: a project path, not global
 		registerGlobalResourceRoot(c, "/home/joe/.pi/agent"); // already the agent dir
+		expect(c.globalResourceRoots).toEqual(["/home/joe/.pi/packages/my-pkg"]);
+	});
+
+	test("registerGlobalResourceRoot refuses ancestor roots containing localCwd or agentDir", () => {
+		const c = cfg();
+		// Ancestors of localCwd (/home/joe/pi) and of agentDir (/home/joe/.pi/agent).
+		registerGlobalResourceRoot(c, "/home/joe");
+		registerGlobalResourceRoot(c, "/home/joe/pi");
+		registerGlobalResourceRoot(c, "/home/joe/.pi");
+		registerGlobalResourceRoot(c, "/home");
+		registerGlobalResourceRoot(c, "/");
+		// A genuine sibling global root still registers.
+		registerGlobalResourceRoot(c, "/home/joe/.pi/packages/my-pkg");
 		expect(c.globalResourceRoots).toEqual(["/home/joe/.pi/packages/my-pkg"]);
 	});
 
@@ -172,6 +205,38 @@ describe("mapVirtualResourcePath", () => {
 		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/AGENTS.md", "/srv/a").kind).toBe("error");
 		// The live cwd itself still maps.
 		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/a/x", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/x" });
+	});
+
+	test("a snapshot for another host commits nothing for this host", () => {
+		const c = cfg();
+		// Key and cwd are for prodbox at /srv/a, not devbox.
+		installSnapshot(snapshotWith(["/srv/ancestor/.agents/skills"], ["/srv/ancestor/AGENTS.md"], undefined, "prodbox", "/srv/a"));
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/.agents/skills/foo/SKILL.md", "/srv/a").kind).toBe("error");
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/AGENTS.md", "/srv/a").kind).toBe("error");
+		// The live cwd itself still maps, independently of the snapshot.
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/a/x", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/x" });
+	});
+
+	test("a snapshot for another live cwd commits nothing, and a key/cwd mismatch commits nothing", () => {
+		const c = cfg();
+		installSnapshot(snapshotWith(["/srv/ancestor/.agents/skills"], ["/srv/ancestor/AGENTS.md"], undefined, "devbox", "/srv/other"));
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/.agents/skills/foo/SKILL.md", "/srv/a").kind).toBe("error");
+		// At the snapshot's own cwd the same allowances apply.
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/AGENTS.md", "/srv/other")).toEqual({ kind: "remote", path: "/srv/ancestor/AGENTS.md" });
+		// Key names /srv/other but cwd claims /srv/a: neither field alone is trusted.
+		const mismatched = snapshotWith(["/srv/ancestor/.agents/skills"], ["/srv/ancestor/AGENTS.md"], undefined, "devbox", "/srv/other");
+		mismatched.cwd = "/srv/a";
+		installSnapshot(mismatched);
+		expect(mapVirtualResourcePath(c, DEVBOX, "/srv/ancestor/AGENTS.md", "/srv/a").kind).toBe("error");
+	});
+
+	test("one decision fetches the committed snapshot once for roots and files", () => {
+		const counter = installCountingSnapshot(snapshotWith(["/srv/ancestor/.agents/skills"], ["/srv/ancestor/AGENTS.md"]));
+		expect(mapVirtualResourcePath(cfg(), DEVBOX, "/srv/ancestor/.agents/skills/foo/SKILL.md", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/ancestor/.agents/skills/foo/SKILL.md",
+		});
+		expect(counter.calls).toBe(1);
 	});
 
 	test("`..` escapes and sibling-prefix overlaps error", () => {
@@ -237,6 +302,40 @@ describe("virtual dispatch from mapPath / resolveLsPath", () => {
 		expect(mapPath(cfg(), DEVBOX, "/home/joe/pi/.pi/settings.json", "/srv/a")).toEqual({ kind: "local" });
 	});
 
+	test("the pending fallback applies only to the pending host", async () => {
+		await withPendingRemoteTarget({ host: "devbox", cwd: "/srv/pending" }, async () => {
+			expect(mapPath(cfg(), DEVBOX, "src/a.ts", "")).toEqual({ kind: "remote", path: "/srv/pending/src/a.ts" });
+			// Another host must not inherit the pending cwd: with no base it has no live cwd.
+			expect(mapPath(cfg(), PRODBOX, "src/a.ts", "").kind).toBe("error");
+			// An explicit base for another host still wins, as before.
+			expect(mapPath(cfg(), PRODBOX, "src/a.ts", "/srv/prod")).toEqual({ kind: "remote", path: "/srv/prod/src/a.ts" });
+		});
+	});
+
+	test("concurrent same-host pending targets keep their own cwd", async () => {
+		let releaseA: () => void = () => {};
+		let releaseB: () => void = () => {};
+		const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+		const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+		const a = withPendingRemoteTarget({ host: "devbox", cwd: "/srv/a-pending" }, async () => {
+			expect(mapPath(cfg(), DEVBOX, "src/x.ts", "")).toEqual({ kind: "remote", path: "/srv/a-pending/src/x.ts" });
+			await gateA;
+			return "a";
+		});
+		const b = withPendingRemoteTarget({ host: "devbox", cwd: "/srv/b-pending" }, async () => {
+			expect(mapPath(cfg(), DEVBOX, "src/x.ts", "")).toEqual({ kind: "remote", path: "/srv/b-pending/src/x.ts" });
+			await gateB;
+			// B is still in flight after A finished: its target must survive A's exit.
+			expect(mapPath(cfg(), DEVBOX, "src/x.ts", "")).toEqual({ kind: "remote", path: "/srv/b-pending/src/x.ts" });
+			return "b";
+		});
+		releaseA();
+		await expect(a).resolves.toBe("a");
+		releaseB();
+		await expect(b).resolves.toBe("b");
+		expect(mapPath(cfg(), DEVBOX, "/home/joe/pi/.pi/settings.json", "/srv/a")).toEqual({ kind: "local" });
+	});
+
 	test("resolveLsPath dispatches virtually only in remote mode with the provider installed", () => {
 		expect(withRemoteEnv(undefined, () => resolveLsPath(cfg(), DEVBOX, "/home/joe/pi/.pi", undefined, "/srv/a", "/home/u"))).toEqual({
 			kind: "local",
@@ -252,6 +351,29 @@ describe("virtual dispatch from mapPath / resolveLsPath", () => {
 			kind: "remote",
 			path: "/srv/a/.pi",
 		});
+	});
+
+	test("resolveLsPath joins under a committed root outside the live cwd and rejects escapes from it", () => {
+		installSnapshot(snapshotWith(["/srv/ancestor/.agents/skills"], ["/srv/ancestor/AGENTS.md"]));
+		// Absolute path under the committed root resolves as remote.
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "/srv/ancestor/.agents/skills/foo", undefined, "/srv/a", "/home/u"))).toEqual({
+			kind: "remote",
+			path: "/srv/ancestor/.agents/skills/foo",
+		});
+		// A relative join onto a committed-root base stays remote while inside it.
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "foo", "/srv/ancestor/.agents/skills", "/srv/a", "/home/u"))).toEqual({
+			kind: "remote",
+			path: "/srv/ancestor/.agents/skills/foo",
+		});
+		// Joining back out of the committed root (and out of the live cwd) escapes.
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "../secret", "/srv/ancestor/.agents/skills", "/srv/a", "/home/u")).kind).toBe("error");
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "../../secret", "/srv/ancestor/.agents/skills", "/srv/a", "/home/u")).kind).toBe("error");
+		// Live-cwd joins keep working, and escapes from the live cwd still error.
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "sub", "/srv/a", "/srv/a", "/home/u"))).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub",
+		});
+		expect(withRemoteEnv("devbox", () => resolveLsPath(cfg(), DEVBOX, "../../etc/passwd", "/srv/a", "/srv/a", "/home/u")).kind).toBe("error");
 	});
 });
 
@@ -435,6 +557,16 @@ function serveOf(remote: string): FakeChild {
 	return list[list.length - 1]!;
 }
 
+/** Drive one `readFile` frame through the fake serve child and reply with `content`. */
+async function readExact(ops: ReturnType<typeof opsFor>, serve: FakeChild, p: string, content: string): Promise<string> {
+	const pending = ops.readFile(p);
+	await tick();
+	const frame = writtenFrames(serve).filter((f) => f.op === "read_file").at(-1)! as { id: number; path: string };
+	expect(frame.path).toBe(p);
+	reply(serve, { id: frame.id, type: "result", data: encodeB64(content), size: content.length });
+	return (await pending).toString("utf8");
+}
+
 afterEach(async () => {
 	if (harness) {
 		await stopAll().catch(() => {});
@@ -533,6 +665,74 @@ describe("withRemoteDiscoveryAllowance through buildOps", () => {
 		).rejects.toThrow("discovery failed");
 		await expect(ops.readFile("/srv/a/AGENTS.md")).rejects.toThrow(/outside the roots/);
 	});
+
+	test("the exact allowance is read-only: writeFile/mkdir/exec through it do not bypass mapPath", async () => {
+		harness = makeHarness();
+		await startReady(harness);
+		const ops = opsFor("dev");
+		const serve = serveOf("user@devhost");
+		await withRemoteDiscoveryAllowance("dev", { exact: ["/srv/ancestor/AGENTS.md"] }, async () => {
+			// Read-only discovery still rides the tunnel on the exact path.
+			expect(await readExact(ops, serve, "/srv/ancestor/AGENTS.md", "agents")).toBe("agents");
+			// Mutating ops fall through to mapPath, which rejects the ancestor path.
+			await expect(ops.writeFile("/srv/ancestor/AGENTS.md", "changed")).rejects.toThrow(/outside the roots/);
+			await expect(ops.mkdir("/srv/ancestor/AGENTS.md")).rejects.toThrow(/outside the roots/);
+			await expect(ops.exec({ command: "ls", cwd: "/srv/ancestor/AGENTS.md", onData: () => {} })).rejects.toThrow(/outside the roots/);
+		});
+	});
+
+	test("the allowance bypasses the virtual policy only while it is active", async () => {
+		harness = makeHarness();
+		await startReady(harness);
+		const ops = opsFor("dev");
+		const serve = serveOf("user@devhost");
+		await withPendingRemoteTarget({ host: "dev", cwd: "/srv/pending" }, async () => {
+			await withRemoteDiscoveryAllowance("dev", { exact: ["/srv/ancestor/AGENTS.md"] }, async () => {
+				expect(await readExact(ops, serve, "/srv/ancestor/AGENTS.md", "agents")).toBe("agents");
+			});
+			// Allowance gone, pending (virtual) policy still active: the same
+			// read now fails with the virtual grammar, not the legacy one.
+			await expect(ops.readFile("/srv/ancestor/AGENTS.md")).rejects.toThrow(/virtual remote-resource roots/);
+		});
+		// Outside the pending target, the legacy policy is back.
+		await expect(ops.readFile("/srv/ancestor/AGENTS.md")).rejects.toThrow(/outside the roots/);
+	});
+
+	test("concurrent same-host allowances keep their own exact sets", async () => {
+		harness = makeHarness();
+		await startReady(harness);
+		const ops = opsFor("dev");
+		const serve = serveOf("user@devhost");
+		let releaseA: () => void = () => {};
+		let releaseB: () => void = () => {};
+		let signalA: () => void = () => {};
+		let signalB: () => void = () => {};
+		const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+		const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+		const readyA = new Promise<void>((resolve) => { signalA = resolve; });
+		const readyB = new Promise<void>((resolve) => { signalB = resolve; });
+		const a = withRemoteDiscoveryAllowance("dev", { exact: ["/srv/ancestor/A.md"] }, async () => {
+			expect(await readExact(ops, serve, "/srv/ancestor/A.md", "a1")).toBe("a1");
+			signalA();
+			await gateA;
+			return "a";
+		});
+		await readyA;
+		const b = withRemoteDiscoveryAllowance("dev", { exact: ["/srv/ancestor/B.md"] }, async () => {
+			expect(await readExact(ops, serve, "/srv/ancestor/B.md", "b1")).toBe("b1");
+			// A only allows its own exact path; B's set must not leak into A.
+			signalB();
+			await gateB;
+			// B is still in flight after A finished: its allowance must survive A's exit.
+			expect(await readExact(ops, serve, "/srv/ancestor/B.md", "b2")).toBe("b2");
+			return "b";
+		});
+		await readyB;
+		releaseA();
+		await expect(a).resolves.toBe("a");
+		releaseB();
+		await expect(b).resolves.toBe("b");
+	});
 });
 
 describe("ensureReady and preserveReady", () => {
@@ -546,6 +746,15 @@ describe("ensureReady and preserveReady", () => {
 		const again = await ensureReady("dev");
 		expect(harness.serve.get("user@devhost")).toHaveLength(1);
 		expect(again.host).toBe("dev");
+	});
+
+	test("concurrent ensureReady calls share one install and both resolve", async () => {
+		harness = makeHarness();
+		const [first, second] = await Promise.all([ensureReady("dev"), ensureReady("dev")]);
+		expect(first.host).toBe("dev");
+		expect(second.host).toBe("dev");
+		expect(harness.serve.get("user@devhost")).toHaveLength(1);
+		expect(tunnelStates().find((s) => s.name === "dev")!.state).toBe("ready");
 	});
 
 	test("ensureReady initializes deps.statesDir before any startAll and publishes under it", async () => {

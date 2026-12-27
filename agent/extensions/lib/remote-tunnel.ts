@@ -41,6 +41,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readF
 import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, readdir as fsReaddir, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 
 import { agentDir } from "./layout.js";
@@ -161,35 +162,34 @@ let muxDisabled = false;
  * The discovery-only allowance (Task 2): a per-host active set of normalized
  * exact paths, plus exact ancestor `.agents/skills` roots for directory
  * enumeration only. Transient by construction — `withRemoteDiscoveryAllowance`
- * installs one entry and restores the previous entry in `finally`; an
- * allowance never becomes part of the committed `remoteAllowedRoots`, and
- * `buildOps.gate` consults it only before falling through to `mapPath`.
+ * installs one entry (in an AsyncLocalStorage slot) and an allowance never
+ * becomes part of the committed `remoteAllowedRoots`; `buildOps.gate`
+ * consults it only before falling through to `mapPath`, and only for
+ * read/probe ops — never for mutating ops.
  */
 interface DiscoveryAllowance {
 	exact: Set<string>;
 	skillRoots: Set<string>;
 }
-const discoveryAllowances = new Map<string, DiscoveryAllowance>();
+const discoveryAllowanceSlot = new AsyncLocalStorage<Map<string, DiscoveryAllowance>>();
 
 export async function withRemoteDiscoveryAllowance<T>(
 	host: string,
 	input: { exact: readonly string[]; skillRoots?: readonly string[] },
 	fn: (allowExact: (path: string) => void) => Promise<T>,
 ): Promise<T> {
-	const previous = discoveryAllowances.get(host);
 	const allowance: DiscoveryAllowance = { exact: new Set(), skillRoots: new Set() };
 	for (const p of input.exact) allowance.exact.add(path.posix.normalize(p));
 	for (const root of input.skillRoots ?? []) allowance.skillRoots.add(path.posix.normalize(root));
 	const allowExact = (p: string): void => {
 		allowance.exact.add(path.posix.normalize(p));
 	};
-	discoveryAllowances.set(host, allowance);
-	try {
-		return await fn(allowExact);
-	} finally {
-		if (previous === undefined) discoveryAllowances.delete(host);
-		else discoveryAllowances.set(host, previous);
-	}
+	// An AsyncLocalStorage slot (per-host map, copied on entry): concurrent
+	// and nested allowances each carry their own set through every await,
+	// so one call's exit never restores over another call's allowance.
+	const next = new Map(discoveryAllowanceSlot.getStore());
+	next.set(host, allowance);
+	return discoveryAllowanceSlot.run(next, () => fn(allowExact));
 }
 /** A request without its id — the shape `request()` stamps and writes. */
 type RequestSpec =
@@ -247,7 +247,6 @@ export function setTunnelDepsForTesting(next: Partial<TunnelDeps> | undefined): 
 	buildPromise = undefined;
 	stateListener = undefined;
 	muxDisabled = false;
-	discoveryAllowances.clear();
 	for (const t of tunnels.values()) {
 		t.stopping = true;
 		clearReconnect(t);
@@ -1285,7 +1284,8 @@ export async function startAll(onState: (s: TunnelState) => void, options?: { pr
  * Ready ops for one host (default: the primary), installing it first if
  * needed. Initializes `deps.statesDir` exactly like `startAll` (so an early
  * caller does not depend on `session_start`), awaits an in-flight
- * `installHost` (or starts one), rechecks readiness, and throws the
+ * `installHost` (or starts one), then loops rechecking readiness — awaiting
+ * any install that started while the first was settling — and throws the
  * existing `tunnelUnavailable` grammar when the host is not ready — never
  * a local fallback.
  */
@@ -1307,9 +1307,19 @@ export async function ensureReady(host?: string): Promise<RemoteOps> {
 	const existing = tunnels.get(h.name);
 	if (existing && existing.current.state === "ready" && existing.child) return opsFor(h.name);
 	await installHost(h);
-	const t = tunnels.get(h.name);
-	if (t && t.current.state === "ready" && t.child) return opsFor(h.name);
-	throw new Error(tunnelUnavailable(h.name, t?.current.detail ?? "not started — pi-remote installs tunnels at session_start"));
+	// Loop on the recheck: a new install may have started between the
+	// `installHost` await above and this check. Await any such install and
+	// recheck; only when no install is in flight and the host is not ready
+	// is this a real failure. This never starts a second install.
+	for (;;) {
+		const t = tunnels.get(h.name);
+		if (t && t.current.state === "ready" && t.child) return opsFor(h.name);
+		if (t?.installing) {
+			await t.installing;
+			continue;
+		}
+		throw new Error(tunnelUnavailable(h.name, t?.current.detail ?? "not started — pi-remote installs tunnels at session_start"));
+	}
 }
 
 /**
@@ -1760,17 +1770,19 @@ async function localReaddir(dir: string): Promise<ReaddirEntry[]> {
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
 	const child = t.child!;
 	const generation = t.generation;
-	const gate = (p: string, enumeration = false): { remote: string } | { local: true } => {
-		// Discovery allowance first (Task 2): an exact match bypasses `mapPath`
-		// and rides the tunnel as the normalized remote path; a skill root
-		// matches only for enumeration probes (stat/isDirectory/access), never
-		// for reads. Directory traversal itself goes through classified
-		// `readdir`, which never passes here.
-		const allowance = discoveryAllowances.get(h.name);
-		if (allowance) {
+	// Op-kind gate: only read/probe ops may bypass `mapPath` through the
+	// discovery allowance. "read" allows exact paths (readFile, search);
+	// "probe" also allows skill roots (stat/isDirectory/access); "mutating"
+	// (exec/writeFile/mkdir/…) never bypasses — it falls through to `mapPath`.
+	// Directory traversal itself goes through classified `readdir`, which
+	// never passes here.
+	type GateKind = "read" | "probe" | "mutating";
+	const gate = (p: string, kind: GateKind = "mutating"): { remote: string } | { local: true } => {
+		const allowance = discoveryAllowanceSlot.getStore()?.get(h.name);
+		if (allowance && kind !== "mutating") {
 			const candidate = path.posix.normalize(p);
 			if (allowance.exact.has(candidate)) return { remote: candidate };
-			if (enumeration && allowance.skillRoots.has(candidate)) return { remote: candidate };
+			if (kind === "probe" && allowance.skillRoots.has(candidate)) return { remote: candidate };
 		}
 		const d = mapPath(cfg, h, p, t.cwd ?? "");
 		if (d.kind === "error") throw new Error(d.message);
@@ -1779,12 +1791,12 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 	return {
 		host: h.name,
 		exec: async (req) => {
-			const g = gate(req.cwd);
+			const g = gate(req.cwd, "mutating");
 			if ("local" in g) return localExec(req);
 			return tunnelExec(t, child, generation, { ...req, cwd: g.remote });
 		},
 		readFile: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "read");
 			if ("local" in g) return await fsReadFile(p);
 			// A streamed payload accumulates in `onData`; the result's own
 			// `data` (the small-file path) is appended after (C1).
@@ -1794,7 +1806,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return Buffer.concat(chunks);
 		},
 		access: async (p) => {
-			const g = gate(p, true);
+			const g = gate(p, "probe");
 			if ("local" in g) {
 				await fsAccess(p);
 				return;
@@ -1809,7 +1821,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			}
 		},
 		writeFile: async (p, content) => {
-			const g = gate(p);
+			const g = gate(p, "mutating");
 			if ("local" in g) {
 				await fsWriteFile(p, content);
 				return;
@@ -1840,7 +1852,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			verifyWriteBytes(r, raw.length);
 		},
 		mkdir: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "mutating");
 			if ("local" in g) {
 				await fsMkdir(p, { recursive: true });
 				return;
@@ -1848,7 +1860,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			await opFrame(t, { op: "mkdir", path: g.remote });
 		},
 		detectImageMimeType: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "read");
 			if ("local" in g) {
 				const head = (await fsReadFile(p)).subarray(0, 16);
 				return detectImageMagic(head);
@@ -1857,7 +1869,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return r.mime ?? null;
 		},
 		stat: async (p) => {
-			const g = gate(p, true);
+			const g = gate(p, "probe");
 			if ("local" in g) {
 				const meta = await fsStat(p);
 				return {
@@ -1878,20 +1890,20 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			};
 		},
 		isDirectory: async (p) => {
-			const g = gate(p, true);
+			const g = gate(p, "probe");
 			if ("local" in g) return isDirectoryLocal(p);
 			// The stat op answers the directory question with one round trip.
 			return (await opFrame(t, { op: "stat", path: g.remote })).isDir ?? false;
 		},
 		glob: async (pattern, cwd, opts) => {
-			const g = gate(cwd);
+			const g = gate(cwd, "read");
 			if ("local" in g) return localGlob(pattern, cwd, opts);
 			const r = await opFrame(t, { op: "find", pattern, path: g.remote, limit: Math.max(opts.limit, 1) * 4 });
 			const filtered = (r.paths ?? []).filter((p) => !opts.ignore.some((seg) => p.includes(`/${seg}/`)));
 			return filtered.slice(0, opts.limit);
 		},
 		grep: async (req) => {
-			const g = gate(req.path);
+			const g = gate(req.path, "read");
 			if ("local" in g) return localGrep(req);
 			const r = await opFrameCancellable(
 				t,
@@ -1907,7 +1919,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			};
 		},
 	find: async (req) => {
-		const g = gate(req.path);
+		const g = gate(req.path, "read");
 		if ("local" in g) return localFind(req);
 		const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
 		return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };

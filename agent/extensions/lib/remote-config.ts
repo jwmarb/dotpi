@@ -43,12 +43,13 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
 import { SENTINEL, type LsPath, type ToolInfoLike } from "./remote-protocol.js";
 import { commandWord, tokenize } from "./shell-tokens.js";
 import { envHeadline, statusEnvToken } from "./remote-env.js";
-import { getRemoteResourceProvider, getRemoteResourceSnapshot, isRemoteResourceMode } from "./remote-resource-view.js";
+import { getRemoteResourceProvider, getRemoteResourceSnapshot, isRemoteResourceMode, isRemoteResourceSnapshotFor, type RemoteResourceSnapshot } from "./remote-resource-view.js";
 export { SENTINEL };
 export type { ToolInfoLike };
 
@@ -299,22 +300,20 @@ function isWithin(root: string, p: string): boolean {
  * The pending remote target (Task 2): a `{ host, cwd }` preparation is in
  * flight for a target the environment has not moved to yet. While set,
  * `mapPath`/`classifyAbsolute` use the virtual resource policy against the
- * pending target instead of the legacy local-first policy. Restored (not
- * just cleared) in `finally`, so nested preparations unwind correctly.
+ * pending target instead of the legacy local-first policy. The target
+ * lives in an AsyncLocalStorage slot, so nested and concurrent
+ * preparations each see their own target and exit cleanly.
  */
-let pendingRemoteTarget: { host: string; cwd: string } | undefined;
+const pendingRemoteTargetSlot = new AsyncLocalStorage<{ host: string; cwd: string } | undefined>();
 
 export async function withPendingRemoteTarget<T>(
 	target: { host: string; cwd: string },
 	fn: () => Promise<T>,
 ): Promise<T> {
-	const previous = pendingRemoteTarget;
-	pendingRemoteTarget = target;
-	try {
-		return await fn();
-	} finally {
-		pendingRemoteTarget = previous;
-	}
+	// An AsyncLocalStorage slot, not a module global: concurrent and nested
+	// preparations each carry their own target through every await, so one
+	// call's exit never restores over another call's target.
+	return pendingRemoteTargetSlot.run(target, () => fn());
 }
 
 /**
@@ -325,14 +324,14 @@ export async function withPendingRemoteTarget<T>(
  * `ls` in a plain remote session.
  */
 function isVirtualResourceModeActive(): boolean {
-	return pendingRemoteTarget !== undefined || (isRemoteResourceMode() && getRemoteResourceProvider() !== undefined);
+	return pendingRemoteTargetSlot.getStore() !== undefined || (isRemoteResourceMode() && getRemoteResourceProvider() !== undefined);
 }
 
-/** Register a global-local resource root on `cfg`; refuses non-absolute paths, `localCwd` (and its `.pi`) roots, and the agent dir. */
+/** Register a global-local resource root on `cfg`; refuses non-absolute paths, `localCwd`/`agentDir` roots, and ancestor roots containing either. */
 export function registerGlobalResourceRoot(cfg: RemoteConfig, root: string): void {
 	const normalized = path.normalize(root).replace(/[\\/]+$/, "") || "/";
 	if (!path.isAbsolute(normalized)) return;
-	if (isWithin(cfg.localCwd, normalized) || isWithin(cfg.agentDir, normalized)) return;
+	if (isWithin(cfg.localCwd, normalized) || isWithin(cfg.agentDir, normalized) || isWithin(normalized, cfg.localCwd) || isWithin(normalized, cfg.agentDir)) return;
 	cfg.globalResourceRoots ??= [];
 	if (!cfg.globalResourceRoots.includes(normalized)) cfg.globalResourceRoots.push(normalized);
 }
@@ -352,34 +351,35 @@ function localExceptionRoot(cfg: RemoteConfig, hostPath: string): string | undef
 }
 
 /**
- * The committed snapshot's remote allowances, fail-closed: no provider, a
- * throwing `current()`, or an error snapshot commits nothing. The discovery
- * allowance (remote-tunnel) is deliberately not consulted here — it is a
- * transient discovery set, never part of the committed roots.
+ * The committed snapshot for exactly `host` at the caller's live cwd,
+ * fetched once per decision and fail-closed: no provider, a throwing
+ * `current()`, an error snapshot, or a snapshot whose host/cwd/key does
+ * not match the caller commits nothing. The discovery allowance
+ * (remote-tunnel) is deliberately not consulted here — it is a transient
+ * discovery set, never part of the committed roots.
  */
-function committedRemoteRoots(): string[] {
+function committedSnapshotFor(host: RemoteHostConfig, liveCwd: string): RemoteResourceSnapshot | undefined {
+	if (liveCwd === "" || !path.posix.isAbsolute(liveCwd)) return undefined;
+	const live = path.posix.normalize(liveCwd);
 	try {
 		const snapshot = getRemoteResourceSnapshot();
-		if (!snapshot || snapshot.error) return [];
-		return Array.isArray(snapshot.remoteAllowedRoots) ? snapshot.remoteAllowedRoots : [];
+		if (!snapshot || snapshot.error) return undefined;
+		if (!isRemoteResourceSnapshotFor(snapshot, host.name, live)) return undefined;
+		return snapshot;
 	} catch {
-		return [];
+		return undefined;
 	}
 }
 
-function committedRemoteFiles(): string[] {
-	try {
-		const snapshot = getRemoteResourceSnapshot();
-		if (!snapshot || snapshot.error) return [];
-		return Array.isArray(snapshot.remoteAllowedFiles) ? snapshot.remoteAllowedFiles : [];
-	} catch {
-		return [];
-	}
+/** Normalized POSIX committed roots from `snapshot`, for containment checks on remote paths. */
+function committedRootPaths(snapshot: RemoteResourceSnapshot | undefined): string[] {
+	if (!snapshot || !Array.isArray(snapshot.remoteAllowedRoots)) return [];
+	return snapshot.remoteAllowedRoots.map((root) => path.posix.normalize(toPosixPath(root))).filter((root) => path.posix.isAbsolute(root));
 }
 
-/** Normalized POSIX committed roots, for containment checks on remote paths. */
-function committedRemoteRootPaths(): string[] {
-	return committedRemoteRoots().map((root) => path.posix.normalize(toPosixPath(root))).filter((root) => path.posix.isAbsolute(root));
+/** Normalized POSIX committed roots for `host` at `liveCwd` (one fetch, validated). */
+function committedRemoteRootPaths(host: RemoteHostConfig, liveCwd: string): string[] {
+	return committedRootPaths(committedSnapshotFor(host, liveCwd));
 }
 
 /**
@@ -405,8 +405,10 @@ export function mapVirtualResourcePath(
 	const posixPath = path.posix.isAbsolute(absPath) || path.isAbsolute(absPath) ? path.posix.normalize(toPosixPath(absPath)) : undefined;
 	if (posixPath !== undefined) {
 		if (live !== "" && isWithinPosix(live, posixPath)) return { kind: "remote", path: posixPath };
-		if (committedRemoteRootPaths().some((root) => isWithinPosix(root, posixPath))) return { kind: "remote", path: posixPath };
-		if (committedRemoteFiles().some((file) => path.posix.normalize(toPosixPath(file)) === posixPath)) return { kind: "remote", path: posixPath };
+		// One validated fetch for both committed checks in this decision.
+		const committed = committedSnapshotFor(host, live);
+		if (committedRootPaths(committed).some((root) => isWithinPosix(root, posixPath))) return { kind: "remote", path: posixPath };
+		if (Array.isArray(committed?.remoteAllowedFiles) && committed.remoteAllowedFiles.some((file) => path.posix.normalize(toPosixPath(file)) === posixPath)) return { kind: "remote", path: posixPath };
 	}
 	if (isWithin(cfg.localCwd, resolved)) {
 		if (live === "") return cwdNotEstablished(host);
@@ -451,7 +453,10 @@ export function mapPath(
 	// legacy local-first exception table. The pending target's cwd is the
 	// fallback live cwd when the caller supplies neither base nor home.
 	if (isVirtualResourceModeActive()) {
-		return mapVirtualResourcePath(cfg, host, absPath, base !== "" ? base : (home ?? "") || pendingRemoteTarget?.cwd || "");
+		// The pending target's cwd is the fallback live cwd only for its own host.
+		const pending = pendingRemoteTargetSlot.getStore();
+		const pendingCwd = pending && pending.host === host.name ? pending.cwd : "";
+		return mapVirtualResourcePath(cfg, host, absPath, base !== "" ? base : (home ?? "") || pendingCwd || "");
 	}
 	const resolved = path.resolve(cfg.localCwd, absPath);
 	// Local-config exception first: a project `.pi` under the local cwd must
@@ -655,7 +660,7 @@ export function resolveLsPath(
 	const joined = path.posix.normalize(path.posix.join(base.path, toPosixPath(raw)));
 	// Virtual mode: a committed snapshot skill baseDir outside the live cwd is
 	// a valid remote base too (the committed-root containment, Task 2).
-	if (!isWithinPosix(liveCwd, joined) && !(isVirtualResourceModeActive() && committedRemoteRootPaths().some((root) => isWithinPosix(root, joined)))) return lsEscapeError(host, rawPath, joined, liveCwd, base.path);
+	if (!isWithinPosix(liveCwd, joined) && !(isVirtualResourceModeActive() && committedRemoteRootPaths(host, liveCwd).some((root) => isWithinPosix(root, joined)))) return lsEscapeError(host, rawPath, joined, liveCwd, base.path);
 	return { kind: "remote", path: joined };
 }
 
