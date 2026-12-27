@@ -37,7 +37,11 @@ export function formatLsEntries(
 	entries: readonly ReaddirEntry[],
 	limit: number | undefined,
 ): AgentToolResult<LsToolDetails | undefined> {
-	const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
+	// A non-finite limit (NaN, ±Infinity) is not a cap: treat it as no
+	// limit requested, i.e. the default, then floor and clamp finite
+	// values to at least one entry (a NaN would otherwise slip past
+	// `results.length >= effectiveLimit` and disable the cap entirely).
+	const effectiveLimit = Math.max(1, Math.floor(limit !== undefined && Number.isFinite(limit) ? limit : DEFAULT_LIMIT));
 	// Sort alphabetically, case-insensitive — on a copy, never the input.
 	const sorted = [...entries].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 	const results: string[] = [];

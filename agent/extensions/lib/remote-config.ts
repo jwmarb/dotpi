@@ -344,6 +344,16 @@ function isWithinPosix(root: string, p: string): boolean {
 	return relative !== ".." && !relative.startsWith("../");
 }
 
+/**
+ * A host path as POSIX text: on win32 only, backslashes become `/` so a
+ * win32-flavored path (e.g. `fileURLToPath`'s `\\srv\\a`) can enter POSIX
+ * containment and POSIX joins. On POSIX a backslash is an ordinary filename
+ * character, so the path is returned untouched.
+ */
+function toPosixPath(p: string): string {
+	return process.platform === "win32" || path.sep === "\\" ? p.replace(/\\/g, "/") : p;
+}
+
 function cwdNotEstablished(host: RemoteHostConfig): { kind: "error"; message: string } {
 	return {
 		kind: "error",
@@ -364,7 +374,7 @@ function lsEscapeError(host: RemoteHostConfig, rawPath: string | undefined, join
 }
 /** A valid remote home: a single-line absolute POSIX path. */
 export function isValidRemoteHome(value: string | undefined): value is string {
-	return value !== undefined && value !== "" && value.startsWith("/") && !/[\r\n]/.test(value);
+	return value !== undefined && value !== "" && value.startsWith("/") && !/[\r\n\0]/.test(value);
 }
 
 type AbsoluteClassification =
@@ -383,9 +393,12 @@ type AbsoluteClassification =
 function classifyAbsolute(cfg: RemoteConfig, host: RemoteHostConfig, absPath: string, remoteCwd: string): AbsoluteClassification {
 	// Dual normalization: the host flavor for local roots / `mapPath`,
 	// the POSIX flavor for remote containment — win32 backslashes must
-	// never enter POSIX containment.
+	// never enter POSIX containment. On win32 the POSIX flavor converts
+	// them first (a win32 `fileURLToPath` result is `\\srv\\a`, which
+	// `path.posix.normalize` alone leaves as one backslash segment);
+	// on POSIX a backslash stays an ordinary filename character.
 	const hostNormalized = path.normalize(absPath);
-	const posixPath = path.posix.normalize(absPath);
+	const posixPath = path.posix.normalize(toPosixPath(absPath));
 	if (isWithin(cfg.agentDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.agentDir };
 	if (isWithin(cfg.projectPiDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.projectPiDir };
 	const validRemoteCwd = remoteCwd !== "" && path.posix.isAbsolute(remoteCwd);
@@ -450,7 +463,8 @@ export function resolveLsPath(
 			};
 		}
 		const home = path.posix.normalize(remoteHome);
-		raw = raw === "~" ? home : path.posix.normalize(path.posix.join(home, raw.slice(2)));
+		const remainder = isWin32 ? raw.slice(2).replace(/\\/g, "/") : raw.slice(2);
+		raw = raw === "~" ? home : path.posix.normalize(path.posix.join(home, remainder));
 	}
 	if (path.posix.isAbsolute(raw) || path.isAbsolute(raw)) {
 		const classified = classifyAbsolute(cfg, host, raw, remoteCwd);
@@ -478,7 +492,7 @@ export function resolveLsPath(
 	}
 	if (remoteCwd === "" || !path.posix.isAbsolute(remoteCwd)) return cwdNotEstablished(host);
 	const liveCwd = path.posix.normalize(remoteCwd);
-	const joined = path.posix.normalize(path.posix.join(base.path, raw));
+	const joined = path.posix.normalize(path.posix.join(base.path, toPosixPath(raw)));
 	if (!isWithinPosix(liveCwd, joined)) return lsEscapeError(host, rawPath, joined, liveCwd, base.path);
 	return { kind: "remote", path: joined };
 }
