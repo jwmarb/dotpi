@@ -113,9 +113,10 @@ export interface RunEvidenceDeps {
   /**
    * Is the run held (a `run-hold.json` entry active)? The fifth input to
    * {@link completionSignal}, read after the sidecar short-circuit and part of
-   * the memo comparison, so a released hold re-proves. Absent means "no".
+   * the memo comparison, so a released hold re-proves. Required: production
+   * must supply the `run-hold.json` read, never default to unheld.
    */
-  isHeld?(runDirPath: string, runId: string): boolean;
+  isHeld(runDirPath: string, runId: string): boolean;
   /** The fingerprint the memo is keyed on — {@link evidenceStamp} in production. */
   evidenceStamp(runDirPath: string, runId: string): string | undefined;
   /** The run's transcript answer, read as a bounded tail. */
@@ -209,16 +210,24 @@ export function createEvidenceReader(deps: RunEvidenceDeps): EvidenceReader {
     const hit = memo.get(key);
     if (hit !== undefined && hit.stamp === stamp && hit.paused === paused && hit.held === held) return hit.value;
     const result = await deps.extractRunResult(dir, runId, EVIDENCE_TAIL_BYTES);
+    // One post-extraction snapshot, shared by the decision and the memo:
+    // a hold (or pause) that appears or is released while the transcript
+    // read is in flight must be judged as of the extraction, and the memo
+    // must carry that same snapshot — storing the pre-extraction `held`
+    // would let the next read serve a finished verdict for a run held
+    // during its own extraction (or a held verdict after release).
+    const pausedAfter = deps.isEnforcementPaused(dir, runId);
+    const heldAfter = deps.isHeld(dir, runId);
     // The record's own pane, passed by the caller: every call site holds the
     // record in hand, and a run missing from this process's registry is not a
     // run with no pane — the legacy `ownerPane` relation is exactly what an
     // unregistered record speaks, and dropping it would make `finished` MORE
     // likely, the direction a read must not lean.
     const hasPending = hasPendingSpawns(runId, paneId);
-    const value: CompletionEvidence = completionSignal(sidecar, result, hasPending, paused, held)
+    const value: CompletionEvidence = completionSignal(sidecar, result, hasPending, pausedAfter, heldAfter)
       ? { finished: true, from: "answer", result }
       : { finished: false };
-    memo.set(key, { stamp, paused, held, value });
+    memo.set(key, { stamp, paused: pausedAfter, held: heldAfter, value });
     return value;
   };
 

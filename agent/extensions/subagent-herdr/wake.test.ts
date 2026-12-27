@@ -3315,7 +3315,10 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
         expect(text).toContain("delivered to you (orchestrator)");
         // Both notices are in the batch, under the note.
         expect(text).toContain("sent a mid-run report");
-        expect(text).toContain("sent a notice");
+        // The done notice is handled read-only from its result (the grandchild
+        // has no transcript here), not from the cached "running" status.
+        expect(text).toContain("=== sub-9331 (reviewer)");
+        expect(text).toContain("(no final answer in transcript)");
         expect(closed).toEqual([]);
         getShutdownHandler()();
       } finally {
@@ -3713,7 +3716,8 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
         // note (spliced before the block of the notice that verified it —
         // the done), then the done block.
         expect(stub.sent[0].text).toContain("sent a mid-run report");
-        expect(stub.sent[0].text).toContain("sent a notice");
+        expect(stub.sent[0].text).toContain("=== sub-9331 (reviewer)");
+        expect(stub.sent[0].text).toContain("(no final answer in transcript)");
         // ...and the proof wrote nothing: the parent's meta is byte-identical,
         // the registry holds neither parent nor child, and no pane closed.
         expect(readFileSync(parentMeta, "utf-8")).toBe(metaBefore);
