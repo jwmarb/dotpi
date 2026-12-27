@@ -14,6 +14,7 @@
  */
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { currentEnv, resetEnvForTesting, setEnv } from "../lib/remote-env.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -50,6 +51,7 @@ afterEach(() => {
 		bridge?.clearRemoteResourceProvider?.();
 		bridge?.clearRemoteResourceRuntimeHooks?.();
 	}
+	resetEnvForTesting();
 });
 
 function writeFile(path: string, content: string): void {
@@ -203,6 +205,79 @@ describe("switch/refresh generation guard", () => {
 				bridge.clearRemoteResourceProvider();
 				expect(loader.getSkills().skills.map((s: AnyModule) => s.name)).toContain("p-only");
 				expect(loader.getAgentsFiles().agentsFiles.map((f: AnyModule) => f.content)).toContain("P-CONTEXT");
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
+		test(`${name}: post-commit setStatus failure rolls back loader, provider, env, and generation`, async () => {
+			const fixture = makeFixture();
+			try {
+				const loaderModule = name === "K" ? kLoader : sLoader;
+				const bridge = name === "K" ? kBridge : sBridge;
+				setRemoteEnv("devhost");
+				resetEnvForTesting();
+				setEnv("devhost");
+				let current: AnyModule | undefined;
+				let lastTarget: { host: string; cwd: string } | undefined;
+				let liveTarget: { host: string; cwd: string } | undefined = { host: "devhost", cwd: "/srv/b/proj" };
+				const previous = makeSnapshot("devhost", "/srv/b/proj", "b-only", "B-CONTEXT");
+				const newSnapshot = makeSnapshot("prodhost", "/srv/p/proj", "p-only", "P-CONTEXT");
+				const provider: AnyModule = {
+					prepare: async () => previous,
+					current: () => current,
+					commit: (snap: AnyModule) => {
+						current = snap;
+						const parts = snap.key.split("\u0000");
+						if (parts.length === 3) lastTarget = { host: parts[1], cwd: snap.cwd };
+					},
+					invalidate: (reason: string) => {
+						current = bridge.createRemoteResourceErrorSnapshot("/srv/b/proj", reason, "devhost");
+					},
+					skillContent: () => undefined,
+					isRemoteRequested: () => true,
+					currentCwd: () => current?.cwd,
+					getLastTarget: () => (lastTarget ? { ...lastTarget } : undefined),
+					setLastTarget: (target: { host: string; cwd: string } | undefined) => {
+						lastTarget = target ? { ...target } : undefined;
+					},
+					getLiveTarget: () => (liveTarget ? { ...liveTarget } : undefined),
+					setLiveTarget: (target: { host: string; cwd: string } | undefined) => {
+						liveTarget = target ? { ...target } : undefined;
+					},
+					allowLocalResource: () => false,
+					registerGlobalResourceRoot: () => {},
+				};
+				bridge.registerRemoteResourceProvider(provider);
+				provider.commit(previous);
+				const loader = new loaderModule.DefaultResourceLoader({ cwd: fixture.cwd, agentDir: fixture.agentDir });
+				loader.applyRemoteSnapshot(previous);
+				expect(loader.getSkills().skills.map((s: AnyModule) => s.name)).toContain("b-only");
+				expect(loader.getAgentsFiles().agentsFiles.map((f: AnyModule) => f.content)).toContain("B-CONTEXT");
+				const generationBefore = bridge.getRemoteResourceSwitchGeneration();
+				await expect(
+					piRemote.switchEnvironment(makeConfig(), "prodhost", fakePi(), () => {
+						throw new Error("status boom");
+					}, undefined, {
+						gateTarget: async () => "/srv/p/proj",
+						prepareTarget: async () => {
+							// Like the real provider, preparation moves liveTarget first.
+							provider.setLiveTarget({ host: "prodhost", cwd: "/srv/p/proj" });
+							return newSnapshot;
+						},
+					}),
+				).rejects.toThrow("status boom");
+				expect(currentEnv()).toBe("devhost");
+				expect(process.env.PI_REMOTE_ENV).toBe("devhost");
+				expect(provider.current()).toBe(previous);
+				expect(provider.getLastTarget()).toEqual({ host: "devhost", cwd: "/srv/b/proj" });
+				expect(provider.getLiveTarget()).toEqual({ host: "devhost", cwd: "/srv/b/proj" });
+				expect(loader.getSkills().skills.map((s: AnyModule) => s.name)).toContain("b-only");
+				expect(loader.getSkills().skills.map((s: AnyModule) => s.name)).not.toContain("p-only");
+				expect(loader.getAgentsFiles().agentsFiles.map((f: AnyModule) => f.content)).toContain("B-CONTEXT");
+				expect(loader.getAgentsFiles().agentsFiles.map((f: AnyModule) => f.content)).not.toContain("P-CONTEXT");
+				// Pre-move bump, post-commit bump, and the rollback bump.
+				expect(bridge.getRemoteResourceSwitchGeneration()).toBe(generationBefore + 3);
 			} finally {
 				cleanup(fixture);
 			}

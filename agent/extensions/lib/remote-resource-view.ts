@@ -80,6 +80,8 @@ export interface RemoteResourceProvider {
 	observeLiveCwd?(host: string, cwd: string): void;
 	getLastTarget?(): { host: string; cwd: string } | undefined;
 	setLastTarget?(target: { host: string; cwd: string } | undefined): void;
+	getLiveTarget?(): { host: string; cwd: string } | undefined;
+	setLiveTarget?(target: { host: string; cwd: string } | undefined): void;
 	allowLocalResource(path: string, metadata?: unknown): boolean;
 	registerGlobalResourceRoot(root: string): void;
 }

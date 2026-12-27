@@ -173,10 +173,11 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		expect(getRemoteResourceProvider()?.current()).toBe(previous);
 	});
 
-	test("default preparation restores the previous snapshot and lastTarget when the bridge prepare fails", async () => {
+	test("default preparation restores the previous snapshot, lastTarget, and liveTarget when the bridge prepare fails", async () => {
 		resetEnvForTesting();
 		let stored: AnyModule | undefined;
 		let lastTarget: { host: string; cwd: string } | undefined;
+		let liveTarget: { host: string; cwd: string } | undefined;
 		let prepareCalls = 0;
 		const failingProvider: AnyModule = {
 			prepare: async () => {
@@ -184,6 +185,7 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 				// Simulate the real provider: it records the new target and
 				// stores an error snapshot before discovery fails.
 				lastTarget = { host: "devhost", cwd: "/srv/b/proj" };
+				liveTarget = { host: "devhost", cwd: "/srv/b/proj" };
 				stored = { ...makeSnapshot("devhost", "/srv/b/proj"), error: "prepare failed" };
 				return stored;
 			},
@@ -200,6 +202,10 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 			setLastTarget: (target: { host: string; cwd: string } | undefined) => {
 				lastTarget = target;
 			},
+			getLiveTarget: () => liveTarget,
+			setLiveTarget: (target: { host: string; cwd: string } | undefined) => {
+				liveTarget = target;
+			},
 			skillContent: () => undefined,
 			isRemoteRequested: () => true,
 			currentCwd: () => stored?.cwd,
@@ -209,6 +215,7 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		const previous = makeSnapshot("prodhost", "/srv/p/proj");
 		stored = previous;
 		lastTarget = { host: "prodhost", cwd: "/srv/p/proj" };
+		liveTarget = { host: "prodhost", cwd: "/srv/p/proj" };
 		registerRemoteResourceProvider(failingProvider);
 		registerRemoteResourceRuntimeHooks({
 			prepareCallbacks: () => ({ loadLocal: async () => ({ skills: [], diagnostics: [], contextFiles: [] }), parseSkillContent: () => ({ skill: null, diagnostics: [] }), ignoreRulesFromContent: () => [] }),
@@ -223,6 +230,7 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		expect(currentEnv()).toBe("local");
 		expect(failingProvider.current()).toBe(previous);
 		expect(failingProvider.getLastTarget()).toEqual({ host: "prodhost", cwd: "/srv/p/proj" });
+		expect(failingProvider.getLiveTarget()).toEqual({ host: "prodhost", cwd: "/srv/p/proj" });
 	});
 
 	test("concurrent switches serialize: the second prepares only after the first commits", async () => {

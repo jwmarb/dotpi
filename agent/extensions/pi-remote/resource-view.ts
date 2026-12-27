@@ -663,6 +663,14 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 			lastTarget = target ? { ...target } : undefined;
 		},
 
+		getLiveTarget(): { host: string; cwd: string } | undefined {
+			return liveTarget ? { ...liveTarget } : undefined;
+		},
+
+		setLiveTarget(target: { host: string; cwd: string } | undefined): void {
+			liveTarget = target ? { ...target } : undefined;
+		},
+
 
 		allowLocalResource(p: string): boolean {
 			if (!path.isAbsolute(p)) return false;

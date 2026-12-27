@@ -117,7 +117,6 @@ import {
 	clearRemoteResourceProvider,
 	commitRemoteResourceSnapshot,
 	bumpRemoteResourceSwitchGeneration,
-	clearRemoteResourceRuntimeHooks,
 	currentRemoteResourceSnapshotIsValid,
 	getRemoteResourceProvider,
 	getRemoteResourceRuntimeHooks,
@@ -837,10 +836,12 @@ async function prepareTargetSnapshot(name: string, cwd: string): Promise<RemoteR
 	if (!provider || !hooks) return undefined;
 	const previous = provider.current();
 	const previousLastTarget = provider.getLastTarget?.();
+	const previousLiveTarget = provider.getLiveTarget?.();
 	const restorePrevious = (): void => {
 		try {
 			if (previous) provider.commit(previous);
 			if (typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
+			if (typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
 		} catch {
 			// Restoration is best-effort; the original failure still propagates.
 		}
@@ -918,7 +919,9 @@ async function doSwitchEnvironment(
 	const previousEnv = currentEnv();
 	const previousSnapshot = getRemoteResourceProvider()?.current();
 	const previousLastTarget = getRemoteResourceProvider()?.getLastTarget?.();
+	const previousLiveTarget = getRemoteResourceProvider()?.getLiveTarget?.();
 	let moved = false;
+	let committed = false;
 	try {
 		let snapshot: RemoteResourceSnapshot | undefined;
 		if (name !== LOCAL_ENV) {
@@ -943,6 +946,7 @@ async function doSwitchEnvironment(
 		publishRemoteCwdEnv();
 		if (snapshot) {
 			commitRemoteResourceSnapshot(snapshot);
+			committed = true;
 			getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
 			bumpRemoteResourceSwitchGeneration();
 		}
@@ -959,9 +963,21 @@ async function doSwitchEnvironment(
 				const provider = getRemoteResourceProvider();
 				if (provider && previousSnapshot) provider.commit(previousSnapshot);
 				if (provider && typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
+				if (provider && typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
+				if (committed && previousSnapshot) {
+					// The loader was synced to the new snapshot; restore it too.
+					try {
+						getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(previousSnapshot);
+					} catch {
+						// Loader restoration is best-effort; the original failure still propagates.
+					}
+				}
 			} catch {
 				// Rollback is best-effort; the original failure still propagates.
 			}
+			// Invalidate any refresh captured before this rollback so it cannot
+			// reclaim the new snapshot over the restored previous one.
+			bumpRemoteResourceSwitchGeneration();
 		}
 		throw error;
 	} finally {
@@ -1088,7 +1104,6 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				const ops = opsFor(resolved.env);
 				const remoteCwd = await ops.cwd();
 				targetDir = dir || (await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env)));
-				// Do NOT setCwd here: the switch prepares the target snapshot first
 				// Do NOT setCwd here: the switch prepares the target snapshot first
 				// and only then moves the tunnel cwd (deferred setCwd).
 			} catch (err) {

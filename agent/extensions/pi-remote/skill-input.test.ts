@@ -21,6 +21,8 @@ type AnyModule = Record<string, any>;
 
 let kSession: AnyModule;
 let sSession: AnyModule;
+let kLoader: AnyModule;
+let sLoader: AnyModule;
 let kBridge: AnyModule;
 let sBridge: AnyModule;
 
@@ -36,6 +38,8 @@ beforeAll(async () => {
 	sSession = await import(`${S_ROOT}/agent-session.js`);
 	kBridge = await import(`${K_ROOT}/remote-resource-bridge.ts`);
 	sBridge = await import(`${S_ROOT}/remote-resource-bridge.js`);
+	kLoader = await import(`${K_ROOT}/resource-loader.ts`);
+	sLoader = await import(`${S_ROOT}/resource-loader.js`);
 });
 
 afterEach(() => {
@@ -424,18 +428,62 @@ describe("remote _prepareRun refresh failure is fail-closed (K and S)", () => {
 			}
 		});
 
-		test(`${name}: skill-input refresh error does not expand from stale loader skills`, async () => {
+		test(`${name}: skill-input refresh error empties the real loader and does not expand`, async () => {
 			const fixture = makeFixture();
 			try {
 				setRemoteEnv("devhost");
 				const fake = makeFakeSession(name, fixture);
-				// Mimic the real loader's installRemoteErrorState on refresh failure.
-				fake.loader.refreshRemoteSnapshot = async () => {
-					fake.loader.getSkills = () => ({ skills: [], diagnostics: [{ type: "error", message: "refresh boom" }] });
-					throw new Error("refresh boom");
+				const loaderModule = name === "K" ? kLoader : sLoader;
+				const bridge = name === "K" ? kBridge : sBridge;
+				// Real loader, seeded with a good snapshot, so the assertions below
+				// prove the loader itself empties on refresh throw — not a stub.
+				const loader = new loaderModule.DefaultResourceLoader({ cwd: fixture.root, agentDir: fixture.agentDir });
+				const good: AnyModule = {
+					key: "remote\u0000devhost\u0000/srv/b/proj",
+					cwd: "/srv/b/proj",
+					skills: [B_SKILL],
+					contextFiles: [{ path: "/srv/b/AGENTS.md", content: "B-CONTEXT" }],
+					skillContents: new Map([[B_SKILL.filePath, skillContent("b-only", "Remote B skill.", "B-REMOTE-BODY")]]),
+					diagnostics: [],
+					projectResourcesPresent: true,
+					remoteAllowedRoots: [],
+					remoteAllowedFiles: [],
 				};
+				loader.applyRemoteSnapshot(good);
+				expect(loader.getSkills().skills.map((s: AnyModule) => s.name)).toContain("b-only");
+				expect(loader.getAgentsFiles().agentsFiles.map((f: AnyModule) => f.content)).toContain("B-CONTEXT");
+				let current: AnyModule | undefined;
+				const provider: AnyModule = {
+					prepare: async () => {
+						throw new Error("refresh boom");
+					},
+					current: () => current,
+					commit: (snap: AnyModule) => {
+						current = snap;
+					},
+					invalidate: () => {
+						current = bridge.createRemoteResourceErrorSnapshot("/srv/b/proj", "refresh boom", "devhost");
+					},
+					skillContent: () => undefined,
+					isRemoteRequested: () => true,
+					currentCwd: () => "/srv/b/proj",
+					allowLocalResource: () => false,
+					registerGlobalResourceRoot: () => {},
+				};
+				bridge.registerRemoteResourceProvider(provider);
+				bridge.registerRemoteResourceRuntimeHooks({
+					prepareCallbacks: () => ({ loadLocal: async () => ({ skills: [], diagnostics: [], contextFiles: [] }), parseSkillContent: () => ({ skill: null, diagnostics: [] }), ignoreRulesFromContent: () => [] }),
+					captureLocalSnapshot: () => good,
+					reloadLocalResources: async () => {},
+					rebuildSystemPrompt: () => {},
+				});
+				fake.session._resourceLoader = loader;
 				await fake.session.steer("/skill:b-only");
 				expect(fake.queued).toEqual([{ kind: "steer", text: "/skill:b-only" }]);
+				expect(loader.getSkills().skills).toEqual([]);
+				expect(loader.getSkills().diagnostics).toEqual([{ type: "error", message: "refresh boom" }]);
+				expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+				expect(fake.errors).toEqual([]);
 			} finally {
 				cleanup(fixture);
 			}
