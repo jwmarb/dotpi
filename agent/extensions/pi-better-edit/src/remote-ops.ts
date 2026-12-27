@@ -32,10 +32,12 @@
  * decision 4: the trio's results say where they ran with a `[env …]` line.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import path from "node:path";
 import { Type, type TSchema } from "typebox";
 
 import { hostNames, opsFor, remoteConfig, remoteCwds } from "../../lib/remote-tunnel.js";
 import { LOCAL_ENV, currentEnvHost, envLabel } from "../../lib/remote-env.js";
+import { getRemoteResourceSnapshot } from "../../lib/remote-resource-view.js";
 import type { RemoteOps } from "../../lib/remote-protocol.js";
 
 let injected: RemoteOps | undefined;
@@ -94,6 +96,170 @@ export function withHost<T>(host: string | undefined, fn: () => T): T {
  */
 export function activeHost(): string | undefined {
   return hostSlot.getStore() ?? currentEnvHost();
+}
+
+// ── Remote read-path resolution (Task 6) ─────────────────────────────────────
+//
+// `resolveRemoteReadPath` turns a model-supplied `read` target into the one
+// absolute REMOTE path the file layer may serve. It never touches the local
+// tree: existence is a remote `stat`, canonicalization is a remote
+// `realpath --` through `RemoteOps.exec` (the resource-view provider's
+// discipline), and the result must stay inside the live cwd or a committed
+// snapshot root — the same containment the ops gate (`mapPath`) enforces
+// downstream, checked here first so a symlink escape or an ambiguous
+// skill-relative reference fails before any byte is read. Local mode never
+// calls this: `read.ts` only resolves when `remoteEnabled()`.
+
+function normPosix(p: string): string {
+  return path.posix.normalize(p);
+}
+
+function joinPosix(...parts: string[]): string {
+  return normPosix(path.posix.join(...parts));
+}
+
+/** `p` is `root` itself or strictly under it — a separator boundary, never a string prefix. */
+function isWithinPosix(root: string, p: string): boolean {
+  const relative = path.posix.relative(normPosix(root), normPosix(p));
+  if (relative === "") return true;
+  if (path.posix.isAbsolute(relative)) return false;
+  return relative !== ".." && !relative.startsWith("../");
+}
+
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function shellQuote(p: string): string {
+  return `'${p.replace(/'/g, `'\\''`)}'`;
+}
+
+async function execText(ops: RemoteOps, command: string, cwd: string): Promise<string> {
+  const chunks: string[] = [];
+  const result = await ops.exec({ command, cwd, onData: (b: Buffer) => chunks.push(b.toString("utf8")) });
+  if (result.exitCode !== 0) {
+    throw new Error(`remote exec failed (exit ${result.exitCode}): ${command}`);
+  }
+  return chunks.join("");
+}
+
+async function remoteHome(ops: RemoteOps, liveCwd: string): Promise<string> {
+  const home = normPosix((await execText(ops, `printf '%s' "$HOME"`, liveCwd)).trim());
+  if (!path.posix.isAbsolute(home)) {
+    throw new Error(`remote home is not an absolute path: ${JSON.stringify(home)}`);
+  }
+  return home;
+}
+
+/** Remote `realpath --` (the resource-view provider's canonicalization), parsed from one line. */
+async function realpathRemote(ops: RemoteOps, liveCwd: string, p: string): Promise<string> {
+  const output = await execText(ops, `realpath -- ${shellQuote(p)}`, liveCwd);
+  const canonical = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim() ?? "";
+  if (!path.posix.isAbsolute(canonical)) {
+    throw new Error(`remote realpath returned a non-absolute path for ${JSON.stringify(p)}: ${JSON.stringify(output)}`);
+  }
+  return normPosix(canonical);
+}
+
+/** Existence through the remote `stat` op; only `not_found` is absence — every other error is loud. */
+async function existsRemote(ops: RemoteOps, p: string): Promise<boolean> {
+  try {
+    await ops.stat(p);
+    return true;
+  } catch (err) {
+    if (errorCode(err) === "not_found") return false;
+    throw err;
+  }
+}
+
+/** Canonicalize `target` remotely and require the canonical path to stay inside one of `bases`. */
+async function canonicalizeRemote(
+  ops: RemoteOps,
+  liveCwd: string,
+  target: string,
+  bases: readonly string[],
+  label: string,
+): Promise<string> {
+  const canonical = await realpathRemote(ops, liveCwd, target);
+  if (!bases.some((base) => isWithinPosix(base, canonical))) {
+    throw new Error(
+      `${label}: canonical path ${JSON.stringify(canonical)} for ${JSON.stringify(target)} escapes the live cwd and committed snapshot roots`,
+    );
+  }
+  return canonical;
+}
+
+/**
+ * Resolve a model-supplied `read` target to the one absolute REMOTE path the
+ * file layer may serve, or throw — no local fallback, ever.
+ *
+ * `cwd` is the target's LIVE cwd (the caller fetches it from `RemoteOps.cwd()`).
+ * A leading `@` (pi's file-mention prefix) is stripped, then `~`/`~/` expand
+ * against the REMOTE home. Absolute paths are taken as-is after an existence
+ * check; relative paths try the live cwd first, then exactly one discovered
+ * skill baseDir from the committed snapshot (global-local skills are never
+ * candidates: their paths are local exceptions). More than one skill hit is
+ * ambiguous. Every accepted path is canonicalized remotely and must stay
+ * inside the live cwd or a committed snapshot root, so a symlink that points
+ * out of the virtual view fails before any byte is read.
+ */
+export async function resolveRemoteReadPath(file: string, cwd: string, host?: string): Promise<string> {
+  return withHost(host ?? activeHost(), async () => {
+    if (file.includes("\0")) throw new Error(`read path contains a null byte: ${JSON.stringify(file)}`);
+    const ops = remoteOps();
+    if (ops === undefined) {
+      throw new Error("resolveRemoteReadPath called outside remote mode");
+    }
+    if (!path.posix.isAbsolute(cwd)) {
+      throw new Error(`live cwd is not an absolute path: ${JSON.stringify(cwd)}`);
+    }
+    const liveCwd = normPosix(cwd);
+    const label = `remote host ${JSON.stringify(ops.host)}: read path ${JSON.stringify(file)}`;
+    const snapshot = getRemoteResourceSnapshot();
+    const allowedRoots = (snapshot?.remoteAllowedRoots ?? []).map(normPosix).filter((root) => path.posix.isAbsolute(root));
+    const bases = [liveCwd, ...allowedRoots];
+    const rest = file.startsWith("@") ? file.slice(1) : file;
+    if (rest === "") throw new Error(`${label} is empty after stripping the '@' prefix`);
+    if (rest === "~" || rest.startsWith("~/")) {
+      const home = await remoteHome(ops, liveCwd);
+      const target = rest === "~" ? home : joinPosix(home, rest.slice(2));
+      if (!(await existsRemote(ops, target))) throw new Error(`${label} not found: ${JSON.stringify(target)}`);
+      return canonicalizeRemote(ops, liveCwd, target, bases, label);
+    }
+    if (path.posix.isAbsolute(rest)) {
+      const target = normPosix(rest);
+      if (!(await existsRemote(ops, target))) throw new Error(`${label} not found: ${JSON.stringify(target)}`);
+      return canonicalizeRemote(ops, liveCwd, target, bases, label);
+    }
+    const liveCandidate = joinPosix(liveCwd, rest);
+    if (isWithinPosix(liveCwd, liveCandidate) && (await existsRemote(ops, liveCandidate))) {
+      return canonicalizeRemote(ops, liveCwd, liveCandidate, bases, label);
+    }
+    const candidateBaseDirs = [
+      ...new Set(
+        (snapshot?.skills ?? [])
+          .filter((skill) => allowedRoots.some((root) => isWithinPosix(root, skill.filePath)))
+          .map((skill) => normPosix(skill.baseDir))
+          .filter((baseDir) => path.posix.isAbsolute(baseDir)),
+      ),
+    ];
+    const hits: string[] = [];
+    for (const baseDir of candidateBaseDirs) {
+      const candidate = joinPosix(baseDir, rest);
+      if (isWithinPosix(baseDir, candidate) && (await existsRemote(ops, candidate))) hits.push(candidate);
+    }
+    if (hits.length > 1) {
+      throw new Error(`${label} is ambiguous: it exists under ${hits.length} discovered skill baseDirs (${hits.join(", ")})`);
+    }
+    if (hits.length === 1) {
+      return canonicalizeRemote(ops, liveCwd, hits[0]!, [...bases, ...candidateBaseDirs], label);
+    }
+    throw new Error(`${label} not found under the live cwd or any discovered skill baseDir`);
+  });
 }
 
 /** The store key for `path` (Review Focus 6): `host::path` in remote mode, `path` locally. */
