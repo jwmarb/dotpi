@@ -265,26 +265,67 @@ const occurrences = (text: string | undefined, needle: string): number => (text 
 // ---------------------------------------------------------------------------
 
 describe("release ledger: coalescing", () => {
-  test("sliding coalescing: every enqueue re-arms the deadline to now + 1200, and one flush carries both", async () => {
-    const w = world([rec({ runId: "sub-0a01", status: "done" }), rec({ runId: "sub-0a02", status: "done" })]);
+  test("sliding coalescing: every enqueue re-arms the deadline to now + 300, and one flush carries both", async () => {
+    const w = world([
+      rec({ runId: "sub-0a01", status: "done" }),
+      rec({ runId: "sub-0a02", status: "done" }),
+      // A running owned sibling blocks the sole-done immediate flush, so
+      // both done notices take the sliding fan-out window.
+      rec({ runId: "sub-0a03" }),
+    ]);
     w.results.set("sub-0a01", answer("A"));
     w.results.set("sub-0a02", answer("B"));
-    expect(NOTICE_COALESCE_MS).toBe(1_200);
+    expect(NOTICE_COALESCE_MS).toBe(300);
 
     const d1 = w.ledger.enqueue(done("sub-0a01"), NOW);
-    expect(d1).toBe(NOW + 1_200);
+    expect(d1).toBe(NOW + 300);
     // Not due yet: nothing is consumed.
-    expect(await w.ledger.flush(NOW + 1_199)).toBeUndefined();
-    const d2 = w.ledger.enqueue(done("sub-0a02"), NOW + 1_199);
-    expect(d2).toBe(NOW + 1_199 + 1_200);
+    expect(await w.ledger.flush(NOW + 299)).toBeUndefined();
+    const d2 = w.ledger.enqueue(done("sub-0a02"), NOW + 299);
+    expect(d2).toBe(NOW + 299 + 300);
     // The first deadline no longer flushes: the window slid.
     expect(await w.ledger.flush(d1!)).toBeUndefined();
     const text = await w.ledger.flush(d2!);
     expect(text).toContain("=== sub-0a01 A");
     expect(text).toContain("=== sub-0a02 B");
-    expect(text).toContain("No subagent tasks are still running.");
+    expect(text).toContain("Still running: sub-0a03 (worker).");
     // The batch was consumed: a second flush says nothing.
     expect(await w.ledger.flush(d2! + 10_000)).toBeUndefined();
+  });
+
+  test("a sole done notice flushes immediately when no other owned run is running", async () => {
+    const w = world([rec({ runId: "sub-0a01" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    const d = w.ledger.enqueue(done("sub-0a01"), NOW);
+    expect(d).toBe(NOW);
+    const text = await w.ledger.flush(NOW);
+    expect(text).toContain("=== sub-0a01 A");
+  });
+
+  test("a fan-out done notice coalesces for 300 ms behind a running sibling", async () => {
+    const w = world([rec({ runId: "sub-0a01" }), rec({ runId: "sub-0a02" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(NOTICE_COALESCE_MS).toBe(300);
+    const d = w.ledger.enqueue(done("sub-0a01"), NOW);
+    expect(d).toBe(NOW + 300);
+  });
+
+  test("a foreign or terminal record does not block the immediate sole done", async () => {
+    const foreign = rec({ runId: "sub-0a03", ownerPane: "other-pane" });
+    const w = world([rec({ runId: "sub-0a01" }), foreign]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(w.ledger.enqueue(done("sub-0a01"), NOW)).toBe(NOW);
+  });
+
+  test("a later notice in the same tick does not push a due-now deadline back", async () => {
+    const w = world([rec({ runId: "sub-0a01" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(w.ledger.enqueue(done("sub-0a01"), NOW)).toBe(NOW);
+    expect(w.ledger.enqueue({ runId: "sub-0a01", agent: "worker", kind: "report", text: "mid" }, NOW)).toBe(NOW);
   });
 });
 
@@ -729,20 +770,22 @@ describe("release ledger: liveness tick", () => {
     const w = world([rec({ runId: "sub-1199" })]);
     w.results.set("sub-1199", answer("ZZZ answered"));
     w.finishes.set("sub-1199", "done");
-    // The finished loop enqueues sub-1199's notice; the stranded-release scan
-    // after it reads the registry a second time — make that read throw.
+    // The finished loop enqueues sub-1199's notice (the sole-done check
+    // reads the registry once more); the stranded-release scan after it
+    // reads it again — make that read throw.
     let reads = 0;
     let breakSecondRead = true;
     const ledger = createReleaseLedger({
       ...w.depsForTest,
       records: () => {
-        if (++reads === 2 && breakSecondRead) throw new Error("registry read failed mid-tick");
+        if (++reads === 3 && breakSecondRead) throw new Error("registry read failed mid-tick");
         return w.records;
       },
     });
     const deadline = await ledger.tick(NOW);
-    expect(reads).toBe(2);
-    expect(deadline).toBe(NOW + NOTICE_COALESCE_MS);
+    expect(reads).toBe(3);
+    // A sole done is due immediately, even when the tick throws after it.
+    expect(deadline).toBe(NOW);
     // The batch the throwing tick enqueued is still deliverable.
     breakSecondRead = false;
     expect(await ledger.flush(deadline!)).toContain("=== sub-1199 ZZZ answered");
