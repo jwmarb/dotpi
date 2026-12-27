@@ -47,7 +47,7 @@
 
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
@@ -599,12 +599,47 @@ export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord
  * the listing and this call — is "no", this module's standing answer for a
  * directory it cannot read.
  */
-function isRealDirectory(path: string): boolean {
+export function isRealDirectory(path: string): boolean {
 	try {
 		return lstatSync(path).isDirectory();
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Every real run *directory* under `bases`, without reading metadata.
+ *
+ * The name half of {@link listRunCandidates}, split out so a probe can
+ * enumerate directories and then read only the records it has not
+ * already classified — reading every `meta.json` on every probe would
+ * defeat the cache that exists to avoid it. The trust rule is the same
+ * as the candidate scan's: the name must match {@link RUN_ID_PATTERN}
+ * and the entry must be a directory in its own right
+ * ({@link isRealDirectory}), so a planted symlink is refused here too.
+ * Deduped by run id with the first base winning.
+ */
+export function listRunCandidateDirs(
+	bases: readonly string[],
+): Array<{ runId: string; dir: string }> {
+	const out: Array<{ runId: string; dir: string }> = [];
+	const seen = new Set<string>();
+	for (const base of bases) {
+		let names: string[];
+		try {
+			names = readdirSync(base);
+		} catch {
+			continue; // No such runs dir: nothing to enumerate.
+		}
+		for (const name of names) {
+			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
+			// The name is a run id; the entry still has to be a run *directory*.
+			if (!isRealDirectory(join(base, name))) continue;
+			seen.add(name);
+			out.push({ runId: name, dir: join(base, name) });
+		}
+	}
+	return out;
 }
 
 /**
@@ -631,23 +666,10 @@ function isRealDirectory(path: string): boolean {
  */
 export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; dir: string }[] {
 	const out: { rec: RunRecord; dir: string }[] = [];
-	const seen = new Set<string>();
-	for (const base of bases) {
-		let names: string[];
-		try {
-			names = readdirSync(base);
-		} catch {
-			continue; // No such runs dir: nothing to enumerate.
-		}
-		for (const name of names) {
-			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
-			// The name is a run id; the entry still has to be a run *directory*.
-			if (!isRealDirectory(join(base, name))) continue;
-			const rec = readRunRecordFromDisk(base, name);
-			if (!rec) continue;
-			seen.add(name);
-			out.push({ rec, dir: join(base, name) });
-		}
+	for (const { runId, dir } of listRunCandidateDirs(bases)) {
+		const rec = readRunRecordFromDisk(dirname(dir), runId);
+		if (!rec) continue;
+		out.push({ rec, dir });
 	}
 	return out;
 }

@@ -29,6 +29,7 @@ import {
   hasExitSidecar,
   isTerminalRecord,
   launchedBy,
+  listRunCandidateDirs,
   listRunCandidates,
   pendingSpawnsOf,
   readExitSidecarAt,
@@ -654,6 +655,50 @@ describe("listRunCandidates", () => {
     const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
     writeFileSync(join(base, "sub-eeee"), "{}");
     expect(listRunCandidates([base])).toEqual([]);
+  });
+});
+
+describe("listRunCandidateDirs", () => {
+  test("real directories are admitted without reading metadata", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    mkdirSync(join(base, "sub-a111"), { recursive: true }); // no meta.json
+    mkdirSync(join(base, "sub-a222"), { recursive: true });
+    expect(listRunCandidateDirs([base]).map((c) => c.runId).sort()).toEqual(["sub-a111", "sub-a222"]);
+    expect(new Map(listRunCandidateDirs([base]).map((c) => [c.runId, c.dir]))).toEqual(new Map([
+      ["sub-a111", join(base, "sub-a111")],
+      ["sub-a222", join(base, "sub-a222")],
+    ]));
+  });
+
+  test("plain files and non-run-id names are rejected", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    writeFileSync(join(base, "sub-eeee"), "{}");
+    mkdirSync(join(base, "not-a-run"), { recursive: true });
+    expect(listRunCandidateDirs([base])).toEqual([]);
+  });
+
+  test.skipIf(!CAN_SYMLINK)("symlinked run entries are rejected", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const planted = mkdtempSync(join(tmpdir(), "rundir-planted-"));
+    mkdirSync(join(planted, "sub-ffff"), { recursive: true });
+    symlinkSync(join(planted, "sub-ffff"), join(base, "sub-ffff"));
+    mkdirSync(join(base, "sub-a222"), { recursive: true });
+    expect(listRunCandidateDirs([base])).toEqual([
+      { runId: "sub-a222", dir: join(base, "sub-a222") },
+    ]);
+  });
+
+  test("duplicate ids retain first-base behavior", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    mkdirSync(join(first, "sub-a111"), { recursive: true });
+    mkdirSync(join(second, "sub-a111"), { recursive: true });
+    mkdirSync(join(second, "sub-b222"), { recursive: true });
+    expect(listRunCandidateDirs([first, second]).map((c) => c.runId).sort()).toEqual(["sub-a111", "sub-b222"]);
+    expect(new Map(listRunCandidateDirs([first, second]).map((c) => [c.runId, c.dir]))).toEqual(new Map([
+      ["sub-a111", join(first, "sub-a111")],
+      ["sub-b222", join(second, "sub-b222")],
+    ]));
   });
 });
 
