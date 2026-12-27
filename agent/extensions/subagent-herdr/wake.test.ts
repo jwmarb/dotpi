@@ -5435,6 +5435,171 @@ describe("run-hold parent orchestration (Task 4)", () => {
     expect(foreign.closed).toEqual([]);
   });
 
+  test("approve refuses when the plan-review hold expires during the pane probe", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => {
+      // The deadline passes while approve is probing.
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [expired(planReviewHold("sub-1111", "w9:pPlanner"))] });
+      return live("idle");
+    };
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("approve refused");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve refuses when a reply-wait appears during the pane probe", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => {
+      writeRunHold(runDirOf(dir, "sub-1111"), {
+        holds: [planReviewHold("sub-1111", "w9:pPlanner"), replyWaitHold("sub-1111", "w9:pPlanner", "orchestrator", TEST_OWN_PANE, "")],
+      });
+      return live("idle");
+    };
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("reply-wait");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve refuses when a pending spawn appears during the pane probe", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => {
+      const childDir = runDirOf(dir, "sub-4444");
+      mkdirSync(childDir, { recursive: true });
+      writeFileSync(
+        join(childDir, "meta.json"),
+        JSON.stringify({ runId: "sub-4444", agent: "worker", task: "test task", cwd: "/", status: "running", startedAt: Date.now(), paneId: "w9:pKid", ownerPane: TEST_OWN_PANE, parentRunId: "sub-1111" }, null, 2),
+      );
+      return live("idle");
+    };
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("pending");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("a concurrent cancel wins over approve and no approved result is reported", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => live("idle");
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const tool = stub.getTool("subagent_tasks");
+      const cancelP = tool.execute("t1", { action: "cancel", ids: ["sub-1111"] }, undefined, () => {}, {});
+      const approveP = tool.execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {});
+      const [cancelOut, approveOut] = (await Promise.all([cancelP, approveP])) as [
+        { content: { text: string }[] },
+        { content: { text: string }[]; details: Record<string, unknown> },
+      ];
+      expect(cancelOut.content[0]!.text).toContain("cancelled");
+      expect(approveOut.content[0]!.text).toContain("approve refused");
+      expect(approveOut.details["sub-1111"]).toMatchObject({ approved: false, status: "cancelled" });
+      expect(readMeta(dir, "sub-1111").status).toBe("cancelled");
+      expect(closed).toEqual(["w9:pPlanner"]);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve refuses while a child spawn is still launching, before any meta.json exists", async () => {
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    let openPrompt!: (v: { ok: boolean; error: string | null }) => void;
+    const promptGate = new Promise<{ ok: boolean; error: string | null }>((res) => {
+      openPrompt = res;
+    });
+    const savedPrompt = herdrState.promptAgent;
+    const savedProbe = herdrState.probeAgent;
+    const savedClose = herdrState.closePane;
+    const closed: string[] = [];
+    herdrState.promptAgent = () => promptGate;
+    herdrState.probeAgent = async () => live("idle");
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+      ]);
+      const stub = stubPi();
+      factory(stub.pi);
+      process.env.PI_SUBAGENT_RUN_ID = "sub-1111";
+      const spawnP = stub.getTool("subagent").execute("t1", { agent: "healthcheck", task: "a self-contained task" }, undefined, () => {}, toolCtx) as Promise<{ details: { ok: boolean } }>;
+      await drain();
+      const tasks = await listTasks(stub);
+      const child = tasks.find((t) => t.task !== "sub-1111");
+      expect(child).toBeDefined();
+      const childId = child!.task as string;
+      // Precondition: the in-flight spawn is registered only in memory.
+      expect(existsSync(join(dir, "subagent-runs", childId, "meta.json"))).toBe(false);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("pending");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+      openPrompt({ ok: true, error: null });
+      expect((await spawnP).details.ok).toBe(true);
+    } finally {
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+      herdrState.promptAgent = savedPrompt;
+      herdrState.probeAgent = savedProbe;
+      herdrState.closePane = savedClose;
+    }
+  });
+
   test("plan-review feedback reaches the same held run without releasing it", async () => {
     const { factory, dir } = await freshExtensionWithDir([
       { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },

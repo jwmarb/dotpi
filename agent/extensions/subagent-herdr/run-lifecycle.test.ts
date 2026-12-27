@@ -1019,4 +1019,133 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
     expect(r.status).toBe("done");
   });
+  test("guarded approve probes inside the serialized transition and approves", async () => {
+    const w = world();
+    w.setProbe(() => Promise.resolve(live("idle")));
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "plan-approved" });
+    expect(o.refusal).toBeUndefined();
+    expect(w.log).toEqual(["probe w1:p1", "save sub-0001 done", "close w1:p1", "clear sub-0001"]);
+    expect(w.count("extract")).toBe(0);
+  });
+
+  test("guarded approve refuses before probing when the guard already refuses", async () => {
+    const w = world();
+    w.setProbe(() => Promise.resolve(live("idle")));
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => "no active plan-review hold");
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("no active plan-review hold");
+    expect(r.status).toBe("running");
+    expect(w.count("probe")).toBe(0);
+    expect(w.log).toEqual([]);
+  });
+
+  test("guarded approve re-evaluates the guard after the probe: a hold expiring during the probe refuses", async () => {
+    const w = world();
+    let expired = false;
+    w.setProbe(async () => {
+      expired = true; // the deadline passes while the probe is in flight
+      return live("idle");
+    });
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => (expired ? "no active plan-review hold" : undefined));
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("no active plan-review hold");
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+    expect(w.count("clear")).toBe(0);
+  });
+
+  test("guarded approve re-evaluates the guard after the probe: a reply-wait appearing during the probe refuses", async () => {
+    const w = world();
+    const replyWait = new Set<string>();
+    w.setProbe(async () => {
+      replyWait.add("sub-0001");
+      return live("idle");
+    });
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => (replyWait.has(r.runId) ? "an active reply-wait is still waiting" : undefined));
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("an active reply-wait is still waiting");
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("guarded approve re-evaluates the guard after the probe: a pending spawn appearing during the probe refuses", async () => {
+    const w = world();
+    w.setProbe(async () => {
+      w.pending.add("sub-0001");
+      return live("idle");
+    });
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => (w.pending.has(r.runId) ? "pending spawns exist" : undefined));
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("pending spawns exist");
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("guarded approve refuses when the pane is working", async () => {
+    const w = world();
+    w.setProbe(() => Promise.resolve(live("working")));
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("pane is working");
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("guarded approve refuses when the probe throws", async () => {
+    const w = world();
+    w.setProbe(() => Promise.reject(new Error("herdr unreachable")));
+    const r = rec();
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("pane probe failed");
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+  });
+
+  test("guarded approve refuses a record a concurrent cancel already settled", async () => {
+    const w = world();
+    let openClose!: (v: boolean) => void;
+    const closeGate = new Promise<boolean>((res) => {
+      openClose = res;
+    });
+    w.setClose(() => closeGate);
+    const r = rec();
+    const cancelP = w.lifecycle.cancel(r);
+    // Let the cancel's serialized operation run its transition (and block on
+    // the pane close) before the approve is queued behind it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const approveP = w.lifecycle.approve(r, () => undefined);
+    openClose(true);
+    const [cancelObs, approveObs] = await Promise.all([cancelP, approveP]);
+    expect(cancelObs.transition).toMatchObject({ from: "running", to: "cancelled" });
+    expect(approveObs.transition).toBeUndefined();
+    expect(approveObs.refusal).toContain("cancelled");
+    expect(r.status).toBe("cancelled");
+    expect(w.count("save")).toBe(1);
+    expect(w.count("close")).toBe(1);
+  });
+
+  test("guarded approve refuses after a completed cancel without probing", async () => {
+    const w = world();
+    w.setProbe(() => Promise.resolve(live("idle")));
+    const r = rec();
+    await w.lifecycle.cancel(r);
+    const before = w.log.length;
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toContain("cancelled");
+    expect(w.log.length).toBe(before);
+  });
+
 });

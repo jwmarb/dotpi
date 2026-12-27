@@ -203,6 +203,11 @@ export interface RunObservation {
   /** Present only when this operation changed the run's status. */
   transition?: LifecycleTransition;
   /**
+   * Why a guarded `approve` declined without transitioning. Present only on
+   * an approve refusal; absent on every other observation.
+   */
+  refusal?: string;
+  /**
    * The run's result, extracted at most once per observation: seeded with the
    * extraction reconciliation already did, otherwise read lazily.
    */
@@ -243,10 +248,22 @@ export interface RunLifecycle {
   /**
    * Approve a `running` record directly: persist `done` with cause
    * `"plan-approved"`, close its pane, and clear its hold — without
-   * extraction, a probe, or a new child turn. Non-running records are
-   * observed unchanged.
+   * extraction or a new child turn. Non-running records are observed
+   * unchanged.
+   *
+   * With a `guard`, the approval is atomic with the serialized
+   * transition: inside the queue the record's status and pane are
+   * checked, the guard is evaluated, the pane is probed, and the guard
+   * is evaluated again synchronously before `finishDone` runs — with
+   * no `await` between the last guard evaluation and the transition.
+   * The guard returns a refusal reason or `undefined`, and must read
+   * fresh state on every call (hold expiry, reply-waits and pending
+   * spawns can appear during the probe). A refusal, a non-idle/done
+   * probe, or a failed probe leaves the record unchanged and reports
+   * the reason on `observation.refusal`. Without a `guard`, the
+   * historical behaviour stands: running-only, no probe.
    */
-  approve(rec: RunRecord): Promise<RunObservation>;
+  approve(rec: RunRecord, guard?: (rec: RunRecord) => string | undefined): Promise<RunObservation>;
   /**
    * Settle a `running` record as `done` on the strength of its `.exit` sidecar
    * alone, stamping `finishedAt` with the sidecar's own `at`. Persists; **never
@@ -321,12 +338,14 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     pane: PaneObservation,
     transition?: LifecycleTransition,
     extracted?: RunResult,
+    refusal?: string,
   ): RunObservation => {
     let memo: Promise<RunResult> | undefined = extracted ? Promise.resolve(extracted) : undefined;
     return {
       run: rec,
       pane,
       ...(transition ? { transition } : {}),
+      ...(refusal !== undefined ? { refusal } : {}),
       result: () => (memo ??= extract(rec)),
     };
   };
@@ -548,13 +567,48 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       return observe(rec, { kind: "none" }, t);
     });
 
-  const approve = (rec: RunRecord): Promise<RunObservation> =>
+  const approve = (rec: RunRecord, guard?: (rec: RunRecord) => string | undefined): Promise<RunObservation> =>
     serialize(rec.runId, async () => {
       // Running only, checked inside the serialized callback: the generic
       // `finishDone` table also allows bare `failed -> done`, which an
       // approval must never perform. Non-running records stay unchanged.
-      if (rec.status !== "running") return observe(rec, { kind: "none" });
-      return observe(rec, { kind: "none" }, await finishDone(rec, "plan-approved"));
+      // A concurrent cancel queues behind (or ahead of) this callback, so
+      // by the time it runs the record already shows whichever transition
+      // won first.
+      if (rec.status !== "running") return observe(rec, { kind: "none" }, undefined, undefined, `run is ${rec.status}, not running`);
+      if (!guard) return observe(rec, { kind: "none" }, await finishDone(rec, "plan-approved"));
+      if (!rec.paneId) return observe(rec, { kind: "none" }, undefined, undefined, "no pane recorded");
+      // Fast path: refuse without probing when the guard already refuses.
+      // This is advisory only — the post-probe evaluation below is the
+      // authoritative one.
+      let before: string | undefined;
+      try {
+        before = guard(rec);
+      } catch {
+        before = "approve guard failed";
+      }
+      if (before !== undefined) return observe(rec, { kind: "none" }, undefined, undefined, before);
+      let pane: AgentProbe;
+      try {
+        pane = await effects.probe(rec.paneId);
+      } catch {
+        // Fail closed: a probe that cannot answer proves nothing idle.
+        return observe(rec, { kind: "none" }, undefined, undefined, "pane probe failed");
+      }
+      if (pane.kind !== "state" || (pane.status !== "idle" && pane.status !== "done")) {
+        return observe(rec, pane, undefined, undefined, pane.kind === "state" ? `pane is ${pane.status}` : `pane is ${pane.kind}`);
+      }
+      // Authoritative re-evaluation: a hold can expire, a reply-wait or a
+      // pending spawn can appear, and the record can be cancelled while
+      // the probe is in flight. No `await` between here and `finishDone`.
+      let after: string | undefined;
+      try {
+        after = guard(rec);
+      } catch {
+        after = "approve guard failed";
+      }
+      if (after !== undefined) return observe(rec, pane, undefined, undefined, after);
+      return observe(rec, pane, await finishDone(rec, "plan-approved"));
     });
 
   const settleFromSidecar = (rec: RunRecord, at: number): Promise<LifecycleTransition | undefined> =>
