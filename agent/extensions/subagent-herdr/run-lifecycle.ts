@@ -224,7 +224,7 @@ export interface RunLifecycle {
    * {@link SWEEP_CONCURRENCY} at a time; one bad record never aborts the sweep.
    * `exclude` suppresses both.
    */
-  sweep(recs: readonly RunRecord[], opts?: { exclude?: ReadonlySet<string> }): Promise<SweepResult>;
+  sweep(recs: readonly RunRecord[], opts?: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }): Promise<SweepResult>;
   /** Record a launch that never started; throws on a non-running record. */
   launchFailed(
     rec: RunRecord,
@@ -494,13 +494,18 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
 
   const sweep = async (
     recs: readonly RunRecord[],
-    opts?: { exclude?: ReadonlySet<string> },
+    opts?: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean },
   ): Promise<SweepResult> => {
     const exclude = opts?.exclude ?? new Set<string>();
     const now = effects.now();
-    const candidates = recs.filter(
-      (rec) => !exclude.has(rec.runId) && (rec.status === "running" || revivable(rec, now)),
-    );
+    const candidates = recs.filter((rec) => {
+      if (exclude.has(rec.runId)) return false;
+      if (rec.status === "running") {
+        if (opts?.sidecarOnly && !effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId)) return false;
+        return true;
+      }
+      return revivable(rec, now);
+    });
     const finished: RunObservation[] = [];
     for (let i = 0; i < candidates.length; i += SWEEP_CONCURRENCY) {
       const slice = candidates.slice(i, i + SWEEP_CONCURRENCY);
