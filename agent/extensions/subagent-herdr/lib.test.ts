@@ -4128,7 +4128,7 @@ describe("the fleet delegation graph (agents/*.md callable_by)", () => {
     explorer: ["orchestrator", "librarian"],
     healthcheck: ["orchestrator"],
     librarian: ["orchestrator", "advisor", "reviewer", "spiker", "verifier", "worker"],
-    advisor: ["orchestrator"],
+    advisor: ["orchestrator", "planner"],
     planner: ["orchestrator"],
     reviewer: ["orchestrator", "worker"],
     spiker: ["orchestrator", "librarian"],
@@ -4157,6 +4157,22 @@ describe("the fleet delegation graph (agents/*.md callable_by)", () => {
     const agents = await discoverAgents(agentsDir());
     const actual = Object.fromEntries(agents.map((a) => [a.name, a.callableBy]));
     expect(actual).toEqual(EXPECTED);
+  });
+
+  test("planner can delegate to advisor and both instruction edges are body-backed", async () => {
+    const agents = await discoverAgents(agentsDir());
+    const roster = (lineage: string[]) => spawnableAgents(agents, lineage).map((a) => a.name).sort();
+    const planner = agents.find((a) => a.name === "planner")!;
+    const advisor = agents.find((a) => a.name === "advisor")!;
+    expect(planner.tools).toEqual(expect.arrayContaining(["subagent", "subagent_tasks"]));
+    expect(advisor.callableBy).toEqual(["orchestrator", "planner"]);
+    expect((planner as { promptBody?: string }).promptBody ?? "").toContain('subagent(agent: "advisor"');
+    expect((planner as { promptBody?: string }).promptBody ?? "").toContain('subagent_report(..., to: "orchestrator", wait: true)');
+    expect((planner as { promptBody?: string }).promptBody ?? "").toContain("multiple systems");
+    expect((advisor as { promptBody?: string }).promptBody ?? "").toContain('subagent_report(..., to: "orchestrator")');
+    expect((advisor as { promptBody?: string }).promptBody ?? "").toContain("wait: true");
+    expect((advisor as { promptBody?: string }).promptBody ?? "").toContain("planner message");
+    expect(roster(["planner"])).toEqual(["advisor"]);
   });
 
   // The fleet is the user's agent dir, and a container with HOME=/tmp has none of it. A silent
