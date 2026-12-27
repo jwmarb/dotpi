@@ -297,6 +297,12 @@ export interface RunRecord {
 	startedAt: number;
 	finishedAt?: number;
 	/**
+	 * Persisted lifecycle timeout/shutdown diagnostic, when the run ended
+	 * for a diagnosable reason (a hold timeout, a shutdown cleanup) rather
+	 * than ordinarily. Absent on old records and ordinary cancellations.
+	 */
+	diagnostic?: string;
+	/**
 	 * Legacy: the launch-fallback model, written by the pre-router launch loop
 	 * (one attempt per candidate model). Nothing reads it anymore — it is kept
 	 * only so old records stay valid — and nothing writes it. Every launch is
@@ -1354,4 +1360,277 @@ export function removeEnforcementPauseByPath(
 	}
 	writeEnforcementPaused(runDirPath, { paused: [] });
 	return { matched: true, remaining: [], cleared: true };
+}
+
+// ---------------------------------------------------------------------------
+// The run-hold marker: a bounded wait for a human or a peer
+// ---------------------------------------------------------------------------
+
+/** Name of the marker file holding a run's active holds. */
+export const RUN_HOLD_FILE = "run-hold.json";
+
+/** What a hold is waiting on. */
+export type RunHoldKind = "plan-review" | "reply-wait";
+
+/** Whose answer a hold is waiting on. */
+export type RunHoldTarget = "orchestrator" | "parent";
+
+/** One active hold on a run. */
+export interface RunHold {
+	kind: RunHoldKind;
+	createdAt: number;
+	timeoutAt: number;
+	ownerPane: string;
+	ownerRunId?: string;
+	target: RunHoldTarget;
+	targetPane: string;
+	targetRunId?: string;
+}
+
+/** The marker's contents: `{ holds: [...] }`. */
+export interface RunHoldState {
+	holds: readonly RunHold[];
+}
+
+/** Path to the hold marker inside a run directory. */
+export function runHoldPath(runDirPath: string): string {
+	return join(runDirPath, RUN_HOLD_FILE);
+}
+
+/**
+ * Mint a hold bounded by {@link DEFER_MAX_MS}: `timeoutAt` is always
+ * `createdAt + DEFER_MAX_MS`, so no hold can outlive the deferral bound
+ * no matter who asks for one.
+ */
+export function makeRunHold(input: Omit<RunHold, "timeoutAt">): RunHold {
+	return { ...input, timeoutAt: input.createdAt + DEFER_MAX_MS };
+}
+
+/** Is `v` a non-empty run id, or the empty id a run-less root carries? */
+function isRunIdOrEmpty(v: unknown): boolean {
+	return typeof v === "string" && (v === "" || RUN_ID_PATTERN.test(v));
+}
+
+/**
+ * Validate one parsed hold, returning a normalised copy or `undefined`.
+ *
+ * Every field is checked and a malformed entry is dropped rather than
+ * trusted: a missing field, an invalid `kind`/`target`, a non-finite
+ * timestamp, or a bad run id must never wedge a run. A persisted
+ * `timeoutAt` past `createdAt + DEFER_MAX_MS` is clamped back to that
+ * bound, so a planted marker cannot extend a hold.
+ */
+function normalizeRunHold(value: unknown): RunHold | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const h = value as Record<string, unknown>;
+	if (h.kind !== "plan-review" && h.kind !== "reply-wait") return undefined;
+	if (typeof h.createdAt !== "number" || !Number.isFinite(h.createdAt)) return undefined;
+	if (typeof h.timeoutAt !== "number" || !Number.isFinite(h.timeoutAt)) return undefined;
+	if (h.timeoutAt <= h.createdAt) return undefined;
+	if (typeof h.ownerPane !== "string" || h.ownerPane.length === 0) return undefined;
+	if (h.target !== "orchestrator" && h.target !== "parent") return undefined;
+	if (typeof h.targetPane !== "string" || h.targetPane.length === 0) return undefined;
+	if (h.ownerRunId !== undefined && !isRunIdOrEmpty(h.ownerRunId)) return undefined;
+	if (h.targetRunId !== undefined && !isRunIdOrEmpty(h.targetRunId)) return undefined;
+	const hold: RunHold = {
+		kind: h.kind,
+		createdAt: h.createdAt,
+		timeoutAt: Math.min(h.timeoutAt, h.createdAt + DEFER_MAX_MS),
+		ownerPane: h.ownerPane,
+		target: h.target,
+		targetPane: h.targetPane,
+	};
+	if (typeof h.ownerRunId === "string") hold.ownerRunId = h.ownerRunId;
+	if (typeof h.targetRunId === "string") hold.targetRunId = h.targetRunId;
+	return hold;
+}
+
+/**
+ * Read the hold marker. Missing, corrupt, or malformed state is
+ * `{ holds: [] }`; malformed entries are filtered out and survivors are
+ * normalised (see {@link normalizeRunHold}), so a torn or hostile write
+ * never wedges a run.
+ */
+export function readRunHold(runDirPath: string): RunHoldState {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(runHoldPath(runDirPath), "utf-8"));
+	} catch {
+		return { holds: [] };
+	}
+	if (typeof parsed !== "object" || parsed === null) return { holds: [] };
+	const holds = (parsed as { holds?: unknown }).holds;
+	if (!Array.isArray(holds)) return { holds: [] };
+	const normalised: RunHold[] = [];
+	for (const entry of holds) {
+		const hold = normalizeRunHold(entry);
+		if (hold !== undefined) normalised.push(hold);
+	}
+	return { holds: normalised };
+}
+
+let holdTempNonce = randomNonce();
+let holdTempSeq = 0;
+
+function nextHoldTempPath(path: string): string {
+	holdTempSeq += 1;
+	return `${path}.${holdTempNonce}.${holdTempSeq}.tmp`;
+}
+
+/**
+ * Write the hold marker atomically (temp file + rename), normalising the
+ * state first. An empty list deletes the marker instead of writing
+ * `{ holds: [] }`. The Windows EPERM rename-over-existing handling and
+ * best-effort temp cleanup mirror {@link writeEnforcementPaused}; fs
+ * errors throw so callers report them loudly.
+ */
+export function writeRunHold(runDirPath: string, state: RunHoldState): void {
+	const holds: RunHold[] = [];
+	for (const entry of state.holds) {
+		const hold = normalizeRunHold(entry);
+		if (hold !== undefined) holds.push(hold);
+	}
+	const path = runHoldPath(runDirPath);
+	if (holds.length === 0) {
+		rmSync(path, { force: true });
+		return;
+	}
+	const tmp = nextHoldTempPath(path);
+	try {
+		writeFileSync(tmp, JSON.stringify({ holds }, null, 2));
+		try {
+			renameSync(tmp, path);
+		} catch (err) {
+			if (!isEperm(err)) throw err;
+			try {
+				rmSync(path, { force: true });
+			} catch {
+				// Best-effort; the retry below reports the real failure.
+			}
+			renameSync(tmp, path);
+		}
+	} catch (err) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// Best-effort cleanup; preserve the original failure.
+		}
+		throw err;
+	}
+}
+
+/**
+ * Insert or replace a hold, keyed by `kind`: an existing entry of the
+ * same kind is replaced in place and every other kind is preserved.
+ * Returns the resulting state.
+ */
+export function upsertRunHold(runDirPath: string, hold: RunHold): RunHoldState {
+	const current = readRunHold(runDirPath);
+	const holds = current.holds.filter((h) => h.kind !== hold.kind);
+	holds.push(hold);
+	const state: RunHoldState = { holds };
+	writeRunHold(runDirPath, state);
+	return readRunHold(runDirPath);
+}
+
+/**
+ * Remove the hold(s) of `kind`, and only those whose `target` matches
+ * when `target` is given. Returns whether anything was removed; a
+ * non-match leaves the file untouched.
+ */
+export function removeRunHold(
+	runDirPath: string,
+	kind: RunHoldKind,
+	target?: RunHoldTarget,
+): boolean {
+	const current = readRunHold(runDirPath);
+	const remaining = current.holds.filter(
+		(h) => h.kind !== kind || (target !== undefined && h.target !== target),
+	);
+	if (remaining.length === current.holds.length) return false;
+	writeRunHold(runDirPath, { holds: remaining });
+	return true;
+}
+
+/** Remove every hold, deleting the marker. */
+export function removeAllRunHolds(runDirPath: string): void {
+	rmSync(runHoldPath(runDirPath), { force: true });
+}
+
+/**
+ * The earliest hold whose deadline has passed at `now` (`now >=
+ * timeoutAt`), or `undefined` while every hold is still in time.
+ */
+export function expiredRunHold(state: RunHoldState, now: number): RunHold | undefined {
+	let earliest: RunHold | undefined;
+	for (const hold of state.holds) {
+		if (now < hold.timeoutAt) continue;
+		if (earliest === undefined || hold.timeoutAt < earliest.timeoutAt) earliest = hold;
+	}
+	return earliest;
+}
+
+// ---------------------------------------------------------------------------
+// The reply directive: a parent's answer to a held reply-wait
+// ---------------------------------------------------------------------------
+
+/** One parent's reply, released to a child waiting on it. */
+export interface ReplyDirective {
+	targetRunId: string;
+	fromRunId: string;
+	fromPane: string;
+	text: string;
+}
+
+/** Prefix marking a `subagent_tasks` message as a reply directive. */
+export const REPLY_DIRECTIVE_PREFIX = "[subagent-reply]";
+
+/**
+ * Serialise a reply directive as `[subagent-reply] <JSON>` with exactly
+ * `{targetRunId, fromRunId, fromPane, text}` — the only shape
+ * {@link parseReplyDirective} accepts, so a writer and a reader cannot
+ * disagree.
+ */
+export function formatReplyDirective(d: ReplyDirective): string {
+	return `${REPLY_DIRECTIVE_PREFIX} ${JSON.stringify({
+		targetRunId: d.targetRunId,
+		fromRunId: d.fromRunId,
+		fromPane: d.fromPane,
+		text: d.text,
+	})}`;
+}
+
+/**
+ * Parse one reply directive, or `undefined` when the text is not one.
+ *
+ * Strict on the prefix, the JSON shape, the run-id fields, the pane, and
+ * the string text: `undefined` is the safe answer, so ordinary input —
+ * including human text that merely starts with the prefix — is passed
+ * through untouched rather than swallowed as a hold release.
+ */
+export function parseReplyDirective(text: string): ReplyDirective | undefined {
+	const prefix = `${REPLY_DIRECTIVE_PREFIX} `;
+	if (!text.startsWith(prefix)) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text.slice(prefix.length));
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const keys = Object.keys(parsed);
+	if (keys.length !== 4) return undefined;
+	if (!keys.includes("targetRunId") || !keys.includes("fromRunId") || !keys.includes("fromPane") || !keys.includes("text")) {
+		return undefined;
+	}
+	const d = parsed as Record<string, unknown>;
+	const targetRunId = d.targetRunId;
+	const fromRunId = d.fromRunId;
+	const fromPane = d.fromPane;
+	const bodyText = d.text;
+	if (typeof targetRunId !== "string" || !RUN_ID_PATTERN.test(targetRunId)) return undefined;
+	if (typeof fromRunId !== "string" || !isRunIdOrEmpty(fromRunId)) return undefined;
+	if (typeof fromPane !== "string" || fromPane.length === 0) return undefined;
+	if (typeof bodyText !== "string") return undefined;
+	return { targetRunId, fromRunId, fromPane, text: bodyText };
 }

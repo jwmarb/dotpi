@@ -19,9 +19,19 @@ import {
   enforcementPausedPath,
   type EnforcementPausedEntry,
   type EnforcementPausedState,
+  expiredRunHold,
+  formatReplyDirective,
+  makeRunHold,
+  parseReplyDirective,
   readEnforcementPaused,
+  readRunHold,
   recordEnforcementPause,
+  removeAllRunHolds,
   removeEnforcementPauseByPath,
+  removeRunHold,
+  runHoldPath,
+  upsertRunHold,
+  writeRunHold,
   writeEnforcementPaused,
   resetEnforcementPausedTemp,
   REVIVAL_WINDOW_MS,
@@ -779,5 +789,39 @@ describe("enforcement pause marker", () => {
     expect(result.cleared).toBe(false);
     expect(result.remaining).toHaveLength(1);
     expect(readFileSync(enforcementPausedPath(dir), "utf-8")).toBe(before);
+  });
+});
+
+describe("run holds and reply directives", () => {
+  test("run-hold round-trips both kinds and preserves other kinds on upsert", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "orchestrator" as const, targetPane: "w1:pRoot" };
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "reply-wait" }));
+    expect(readRunHold(dir).holds.map((h) => h.kind).sort()).toEqual(["plan-review", "reply-wait"]);
+    expect(removeRunHold(dir, "reply-wait", "orchestrator")).toBe(true);
+    expect(readRunHold(dir).holds.map((h) => h.kind)).toEqual(["plan-review"]);
+    removeAllRunHolds(dir);
+    expect(existsSync(runHoldPath(dir))).toBe(false);
+  });
+
+  test("malformed holds are ignored and timeoutAt is clamped to DEFER_MAX_MS", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-bad-"));
+    writeFileSync(runHoldPath(dir), JSON.stringify({ holds: [
+      { kind: "bogus" },
+      { kind: "plan-review", createdAt: NOW, timeoutAt: NOW + DEFER_MAX_MS * 10, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" },
+    ] }));
+    const state = readRunHold(dir);
+    expect(state.holds).toHaveLength(1);
+    expect(state.holds[0].timeoutAt).toBe(NOW + DEFER_MAX_MS);
+    expect(expiredRunHold(state, NOW + DEFER_MAX_MS)).toEqual(state.holds[0]);
+    expect(expiredRunHold(state, NOW + DEFER_MAX_MS - 1)).toBeUndefined();
+  });
+
+  test("reply directives round-trip multiline text and reject unrelated input", () => {
+    const d = { targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "line one\nline two" };
+    expect(parseReplyDirective(formatReplyDirective(d))).toEqual(d);
+    expect(parseReplyDirective("ordinary human input")).toBeUndefined();
+    expect(parseReplyDirective("[subagent-reply] {not-json")).toBeUndefined();
   });
 });
