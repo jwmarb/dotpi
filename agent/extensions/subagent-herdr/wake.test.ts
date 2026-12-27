@@ -1011,7 +1011,7 @@ describe("wake path (extension factory)", () => {
       createExtension(pi);
       const savedReadAgent = herdrState.readAgent;
       const savedPaneLabel = herdrState.paneLabel;
-      // Time budget: each tick + flush moves the fake clock ~61.2 s, so tick 5
+      // Time budget: each tick + flush moves the fake clock ~60.3 s, so tick 5
       // runs at ~300 s — inside the stranded-release age gate (6 × 60 s, from
       // the fixture's startedAt). The bound, not the age gate, must be what
       // quiets ticks 4 and 5; the duplicate-notice check below proves it.
@@ -3363,7 +3363,7 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
     "a coalesced report+done pair whose parent finishes between the notices keeps the note on both",
     async () => {
       // The point of positive-only caching: the pair coalesces into ONE batch
-      // inside the 1.2 s window, so the done's proof runs in the same flush
+      // inside the 300 ms window, so the done's proof runs in the same flush
       // as the report's. The parent's `.exit` sidecar lands between the two
       // notices (and the probe flips to `gone` with it — herdr's detection
       // lag), so the done's pass must observe it: a `false` served from the

@@ -518,6 +518,9 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   close: (paneId) => closePane(paneId),
   extract: extractRunResult,
   hasSidecar: hasExitSidecar,
+  // The timestamp proof for the sidecar-first arm: only a readable
+  // sidecar with a finite `at` settles, and `finishedAt` takes that `at`.
+  sidecarAt: readExitSidecarAt,
   evidenceStamp,
   saveMeta,
   runDirOf: dirFor,
