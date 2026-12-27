@@ -980,6 +980,22 @@ describe("run holds and reply directives", () => {
     }
   });
 
+  test("processReplyKeyPair rejects a cached entry whose privateKey is not a real private KeyObject", () => {
+    const cache = globalThis as unknown as Record<symbol, unknown>;
+    const previous = cache[PROCESS_REPLY_KEYPAIR_KEY];
+    const planted = generateReplyKeyPair();
+    try {
+      cache[PROCESS_REPLY_KEYPAIR_KEY] = { privateKey: "not-a-key", publicKey: planted.publicKey };
+      const fresh = processReplyKeyPair();
+      expect(fresh.privateKey.type).toBe("private");
+      expect(fresh.publicKey).not.toBe(planted.publicKey);
+      expect(processReplyKeyPair()).toBe(fresh);
+    } finally {
+      if (previous === undefined) delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+      else cache[PROCESS_REPLY_KEYPAIR_KEY] = previous;
+    }
+  });
+
   test("targetPublicKey round-trips on reply-wait holds, legacy holds without it load, and a malformed stamp drops the hold", () => {
     const dir = mkdtempSync(join(tmpdir(), "rundir-hold-target-key-"));
     const kp = generateReplyKeyPair();

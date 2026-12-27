@@ -1262,6 +1262,8 @@ export function createChildDoneHandshake(
           kind: "hold-write-failed",
           guidance: targetRunId === undefined
             ? `Your reply-wait hold could not be written because no verified ${target} target is available, so the report was not sent as a waiting report. Resend it without \`wait\` or retry; do not assume a reply is coming.`
+            : !env.HERDR_PANE_ID
+              ? "Your reply-wait hold could not be written because this child has no HERDR_PANE_ID pane identity, so the report was not sent as a waiting report. Resend it without `wait` or retry; do not assume a reply is coming."
             : hold === undefined && route && writeHold
               ? `Your reply-wait hold could not be written because no matching reply key for the ${target} target was available in this child's environment, so the report was not sent as a waiting report. Resend it without \`wait\` or retry; do not assume a reply is coming.`
               : "Your reply-wait hold could not be written, so the report was not sent as a waiting report. Resend it without `wait` or retry; do not assume a reply is coming.",

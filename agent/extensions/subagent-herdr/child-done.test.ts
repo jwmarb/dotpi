@@ -2967,6 +2967,24 @@ describe("child-side reply-wait reports", () => {
     expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
   });
 
+  test("wait with no HERDR_PANE_ID is diagnosed as a missing pane identity, not a missing reply key", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV, HERDR_PANE_ID: undefined });
+    const root = handshake.report("?", "/tmp/run", { to: "orchestrator", wait: true });
+    const parent = handshake.report("?", "/tmp/run", { to: "parent", wait: true });
+    expect(root.kind).toBe("hold-write-failed");
+    expect(parent.kind).toBe("hold-write-failed");
+    if (root.kind === "hold-write-failed") {
+      expect(root.guidance).toContain("HERDR_PANE_ID");
+      expect(root.guidance).not.toContain("no matching reply key");
+    }
+    if (parent.kind === "hold-write-failed") {
+      expect(parent.guidance).toContain("HERDR_PANE_ID");
+      expect(parent.guidance).not.toContain("no matching reply key");
+    }
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
+  });
+
   test("wait for a target whose key is absent from the launch env fails closed, while a stamped target still holds", () => {
     const rootOnlyEnv: NodeJS.ProcessEnv = {
       ...ANCESTOR_ENV,

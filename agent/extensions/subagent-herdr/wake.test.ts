@@ -5904,4 +5904,71 @@ describe("run-hold parent orchestration (Task 4)", () => {
       restoreKeypair(previous);
     }
   });
+  test("liveness leaves an ancestor-targeted stale-key reply-wait untouched when a delegating child owns the run", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    const savedPane = process.env.HERDR_PANE_ID;
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.HERDR_PANE_ID = "w9:pPlanner";
+    process.env.PI_SUBAGENT_RUN_ID = "sub-1111";
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+      ]);
+      const closed: string[] = [];
+      herdrState.probeAgent = async () => live("idle");
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      // The grandchild waits on the root (orchestrator), stamped with the
+      // root's pre-restart key. The delegating child owns the run but is
+      // not the target, so its liveness sweep must not cancel the wait.
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", "w9:pRoot", "", oldPublicKey)] });
+      const metaBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8");
+      const holdBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8");
+      await livenessInterval();
+      await flushWindow();
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8")).toBe(holdBefore);
+      expect(readMeta(dir, "sub-2222").status).toBe("running");
+      expect(closed).toEqual([]);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+      if (savedPane === undefined) delete process.env.HERDR_PANE_ID; else process.env.HERDR_PANE_ID = savedPane;
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID; else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+    }
+  });
+
+  test("liveness does not cancel a run whose stale reply-wait is not its only live reply-wait", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv" },
+      ]);
+      const currentPublicKey = processReplyKeyPair().publicKey;
+      expect(currentPublicKey).not.toBe(oldPublicKey);
+      const closed: string[] = [];
+      herdrState.probeAgent = async () => live("idle");
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      // One stale (rotated) reply-wait and one fresh reply-wait for this
+      // same process: cancelling the whole run would kill the wait that
+      // can still be answered.
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [
+        replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey),
+        replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", currentPublicKey),
+      ] });
+      const holdBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8");
+      await livenessInterval();
+      await flushWindow();
+      expect(readMeta(dir, "sub-2222").status).toBe("running");
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8")).toBe(holdBefore);
+      expect(closed).toEqual([]);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+    }
+  });
+
 });

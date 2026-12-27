@@ -45,7 +45,7 @@
  * @module subagent-herdr/rundir
  */
 
-import { createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, KeyObject, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
@@ -1153,7 +1153,7 @@ export const PROCESS_REPLY_KEYPAIR_KEY: symbol = Symbol.for("pi.subagent-herdr.r
 export function processReplyKeyPair(): ReplyKeyPair {
 	const cache = globalThis as unknown as Record<symbol, ReplyKeyPair | undefined>;
 	const cached = cache[PROCESS_REPLY_KEYPAIR_KEY];
-	if (cached !== undefined && typeof cached === "object" && isReplyPublicKey(cached.publicKey) && cached.privateKey !== undefined) {
+	if (cached !== undefined && typeof cached === "object" && isReplyPublicKey(cached.publicKey) && cached.privateKey instanceof KeyObject && cached.privateKey.type === "private") {
 		return cached;
 	}
 	const fresh = generateReplyKeyPair();
@@ -1551,7 +1551,6 @@ export interface RunHold {
 	target: RunHoldTarget;
 	targetPane: string;
 	targetRunId?: string;
-	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
 	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
 	nonce?: string;
 	/**
