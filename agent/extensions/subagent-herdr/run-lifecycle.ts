@@ -381,11 +381,15 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
    * done: persist, then close — the run no longer owns its pane, and the
    * evidence (sidecar or clean answer) is already on disk.
    */
-  const finishDone = async (rec: RunRecord, cause: LifecycleCause): Promise<LifecycleTransition | undefined> => {
+  const finishDone = async (
+    rec: RunRecord,
+    cause: LifecycleCause,
+    close = true,
+  ): Promise<LifecycleTransition | undefined> => {
     const t = transition(rec, "done", cause);
     if (!t) return undefined;
     effects.saveMeta(rec);
-    await closeQuietly(rec.paneId);
+    if (close) await closeQuietly(rec.paneId);
     clearHoldQuietly(rec);
     return t;
   };
@@ -420,7 +424,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       result = await extract(rec);
       signal = completedDead(rec, result);
     }
-    const t = signal ? await finishDone(rec, "completion-signal") : finishFailed(rec, fallback);
+    const t = signal ? await finishDone(rec, "completion-signal", pane.kind !== "gone") : finishFailed(rec, fallback);
     return observe(rec, pane, t, result);
   };
 
@@ -430,6 +434,14 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     // evidence of anything — classifying it here is what failed live runs and
     // health-checked them before their first turn.
     if (!rec.paneId && effects.isLaunching(rec.runId)) return observe(rec, { kind: "launching" });
+    // Sidecar-first: the child's own completion write is unconditional evidence
+    // and outranks whatever the pane reports. No probe, and no close: the pane
+    // was not observed, and a pane id outlives its run.
+    if (effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId)) {
+      const result = await extract(rec);
+      const t = await finishDone(rec, "sidecar-settle", false);
+      return observe(rec, { kind: "none" }, t, result);
+    }
     // No pane was ever recorded: nothing will ever report, so classify from disk.
     if (!rec.paneId) return settle(rec, { kind: "none" }, "no-pane");
     const pane = await effects.probe(rec.paneId);

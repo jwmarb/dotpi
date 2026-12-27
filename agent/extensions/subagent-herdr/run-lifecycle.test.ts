@@ -295,7 +295,7 @@ describe("run lifecycle: a delegating run holds itself open", () => {
     w.sidecars.add("sub-0001");
     w.pending.add("sub-0001");
     const o = await w.lifecycle.read(rec());
-    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
   });
 
   test("a gone pane is settled by the evidence alone: a dead process cannot be deferred", async () => {
@@ -361,12 +361,73 @@ describe("run lifecycle: reading a running record", () => {
     expect(w.count("extract")).toBe(0);
   });
 
+  test("a sidecar settles done before probing a working pane", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(o.pane).toEqual({ kind: "none" });
+    expect(r.status).toBe("done");
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecar settles done when herdr is unreachable", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [{ kind: "unreachable", error: "herdr exited 1" }]);
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(w.count("probe")).toBe(0);
+  });
+
+  test("a sidecar settles done with no close even when the pane would be gone", async () => {
+    const w = world();
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a gone pane with a signal closes nothing", async () => {
+    const w = world();
+    w.results.set("sub-0001", [CLEAN]); // no sidecar: gone arm runs, signal is the clean answer
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecar still wins over a hold", async () => {
+    const w = world();
+    w.held.add("sub-0001");
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+  });
+
+  test("a held run with no sidecar and a clean answer stays running", async () => {
+    const w = world();
+    w.held.add("sub-0001");
+    w.probes.set("w1:p1", [live("done")]);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+  });
+
   test("unreachable stays running, writes nothing, closes nothing, and keeps its error", async () => {
     const w = world();
     const probe: AgentProbe = { kind: "unreachable", error: "herdr exited 1" };
     w.probes.set("w1:p1", [probe]);
     w.results.set("sub-0001", [CLEAN]);
-    w.sidecars.add("sub-0001");
     const r = rec();
     const o = await w.lifecycle.read(r);
     expect(r.status).toBe("running");
@@ -429,6 +490,7 @@ describe("run lifecycle: write ordering", () => {
   test("done: mutation → saveMeta → close", async () => {
     const w = world();
     w.results.set("sub-0001", [CLEAN]);
+    w.probes.set("w1:p1", [live("done")]); // a live pane is observed, so it may be closed
     const r = rec();
     w.setClose(async () => {
       // Mutation and save both happened before the close.
@@ -776,7 +838,7 @@ describe("run lifecycle: an enforcement-paused run holds itself open", () => {
     w.sidecars.add("sub-0001");
     w.paused.add("sub-0001");
     const o = await w.lifecycle.read(rec());
-    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
   });
 
   test("a gone pane is settled by the evidence alone: a paused process is not deferred", async () => {
