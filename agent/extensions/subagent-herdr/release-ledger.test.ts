@@ -87,6 +87,7 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
   /** Run ids with an active `run-hold.json` entry (foreign `done` verdict input). */
   const heldRuns = new Set<string>();
   const sweeps: string[][] = [];
+  const sweepOpts: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }[] = [];
   let now = NOW;
   let spawnSeq = 0;
   let spawnImpl: ((target: RunRecord, trigger: HealthCheckTrigger) => Promise<HealthCheckSpawnOutcome>) | undefined;
@@ -164,14 +165,21 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
         return observe(r, advance(r));
       },
       sweep: async (recs, opts): Promise<SweepResult> => {
+        sweepOpts.push(opts ?? {});
+        // Under `sidecarOnly`, a running record with no `.exit` sidecar is
+        // skipped, as `run-lifecycle.sweep` does: only sidecar-proven
+        // siblings are folded on a notice-driven flush.
+        const candidates = opts?.sidecarOnly
+          ? recs.filter((r) => r.status !== "running" || sidecars.has(r.runId))
+          : recs;
         const exclude = opts?.exclude ?? new Set<string>();
-        const seen = recs.filter((r) => !exclude.has(r.runId)).map((r) => r.runId);
+        const seen = candidates.filter((r) => !exclude.has(r.runId)).map((r) => r.runId);
         sweeps.push(seen);
         log.push(`sweep ${seen.join(",")}`);
         if (sweepGate) await sweepGate;
         const transitions: LifecycleTransition[] = [];
         const finished: RunObservation[] = [];
-        for (const r of recs) {
+        for (const r of candidates) {
           if (exclude.has(r.runId)) continue;
           const t = advance(r);
           if (!t) continue;
@@ -232,6 +240,7 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     heldRuns,
     extractThrows,
     sweeps,
+    sweepOpts,
     get now() {
       return now;
     },
@@ -327,6 +336,20 @@ describe("release ledger: coalescing", () => {
     expect(w.ledger.enqueue(done("sub-0a01"), NOW)).toBe(NOW);
     expect(w.ledger.enqueue({ runId: "sub-0a01", agent: "worker", kind: "report", text: "mid" }, NOW)).toBe(NOW);
   });
+
+  test("a sole done at a stale now does not pull a fresher deadline back", async () => {
+    const w = world([rec({ runId: "sub-0a04" }), rec({ runId: "sub-0a05" })]);
+    w.results.set("sub-0a04", answer("A"));
+    // While the sibling is still running this is a fan-out notice, armed by
+    // a caller with a later `now` than the sole-done call below.
+    const fresher = w.ledger.enqueue(done("sub-0a04"), NOW + 5_000);
+    expect(fresher).toBe(NOW + 5_000 + NOTICE_COALESCE_MS);
+    // The sibling finishes between the calls, so the stale call is now a
+    // sole `done` — but it must preserve the fresher deadline, not re-arm
+    // it to its own stale `now`.
+    w.find("sub-0a05").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a04"), NOW)).toBe(fresher);
+  });
 });
 
 describe("release ledger: dedup", () => {
@@ -368,6 +391,7 @@ describe("release ledger: sweep fold", () => {
     w.results.set("sub-0c01", answer("result A"));
     w.results.set("sub-0c02", answer("result B"));
     w.finishes.set("sub-0c02", "done");
+    w.sidecars.add("sub-0c02");
     const text = await w.deliver(done("sub-0c01"));
     expect(text).toContain("result A");
     expect(text).toContain("result B");
@@ -375,6 +399,22 @@ describe("release ledger: sweep fold", () => {
     expect(w.sweeps[0]).toEqual(["sub-0c02"]);
     expect(w.ledger.briefedRunIds.has("sub-0c02")).toBe(true);
     expect(await w.deliver(done("sub-0c02"))).toBeUndefined();
+  });
+
+  test("a notice-driven flush folds only sidecar-proven siblings, not a running sibling without one", async () => {
+    const w = world([rec({ runId: "sub-0c01" }), rec({ runId: "sub-0c02" })]);
+    w.results.set("sub-0c01", answer("result A"));
+    w.results.set("sub-0c02", answer("result B"));
+    // Both would settle if swept unconditionally; only the sidecar-proven
+    // one may be folded on a notice-driven flush.
+    w.finishes.set("sub-0c01", "done");
+    w.finishes.set("sub-0c02", "done");
+    w.sidecars.add("sub-0c01");
+    const text = await w.deliver(done("sub-0c01"));
+    expect(text).toContain("result A");
+    expect(text).not.toContain("result B");
+    expect(w.ledger.briefedRunIds.has("sub-0c02")).toBe(false);
+    expect(w.sweepOpts[0]).toEqual({ exclude: expect.any(Set), sidecarOnly: true });
   });
 });
 
@@ -668,6 +708,7 @@ describe("release ledger: compose-failure fallback", () => {
     ]);
     w.results.set("sub-9999", answer("unrelated answer"));
     w.finishes.set("hc-1004", "failed");
+    w.sidecars.add("hc-1004");
     w.doneThrows.add("hc-1004");
     const text = await w.deliver(done("sub-9999"));
     expect(text).toBe("FALLBACK fresh=[sub-9999] swept=[hc-1004] released=[sub-1004:failed]");
@@ -921,6 +962,9 @@ describe("release ledger: ownership", () => {
     ]);
     w.results.set("sub-1204", answer("foreign but addressed to me"));
     for (const id of ["sub-1201", "sub-1202", "sub-1203"]) w.finishes.set(id, "done");
+    // The owned running records the flush sweep visits are sidecar-proven;
+    // sub-1205 has no finish scripted, so it stays running either way.
+    for (const id of ["sub-1201", "sub-1205"]) w.sidecars.add(id);
     for (const id of ["sub-1201", "sub-1202", "sub-1203"]) w.results.set(id, answer(`answer ${id}`));
 
     // Flush sweep: owned only.
@@ -1430,6 +1474,7 @@ describe("release ledger: shutdown and serialization", () => {
     w.results.set("sub-1311", answer("one"));
     w.results.set("sub-1312", answer("two"));
     w.finishes.set("sub-1312", "done");
+    w.sidecars.add("sub-1312");
     const gate = deferred<void>();
     w.setSweepGate(gate.promise);
     const d1 = w.ledger.enqueue(done("sub-1311"), NOW)!;

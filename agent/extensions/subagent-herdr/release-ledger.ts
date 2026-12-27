@@ -547,11 +547,14 @@ export interface ReleaseLedgerDeps {
 
 export interface ReleaseLedger {
   /**
-   * Buffer one notice into the coalesce window. Returns the new absolute
+   * Buffer one notice into the coalesce window. Returns the absolute
    * deadline to arm a flush for — `now` (due immediately) for a sole `done`
-   * notice with no other owned running record, otherwise
-   * `now + NOTICE_COALESCE_MS` (the sliding fan-out window) — or `undefined`
-   * after shutdown.
+   * notice with no other owned running record, unless a deadline already
+   * armed by a fresher caller is beyond `now + NOTICE_COALESCE_MS`, in
+   * which case that deadline is preserved rather than pulled backwards;
+   * otherwise `now + NOTICE_COALESCE_MS` (the sliding fan-out window,
+   * never moved backwards, and never pushed back once already due) — or
+   * `undefined` after shutdown.
    */
   enqueue(notice: Notice, now: number): number | undefined;
   /**
@@ -1077,12 +1080,18 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
     });
     if (fresh.length === 0) return undefined;
 
-    // Fold in other owned runs that finished since the last wake: the
-    // registry is global, and a foreign run's finished state is its owner's.
+    // Fold in only sidecar-proven owned runs that finished since the last
+    // wake: the registry is global, and a foreign run's finished state is
+    // its owner's. A notice-driven flush must not probe panes, so a
+    // running sibling with no `.exit` sidecar is left for the liveness
+    // tick's full sweep, which keeps pane probing on that cadence.
     const swept: RunObservation[] = [];
     try {
       const exclude = new Set([...fresh.map((n) => n.runId), ...briefed]);
-      const sweep = await deps.lifecycle.sweep(deps.records().filter(isOwned), { exclude });
+      const sweep = await deps.lifecycle.sweep(deps.records().filter(isOwned), {
+        exclude,
+        sidecarOnly: true,
+      });
       swept.push(...sweep.finished);
     } catch {
       // Best effort: the notice-driven briefing still goes out.
