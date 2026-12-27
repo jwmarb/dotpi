@@ -865,6 +865,15 @@ describe("run lifecycle: a held run holds itself open", () => {
     const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
     expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
     expect(r.status).toBe("failed");
+    expect(w.count("extract")).toBe(1);
+    // Releasing the hold changes the memo key, so the unchanged stamp
+    // re-extracts and the clean run revives instead of staying failed.
+    w.held.delete("sub-0001");
+    const revived = await w.lifecycle.sweep([r]);
+    expect(revived.transitions).toHaveLength(1);
+    expect(revived.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion" });
+    expect(r.status).toBe("done");
+    expect(w.count("extract")).toBe(2);
   });
 
   test("approve mutates, saves, closes, and never extracts or probes", async () => {
@@ -884,6 +893,16 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.log).toEqual([]);
   });
 
+  test("approve leaves a bare failed record unchanged", async () => {
+    const w = world();
+    const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
+    const o = await w.lifecycle.approve(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("failed");
+    expect(r.finishedAt).toBe(NOW - 60_000);
+    expect(w.log).toEqual([]);
+  });
+
   test("a failing clearHold cannot alter a durable approval", async () => {
     const w = world();
     w.effects.clearHold = () => {
@@ -897,10 +916,24 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.count("close")).toBe(1);
   });
 
+  test("a rejecting async clearHold cannot alter a durable approval", async () => {
+    const w = world();
+    w.effects.clearHold = () => Promise.reject(new Error("hold cleanup failed"));
+    const r = rec();
+    const o = await w.lifecycle.approve(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "plan-approved" });
+    expect(r.status).toBe("done");
+    expect(w.saved.map((s) => s.status)).toEqual(["done"]);
+    expect(w.count("close")).toBe(1);
+    // Let the rejected promise settle: an unhandled rejection would surface here.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
   test("timeout cancellation stores its diagnostic and default cancel keeps cause cancelled", async () => {
     const w = world();
     const r = rec();
-    await w.lifecycle.cancel(r, { cause: "review-timeout", diagnostic: "plan review timed out" });
+    const timeout = await w.lifecycle.cancel(r, { cause: "review-timeout", diagnostic: "plan review timed out" });
+    expect(timeout.transition).toMatchObject({ from: "running", to: "cancelled", cause: "review-timeout" });
     expect(r.status).toBe("cancelled");
     expect(r.diagnostic).toBe("plan review timed out");
     expect(w.saved[0]).toMatchObject({ status: "cancelled", diagnostic: "plan review timed out" });

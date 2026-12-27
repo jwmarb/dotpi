@@ -108,9 +108,10 @@ export interface RunLifecycleEffects {
   isHeld?(rec: RunRecord): boolean;
   /**
    * Drop this run's hold marker(s) after a terminal transition. Best-effort:
-   * a failure must not alter the durable transition.
+   * a failure must not alter the durable transition. May return a Promise;
+   * a synchronous throw or a rejected Promise is swallowed by the caller.
    */
-  clearHold?(rec: RunRecord): void;
+  clearHold?(rec: RunRecord): void | Promise<unknown>;
 }
 
 /**
@@ -264,8 +265,8 @@ export interface RunLifecycle {
 export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   /** Tail of each run id's operation queue. */
   const queues = new Map<string, Promise<void>>();
-  /** Last evidence stamp examined per run id. */
-  const examinedStamps = new Map<string, string | undefined>();
+  /** Last revival memo key examined per run id (evidence stamp + hold state). */
+  const examinedStamps = new Map<string, string>();
   /**
    * Run ids examined at least once, kept apart from the stamps so a first
    * examination counts as changed even when its stamp is `undefined`.
@@ -363,7 +364,14 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   /** Drop a terminal run's hold marker; a cleanup failure never alters the transition. */
   const clearHoldQuietly = (rec: RunRecord): void => {
     try {
-      effects.clearHold?.(rec);
+      const result = effects.clearHold?.(rec);
+      if (result !== undefined) {
+        // Attach the handler synchronously: a rejected Promise must never
+        // surface as an unhandled rejection after the transition is durable.
+        void Promise.resolve(result).catch(() => {
+          // Best-effort cleanup: the transition is already durable.
+        });
+      }
     } catch {
       // Best-effort cleanup: the transition is already durable.
     }
@@ -445,9 +453,13 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   const reviveNow = async (rec: RunRecord): Promise<RunObservation | undefined> => {
     if (!revivable(rec, effects.now())) return undefined;
     const stamp = effects.evidenceStamp(effects.runDirOf(rec.runId), rec.runId);
-    const changed = !examined.has(rec.runId) || examinedStamps.get(rec.runId) !== stamp;
+    // Hold state is part of the key: a held examination records the held key,
+    // so releasing the hold re-extracts even when the evidence stamp is
+    // unchanged, instead of skipping a clean run inside the revival window.
+    const key = JSON.stringify([stamp ?? null, effects.isHeld?.(rec) ?? false]);
+    const changed = !examined.has(rec.runId) || examinedStamps.get(rec.runId) !== key;
     examined.add(rec.runId);
-    examinedStamps.set(rec.runId, stamp);
+    examinedStamps.set(rec.runId, key);
     if (!changed) return undefined;
     const result = await extract(rec);
     if (!completed(rec, result)) return undefined;
@@ -526,7 +538,13 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     });
 
   const approve = (rec: RunRecord): Promise<RunObservation> =>
-    serialize(rec.runId, async () => observe(rec, { kind: "none" }, await finishDone(rec, "plan-approved")));
+    serialize(rec.runId, async () => {
+      // Running only, checked inside the serialized callback: the generic
+      // `finishDone` table also allows bare `failed -> done`, which an
+      // approval must never perform. Non-running records stay unchanged.
+      if (rec.status !== "running") return observe(rec, { kind: "none" });
+      return observe(rec, { kind: "none" }, await finishDone(rec, "plan-approved"));
+    });
 
   const settleFromSidecar = (rec: RunRecord, at: number): Promise<LifecycleTransition | undefined> =>
     serialize(rec.runId, async () => {
