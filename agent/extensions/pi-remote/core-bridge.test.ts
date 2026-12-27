@@ -35,6 +35,7 @@ let kTrust: AnyModule;
 let sTrust: AnyModule;
 
 const savedEnv: { remote?: string; offline?: string } = {};
+let envSavedForTest = false;
 
 function setRemoteEnv(value: string | undefined): void {
 	if (value === undefined) delete process.env.PI_REMOTE_ENV;
@@ -125,15 +126,18 @@ beforeAll(async () => {
 
 afterEach(() => {
 	setRemoteEnv(savedEnv.remote);
+	envSavedForTest = false;
 	setOffline(savedEnv.offline);
 	clearAllRegistries();
 });
 
 function withEnv(value: string | undefined): void {
-	savedEnv.remote = process.env.PI_REMOTE_ENV;
+	if (!envSavedForTest) {
+		savedEnv.remote = process.env.PI_REMOTE_ENV;
+		envSavedForTest = true;
+	}
 	setRemoteEnv(value);
 }
-
 describe("provider registration through the shared global symbol", () => {
 	test("registering via K is visible via S and the extension lib, and vice versa", () => {
 		withEnv(undefined);
@@ -490,4 +494,427 @@ describe("PackageManager local-A containment", () => {
 			}
 		});
 	}
+});
+
+describe("snapshot hardening (reviewer warnings)", () => {
+	for (const name of ["K", "S", "lib"] as const) {
+		test(`${name}: provider.prepare throwing returns an empty error snapshot`, async () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			withEnv("devhost");
+			clearAllRegistries();
+			const provider = makeFakeProvider({
+				prepare: async () => {
+					throw new Error("prepare boom");
+				},
+			});
+			bridge.registerRemoteResourceProvider(provider);
+			bridge.registerRemoteResourceRuntimeHooks({ prepareCallbacks: () => dummyCallbacks });
+			const viaRefresh = await bridge.refreshRemoteResourceSnapshot({ reason: "reload", ...dummyCallbacks });
+			expect(viaRefresh?.error).toBe("prepare boom");
+			expect(viaRefresh?.skills).toEqual([]);
+			expect(viaRefresh?.contextFiles).toEqual([]);
+			expect(viaRefresh?.skillContents).toBeInstanceOf(Map);
+			expect(viaRefresh?.skillContents.size).toBe(0);
+			expect(viaRefresh?.projectResourcesPresent).toBe(false);
+			expect(viaRefresh?.remoteAllowedRoots).toEqual([]);
+			expect(viaRefresh?.remoteAllowedFiles).toEqual([]);
+			const viaPrepare = await bridge.prepareRemoteResourceSnapshot({ reason: "startup" });
+			expect(viaPrepare?.error).toBe("prepare boom");
+		});
+
+		test(`${name}: invalid prepare results become empty error snapshots, never a raw TypeError`, async () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			const valid = makeSnapshot("/srv/a", "devhost");
+			const invalidResults: unknown[] = [
+				undefined,
+				null,
+				"nope",
+				42,
+				{},
+				{ ...valid, key: 123 },
+				{ ...valid, skills: {} },
+				{ ...valid, contextFiles: "nope" },
+				{ ...valid, skillContents: {} },
+			];
+			for (const invalid of invalidResults) {
+				withEnv("devhost");
+				clearAllRegistries();
+				const provider = makeFakeProvider({ prepare: async () => invalid });
+				bridge.registerRemoteResourceProvider(provider);
+				const snapshot = await bridge.refreshRemoteResourceSnapshot({ reason: "reload", ...dummyCallbacks });
+				expect(snapshot?.error, JSON.stringify(invalid)).toBeTruthy();
+				expect(snapshot?.skills, JSON.stringify(invalid)).toEqual([]);
+				expect(snapshot?.skillContents, JSON.stringify(invalid)).toBeInstanceOf(Map);
+			}
+		});
+
+		test(`${name}: throwing invalidate does not escape refresh error handling`, async () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			withEnv("devhost");
+			clearAllRegistries();
+			const provider = makeFakeProvider({
+				prepare: async () => {
+					throw new Error("prepare boom");
+				},
+				invalidate: () => {
+					throw new Error("invalidate boom");
+				},
+			});
+			bridge.registerRemoteResourceProvider(provider);
+			const snapshot = await bridge.refreshRemoteResourceSnapshot({ reason: "reload", ...dummyCallbacks });
+			expect(snapshot?.error).toBe("prepare boom");
+			expect(snapshot?.skills).toEqual([]);
+
+			clearAllRegistries();
+			const staleProvider = makeFakeProvider({
+				prepare: async () => makeSnapshot("/srv/a", "otherhost"),
+				invalidate: () => {
+					throw new Error("invalidate boom");
+				},
+			});
+			bridge.registerRemoteResourceProvider(staleProvider);
+			const stale = await bridge.refreshRemoteResourceSnapshot({
+				reason: "reload",
+				target: { host: "devhost", cwd: "/srv/a" },
+				...dummyCallbacks,
+			});
+			expect(stale?.error).toBe("stale remote resource snapshot");
+			expect(stale?.skills).toEqual([]);
+		});
+
+		test(`${name}: throwing invalidate does not escape invalidateRemoteResourceSnapshot`, () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			clearAllRegistries();
+			bridge.registerRemoteResourceProvider(
+				makeFakeProvider({
+					invalidate: () => {
+						throw new Error("invalidate boom");
+				},
+				}),
+			);
+			expect(() => bridge.invalidateRemoteResourceSnapshot("boom")).not.toThrow();
+		});
+
+		test(`${name}: prepare/refresh with explicit target while PI_REMOTE_ENV is local`, async () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			withEnv("local");
+			clearAllRegistries();
+			const provider = makeFakeProvider();
+			bridge.registerRemoteResourceProvider(provider);
+			bridge.registerRemoteResourceRuntimeHooks({ prepareCallbacks: () => dummyCallbacks });
+			const prepared = await bridge.prepareRemoteResourceSnapshot({
+				reason: "startup",
+				target: { host: "devhost", cwd: "/srv/a" },
+			});
+			expect(prepared?.error).toBeUndefined();
+			expect(prepared?.key).toBe("remote\u0000devhost\u0000/srv/a");
+			const refreshed = await bridge.refreshRemoteResourceSnapshot({
+				reason: "reload",
+				target: { host: "devhost", cwd: "/srv/a" },
+				...dummyCallbacks,
+			});
+			expect(refreshed?.error).toBeUndefined();
+			expect(refreshed?.key).toBe("remote\u0000devhost\u0000/srv/a");
+			clearAllRegistries();
+			await expect(
+				bridge.prepareRemoteResourceSnapshot({
+					reason: "startup",
+					target: { host: "devhost", cwd: "/srv/a" },
+				}),
+			).rejects.toThrow("remote resource view not bootstrapped");
+		});
+	}
+
+	test("withEnv preserves the original PI_REMOTE_ENV across nested calls", () => {
+		process.env.PI_REMOTE_ENV = "orig-keep";
+		withEnv("devhost");
+		expect(process.env.PI_REMOTE_ENV).toBe("devhost");
+		withEnv("local");
+		expect(process.env.PI_REMOTE_ENV).toBe("local");
+		expect(savedEnv.remote).toBe("orig-keep");
+		setRemoteEnv(savedEnv.remote);
+		expect(process.env.PI_REMOTE_ENV).toBe("orig-keep");
+	});
+});
+
+describe("parseSkillContent object-form source overrides", () => {
+	test("explicit baseDir different from dirname wins for skill.baseDir and sourceInfo.baseDir", () => {
+		const content = "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n";
+		for (const [mod, name] of [
+			[kSkills, "K"],
+			[sSkills, "S"],
+		] as const) {
+			const result = mod.parseSkillContent("/srv/a/demo/SKILL.md", content, {
+				source: "local",
+				baseDir: "/explicit/base",
+			});
+			expect(result.skill?.baseDir, name).toBe("/explicit/base");
+			expect(result.skill?.sourceInfo?.baseDir, name).toBe("/explicit/base");
+			expect(result.skill?.name, name).toBe("demo-skill");
+		}
+	});
+
+	test("explicit scope/origin/baseDir overrides are honoured", () => {
+		const content = "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n";
+		for (const [mod, name] of [
+			[kSkills, "K"],
+			[sSkills, "S"],
+		] as const) {
+			const result = mod.parseSkillContent("/srv/a/demo/SKILL.md", content, {
+				source: "local",
+				scope: "temporary",
+				origin: "package",
+				baseDir: "/explicit/base",
+			});
+			expect(result.skill?.baseDir, name).toBe("/explicit/base");
+			expect(result.skill?.sourceInfo?.baseDir, name).toBe("/explicit/base");
+			expect(result.skill?.sourceInfo?.scope, name).toBe("temporary");
+			expect(result.skill?.sourceInfo?.origin, name).toBe("package");
+		}
+	});
+
+	test("object form without baseDir keeps dirname as baseDir but honours scope", () => {
+		const content = "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n";
+		for (const [mod, name] of [
+			[kSkills, "K"],
+			[sSkills, "S"],
+		] as const) {
+			const result = mod.parseSkillContent("/srv/a/demo/SKILL.md", content, {
+				source: "user",
+				scope: "project",
+			});
+			expect(result.skill?.baseDir, name).toBe("/srv/a/demo");
+			expect(result.skill?.sourceInfo?.baseDir, name).toBe("/srv/a/demo");
+			expect(result.skill?.sourceInfo?.scope, name).toBe("project");
+		}
+	});
+});
+
+describe("PackageManager provider gating (reviewer warnings)", () => {
+	function fixture(): { root: string; cwd: string; agentDir: string } {
+		const root = makeTempRoot();
+		const cwd = join(root, "projectA");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".pi", "pkg", "extensions"), { recursive: true });
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "pkg", "extensions", "pkg-ext.ts"), "export {};\n");
+		writeFileSync(join(agentDir, "extensions", "global-ext.ts"), "export {};\n");
+		return { root, cwd, agentDir };
+	}
+
+	function makePackageManager(packageMod: AnyModule, settingsMod: AnyModule, cwd: string, agentDir: string) {
+		withEnv(undefined);
+		const manager = settingsMod.SettingsManager.create(cwd, agentDir);
+		return new packageMod.DefaultPackageManager({ cwd, agentDir, settingsManager: manager });
+	}
+
+	function writeGlobalPackages(agentDir: string, packages: string[]): void {
+		writeJson(join(agentDir, "settings.json"), { packages });
+	}
+
+	function makeNpmPackage(agentDir: string, name: string): string {
+		const dir = join(agentDir, "npm", "node_modules", name);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "ext.ts"), "export {};\n");
+		writeJson(join(dir, "package.json"), { name, version: "1.0.0", pi: { extensions: ["./ext.ts"] } });
+		return dir;
+	}
+
+	function allowsAgentDir(agentDir: string) {
+		return (path: string): boolean => path === agentDir || path.startsWith(`${agentDir}/`);
+	}
+
+	for (const name of ["K", "S"] as const) {
+		test(`${name}: provider denial of npm/git install paths skips installMissing before version/exists checks`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			savedEnv.offline = process.env.PI_OFFLINE;
+			setOffline(undefined);
+			const { root, cwd, agentDir } = fixture();
+			try {
+				writeGlobalPackages(agentDir, ["npm:denied-pkg@1.0.0", "git:https://github.com/example/denied-repo"]);
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				const allowCalls: string[] = [];
+				const provider = makeFakeProvider({
+					allowLocalResource: (path: string) => {
+						allowCalls.push(path);
+						return false;
+					},
+				});
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(provider);
+				const onMissingCalls: string[] = [];
+				const resolved = await pm.resolve(async (source: string) => {
+					onMissingCalls.push(source);
+					return "skip" as const;
+				});
+				expect(onMissingCalls).toEqual([]);
+				expect(resolved.extensions).toEqual([]);
+				expect(allowCalls.some((p) => p.includes("denied-pkg"))).toBe(true);
+				expect(allowCalls.some((p) => p.includes("denied-repo"))).toBe(true);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: provider denial prevents a pre-existing npm package from being collected`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				writeGlobalPackages(agentDir, ["npm:denied-pkg@1.0.0"]);
+				makeNpmPackage(agentDir, "denied-pkg");
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(makeFakeProvider({ allowLocalResource: () => false }));
+				const resolved = await pm.resolve();
+				expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("denied-pkg"))).toBe(false);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: allowed npm package is collected and its root is registered as global`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				writeGlobalPackages(agentDir, ["npm:allowed-pkg@1.0.0"]);
+				const installedPath = makeNpmPackage(agentDir, "allowed-pkg");
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				const registered: string[] = [];
+				const provider = makeFakeProvider({
+					allowLocalResource: allowsAgentDir(agentDir),
+					registerGlobalResourceRoot: (root: string) => {
+						registered.push(root);
+					},
+				});
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(provider);
+				const resolved = await pm.resolve();
+				expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("allowed-pkg"))).toBe(true);
+				expect(registered).toContain(installedPath);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: denied npm package registers no global resource root`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				writeGlobalPackages(agentDir, ["npm:denied-pkg@1.0.0"]);
+				makeNpmPackage(agentDir, "denied-pkg");
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				const registered: string[] = [];
+				const provider = makeFakeProvider({
+					allowLocalResource: () => false,
+					registerGlobalResourceRoot: (root: string) => {
+						registered.push(root);
+					},
+				});
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(provider);
+				await pm.resolve();
+				expect(registered).toEqual([]);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: resolveExtensionSources excludes local-scope sources in remote mode`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(makeFakeProvider({ allowLocalResource: () => true }));
+				const localScope = await pm.resolveExtensionSources([join(cwd, ".pi", "pkg")], { local: true });
+				expect(localScope.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("pkg-ext"))).toBe(false);
+				clearAllRegistries();
+				kBridge.registerRemoteResourceProvider(makeFakeProvider({ allowLocalResource: () => false }));
+				const defaultScope = await pm.resolveExtensionSources([join(cwd, ".pi", "pkg")]);
+				expect(defaultScope.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("pkg-ext"))).toBe(false);
+				withEnv("local");
+				const localControl = await pm.resolveExtensionSources([join(cwd, ".pi", "pkg")], { local: true });
+				expect(localControl.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("pkg-ext"))).toBe(true);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: no-provider fallback allows agentDir but denies local-A paths`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				withEnv("devhost");
+				clearAllRegistries();
+				const globalResolved = await pm.resolveExtensionSources([join(agentDir, "extensions", "global-ext.ts")]);
+				expect(globalResolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("global-ext"))).toBe(true);
+				const localResolved = await pm.resolveExtensionSources([join(cwd, ".pi", "pkg", "extensions", "pkg-ext.ts")]);
+				expect(localResolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("pkg-ext"))).toBe(false);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: auto-discovery does not walk a provider-denied user extensions dir`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				mkdirSync(join(agentDir, "extensions"), { recursive: true });
+				writeFileSync(join(agentDir, "extensions", "ext-a.ts"), "export {};\n");
+				writeFileSync(join(agentDir, "extensions", "ext-b.ts"), "export {};\n");
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(
+					makeFakeProvider({ allowLocalResource: (path: string) => path !== join(agentDir, "extensions") }),
+				);
+				const resolved = await pm.resolve();
+				expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("ext-a"))).toBe(false);
+				expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("ext-b"))).toBe(false);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+});
+
+describe("bridge API exported from package roots", () => {
+	const expected = [
+		"REMOTE_RESOURCE_VIEW_SYMBOL",
+		"clearRemoteResourceProvider",
+		"clearRemoteResourceRuntimeHooks",
+		"commitRemoteResourceSnapshot",
+		"createRemoteResourceErrorSnapshot",
+		"getRemoteResourceProvider",
+		"getRemoteResourceRuntimeHooks",
+		"getRemoteResourceSnapshot",
+		"invalidateRemoteResourceSnapshot",
+		"isRemoteResourceMode",
+		"isRemoteResourceSnapshotFor",
+		"makeRemoteResourceSnapshotKey",
+		"prepareRemoteResourceSnapshot",
+		"refreshRemoteResourceSnapshot",
+		"registerRemoteResourceProvider",
+		"registerRemoteResourceRuntimeHooks",
+	] as const;
+
+	test("K src/index.ts and S dist/index.js + dist/core/index.js export the bridge API", async () => {
+		for (const [path, name] of [
+			["/home/joseph/.pi-bolt/kits/1.7.3/pi-bolt-kit-linux-x64/tree/packages/coding-agent/src/index.ts", "K"],
+			[`${S_ROOT}/../index.js`, "S package root"],
+			[`${S_ROOT}/index.js`, "S core index"],
+		] as const) {
+			const mod = (await loadModule(path)) as AnyModule;
+			for (const key of expected) {
+				expect(mod[key], `${name} export ${key}`).toBeDefined();
+			}
+		}
+	});
 });

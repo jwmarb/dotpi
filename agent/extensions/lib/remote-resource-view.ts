@@ -174,7 +174,35 @@ export function commitRemoteResourceSnapshot(snapshot: RemoteResourceSnapshot): 
 }
 
 export function invalidateRemoteResourceSnapshot(reason: string): void {
-	getRemoteResourceProvider()?.invalidate(reason);
+	try {
+		getRemoteResourceProvider()?.invalidate(reason);
+	} catch {
+		// A throwing provider must not escape invalidation: callers fail closed on the error snapshot instead.
+	}
+}
+
+function isValidRemoteResourceSnapshot(value: unknown): value is RemoteResourceSnapshot {
+	if (typeof value !== "object" || value === null) return false;
+	const snapshot = value as Record<string, unknown>;
+	return (
+		typeof snapshot.key === "string" &&
+		typeof snapshot.cwd === "string" &&
+		Array.isArray(snapshot.skills) &&
+		Array.isArray(snapshot.contextFiles) &&
+		snapshot.skillContents instanceof Map &&
+		Array.isArray(snapshot.diagnostics) &&
+		Array.isArray(snapshot.remoteAllowedRoots) &&
+		Array.isArray(snapshot.remoteAllowedFiles) &&
+		typeof snapshot.projectResourcesPresent === "boolean"
+	);
+}
+
+function safeInvalidate(provider: RemoteResourceProvider, reason: string): void {
+	try {
+		provider.invalidate(reason);
+	} catch {
+		// Invalidation failure must not mask the fail-closed error snapshot.
+	}
 }
 
 function isStaleSnapshot(
@@ -203,13 +231,16 @@ export async function refreshRemoteResourceSnapshot(
 	let snapshot: RemoteResourceSnapshot;
 	try {
 		snapshot = await provider.prepare(input);
+		if (!isValidRemoteResourceSnapshot(snapshot)) {
+			throw new Error("invalid remote resource snapshot");
+		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		provider.invalidate(message);
+		safeInvalidate(provider, message);
 		return createRemoteResourceErrorSnapshot(expectedCwd ?? "", message, expectedHost);
 	}
 	if (!snapshot.error && isStaleSnapshot(snapshot, expectedHost, expectedCwd)) {
-		provider.invalidate("stale remote resource snapshot");
+		safeInvalidate(provider, "stale remote resource snapshot");
 		return createRemoteResourceErrorSnapshot(
 			expectedCwd ?? snapshot.cwd,
 			"stale remote resource snapshot",
