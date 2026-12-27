@@ -137,6 +137,7 @@ import {
   appendSkillCatalogue,
   buildChildArgv,
   buildChildEnv,
+  childReplyKeys,
   buildHealthCheckTask,
   childApproveFlag,
   childAncestry,
@@ -184,6 +185,10 @@ import {
   pendingSpawnsOf,
   readExitSidecarAt,
   readEnforcementPaused,
+  activeRunHolds,
+  expiredRunHold,
+  findActiveReplyWait,
+  generateReplyKeyPair,
   readRunHold,
   removeEnforcementPauseByPath,
   readRunRecordFromDisk,
@@ -195,6 +200,8 @@ import {
   runDirBasesOf,
   runsDir,
   systemPromptPath,
+  removeAllRunHolds,
+  wrapReplyForHold,
 } from "./rundir.js";
 import {
   closePane,
@@ -270,12 +277,22 @@ const adoptedRunDirs = new Map<string, string>();
 const dirFor = (runId: string): string => adoptedRunDirs.get(runId) ?? runDir(agentDir(), runId);
 
 /**
+ * This process's ephemeral reply-signing keypair. The private key is held
+ * only in RAM here and never serialised; children receive only this
+ * process's public key, via `childReplyKeys` in `buildChildEnv`, so a
+ * child can verify a reply signed by this process — and a `subagent_tasks`
+ * message to a reply-wait target can be signed with the private key.
+ */
+const replyKeyPair = generateReplyKeyPair();
+
+/**
  * The shared completion-evidence READ (`run-evidence.ts`): the one answer to
  * "is this run's work already on disk?", bound to this process's dir reads, its
  * candidate scan and its clock, and consumed by the `subagent_tasks` display arms
  * and the reroute proof alike. Its memo is per-process state, like the registry,
  * and it reads without ever settling — settling stays the lifecycle's.
  */
+
 const evidence = createEvidenceReader({
   hasExitSidecar,
   // The fourth input: a run whose `enforcement-paused.json` marker is active
@@ -540,6 +557,12 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   // expiry-driven cancellation is Task 4's wiring), read off disk through
   // `dirFor` (adoption-aware).
   isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
+  // Drop the hold marker after a terminal transition, but only for a run
+  // this process owns: clearing a foreign run's marker would settle its
+  // hold from a pane that is not its owner.
+  clearHold: (rec) => {
+    if (isOwnedBy(rec, process.env.HERDR_PANE_ID)) removeAllRunHolds(dirFor(rec.runId));
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -669,6 +692,7 @@ export async function launchAttempt(
     fallbackChain,
     rec.card,
     childAncestry(process.env),
+    childReplyKeys(process.env, replyKeyPair.publicKey),
   );
   const label = `${agent.name} ${rec.runId}`;
   const pane = await launcher.createChildPane(rec.cwd, label, env);
@@ -1377,9 +1401,9 @@ export default function (pi: ExtensionAPI): void {
     name: "subagent_tasks",
     label: "Subagent Tasks",
     description:
-      "Inspect and steer delegated subagent tasks: status (are they still running), result (read a finished task's answer and its reports), list (all tasks), message (queue an instruction for a running subagent without aborting its current work), interrupt (stop a running subagent's current work with Escape, wait for the pane to report idle within a bounded wait, and replace it with a new prompt), cancel (kill a subagent's pane and stop it). None of these wait for a subagent to finish: subagents wake you with a message when they report or finish. A subagent that stalls, or ends without a usable answer, is diagnosed automatically by a read-only health-check agent whose report you receive as a briefing.",
+      "Inspect and steer delegated subagent tasks: status (are they still running), result (read a finished task's answer and its reports), list (all tasks), message (queue an instruction for a running subagent without aborting its current work), interrupt (stop a running subagent's current work with Escape, wait for the pane to report idle within a bounded wait, and replace it with a new prompt), cancel (kill a subagent's pane and stop it), approve (directly close an idle planner whose plan-review hold is active, without another planner turn). None of these wait for a subagent to finish: subagents wake you with a message when they report or finish. A subagent that stalls, or ends without a usable answer, is diagnosed automatically by a read-only health-check agent whose report you receive as a briefing.",
     promptSnippet:
-      "Check, re-read, message, list, interrupt, or cancel delegated subagent tasks by their task ids (sub-xxxx).",
+      "Check, re-read, message, list, interrupt, cancel, or approve delegated subagent tasks by their task ids (sub-xxxx).",
     promptGuidelines: [
       "There is no blocking wait, by design. After delegating, end your turn — the subagent wakes you with a new message when it reports or finishes, and that message carries its answer.",
       "Use \"result\" to read a finished task's answer (and any mid-run reports), \"status\" for a quick is-it-still-running check, \"list\" to see everything, and \"cancel\" to stop a running task (kills its pane)",
@@ -1395,12 +1419,13 @@ export default function (pi: ExtensionAPI): void {
         Type.Literal("list"),
         Type.Literal("cancel"),
         Type.Literal("message"),
+        Type.Literal("approve"),
         Type.Literal("interrupt"),
       ]),
       ids: Type.Optional(
         Type.Array(Type.String(), {
           description:
-            "Task ids (sub-xxxx); required for status/result/cancel/message/interrupt, ignored for list",
+            "Task ids (sub-xxxx); required for status/result/cancel/message/interrupt/approve, ignored for list",
         }),
       ),
       text: Type.Optional(
@@ -1569,6 +1594,37 @@ export default function (pi: ExtensionAPI): void {
    */
   const ownedHere = (rec: RunRecord): boolean => isOwnedBy(rec, ownerPane);
 
+  /**
+   * Expire this process's own held runs whose deadline has passed. A hold
+   * timeout is a cancellation with a diagnostic — it never auto-approves a
+   * plan. Only owned, still-running records are touched; foreign held runs
+   * are left to their owner.
+   */
+  const expireOwnedHolds = async (now: number): Promise<void> => {
+    for (const rec of [...runs.values()]) {
+      if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
+      const expired = expiredRunHold(readRunHold(dirFor(rec.runId)), now);
+      if (!expired) continue;
+      const cause = expired.kind === "plan-review" ? "review-timeout" : "reply-timeout";
+      const diagnostic = expired.kind === "plan-review" ? "plan review timed out" : "reply wait timed out";
+      await lifecycle.cancel(rec, { cause, diagnostic });
+    }
+  };
+
+  /**
+   * Cancel this process's own held runs at session shutdown. Foreign held
+   * runs and their markers are left untouched.
+   */
+  const cleanupOwnedHeldRuns = async (cause: "owner-shutdown" = "owner-shutdown"): Promise<void> => {
+    for (const rec of [...runs.values()]) {
+      if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
+      if (readRunHold(dirFor(rec.runId)).holds.length === 0) continue;
+      await lifecycle.cancel(rec, { cause, diagnostic: "owner session shut down while held" });
+      if (isOwnedBy(rec, ownerPane)) removeAllRunHolds(dirFor(rec.runId));
+    }
+  };
+
+
   /** One liveness tick through the ledger, arming the flush its notices call for. */
   const runLivenessTick = async (): Promise<void> => {
     // The interval fires every 60 s, but a tick can legitimately run longer: the
@@ -1584,6 +1640,14 @@ export default function (pi: ExtensionAPI): void {
       // The scan memo opens for one tick's worth of reads and no longer: every
       // sweep, query and render below shares one directory scan, and the next tick
       // re-reads the record set whatever another process wrote to it.
+      // Expired holds first: a timeout must win over the ledger sweep below,
+      // which would otherwise settle a held run from its clean answer.
+      try {
+        await expireOwnedHolds(Date.now());
+      } catch {
+        // The next tick re-drives expiry; a failed cancel must not abort the tick.
+      }
+
       invalidateRunScan();
       // Orphans first, so the sweep below reads a registry they no longer pollute:
       // finished, ownerless records nobody else will ever settle. The root only —
@@ -1651,12 +1715,17 @@ export default function (pi: ExtensionAPI): void {
   // runtime; the notices are on disk (reports.jsonl, the sidecar) regardless.
   // The handles are cleared first, then the ledger drops its batch and turns
   // every later call (an in-flight tick or flush finishing) into a no-op.
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     if (coalesceTimer) clearTimeout(coalesceTimer);
     coalesceTimer = undefined;
     if (livenessTimer) clearInterval(livenessTimer);
     livenessTimer = undefined;
     ledger.shutdown();
+    try {
+      await cleanupOwnedHeldRuns("owner-shutdown");
+    } catch {
+      // Shutdown cleanup is best-effort: the ledger is already shut down.
+    }
   });
 
   // The liveness backstop: one bounded reconciliation tick per interval. A live
@@ -1900,7 +1969,7 @@ export async function interruptRun(
 }
 
 async function dispatchTasks(
-  action: "status" | "result" | "list" | "cancel" | "message" | "interrupt",
+  action: "status" | "result" | "list" | "cancel" | "message" | "interrupt" | "approve",
   ids: string[],
   text: string | undefined,
   ownerPane: string | undefined,
@@ -1983,7 +2052,22 @@ async function dispatchTasks(
           details[rec.runId] = { delivered: false, status: rec.status };
           continue;
         }
-        const sent = await sendPrompt(paneId, text);
+        // Only a reply-wait this sender is actually waiting on is released,
+        // and only as a signed directive: `findActiveReplyWait` matches the
+        // hold's target, waiting run, sender pane/run id and TTL, and
+        // `wrapReplyForHold` signs with this process's private key. Any other
+        // message — plan-review feedback, no hold, a wait targeted at someone
+        // else — goes out byte-identical.
+        const sender = { pane: ownerPane ?? "", runId: process.env.PI_SUBAGENT_RUN_ID ?? "" };
+        let deliveryText = text;
+        const holdState = readRunHold(dirFor(rec.runId));
+        for (const target of ["orchestrator", "parent"] as const) {
+          const hold = findActiveReplyWait(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now: Date.now() });
+          if (!hold) continue;
+          deliveryText = wrapReplyForHold(replyKeyPair.privateKey, hold, rec.runId, text, sender) ?? text;
+          break;
+        }
+        const sent = await sendPrompt(paneId, deliveryText);
         lines.push(
           sent.ok
             ? `${rec.runId} (${rec.agent}): message delivered to pane ${rec.paneId}`
@@ -2055,6 +2139,11 @@ async function dispatchTasks(
       const out: string[] = [];
       const details: Record<string, unknown> = {};
       for (const rec of recs) {
+        if (!isOwnedBy(rec, ownerPane)) {
+          out.push(`${rec.runId} (${rec.agent}): not owned by this pane — cancel refused`);
+          details[rec.runId] = { status: rec.status };
+          continue;
+        }
         // The lifecycle persists the cancellation before it closes the pane
         // (closing is destructive and can hang or fail; the cancel must stay
         // durable either way). A non-running record does not transition.
@@ -2087,6 +2176,11 @@ async function dispatchTasks(
         };
       }
       for (const rec of recs) {
+        if (!isOwnedBy(rec, ownerPane)) {
+          out.push(`${rec.runId} (${rec.agent}): interrupt not sent — not owned by this pane`);
+          details[rec.runId] = { interrupted: false, delivered: false, status: rec.status, error: "not owned by this pane" };
+          continue;
+        }
         const r = await interruptRun(rec, text ?? "", INTERRUPT_IDLE_TIMEOUT_MS, {
           sendKeys,
           waitAgentIdle,
@@ -2112,6 +2206,33 @@ async function dispatchTasks(
       }
       return { content: [{ type: "text", text: unknownNote + out.join("\n") }], details };
     }
+    case "approve": {
+      const out: string[] = [];
+      const details: Record<string, unknown> = {};
+      for (const rec of recs) {
+        const refuse = (why: string): void => {
+          out.push(`${rec.runId} (${rec.agent}): approve refused — ${why}`);
+          details[rec.runId] = { approved: false, status: rec.status };
+        };
+        if (!isOwnedBy(rec, ownerPane)) { refuse("not owned by this pane"); continue; }
+        if (rec.status !== "running") { refuse(`run is ${rec.status}, not running`); continue; }
+        if (!rec.paneId) { refuse("no pane recorded"); continue; }
+        const active = activeRunHolds(readRunHold(dirFor(rec.runId)), Date.now());
+        if (!active.some((h) => h.kind === "plan-review")) { refuse("no active plan-review hold"); continue; }
+        if (active.some((h) => h.kind === "reply-wait")) { refuse("an active reply-wait is still waiting"); continue; }
+        if (pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0) { refuse("pending spawns exist"); continue; }
+        const probe = await probeAgent(rec.paneId);
+        if (probe.kind !== "state" || (probe.status !== "idle" && probe.status !== "done")) {
+          refuse(probe.kind === "state" ? `pane is ${probe.status}` : `pane is ${probe.kind}`);
+          continue;
+        }
+        const observation = await lifecycle.approve(rec);
+        out.push(`${rec.runId} (${rec.agent}): approved — planner closed without a new turn`);
+        details[rec.runId] = { approved: true, status: observation.run.status };
+      }
+      return { content: [{ type: "text", text: unknownNote + out.join("\n") }], details };
+    }
+
   }
 }
 
