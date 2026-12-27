@@ -28,6 +28,7 @@ import path from "node:path";
 
 import { agentDir } from "../../lib/layout.js";
 import { remoteConfig, opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../../lib/remote-tunnel.js";
+import { resolveLsPath } from "../../lib/remote-config.js";
 
 const live = process.env.PI_REMOTE_E2E === "1" ? describe : describe.skip;
 
@@ -219,6 +220,54 @@ live("path policy against a real remote", () => {
 		// remote's mapped root.
 		const verdict = await execCollect(PRIMARY, `test -e ${await liveCwd(PRIMARY)}/policy-local.txt && echo FOUND || echo MISSING`);
 		expect(verdict.trim()).toBe("MISSING");
+	});
+
+	e2eTest("remote .pi/agent listings do not read local config; explicit local project .pi still does", async () => {
+		await ensureReady();
+		const ops = opsFor(PRIMARY);
+		const cfg = remoteConfig();
+		expect(cfg).toBeDefined();
+		const host = cfg!.hosts[PRIMARY];
+		expect(host).toBeDefined();
+		// A dedicated remote base, so its .pi/agent are fresh: no other
+		// suite writes there.
+		await execCollect(PRIMARY, "mkdir -p /srv/e2e/policy-ls/.pi /srv/e2e/policy-ls/agent");
+		const live = await ops.setCwd("/srv/e2e/policy-ls");
+		expect(live).toBe("/srv/e2e/policy-ls");
+		const home = (await execCollect(PRIMARY, "printf '%s' \"$HOME\"")).trim();
+		// Remote-only entries in the remote .pi/agent, local-only entries
+		// in the local config roots — the two worlds must never mix.
+		await execCollect(PRIMARY, `printf 'remote\\n' > /srv/e2e/policy-ls/.pi/remote-pi-only.txt && printf 'remote\\n' > /srv/e2e/policy-ls/agent/remote-agent-only.txt`);
+		writeFileSync(path.join(projectDir, ".pi", "local-pi-only.txt"), "local pi bytes");
+		writeFileSync(path.join(agentDir(), "local-agent-only.txt"), "local agent bytes");
+		// Step-4 classification against the LIVE config and LIVE cwd, incl.
+		// the ctx.cwd cases: absolute, remote ctx.cwd, absent ctx.cwd,
+		// local-display ctx.cwd, and relative ctx.cwd all stay remote;
+		// only an explicit local config root resolves local.
+		const classify = (raw: string | undefined, ctxCwd: string | undefined) => resolveLsPath(cfg!, host!, raw, ctxCwd, live, home);
+		expect(classify("/srv/e2e/policy-ls/.pi", undefined)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/.pi" });
+		expect(classify("/srv/e2e/policy-ls/agent", undefined)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/agent" });
+		expect(classify(".pi", live)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/.pi" });
+		expect(classify("agent", live)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/agent" });
+		expect(classify(".pi", undefined)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/.pi" });
+		expect(classify(".pi", projectDir)).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/.pi" });
+		expect(classify(".pi", "sub")).toEqual({ kind: "remote", path: "/srv/e2e/policy-ls/sub/.pi" });
+		expect(classify(path.join(projectDir, ".pi"), undefined)).toEqual({ kind: "local", path: path.join(projectDir, ".pi") });
+		expect(classify(path.join(agentDir(), "local-agent-only.txt"), undefined)).toEqual({ kind: "local", path: path.join(agentDir(), "local-agent-only.txt") });
+		expect(classify("..", live).kind).toBe("error"); // .. escapes the live remote cwd
+		expect(classify(".pi", "/etc").kind).toBe("error"); // unrelated ctx.cwd
+		// Wire-level: the classified remote readdir returns remote-only
+		// entry names — never the local config roots' files.
+		const remotePi = await ops.readdir({ kind: "remote", path: "/srv/e2e/policy-ls/.pi" });
+		expect(remotePi).toEqual([{ name: "remote-pi-only.txt", isDir: false }]);
+		const remoteAgent = await ops.readdir({ kind: "remote", path: "/srv/e2e/policy-ls/agent" });
+		expect(remoteAgent).toEqual([{ name: "remote-agent-only.txt", isDir: false }]);
+		// Explicit local project .pi still reads local config.
+		const localPi = await ops.readdir({ kind: "local", path: path.join(projectDir, ".pi") });
+		const localNames = localPi.map((e) => e.name);
+		expect(localNames).toContain("local-pi-only.txt");
+		expect(localNames).toContain("settings.json");
+		expect(localNames).not.toContain("remote-pi-only.txt");
 	});
 
 	// Last on purpose: it rewrites the project settings (a ghost whose seed cwd

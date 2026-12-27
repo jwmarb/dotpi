@@ -183,13 +183,13 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | `auto-update/`     | `/update` + `pi_update` tool — version check on session start, at most every 4 hours                       |
 | `ralph-loop/`      | `/ralph-loop`, `/ulw-loop`, `/loop-stop` — completion loop with `--verify` gates                           |
 | `subagent-herdr/`  | `subagent` / `subagent_tasks` tools — event-driven delegation into herdr tabs                              |
-| `pi-remote/`      | `bash`/`write`/`grep`/`find` with an optional `host` parameter, routed over per-host SSH tunnels with no local fallback; remote `on_halt` watches; inert without `remoteAgent` — [its AGENTS.md](agent/extensions/pi-remote/AGENTS.md) carries the rulings |
+| `pi-remote/`      | `bash`/`write`/`grep`/`find`/`ls` with an optional `host` parameter, routed over per-host SSH tunnels with no local fallback; remote `on_halt` watches; inert without `remoteAgent` — [its AGENTS.md](agent/extensions/pi-remote/AGENTS.md) carries the rulings |
 | `pi-better-edit/` | `read`/`edit`/`undo_last_edit` — vendored upstream with a remote-I/O seam and `(host, path)` store keying; inert without `remoteAgent` |
 | `lib/`             | Shared pi-free helpers: the `.env` parser, the layout resolver, the agent parser, widget measuring         |
 
 ### Remote hosts (`remoteAgent`) 🌐
 
-[agent/extensions/pi-remote/](agent/extensions/pi-remote/) routes `bash`, `write`, `grep`, `find` (plus the vendored `read`/`edit`/`undo_last_edit` and remote `on_halt` watches) over persistent SSH tunnels: a static Rust agent on each host, one tunnel per host, an optional `host` parameter per call, and no silent local fallback. It is inert until `remoteAgent` is configured — **per project** (`.pi/settings.json`), since a global key would drag every local-only session into remote mode.
+[agent/extensions/pi-remote/](agent/extensions/pi-remote/) routes `bash`, `write`, `grep`, `find`, `ls` (plus the vendored `read`/`edit`/`undo_last_edit` and remote `on_halt` watches) over persistent SSH tunnels: a static Rust agent on each host, one tunnel per host, an optional `host` parameter per call, and no silent local fallback. It is inert until `remoteAgent` is configured — **per project** (`.pi/settings.json`), since a global key would drag every local-only session into remote mode.
 
 ```json
 "remoteAgent": {

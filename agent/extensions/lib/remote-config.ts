@@ -43,7 +43,7 @@ import path from "node:path";
 
 import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
-import { SENTINEL, type ToolInfoLike } from "./remote-protocol.js";
+import { SENTINEL, type LsPath, type ToolInfoLike } from "./remote-protocol.js";
 import { commandWord, tokenize } from "./shell-tokens.js";
 import { envHeadline, statusEnvToken } from "./remote-env.js";
 
@@ -327,6 +327,134 @@ export function mapPath(
 	};
 }
 
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/** POSIX analogue of `isWithin` — remote paths are POSIX, never host paths. */
+function isWithinPosix(root: string, p: string): boolean {
+	const relative = path.posix.relative(root, p);
+	if (relative === "") return true;
+	if (path.posix.isAbsolute(relative)) return false;
+	return relative !== ".." && !relative.startsWith("../");
+}
+
+function cwdNotEstablished(host: RemoteHostConfig): { kind: "error"; message: string } {
+	return {
+		kind: "error",
+		message:
+			`remote host "${host.name}": the target's cwd is not established (the agent died, the reconnect has not replayed it). ` +
+			`Run a command (its first cd moves the agent), or wait for the reconnect.`,
+	};
+}
+
+function lsEscapeError(host: RemoteHostConfig, rawPath: string | undefined, joined: string, root: string, base: string): { kind: "error"; message: string } {
+	return {
+		kind: "error",
+		message:
+			`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} escapes ${JSON.stringify(root)} ` +
+			`(base ${JSON.stringify(base)}): the joined path ${JSON.stringify(joined)} is outside the selected base. ` +
+			`Nothing was resolved on any host.`,
+	};
+}
+
+type AbsoluteClassification =
+	| { kind: "local"; path: string; root: string }
+	| { kind: "remote"; path: string }
+	| { kind: "error"; message: string };
+
+/**
+ * The absolute-path decision table for `resolveLsPath`: explicit local
+ * config roots first (they may resolve with no remote cwd), then
+ * containment in the live remote cwd (sent unchanged, no mapping), then
+ * the localCwd display mapping through `mapPath` (remote result required,
+ * its error propagated). `absPath` is lexically normalized by the caller;
+ * `mapPath` is only ever called from here, never on a joined relative path.
+ */
+function classifyAbsolute(cfg: RemoteConfig, host: RemoteHostConfig, absPath: string, remoteCwd: string): AbsoluteClassification {
+	const normalized = path.normalize(absPath);
+	if (isWithin(cfg.agentDir, normalized)) return { kind: "local", path: normalized, root: cfg.agentDir };
+	if (isWithin(cfg.projectPiDir, normalized)) return { kind: "local", path: normalized, root: cfg.projectPiDir };
+	const validRemoteCwd = remoteCwd !== "" && path.posix.isAbsolute(remoteCwd);
+	if (validRemoteCwd) {
+		const liveCwd = path.posix.normalize(remoteCwd);
+		const posixPath = path.posix.normalize(normalized);
+		if (isWithinPosix(liveCwd, posixPath)) return { kind: "remote", path: posixPath };
+	}
+	const decision = mapPath(cfg, host, normalized, validRemoteCwd ? remoteCwd : "");
+	if (decision.kind === "remote") return { kind: "remote", path: decision.path };
+	if (decision.kind === "error") return decision;
+	// Defensive: the local exception was checked above, so `mapPath` should
+	// not reach its local arm here; if it does, the normalized path is local.
+	return { kind: "local", path: normalized, root: isWithin(cfg.agentDir, normalized) ? cfg.agentDir : cfg.projectPiDir };
+}
+
+/**
+ * Classify one `ls` path (planner step 4). Pure: no I/O, no `realpath`, no
+ * trim. Only the raw `path` is normalized, like pi's `resolveToCwd`:
+ * strip one leading `@`, replace Unicode spaces, expand `~`/`~/` against
+ * the supplied remote home (never the local homedir), then lexically
+ * resolve `.`/`..`. Absolute paths follow the overlap decision table
+ * (local config roots → live remote cwd → `mapPath` display → loud error).
+ * Relative paths join in the namespace selected by `ctx.cwd` (absent ⇒
+ * live remote cwd; relative ⇒ localCwd-relative display, classified as an
+ * absolute path; absolute ⇒ classified as an absolute path), and a `..`
+ * that leaves the live remote cwd or the applicable local exception root
+ * is a loud escape error. A joined remote path is never rerun through
+ * `mapPath` or the local-config check.
+ */
+export function resolveLsPath(
+	cfg: RemoteConfig,
+	host: RemoteHostConfig,
+	rawPath: string | undefined,
+	ctxCwd: string | undefined,
+	remoteCwd: string,
+	remoteHome: string | undefined,
+): LsPath | { kind: "error"; message: string } {
+	let raw = rawPath ?? ".";
+	if (raw.startsWith("@")) raw = raw.slice(1);
+	raw = raw.replace(UNICODE_SPACES, " ");
+	if (raw === "~" || raw.startsWith("~/")) {
+		if (remoteHome === undefined || remoteHome === "" || !path.posix.isAbsolute(remoteHome)) {
+			return {
+				kind: "error",
+				message:
+					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} expands "~" but the target's home is not established. ` +
+					`Nothing was resolved on any host.`,
+			};
+		}
+		const home = path.posix.normalize(remoteHome);
+		raw = raw === "~" ? home : path.posix.normalize(path.posix.join(home, raw.slice(2)));
+	}
+	if (path.posix.isAbsolute(raw) || path.isAbsolute(raw)) {
+		const classified = classifyAbsolute(cfg, host, raw, remoteCwd);
+		if (classified.kind === "error") return classified;
+		return { kind: classified.kind, path: classified.path };
+	}
+	type Base = { kind: "local"; path: string; root: string } | { kind: "remote"; path: string };
+	let base: Base;
+	if (ctxCwd === undefined) {
+		if (remoteCwd === "" || !path.posix.isAbsolute(remoteCwd)) return cwdNotEstablished(host);
+		base = { kind: "remote", path: path.posix.normalize(remoteCwd) };
+	} else if (path.posix.isAbsolute(ctxCwd) || path.isAbsolute(ctxCwd)) {
+		const classified = classifyAbsolute(cfg, host, ctxCwd, remoteCwd);
+		if (classified.kind === "error") return classified;
+		base = classified.kind === "local" ? { kind: "local", path: classified.path, root: classified.root } : { kind: "remote", path: classified.path };
+	} else {
+		const classified = classifyAbsolute(cfg, host, path.resolve(cfg.localCwd, ctxCwd), remoteCwd);
+		if (classified.kind === "error") return classified;
+		base = classified.kind === "local" ? { kind: "local", path: classified.path, root: classified.root } : { kind: "remote", path: classified.path };
+	}
+	if (base.kind === "local") {
+		const joined = path.normalize(path.join(base.path, raw));
+		if (!isWithin(base.root, joined)) return lsEscapeError(host, rawPath, joined, base.root, base.path);
+		return { kind: "local", path: joined };
+	}
+	if (remoteCwd === "" || !path.posix.isAbsolute(remoteCwd)) return cwdNotEstablished(host);
+	const liveCwd = path.posix.normalize(remoteCwd);
+	const joined = path.posix.normalize(path.posix.join(base.path, raw));
+	if (!isWithinPosix(liveCwd, joined)) return lsEscapeError(host, rawPath, joined, liveCwd, base.path);
+	return { kind: "remote", path: joined };
+}
+
 /**
  * The undo/hash-anchor key (Review Focus 6): the same path on two hosts is
  * two files. Remote mode keys `host::path`; local mode (no host) is the
@@ -489,15 +617,14 @@ export interface OwnershipReport {
  * The ownership self-check over the `getAllTools()` winner rows (probe:
  * sentinel channel): every owned name's winner must carry SENTINEL. A loser
  * is reported with the incumbent's `sourceInfo.path` so the refusal message
- * can name it; a name no one registered reports `(not registered)`.
+ * can name it; a name absent from `tools` is ignored (a filtered
+ * `getAllTools()` result may not include it).
  */
 export function checkOwnership(tools: ToolInfoLike[], ownedNames: string[]): OwnershipReport {
 	const missing: { name: string; winner: string }[] = [];
 	for (const name of ownedNames) {
 		const winner = tools.find((t) => t.name === name);
-		if (!winner) {
-			missing.push({ name, winner: "(not registered)" });
-		} else if (!winner.description.includes(SENTINEL)) {
+		if (winner && !winner.description.includes(SENTINEL)) {
 			missing.push({ name, winner: winner.sourceInfo.path });
 		}
 	}

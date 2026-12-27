@@ -6,7 +6,9 @@
  * through {@link opsFor}, which is the single policy gate: refusal and
  * down-tunnel checks first, then `mapPath` on every path argument — remote
  * paths ride the tunnel, agent-dir/project-`.pi` paths run on local
- * `node:fs`, anything else throws the loud mapPath error. There is no code
+ * `node:fs`, anything else throws the loud mapPath error. The one carve-out
+ * is `readdir`, which takes an already-classified `LsPath` (see
+ * `resolveLsPath`) and matches on its kind directly, never through `mapPath`.
  * path that falls back to local when the remote is unreachable (Global
  * Constraint: no silent local fallback, ever).
  *
@@ -36,7 +38,7 @@
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
-import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
+import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, readdir as fsReaddir, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,6 +60,7 @@ import {
 	type ErrorFrame,
 	type FindResult,
 	type Frame,
+	type ReaddirEntry,
 	type GrepResult,
 	type RemoteExecResult,
 	type RemoteOps,
@@ -97,6 +100,7 @@ export const OWNED_NAMES: readonly string[] = [
 	"write",
 	"grep",
 	"find",
+	"ls",
 	"read",
 	"edit",
 	"undo_last_edit",
@@ -164,6 +168,7 @@ type RequestSpec =
 	| { op: "stat"; path: string }
 	| { op: "grep"; pattern: string; path: string; glob?: string | null; ignoreCase: boolean; literal: boolean; context: number; limit: number }
 	| { op: "find"; pattern: string; path: string; limit: number }
+	| { op: "readdir"; path: string }
 	| { op: "cwd"; set?: string };
 
 interface Pending {
@@ -1330,7 +1335,8 @@ export function selfCheck(
  * any path is touched, and no branch falls back to local. The returned
  * `RemoteOps` maps every path argument through `mapPath` at call time
  * (remote → the mapped path over the tunnel; local exception → node:fs;
- * out-of-root → the loud error).
+ * out-of-root → the loud error), except `readdir`, which consumes an
+ * already-classified `LsPath` and matches on its kind directly.
  */
 export function opsFor(host?: string): RemoteOps {
 	const cfg = remoteConfig();
@@ -1660,6 +1666,21 @@ function localGlob(pattern: string, cwd: string, opts: { ignore: string[]; limit
 	return out.slice(0, opts.limit);
 }
 
+/**
+ * Local-exception readdir: local `fs.readdir` plus a local `fs.stat` per
+ * entry (following symlinks). Errors propagate — never a partial list.
+ * Local I/O only; a remote `readdir` makes no per-entry stat wire calls.
+ */
+async function localReaddir(dir: string): Promise<ReaddirEntry[]> {
+	const names = await fsReaddir(dir);
+	const entries: ReaddirEntry[] = [];
+	for (const name of names) {
+		const meta = await fsStat(path.join(dir, name));
+		entries.push({ name, isDir: meta.isDirectory() });
+	}
+	return entries;
+}
+
 /** Assemble the gated ops for one ready tunnel. */
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
 	const child = t.child!;
@@ -1805,6 +1826,24 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
 		return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
 	},
+
+		// Classified readdir: match the `LsPath` kind directly — never `gate`,
+		// never `mapPath`. A remote path rides one `readdir` frame unchanged;
+		// a local exception reads locally. Malformed results are loud.
+		readdir: async (p) => {
+			if (p.kind === "remote") {
+				const r = await opFrame(t, { op: "readdir", path: p.path });
+				const entries = r.entries;
+				if (
+					!Array.isArray(entries) ||
+					entries.some((entry) => typeof entry !== "object" || entry === null || typeof entry.name !== "string" || typeof entry.isDir !== "boolean")
+				) {
+					throw new Error("unexpected readdir result");
+				}
+				return entries;
+			}
+			return localReaddir(p.path);
+		},
 	// The cwd client (T5): the mirror IS the agent's copy (get/set through the
 	// tunnel); the extension refreshes it, so every reader sees the same cwd.
 	cwd: async () => {

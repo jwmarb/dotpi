@@ -84,13 +84,14 @@ That is the whole interface. The harness:
   replace), ping, exec (echo / exit codes / signals / timeout / cancel),
   binary read-write, mime, grep on both hosts with engine assertions, find
   globs + limit, the `no_search_binary` rejection naming the remote PATH,
-  agent-kill reconnect, and the ownership self-check refusal.
+  agent-kill reconnect, the ownership self-check refusal, classified `readdir` `{name,isDir}` metadata (including a symlink to a directory), an actually oversized directory yielding one clean `bad_request` cap error with no oversized frame and the same tunnel still serving a small `readdir`/`cwd`/`ping`, and a present foreign `ls` winner refusing the mode.
+- `env.test.ts` — `ls` coverage over real tunnels: remote-absolute, local-display, and `ctx.cwd` calls list the same remote-only entries (no local leakage), plus empty-directory, missing/file errors, and limit/truncation details through the full tool result.
 - `policy.test.ts` — Review Focus 1 + 2 against a real remote: localCwd-mapped
   reads served from the REMOTE path (proved by a file differing locally and
   remotely), agent-dir and project `.pi` paths stay local, out-of-root paths
   reject loudly (host, path, the live cwd, the cd remedy, both roots named)
   with no remote syscall, and a host whose seed cwd does not exist comes up
-  down with every call rejecting loudly.
+  down with every call rejecting loudly. Remote `.pi`/`agent` `ls` classification: remote absolute and relative entries (including the `ctx.cwd` cases) read remote-only entries and never local config, explicit local project `.pi` still reads local config, and `..`/unrelated `ctx.cwd` escapes reject.
 - `multi-host.test.ts` — Task 14: routing per `host`, the default host, an
   unknown host, failure isolation (dev down, prod serves), tunnel recovery,
   undo and hash anchors never crossing hosts, and the subagent round-trip

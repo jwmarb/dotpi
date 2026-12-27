@@ -77,6 +77,9 @@ function fakeOps(respond: (req: ExecCall) => Promise<RemoteExecResult>): FakeOps
 		cwd: async () => {
 			throw new Error("fakeOps: cwd unused");
 		},
+		readdir: async () => {
+			throw new Error("fakeOps: readdir unused");
+		},
 		setCwd: async () => {
 			throw new Error("fakeOps: setCwd unused");
 		},

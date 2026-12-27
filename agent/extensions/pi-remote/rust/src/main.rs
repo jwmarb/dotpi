@@ -76,6 +76,7 @@ fn request_id(req: &codec::Request) -> u64 {
         codec::Request::Mime { id, .. } => *id,
         codec::Request::Grep { id, .. } => *id,
         codec::Request::Find { id, .. } => *id,
+        codec::Request::Readdir { id, .. } => *id,
     }
 }
 

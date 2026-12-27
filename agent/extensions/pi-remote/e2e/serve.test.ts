@@ -488,6 +488,54 @@ live("serve ops over a real sshd tunnel", () => {
 		await bashExec(PRIMARY, "echo reconnected-2", { onData: (b) => void collected.push(b.toString("utf8")) });
 		expect(collected.join("")).toContain("reconnected-2");
 	});
+	e2eTest("readdir: classified remote paths return {name,isDir} metadata, following a symlink to a directory", async () => {
+		await ensureReady();
+		const home = (await execCollect(PRIMARY, "printf '%s' \"$HOME\"")).trim();
+		await execCollect(
+			PRIMARY,
+			`mkdir -p "$HOME/readdir-fixture/realDir" "$HOME/readdir-fixture/empty" && printf 'x\\n' > "$HOME/readdir-fixture/file.txt" && ln -sfn "$HOME/readdir-fixture/realDir" "$HOME/readdir-fixture/linkDir"`,
+		);
+		const entries = await opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-fixture` });
+		expect([...entries].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+			{ name: "empty", isDir: true },
+			{ name: "file.txt", isDir: false },
+			{ name: "linkDir", isDir: true }, // the symlink, followed like stat
+			{ name: "realDir", isDir: true },
+		]);
+		expect(await opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-fixture/empty` })).toEqual([]);
+		await expect(opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-fixture/missing` })).rejects.toThrow();
+		const fileErr = await opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-fixture/file.txt` }).catch((e: unknown) => e);
+		expect(fileErr).toBeInstanceOf(Error);
+		expect((fileErr as { code?: unknown }).code).toBe("not_a_directory");
+	});
+
+	e2eTest("readdir: an actually oversized directory yields one clean bad_request cap error and the tunnel survives", async () => {
+		await ensureReady();
+		// 6000 entries with ~197-byte names serialize to well over the
+		// 1 MiB frame cap — the same shape the Rust dispatch test pins.
+		await execCollect(
+			PRIMARY,
+			`rm -rf "$HOME/readdir-oversize" && mkdir -p "$HOME/readdir-oversize" && pad=$(printf 'x%.0s' $(seq 1 190)); for i in $(seq 1 6000); do printf -v n '%06d' "$i"; touch "$HOME/readdir-oversize/$n-$pad"; done`,
+		);
+		const home = (await execCollect(PRIMARY, "printf '%s' \"$HOME\"")).trim();
+		const dir = `${home}/readdir-oversize`;
+		expect(Number((await execCollect(PRIMARY, `find "${dir}" -maxdepth 1 -type f | wc -l`)).trim())).toBe(6000);
+		const err = await opsFor(PRIMARY).readdir({ kind: "remote", path: dir }).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(Error);
+		expect((err as Error).message).toContain("readdir response exceeds the 1048576-byte frame cap");
+		expect((err as { code?: unknown }).code).toBe("bad_request");
+		// The client saw only the small cap error — no oversized result
+		// frame reached it — and the same tunnel keeps serving: ready
+		// state (the internal ping gate), a cwd op, a small readdir, and
+		// the agent's version line over exec.
+		expect(tunnelStates().find((s) => s.name === PRIMARY)?.state).toBe("ready");
+		expect(tunnelStates().find((s) => s.name === PRIMARY)?.version).toBe(AGENT_VERSION);
+		expect(typeof (await opsFor(PRIMARY).cwd())).toBe("string");
+		await execCollect(PRIMARY, `mkdir -p "$HOME/readdir-small" && printf 'x\\n' > "$HOME/readdir-small/only.txt"`);
+		expect(await opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-small` })).toEqual([{ name: "only.txt", isDir: false }]);
+		expect((await execCollect(PRIMARY, `"$HOME/.pi-remote/bin/pi-remote-agent" --version`)).trim()).toBe(EXPECTED_VERSION_LINE);
+	});
+
 
 	// Last on purpose: the refusal marks every tunnel "refused" in the state
 	// machine and blocks opsFor until lifted — the afterAll reset (and the
@@ -540,4 +588,29 @@ live("serve ops over a real sshd tunnel", () => {
 			{ name: "undo_last_edit", winner: incumbent },
 		]);
 });
+	e2eTest("self-check refusal: a present foreign ls winner refuses the mode, naming the incumbent", async () => {
+		await ensureReady();
+		const incumbent = "/fake/incumbent/opensec-pi-fff/index.ts";
+		const doctored: ToolInfoLike[] = OWNED_NAMES.map((name) =>
+			name === "ls"
+				? { name, description: "list (someone else's)", sourceInfo: { path: incumbent } }
+				: { name, description: `routed tool ${SENTINEL}`, sourceInfo: { path: "agent/extensions/pi-remote/index.ts" } },
+		);
+		const report = selfCheck(doctored);
+		expect(report.ok).toBe(false);
+		// Only the PRESENT foreign winner is reported — absent names are
+		// non-fatal, so a foreign `ls` alone is exactly one missing entry.
+		expect(report.missing).toEqual([{ name: "ls", winner: incumbent }]);
+		const reason = `every routed call will throw — ls: ${incumbent}`;
+		setRefusal(reason);
+		try {
+			expect(isRemoteActive()).toBe(false);
+			expect(() => opsFor(PRIMARY)).toThrow(/remote mode refused/);
+			expect(() => opsFor(PRIMARY)).toThrow(incumbent);
+		} finally {
+			setRefusal(undefined);
+		}
+		expect(isRemoteActive()).toBe(true);
+	});
+
 });

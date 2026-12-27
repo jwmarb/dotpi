@@ -29,8 +29,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
-
-import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { AGENT_VERSION, EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
 import { resetEnvForTesting, setEnv } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
@@ -177,7 +176,7 @@ async function bringUp(opts: { cwdRefuse?: boolean; refuseReplay?: string; seedC
 					const frame = JSON.parse(line) as { id: number; op?: string; set?: string };
 					child.stdin.written.push(Buffer.from(b as Uint8Array)); // the record: the hook IS the write
 					if (frame.op === "ping") {
-						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
+						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
 					} else if (frame.op === "cwd") {
 						if (frame.set !== undefined) {
 							if (cwdRefuse || frame.set === refuseReplay) {

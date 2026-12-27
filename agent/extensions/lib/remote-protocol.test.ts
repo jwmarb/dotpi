@@ -14,6 +14,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
 	AGENT_VERSION,
+	EXPECTED_VERSION_LINE,
 	EXEC_RESULT_CODES,
 	FrameError,
 	MAX_DATA_BYTES,
@@ -27,10 +28,15 @@ import {
 	decodeB64,
 	encodeB64,
 	encodeFrame,
+	decodeFrame,
 	exitCodeForSignal,
-	type RemoteOps,
 	signalNameFromNumber,
 	type Frame,
+	type LsPath,
+	type ReaddirEntry,
+	type RemoteOps,
+	type RequestFrame,
+	type ResultFrame,
 } from "./remote-protocol.js";
 
 describe("frame round-trips", () => {
@@ -55,7 +61,8 @@ describe("frame round-trips", () => {
 				limit: 100,
 			},
 		{ id: 9, op: "find", pattern: "*.ts", path: "/srv/a", limit: 10 },
-		{ id: 12, op: "cwd" },
+		{ id: 11, op: "readdir", path: "/srv/a" },
+		{ id: 11, type: "result", entries: [{ name: "dir", isDir: true }, { name: "file", isDir: false }] },
 		{ id: 13, op: "cwd", set: "/srv/b" },
 			{ id: 2, type: "cancel" },
 			{ id: 2, type: "data", stream: "stdout", data: "aGk=\n" },
@@ -183,8 +190,8 @@ describe("shared constants", () => {
 	});
 
 	test("the wire constants match Task 2 by value", () => {
-		expect(PROTOCOL_VERSION).toBe(3);
-		expect(AGENT_VERSION).toBe("0.3.0");
+		expect(PROTOCOL_VERSION).toBe(4);
+		expect(AGENT_VERSION).toBe("0.4.0");
 		expect(MAX_FRAME_BYTES).toBe(1048576);
 		expect(MAX_DATA_BYTES).toBe(65536);
 		expect(MAX_INFLIGHT).toBe(32);
@@ -232,4 +239,39 @@ describe("shared constants", () => {
 		expect(typeof req.onStderr).toBe("function");
 		const without: Parameters<RemoteOps["exec"]>[0] = { command: "x", cwd: "/x", onData: () => {} };
 		expect(without.onStderr).toBeUndefined();
+	});
+
+	test("readdir is a protocol-4 request whose result carries entries", () => {
+		const req: RequestFrame = { id: 11, op: "readdir", path: "/srv/a" };
+		const res: ResultFrame = {
+			id: 11,
+			type: "result",
+			entries: [
+				{ name: "dir", isDir: true },
+				{ name: "file", isDir: false },
+			],
+		};
+		const entries: ReaddirEntry[] = res.entries as ReaddirEntry[];
+		const local: LsPath = { kind: "local", path: "/home/joe/.pi" };
+		const remote: LsPath = { kind: "remote", path: "/srv/a/.pi" };
+		expect(entries).toEqual([
+			{ name: "dir", isDir: true },
+			{ name: "file", isDir: false },
+		]);
+		expect(local).toEqual({ kind: "local", path: "/home/joe/.pi" });
+		expect(remote).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+		expect(encodeFrame(req)).toBe(JSON.stringify(req) + "\n");
+		expect(decodeFrame(Buffer.from(encodeFrame(res).slice(0, -1), "utf8"))).toEqual(res);
+		const reader = createFrameReader();
+		expect(reader(Buffer.from(encodeFrame(req) + encodeFrame(res), "utf8"))).toEqual([req, res]);
+	});
+
+	test("RemoteOps.readdir consumes a classified LsPath and returns entries", () => {
+		const readdir: RemoteOps["readdir"] = async (p: LsPath): Promise<ReaddirEntry[]> =>
+			p.kind === "local" ? [{ name: "dir", isDir: true }] : [{ name: "file", isDir: false }];
+		expect(typeof readdir).toBe("function");
+	});
+
+	test("EXPECTED_VERSION_LINE is the protocol-4 agent line", () => {
+		expect(EXPECTED_VERSION_LINE).toBe("pi-remote-agent 0.4.0 (protocol 4)");
 	});

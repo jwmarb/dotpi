@@ -1,6 +1,6 @@
-# pi-remote — routed `bash`/`write`/`grep`/`find` with a `host` parameter, the Rust wire agent, and the Docker-sshd e2e
+# pi-remote — routed `bash`/`write`/`grep`/`find`/`ls` with a `host` parameter, the Rust wire agent, and the Docker-sshd e2e
 
-The extension half of pi-remote: `index.ts` re-registers the built-in `bash`, `write`, `grep` and `find`
+The extension half of pi-remote: `index.ts` re-registers the built-in `bash`, `write`, `grep`, `find` and `ls`
 with an optional `host` parameter and routes every call by the CURRENT ENVIRONMENT (`../lib/remote-env.ts`) —
 a remote environment through the per-host tunnels (`../lib/remote-tunnel.ts`, the single policy gate, no silent
 local fallback), a local environment through pi's built-in local ops. The shared library (`remote-env.ts`,
@@ -13,23 +13,24 @@ local fallback), a local environment through pi's built-in local ops. The shared
 
 | Question | Answer |
 |---|---|
-| Extension entry + lifecycle | `index.ts:819` factory; config read once at import (`:111`); inert path `:836`; tools registered `:844-847`; handlers `session_start` `:843`, `before_agent_start` `:887`, `user_bash` `:924`, `session_shutdown` `:930` (a report-only `session_start` at `:828` is the malformed-config branch) |
-| Tool registrars | `registerBash` `index.ts:472`, `registerWrite` `:506`, `registerGrep` `:531`, `registerFind` `:623` |
+| Extension entry + lifecycle | `index.ts:864` factory; config read once at import (`:114`); inert path `:877`; tools registered `:881-885` (including `ls`); handlers `session_start` `:889`, `before_agent_start` `:933`, `user_bash` `:970`, `session_shutdown` `:976` (a report-only `session_start` at `:873` is the malformed-config branch) |
+| Tool registrars | `registerBash` `index.ts:475`, `registerWrite` `:509`, `registerGrep` `:534`, `registerFind` `:626`, `registerLs` `:674` — pure `ls.ts` formatter `formatLsEntries` (no I/O, no ops adapter) |
 | Env switch + self-check | `switchEnvironment` `index.ts:697`, `applyActiveSet` `:269`, `runSelfCheck` `:456`; `set_environment` / `/remote-env` registered `:848-849`; `OWNED_HERE` `:241`, `OWNED_SEARCH_NAMES` `:244` |
 | Local helpers | `remote-exec.ts` (`execRemoteHome`, `remoteExecCwd`), `autocomplete.ts` (`wrapRemoteAutocompleteProvider`, `hasAtPrefix`) |
-| Rust agent | `rust/src/` — `main.rs:18` `main`, `serve` `:115`; modules `codec.rs`, `cwd.rs`, `dispatch.rs`, `exec.rs`, `fs.rs`, `search.rs`. `PROTOCOL_VERSION` 3 (`codec.rs:27`), `AGENT_VERSION` `"0.3.0"` (`:35`), `KNOWN_OPS` 11 ops (`:58`), mirrored in `../lib/remote-protocol.ts` |
-| e2e harness | `e2e/run.sh` (five Docker sshd hosts on ports 2222–2226, last a password host), `e2e/*.test.ts`, `e2e/sshd.Dockerfile`, `e2e/README.md` |
+| Rust agent | `rust/src/` — `main.rs:18` `main`, `serve` `:116`; modules `codec.rs`, `cwd.rs`, `dispatch.rs`, `exec.rs`, `fs.rs`, `search.rs`. `PROTOCOL_VERSION` 4 (`codec.rs:27`), `AGENT_VERSION` `"0.4.0"` (`:35`), `KNOWN_OPS` 12 ops (`:58`, including `readdir`), mirrored in `../lib/remote-protocol.ts` |
+| e2e harness | `e2e/run.sh` (five Docker sshd hosts on ports 2222–2226, last a password host), `e2e/*.test.ts`, `e2e/sshd.Dockerfile`, `e2e/README.md` — including `ls` over real tunnels (`e2e/env.test.ts`: remote-absolute/local-display/`ctx.cwd`, empty/missing/file, limit/truncation), classified `readdir` metadata, oversized-response tunnel survival, and the present-foreign-`ls` self-check refusal (`e2e/serve.test.ts`), and remote `.pi`/`agent` classification (`e2e/policy.test.ts`) |
 
 ## CONVENTIONS (local)
 
-- **Ownership sentinel + self-check.** Every routed description carries `SENTINEL`; the check re-runs on `session_start` AND every `before_agent_start`. An incumbent winning a routed name refuses the mode loudly, naming each source path (the edit trio included); a passing re-check lifts the refusal.
+- **Ownership sentinel + self-check.** Every routed description carries `SENTINEL`; the check re-runs on `session_start` AND every `before_agent_start`. An incumbent winning a routed name refuses the mode loudly, naming each source path (the edit trio included); a passing re-check lifts the refusal. A name absent from the `getAllTools()` winner rows is ignored (a filtered result may omit it) — only a present winner lacking `SENTINEL` is reported.
+- **Classified `ls`.** `registerLs` classifies with the pure `resolveLsPath` (`../lib/remote-config.ts`) into an `LsPath` before any read: explicit local config roots (`agentDir`, project `.pi`) win first, then containment in the live remote cwd (sent unchanged), then the `localCwd` display mapping via `mapPath`; relative paths join in the namespace `ctx.cwd` selects (absent ⇒ live remote cwd), and `~` expands against the remote home only. A joined remote path is never rerun through `mapPath` or the local-config check, and a `..` escaping the live remote cwd or a local exception root is a loud error. `RemoteOps.readdir` matches the classified `LsPath` kind directly — a remote path rides one `readdir` frame unchanged, a local exception reads locally — with no per-entry remote stats.
 - **Routing.** Every routed call resolves `params.host ?? currentEnvHost()`; `host` is a one-call override that never moves the environment; a down/refused tunnel throws, never falls back locally.
 - **Environment axis.** `local` is the unconditional default (no settings key); the switch is gated on tunnel readiness (`opsFor(name).cwd()`), republishes `PI_REMOTE_ENV`/`PI_REMOTE_CWD` and the states file, and is announced via `SESSION_ENV_EVENT` (the `sessions` extension tags the live session). Descendants inherit via `PI_REMOTE_ENV`, validated at `initEnv`. `/remote-env user@host [path]` defaults the omitted path to the remote user's home.
 - **Search mandate.** In a remote environment the fff search family is deactivated via `pi.setActiveTools` (on `pi`, never on `ctx`); in a local environment the saved set is restored — only what pi-remote itself pruned (a sibling's `session_start` pruning always lands before the capture).
 - **Cwd lifetime.** The agent's cwd is process memory (`AgentCwd(Mutex<PathBuf>)`, `cwd.rs:21-33`) and dies with the agent; reconnect replays the extension's mirror (`HostTunnel.cwd`), descendants seed from `PI_REMOTE_CWD`. `trackCwd` reads the command text: last `cd` wins, `cd -`/`$VAR`/subshell untracked + notice.
 - **Reconnect is transport-only and endpoint-only.** Auth / host-key / protocol / build failures stay `down` with no timer; `failTunnel` rejects pending ops and nothing is replayed (callers re-issue). Timers and in-flight installs are generation-owned; a stale `ControlPath` is unlinked only after two explicit `not_running` checks (tri-state via `ssh -O check`); no `ssh -N` master and nothing kills the shared ControlMaster (`ControlPersist=1800`). Backoff 1 s doubling to 30 s, reset on a successful `ping`.
 - **Lazy install.** The musl binary is built only when the version probe mismatches (a matching remote is adopted); a host that cannot build gets the remedy message, never a raw `spawn cargo ENOENT`. Windows OpenSSH mux noise (`mux_client_request_session: read from master failed`) is confirmed with `ssh -O check`.
-- **Payloads + blocking work.** A file over the single-frame cap rides `data` frames (C1); blocking fs/search runs on `spawn_blocking` (W10); `opFrame` defaults a 120 s op timeout and `grep`/`find` send a wire `cancel` frame on abort (W11); `write_file` writes atomically via a `create_new` temp.
+- **Payloads + blocking work.** A file over the single-frame cap rides `data` frames (C1); blocking fs/search runs on `spawn_blocking` (W10); `opFrame` defaults a 120 s op timeout and `grep`/`find` send a wire `cancel` frame on abort (W11); `write_file` writes atomically via a `create_new` temp. `readdir` is the bounded-response exception: `respond_bounded` serializes the actual frame and sends it only when the complete encoded buffer fits `MAX_FRAME_BYTES` (1 MiB); an over-cap result or error is replaced by one fixed-size `bad_request` frame (`readdir response exceeds the 1048576-byte frame cap`) — never a partial or oversized frame — and the tunnel survives it.
 - **Subagent policy.** Children are separate pi processes that inherit remote mode and hold their own tunnels (machine-scoped ControlMaster, hashed on the ssh target); a child inherits the orchestrator's cwd via `PI_REMOTE_CWD`. `remoteAgent` belongs per project (`.pi/settings.json`) — a global key would drag local-only sessions into remote mode. Agents needing local execution (Docker `verifier`, `git-hooks`, `changed-files`) belong in local-mode sessions.
 - **Visible env.** The `[env …]` line (`stampEnvLine`) rides every routed result; the footer carries the `env:` token; `dynamic-prompt.ts` renders the `## Environment` section (pi-remote writes `remote_agents` only for a plain pi install). `user_bash` rides the current environment (local returns `undefined`).
 
@@ -43,7 +44,7 @@ PATH="$HOME/.cargo/bin:$PATH" cargo build --release --target x86_64-unknown-linu
 cd agent/extensions/pi-remote && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json
 ```
 
-- `rust/Cargo.toml` says `version = "0.1.0"` while the wire `AGENT_VERSION` is `"0.3.0"` (`codec.rs:35`) — the wire constant is the source of truth.
+- `rust/Cargo.toml` says `version = "0.1.0"` while the wire `AGENT_VERSION` is `"0.4.0"` (`codec.rs:35`) — the wire constant is the source of truth.
 - `tsconfig.json` has `include: ["index.ts"]` and `typeRoots: ["../subagent-herdr/node_modules/@types"]`: `remote-exec.ts`, `autocomplete.ts` and the tests are not typechecked by this scope.
 - `e2e/run.sh` is POSIX-only (pgrep/pkill, socket cleanup); it does not run on Windows.
 

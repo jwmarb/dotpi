@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
-import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, type Frame } from "../lib/remote-protocol.js";
+import { AGENT_VERSION, EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, type Frame } from "../lib/remote-protocol.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
 import { OWNED_NAMES, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting, setEnv } from "../lib/remote-env.js";
@@ -169,7 +169,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; throwOnAdd?: b
 						const frame = JSON.parse(line) as { id: number; op?: string; set?: string };
 						child.stdin.written.push(Buffer.from(b as Uint8Array));
 						if (frame.op === "ping") {
-							reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
+							reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 } as Frame);
 						} else if (frame.op === "cwd") {
 							reply(child, { id: frame.id, type: "result", cwd: frame.set ?? "/srv/a" } as Frame);
 						}

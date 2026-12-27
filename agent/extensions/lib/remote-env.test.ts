@@ -157,6 +157,7 @@ describe("the display text", () => {
 		const local = envPromptSection(CFG, LOCAL_ENV, {});
 		expect(local.startsWith("Current environment: LOCAL machine (/work/repo)")).toBe(true);
 		expect(local).toContain("run on this machine");
+		expect(local).toContain("bash, write, grep, find, ls, read");
 		expect(local).toContain("`host=`");
 		expect(local).toContain("never moves the environment");
 		expect(local).toContain("`set_environment`");
@@ -174,6 +175,7 @@ describe("the display text", () => {
 		const remote = envPromptSection(CFG, "dev", { dev: "/srv/a" });
 		expect(remote.startsWith("Current environment: REMOTE dev (u@dev:/srv/a)")).toBe(true);
 		expect(remote).toContain("route to dev");
+		expect(remote).toContain("bash, write, grep, find, ls, read");
 	});
 
 	test("statusEnvToken: the status line's prefix, one per environment", () => {

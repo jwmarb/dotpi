@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
-import { EXPECTED_VERSION_LINE, encodeB64 } from "./remote-protocol.js";
+import { AGENT_VERSION, EXPECTED_VERSION_LINE, PROTOCOL_VERSION, encodeB64 } from "./remote-protocol.js";
 import { REMOTE_BINARY } from "./remote-config.js";
 import { currentEnv, resetEnvForTesting, setEnv } from "./remote-env.js";
 import { setTunnelDepsForTesting, startAll, stopAll } from "./remote-tunnel.js";
@@ -1089,7 +1089,7 @@ function remoteTestEnv(): RemoteEnv {
 					if (!line) continue;
 					const frame = JSON.parse(line) as { id: number; op?: string };
 					if (frame.op === "ping") {
-						replyTo(child, { id: frame.id, type: "result", protocol: 3, version: "0.3.0", user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
+						replyTo(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", home: "/home/u", cwd: "/srv/a", pid: 77 });
 					} else if (frame.op === "cwd") {
 						// The cwd op auto-answers like the ping (T5): a get answers the
 						// fake's cwd, a set echoes it — the install must not hang on it.

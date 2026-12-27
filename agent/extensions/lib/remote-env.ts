@@ -177,9 +177,9 @@ export function envPromptSection(
 ): string {
 	const body =
 		env === LOCAL_ENV
-			? "bash, write, grep, find, read, edit, undo_last_edit and on_halt run on this machine. " +
+			? "bash, write, grep, find, ls, read, edit, undo_last_edit and on_halt run on this machine. " +
 			  "A remote host's filesystem is unreachable from here except through a one-call `host=` override — which never moves the environment."
-			: `bash, write, grep, find, read, edit, undo_last_edit and on_halt route to ${env}; paths resolve against its live cwd. ` +
+			: `bash, write, grep, find, ls, read, edit, undo_last_edit and on_halt route to ${env}; paths resolve against its live cwd. ` +
 			  "This machine's filesystem is unreachable except for pi's own config (the agent dir and the project `.pi`) and a one-call `host=` override — which never moves the environment.";
 	const lines = [
 		envHeadline(cfg, env, cwds, notices),

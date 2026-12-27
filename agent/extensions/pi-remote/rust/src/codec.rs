@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 /// Protocol version this agent speaks (Task 6 mirrors it as `PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Inbound line cap, in bytes.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 /// Raw bytes per outbound data frame, in bytes.
@@ -32,7 +32,7 @@ pub const MAX_DATA_BYTES: usize = 1 << 16;
 /// Concurrent in-flight operations the agent bounds at once.
 pub const MAX_INFLIGHT: usize = 32;
 /// Agent version, reported by `ping` and `--version`.
-pub const AGENT_VERSION: &str = "0.3.0";
+pub const AGENT_VERSION: &str = "0.4.0";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -55,7 +55,7 @@ pub enum Frame {
 
 /// The ops this agent implements; `decode_line` routes anything else to
 /// [`Frame::UnknownRequest`] (keeping the id for the error reply).
-const KNOWN_OPS: [&str; 11] = [
+const KNOWN_OPS: [&str; 12] = [
     "ping",
     "cwd",
     "exec",
@@ -67,6 +67,7 @@ const KNOWN_OPS: [&str; 11] = [
     "grep",
     "find",
     "stat",
+    "readdir",
 ];
 
 /// Inbound request, tagged by `op` (wire table, Task 2).
@@ -140,6 +141,8 @@ pub enum Request {
         path: String,
         limit: u32,
     },
+    #[serde(rename = "readdir")]
+    Readdir { id: u64, path: String },
 }
 
 /// Inbound control frame, tagged by `type`.
@@ -209,6 +212,15 @@ pub struct ResultFrame {
     pub body: ResultBody,
 }
 
+/// One `readdir` entry: the bare name plus whether its metadata (symlinks
+/// followed, like `stat`) says directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReaddirEntry {
+    pub name: String,
+    #[serde(rename = "isDir")]
+    pub is_dir: bool,
+}
+
 /// The op-specific fields of a `result` frame (wire table, Task 2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -239,6 +251,11 @@ pub enum ResultBody {
     },
     Access {
         ok: bool,
+    },
+    /// Declared before `Mime` — an untagged `Mime` (all fields optional)
+    /// would otherwise swallow the frame, like `Cwd` above.
+    Readdir {
+        entries: Vec<ReaddirEntry>,
     },
     Mime {
         mime: Option<String>,
@@ -715,13 +732,73 @@ mod tests {
     }
 
     #[test]
+    fn readdir_request_roundtrips_with_the_readdir_op_tag() {
+        let frame = Frame::Request(Request::Readdir {
+            id: 12,
+            path: "/srv/app".to_string(),
+        });
+        let line = encode_line(&frame);
+        let text = String::from_utf8_lossy(&line).to_string();
+        assert!(
+            text.contains("\"op\":\"readdir\""),
+            "request must carry the readdir op tag, got: {text}"
+        );
+        assert!(
+            !text.contains("\"type\""),
+            "requests must not carry a type tag, got: {text}"
+        );
+        assert_eq!(decode_line(&line).unwrap(), frame);
+        assert_eq!(decode_line(&line[..line.len() - 1]).unwrap(), frame);
+    }
+
+    #[test]
+    fn readdir_result_roundtrips_entries_with_is_dir_renamed_is_dir() {
+        let frame = Frame::Response(Response::Result(ResultFrame {
+            id: 12,
+            body: ResultBody::Readdir {
+                entries: vec![
+                    ReaddirEntry {
+                        name: "dir".to_string(),
+                        is_dir: true,
+                    },
+                    ReaddirEntry {
+                        name: "file".to_string(),
+                        is_dir: false,
+                    },
+                ],
+            },
+        }));
+        let line = encode_line(&frame);
+        let text = String::from_utf8_lossy(&line).to_string();
+        assert!(
+            text.contains("\"isDir\":true"),
+            "is_dir must serialize as isDir, got: {text}"
+        );
+        assert!(
+            text.contains("\"isDir\":false"),
+            "is_dir must serialize as isDir, got: {text}"
+        );
+        assert!(
+            !text.contains("is_dir"),
+            "wire must use isDir only, got: {text}"
+        );
+        assert_eq!(decode_line(&line).unwrap(), frame);
+        // Decoding a wire literal with isDir round-trips back to the same frame.
+        let decoded = decode_line(
+            b"{\"id\":12,\"type\":\"result\",\"entries\":[{\"name\":\"dir\",\"isDir\":true},{\"name\":\"file\",\"isDir\":false}]}",
+        )
+        .unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
     fn wire_constants_match_the_shared_contract() {
         // Task 6 mirrors these by value; pin them here so a silent change
         // breaks the build instead of the wire.
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert_eq!(MAX_FRAME_BYTES, 1_048_576);
         assert_eq!(MAX_DATA_BYTES, 65_536);
         assert_eq!(MAX_INFLIGHT, 32);
-        assert_eq!(AGENT_VERSION, "0.3.0");
+        assert_eq!(AGENT_VERSION, "0.4.0");
     }
 }

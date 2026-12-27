@@ -22,7 +22,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, execSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 
@@ -114,7 +114,7 @@ live("the environment axis over real tunnels", () => {
 		await ensureReady();
 		const tools: Record<string, unknown>[] = [];
 		const commands = new Map<string, { description: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
-		const active = { list: ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind"] };
+		const active = { list: ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "ls"] };
 		const api = new Proxy({} as Record<string, unknown>, {
 			get(_target, prop: string) {
 				if (prop === "registerTool") {
@@ -141,10 +141,12 @@ live("the environment axis over real tunnels", () => {
 		return { tools, commands, active };
 	}
 
-	/** The tool-call ctx the built-ins need (resolveSpawnContext reads sessionManager). */
-	function toolCtx(): Record<string, unknown> {
+	/** The tool-call ctx the built-ins need (resolveSpawnContext reads sessionManager).
+	 *  `cwd` overrides the session cwd (projectDir by default) — the `ls` pins
+	 *  pass a remote cwd to prove `ctx.cwd` selects the remote base. */
+	function toolCtx(cwd?: string): Record<string, unknown> {
 		return {
-			cwd: projectDir,
+			cwd: cwd ?? projectDir,
 			sessionManager: { getSessionId: () => "e2e-env", getSessionFile: () => undefined },
 			ui: { notify: () => {}, setStatus: () => {} },
 		};
@@ -155,11 +157,16 @@ live("the environment axis over real tunnels", () => {
 		return (content ?? []).map((c) => c.text ?? "").join("\n");
 	}
 
-	async function callTool(h: Harness, name: string, params: Record<string, unknown>): Promise<string> {
+	/** The full tool result (content + details) — the `ls` pins read `details`
+	 *  (entryLimitReached / truncation), which the text wrapper drops. */
+	async function callToolResult(h: Harness, name: string, params: Record<string, unknown>, cwd?: string): Promise<unknown> {
 		const tool = h.tools.find((t) => t.name === name);
 		if (!tool) throw new Error(`tool "${name}" not registered (captured: ${h.tools.map((t) => String(t.name)).join(", ")})`);
-		const result = await (tool.execute as (...args: unknown[]) => Promise<unknown>)("call-1", params, undefined, undefined, toolCtx());
-		return textOf(result);
+		return (tool.execute as (...args: unknown[]) => Promise<unknown>)("call-1", params, undefined, undefined, toolCtx(cwd));
+	}
+
+	async function callTool(h: Harness, name: string, params: Record<string, unknown>, cwd?: string): Promise<string> {
+		return textOf(await callToolResult(h, name, params, cwd));
 	}
 
 	e2eTest("(i) no switch: the session is local; bash runs uname -n on THIS machine", async () => {
@@ -245,4 +252,91 @@ live("the environment axis over real tunnels", () => {
 		const after = readMergedTunnelStates(dir, { alive: (pid) => pid === process.pid });
 		expect(after.find((r) => r.name === DEV)?.here).toBe(false);
 	});
+	const LS_REMOTE_DIR = "/srv/e2e-dev/ls-fixture";
+
+	/** Run a remote command on dev, requiring exit 0; returns its output. */
+	async function execDev(command: string): Promise<string> {
+		let out = "";
+		const result = await opsFor(DEV).exec({ command, cwd: ".", onData: (b) => void (out += b.toString("utf8")) });
+		if (result.exitCode !== 0) throw new Error(`dev exec "${command}" exited ${result.exitCode}:\n${out}`);
+		return out;
+	}
+
+	/**
+	 * A remote fixture with entries no local file shares, plus local-only
+	 * counterparts at localCwd: a listing that leaked locally (or mapped
+	 * through the local `.pi` exception) would show the local names instead.
+	 * The dev tunnel's cwd is left at the fixture dir.
+	 */
+	async function setupLsFixture(): Promise<void> {
+		await execDev(
+			`mkdir -p ${LS_REMOTE_DIR}/RemoteDir ${LS_REMOTE_DIR}/empty && printf 'remote\\n' > ${LS_REMOTE_DIR}/remote-only.txt && printf 'remote\\n' > ${LS_REMOTE_DIR}/.remote-hidden && printf 'remote\\n' > ${LS_REMOTE_DIR}/zeta.txt`,
+		);
+		mkdirSync(path.join(projectDir, "LocalDir"), { recursive: true });
+		writeFileSync(path.join(projectDir, "local-only.txt"), "local\n");
+		writeFileSync(path.join(projectDir, ".local-hidden"), "local\n");
+		await opsFor(DEV).setCwd(LS_REMOTE_DIR);
+	}
+
+	type LsDetails = { entryLimitReached?: number; truncation?: { truncated?: boolean } };
+	function detailsOf(result: unknown): LsDetails | undefined {
+		return (result as { details?: LsDetails }).details;
+	}
+
+	/** The fixture's sorted remote listing, stamped, with no local leakage. */
+	function expectRemoteLs(result: unknown): void {
+		const text = textOf(result);
+		expect(text.startsWith(".remote-hidden\nempty/\nremote-only.txt\nRemoteDir/\nzeta.txt")).toBe(true);
+		expect(text).toContain(`[env ${DEV}`);
+		expect(text).not.toContain("local-only");
+		expect(text).not.toContain("LocalDir");
+		expect(text).not.toContain(".local-hidden");
+		expect(detailsOf(result)).toBeUndefined();
+	}
+
+	e2eTest("(vii) ls over a real tunnel: remote-absolute, local-display and ctx.cwd list the same remote-only entries", async () => {
+		localSlate();
+		const h = await bringUp();
+		await setupLsFixture();
+		// Remote-absolute: sent unchanged through the classified readdir.
+		expectRemoteLs(await callToolResult(h, "ls", { host: DEV, path: LS_REMOTE_DIR }));
+		// Local-display: projectDir (localCwd) maps into the live remote cwd.
+		expectRemoteLs(await callToolResult(h, "ls", { host: DEV, path: projectDir }));
+		// No path: the relative base is ctx.cwd, a remote absolute path.
+		expectRemoteLs(await callToolResult(h, "ls", { host: DEV }, LS_REMOTE_DIR));
+	});
+
+	e2eTest("(viii) ls over a real tunnel: empty directory, missing and file errors", async () => {
+		localSlate();
+		const h = await bringUp();
+		await setupLsFixture();
+		const empty = await callToolResult(h, "ls", { host: DEV, path: `${LS_REMOTE_DIR}/empty` });
+		expect(textOf(empty)).toContain("(empty directory)");
+		expect(textOf(empty)).toContain(`[env ${DEV}`);
+		expect(detailsOf(empty)).toBeUndefined();
+		await expect(callToolResult(h, "ls", { host: DEV, path: `${LS_REMOTE_DIR}/missing` })).rejects.toThrow(`Path not found: ${LS_REMOTE_DIR}/missing`);
+		await expect(callToolResult(h, "ls", { host: DEV, path: `${LS_REMOTE_DIR}/remote-only.txt` })).rejects.toThrow(`Not a directory: ${LS_REMOTE_DIR}/remote-only.txt`);
+	});
+
+	e2eTest("(ix) ls over a real tunnel: limit and byte-truncation details through the full tool result", async () => {
+		localSlate();
+		const h = await bringUp();
+		await setupLsFixture();
+		const limited = await callToolResult(h, "ls", { host: DEV, path: LS_REMOTE_DIR, limit: 2 });
+		expect(textOf(limited)).toContain(".remote-hidden\nempty/\n\n[2 entries limit reached. Use limit=4 for more]");
+		expect(textOf(limited)).toContain(`[env ${DEV}`);
+		expect(detailsOf(limited)?.entryLimitReached).toBe(2);
+		expect(detailsOf(limited)?.truncation).toBeUndefined();
+		// Truncation: 2000 long-named entries exceed DEFAULT_MAX_BYTES
+		// (50.0KB) only when the entry limit does not cap them first —
+		// pass a limit above the entry count.
+		await execDev(
+			`mkdir -p ${LS_REMOTE_DIR}/trunc && i=1; while [ "$i" -le 2000 ]; do touch "${LS_REMOTE_DIR}/trunc/entry-$i-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; i=$((i+1)); done`,
+		);
+		const truncated = await callToolResult(h, "ls", { host: DEV, path: `${LS_REMOTE_DIR}/trunc`, limit: 5000 });
+		expect(textOf(truncated)).toContain("[50.0KB limit reached]");
+		expect(detailsOf(truncated)?.truncation?.truncated).toBe(true);
+		expect(detailsOf(truncated)?.entryLimitReached).toBeUndefined();
+	});
+
 });

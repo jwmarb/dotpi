@@ -30,10 +30,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
 
-import { EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame } from "../lib/remote-protocol.js";
+import { AGENT_VERSION, EXPECTED_VERSION_LINE, PROTOCOL_VERSION, SENTINEL, encodeB64, type Frame, type ReaddirEntry } from "../lib/remote-protocol.js";
 import { readMergedTunnelStates } from "../lib/tunnel-states.js";
 import { REMOTE_BINARY } from "../lib/remote-config.js";
-import { opsFor, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
+import { opsFor, refusalReason, setRefusal, setTunnelDepsForTesting, startAll, stopAll, tunnelStates } from "../lib/remote-tunnel.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting } from "../lib/remote-env.js";
 import { OWNED_NAMES } from "../lib/remote-tunnel.js";
 import { SESSION_ENV_EVENT } from "../lib/session-env.js";
@@ -94,7 +94,16 @@ const fakeCtx = { ui: { notify: () => {}, setStatus: () => {} } };
 /** One registered tool as captured from the fake pi. */
 interface CapturedTool {
 	name: string;
+	description?: string;
+	parameters?: { properties?: Record<string, unknown> };
 	execute: (toolCallId: string, params: Record<string, unknown>, signal?: undefined, onUpdate?: undefined, ctx?: unknown) => Promise<unknown>;
+}
+
+/** One `getAllTools` row, as the self-check reads it. */
+interface FakeToolInfo {
+	name: string;
+	description: string;
+	sourceInfo: { path: string };
 }
 
 interface CapturedCommand {
@@ -117,6 +126,8 @@ interface Harness {
 	/** The stateful active set: pi.setActiveTools/getActiveTools over it. */
 	active: { list: string[] };
 	projDir: string;
+	/** The config agent dir (`PI_CODING_AGENT_DIR`) — the local-exception root for `ls`. */
+	agentDir: string;
 	/** The deps' states dir — the states file's home in this harness (W2's pin reads it). */
 	statesDir: string;
 	/** Every `pi.events.emit` the extension made, in order (the announce pin). */
@@ -134,7 +145,7 @@ let importCounter = 0;
  * → deps → startAll → the default export against a fake pi → session_start
  * (initEnv + the saved active-set capture) → wait for the restart's readiness.
  */
-async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: string | null; execHome?: string | "fail" } = {}): Promise<Harness> {
+async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: string | null; execHome?: string | "fail"; inheritedEnv?: string; getAllTools?: () => FakeToolInfo[]; activeTools?: string[] } = {}): Promise<Harness> {
 	const root = mkdtempSync(join(tmpdir(), "pi-remote-env-"));
 	const agentDir = join(root, "agent");
 	const projDir = join(root, "proj");
@@ -173,7 +184,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 					if (frame.op === "ping") {
 						// `pingHome: null` omits `home` from the ping, so no cached
 						// home exists and the `$HOME` exec fallback is exercised.
-						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: "0.3.0", user: "u", ...(opts.pingHome === null ? {} : { home: opts.pingHome ?? "/home/u" }), cwd: "/srv/a", pid: 77 } as Frame);
+						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", ...(opts.pingHome === null ? {} : { home: opts.pingHome ?? "/home/u" }), cwd: "/srv/a", pid: 77 } as Frame);
 					} else if (frame.op === "cwd") {
 						if (frame.set !== undefined) {
 							reply(child, { id: frame.id, type: "result", cwd: frame.set } as Frame);
@@ -203,12 +214,14 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		return child;
 	};
 
-	// Env hygiene: the unit process starts from a clean slot and no inherited
-	// PI_REMOTE_ENV — decision 1's "local first" is the premise of pin (i).
+	// Env hygiene: the unit process starts from a clean slot, and no inherited
+	// PI_REMOTE_ENV unless the caller supplies one — decision 1's "local
+	// first" is the premise of pin (i); `inheritedEnv` exercises the opposite.
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedRemoteCwd = process.env.PI_REMOTE_CWD;
 	const savedRemoteEnv = process.env.PI_REMOTE_ENV;
-	delete process.env.PI_REMOTE_ENV;
+	if (opts.inheritedEnv === undefined) delete process.env.PI_REMOTE_ENV;
+	else process.env.PI_REMOTE_ENV = opts.inheritedEnv;
 	delete process.env.PI_REMOTE_CWD;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	resetEnvForTesting();
@@ -223,7 +236,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 	const tools: CapturedTool[] = [];
 	const handlers = new Map<string, Handler>();
 	const commands = new Map<string, CapturedCommand>();
-	const active = { list: ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep"] };
+	const active = { list: [...(opts.activeTools ?? ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep"])] };
 	const emitted: Array<{ channel: string; data: unknown }> = [];
 	const listeners = new Map<string, Array<(data: unknown) => void>>();
 	// The fake event bus: emit records AND dispatches to the registered
@@ -262,7 +275,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		getActiveTools: () => [...active.list],
 		// The self-check reads the OWNER rows: every routed name must be present
 		// with the vendored sentinel, or the mode refuses.
-		getAllTools: () => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } })),
+		getAllTools: opts.getAllTools ?? (() => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } }))),
 		events,
 	});
 
@@ -279,6 +292,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		await stopAll().catch(() => {});
 		setTunnelDepsForTesting(undefined);
 		resetEnvForTesting();
+		setRefusal(undefined);
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 		if (savedRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
@@ -294,6 +308,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		commands,
 		active,
 		projDir,
+		agentDir,
 		statesDir,
 		emitted,
 		events,
@@ -324,6 +339,72 @@ async function runLocalTool(h: Harness, name: string, params: Record<string, unk
 		sessionManager: { getSessionId: () => "e2e-env", getSessionFile: () => undefined },
 	});
 	return textOf(result);
+}
+
+/** The `readdir` frames written to a host, in order. */
+function readdirFrames(h: Harness, host: "devhost" | "prodhost"): Array<{ id: number; path: string }> {
+	return writtenFrames(h.serveFor(host)).filter((x): x is { id: number; op: "readdir"; path: string } => "op" in x && x.op === "readdir").map((x) => ({ id: x.id, path: x.path }));
+}
+function readdirFramesOn(h: Harness, host: "devhost" | "prodhost"): number {
+	return readdirFrames(h, host).length;
+}
+function readdirFramePaths(h: Harness, host: "devhost" | "prodhost"): string[] {
+	return readdirFrames(h, host).map((f) => f.path);
+}
+function statFramesOn(h: Harness, host: "devhost" | "prodhost"): number {
+	return writtenFrames(h.serveFor(host)).filter((x) => "op" in x && x.op === "stat").length;
+}
+
+function lsCtx(h: Harness, ctxCwd?: string) {
+	return {
+		cwd: ctxCwd ?? h.projDir,
+		sessionManager: { getSessionId: () => "e2e-env", getSessionFile: () => undefined },
+	};
+}
+
+async function startLs(h: Harness, params: Record<string, unknown>, ctxCwd?: string): Promise<{ pending: Promise<unknown> }> {
+	const ls = h.tools.find((t) => t.name === "ls");
+	if (!ls) throw new Error("the ls tool was not registered");
+	const pending = ls.execute("call-ls", params, undefined, undefined, lsCtx(h, ctxCwd));
+	await tick();
+	// Wrap in an object: returning `pending` directly from an async
+	// function would adopt it, so `await startLs` would wait on the
+	// unanswered request instead of handing it back for replying.
+	return { pending };
+}
+
+function lastReaddirFrame(h: Harness, host: "devhost" | "prodhost"): { id: number; path: string } {
+	const frame = readdirFrames(h, host).at(-1);
+	if (!frame) throw new Error(`no readdir frame was written to ${host}`);
+	return frame;
+}
+
+/** Drive a remote `ls`, answering its one readdir frame with `entries`. */
+async function runLsRemote(h: Harness, host: "devhost" | "prodhost", params: Record<string, unknown>, entries: ReaddirEntry[], ctxCwd?: string): Promise<string> {
+	const { pending } = await startLs(h, params, ctxCwd);
+	reply(h.serveFor(host), { id: lastReaddirFrame(h, host).id, type: "result", entries } as Frame);
+	return textOf(await pending);
+}
+
+/** Drive a remote `ls`, answering its one readdir frame with an error frame. */
+async function runLsRemoteError(h: Harness, host: "devhost" | "prodhost", params: Record<string, unknown>, code: string, message: string, ctxCwd?: string): Promise<string> {
+	const { pending } = await startLs(h, params, ctxCwd);
+	reply(h.serveFor(host), { id: lastReaddirFrame(h, host).id, type: "error", code, message } as Frame);
+	return textOf(await pending);
+}
+
+/** Drive a remote `ls`, answering its one readdir frame with a malformed result. */
+async function runLsMalformed(h: Harness, host: "devhost" | "prodhost", params: Record<string, unknown>, bad: Record<string, unknown>, ctxCwd?: string): Promise<string> {
+	const { pending } = await startLs(h, params, ctxCwd);
+	reply(h.serveFor(host), { id: lastReaddirFrame(h, host).id, type: "result", ...bad } as Frame);
+	return textOf(await pending);
+}
+
+/** Drive `ls` directly (local branch or a local-exception decision: no readdir frame is answered). */
+async function runLsDirect(h: Harness, params: Record<string, unknown>, ctxCwd?: string): Promise<string> {
+	const ls = h.tools.find((t) => t.name === "ls");
+	if (!ls) throw new Error("the ls tool was not registered");
+	return textOf(await ls.execute("call-ls", params, undefined, undefined, lsCtx(h, ctxCwd)));
 }
 /** Drive one bash tool call; answer its exec frame on the named host; return the text. */
 async function runBash(
@@ -713,5 +794,194 @@ describe("the environment axis (step 6)", () => {
 		await setEnvironment(h, { environment: "local" });
 		const after = readMergedTunnelStates(h.statesDir, { alive: (pid) => pid === process.pid });
 		expect(after.find((r) => r.name === "devhost")?.here).toBe(false);
+	});
+});
+
+describe("ls routing (step 6)", () => {
+	test("exactly one ls definition carries the original path/limit plus host and a sentinel description", async () => {
+		const h = await bringUp();
+		const lsTools = h.tools.filter((t) => t.name === "ls");
+		expect(lsTools).toHaveLength(1);
+		const def = lsTools[0]!;
+		expect(def.description).toContain(SENTINEL);
+		expect(def.description).toContain("List directory contents");
+		const props = def.parameters?.properties ?? {};
+		expect(Object.keys(props).sort()).toEqual(["host", "limit", "path"]);
+		expect(JSON.stringify(props.host)).toContain("devhost");
+		expect(JSON.stringify(props.host)).toContain("prodhost");
+		expect(JSON.stringify(props.path)).toContain("Directory to list");
+		expect(JSON.stringify(props.limit)).toContain("Maximum number of entries");
+	});
+
+	test("local ls lists real local files and directories with a / suffix and [env local …], no tunnel frames", async () => {
+		const h = await bringUp();
+		mkdirSync(join(h.projDir, "adir"), { recursive: true });
+		writeFileSync(join(h.projDir, "afile.txt"), "x");
+		const out = await runLocalTool(h, "ls", {});
+		expect(out).toContain("adir/");
+		expect(out).toContain("afile.txt");
+		expect(out).toContain(`[env local ${h.projDir}`);
+		expect(readdirFramesOn(h, "devhost")).toBe(0);
+		expect(readdirFramesOn(h, "prodhost")).toBe(0);
+		expect(statFramesOn(h, "devhost")).toBe(0);
+		expect(statFramesOn(h, "prodhost")).toBe(0);
+	});
+
+	test("remote ls: absolute, local-display, and no-path ctx.cwd calls return the same sorted fixture, one readdir, zero stat", async () => {
+		const h = await bringUp();
+		await setEnvironment(h, { environment: "devhost" });
+		const entries: ReaddirEntry[] = [{ name: "zeta", isDir: false }, { name: "Alpha", isDir: false }, { name: "dir", isDir: true }];
+		const expected = "Alpha\ndir/\nzeta";
+		const absolute = await runLsRemote(h, "devhost", { path: "/srv/a" }, entries);
+		expect(absolute).toContain(expected);
+		expect(absolute).toContain("[env devhost");
+		expect(readdirFramePaths(h, "devhost")).toEqual(["/srv/a"]);
+		const localDisplay = await runLsRemote(h, "devhost", { path: h.projDir }, entries, h.projDir);
+		expect(localDisplay).toContain(expected);
+		expect(localDisplay).toContain("[env devhost");
+		expect(readdirFramePaths(h, "devhost")).toEqual(["/srv/a", "/srv/a"]);
+		const noPath = await runLsRemote(h, "devhost", {}, entries, "/srv/a");
+		expect(noPath).toContain(expected);
+		expect(noPath).toContain("[env devhost");
+		expect(readdirFramePaths(h, "devhost")).toEqual(["/srv/a", "/srv/a", "/srv/a"]);
+		expect(readdirFramesOn(h, "prodhost")).toBe(0);
+		expect(statFramesOn(h, "devhost")).toBe(0);
+		expect(statFramesOn(h, "prodhost")).toBe(0);
+	});
+
+	test("remote .pi/agent listings never read local config; an explicit local absolute .pi lists the local marker with no readdir wire", async () => {
+		const h = await bringUp();
+		mkdirSync(join(h.projDir, ".pi"), { recursive: true });
+		writeFileSync(join(h.projDir, ".pi", "local-only.txt"), "local");
+		writeFileSync(join(h.agentDir, "local-only.txt"), "local");
+		await setEnvironment(h, { environment: "devhost" });
+		const remoteRoot: ReaddirEntry[] = [{ name: "remote-root-only", isDir: false }, { name: "remote-root-dir", isDir: true }];
+		const remotePi: ReaddirEntry[] = [{ name: "remote-pi-only", isDir: false }, { name: "remote-pi-dir", isDir: true }];
+		const remoteAgent: ReaddirEntry[] = [{ name: "remote-agent-only", isDir: false }, { name: "remote-agent-dir", isDir: true }];
+		const root = await runLsRemote(h, "devhost", { path: "/srv/a" }, remoteRoot);
+		expect(root).toContain("remote-root-only");
+		expect(root).not.toContain("local-only");
+		const relativePi = await runLsRemote(h, "devhost", { path: ".pi" }, remotePi, "/srv/a");
+		expect(relativePi).toContain("remote-pi-only");
+		expect(relativePi).not.toContain("local-only");
+		const absolutePi = await runLsRemote(h, "devhost", { path: "/srv/a/.pi" }, remotePi);
+		expect(absolutePi).toContain("remote-pi-only");
+		expect(absolutePi).not.toContain("local-only");
+		const relativeAgent = await runLsRemote(h, "devhost", { path: "agent" }, remoteAgent, "/srv/a");
+		expect(relativeAgent).toContain("remote-agent-only");
+		expect(relativeAgent).not.toContain("local-only");
+		const absoluteAgent = await runLsRemote(h, "devhost", { path: "/srv/a/agent" }, remoteAgent);
+		expect(absoluteAgent).toContain("remote-agent-only");
+		expect(absoluteAgent).not.toContain("local-only");
+		expect(readdirFramePaths(h, "devhost")).toEqual(["/srv/a", "/srv/a/.pi", "/srv/a/.pi", "/srv/a/agent", "/srv/a/agent"]);
+		for (const p of readdirFramePaths(h, "devhost")) {
+			expect(p).not.toContain(h.projDir);
+			expect(p).not.toContain(h.agentDir);
+		}
+		const before = readdirFramesOn(h, "devhost");
+		const local = await runLsDirect(h, { host: "devhost", path: join(h.projDir, ".pi") });
+		expect(local).toContain("local-only.txt");
+		expect(local).not.toContain("remote-pi-only");
+		expect(readdirFramesOn(h, "devhost")).toBe(before);
+		expect(statFramesOn(h, "devhost")).toBe(0);
+	});
+
+	test("coded not_found/not_a_directory map to exact messages, remote and local", async () => {
+		const h = await bringUp();
+		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a/missing" }, "not_found", "no such directory")).rejects.toThrow("Path not found: /srv/a/missing");
+		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a/file" }, "not_a_directory", "not a directory")).rejects.toThrow("Not a directory: /srv/a/file");
+		mkdirSync(join(h.projDir, ".pi"), { recursive: true });
+		writeFileSync(join(h.projDir, ".pi", "file.txt"), "x");
+		await expect(runLsDirect(h, { host: "devhost", path: join(h.projDir, ".pi", "missing-subdir") })).rejects.toThrow(`Path not found: ${join(h.projDir, ".pi", "missing-subdir")}`);
+		await expect(runLsDirect(h, { host: "devhost", path: join(h.projDir, ".pi", "file.txt") })).rejects.toThrow(`Not a directory: ${join(h.projDir, ".pi", "file.txt")}`);
+	});
+
+	test("malformed, permission, bad_request, and tunnel boom rejections pass through unchanged", async () => {
+		const h = await bringUp();
+		await expect(runLsMalformed(h, "devhost", { host: "devhost", path: "/srv/a" }, { entries: "nope" })).rejects.toThrow("unexpected readdir result");
+		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a/secret" }, "permission", "permission denied: /srv/a/secret")).rejects.toThrow("permission denied: /srv/a/secret");
+		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a" }, "bad_request", "readdir response exceeds the 1048576-byte frame cap")).rejects.toThrow("readdir response exceeds the 1048576-byte frame cap");
+		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a" }, "internal", "tunnel boom")).rejects.toThrow("tunnel boom");
+	});
+});
+
+/** How many times `name` appears in the stateful active set. */
+function countActive(h: Harness, name: string): number {
+	return h.active.list.filter((n) => n === name).length;
+}
+
+describe("the filtered-child self-check and ls active-set (step 7)", () => {
+	test("the read-only librarian filter (bash only, sentinel winner) stays unrefused in an inherited devhost session, with ls still filtered out", async () => {
+		// The actual `tools:` line in agent/agents/librarian.md — reproduced
+		// here, without editing that file. `getAllTools` returns only the
+		// sentinel-bearing `bash` winner row: every other owned name is
+		// ABSENT from the filtered result, which the self-check ignores.
+		const h = await bringUp({
+			inheritedEnv: "devhost",
+			activeTools: ["bash", "read_skill", "subagent", "subagent_tasks"],
+			getAllTools: () => [{ name: "bash", description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } }],
+		});
+		// bringUp fired session_start once; fire both handlers explicitly:
+		// a second session_start reinstalls the tunnels, so wait for the
+		// readiness the bring-up itself waits for before the gate check.
+		h.handlers.get("session_start")?.({}, fakeCtx);
+		await waitReady(["devhost", "prodhost"]);
+		h.handlers.get("before_agent_start")?.({ systemPromptOptions: { sections: {} } }, fakeCtx);
+		expect(currentEnv()).toBe("devhost");
+		expect(refusalReason()).toBeUndefined();
+		expect(() => opsFor("devhost")).not.toThrow();
+		// The filtered active list still lacks ls — and gained nothing else.
+		expect(h.active.list).not.toContain("ls");
+		expect(h.active.list).toEqual(["bash", "read_skill", "subagent", "subagent_tasks"]);
+	});
+
+	test("remote pruning leaves an active ls in place, and local restoration does not duplicate it", async () => {
+		const withLs = ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep", "ls"];
+		const h = await bringUp({ activeTools: withLs });
+		expect(countActive(h, "ls")).toBe(1);
+		// Remote: the fff family is pruned, but ls is untouched — including
+		// under the every-turn before_agent_start re-assertion.
+		await setEnvironment(h, { environment: "devhost" });
+		expect(h.active.list).not.toContain("ffgrep");
+		expect(h.active.list).not.toContain("fffind");
+		expect(countActive(h, "ls")).toBe(1);
+		h.handlers.get("before_agent_start")?.({ systemPromptOptions: { sections: {} } }, fakeCtx);
+		expect(countActive(h, "ls")).toBe(1);
+		// Local: the saved search tools come back, and ls — already present —
+		// is not re-added from the saved set.
+		await setEnvironment(h, { environment: "local" });
+		expect(h.active.list).toContain("ffgrep");
+		expect(h.active.list).toContain("fffind");
+		expect(countActive(h, "ls")).toBe(1);
+	});
+
+	test("a remote/local round-trip leaves exactly one ls", async () => {
+		const withLs = ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep", "ls"];
+		const h = await bringUp({ activeTools: withLs });
+		for (let round = 0; round < 2; round++) {
+			await setEnvironment(h, { environment: "devhost" });
+			expect(countActive(h, "ls")).toBe(1);
+			await setEnvironment(h, { environment: "local" });
+			expect(countActive(h, "ls")).toBe(1);
+		}
+	});
+
+	test("a deliberately filtered list without ls remains without it through a remote/local round-trip", async () => {
+		const withLs = ["bash", "read", "edit", "todo", "grep", "find", "ffgrep", "fffind", "fff-multi-grep", "ls"];
+		const h = await bringUp({ activeTools: withLs });
+		expect(countActive(h, "ls")).toBe(1);
+		// Deliberately filter ls out mid-session (the W6b shape, for ls): the
+		// every-turn re-assertion must not resurrect it, and the local
+		// restoration — which re-adds only the pruned search names from the
+		// saved set — must not either.
+		h.active.list = h.active.list.filter((n) => n !== "ls");
+		h.handlers.get("before_agent_start")?.({ systemPromptOptions: { sections: {} } }, fakeCtx);
+		expect(countActive(h, "ls")).toBe(0);
+		await setEnvironment(h, { environment: "devhost" });
+		expect(countActive(h, "ls")).toBe(0);
+		await setEnvironment(h, { environment: "local" });
+		expect(countActive(h, "ls")).toBe(0);
+		h.handlers.get("before_agent_start")?.({ systemPromptOptions: { sections: {} } }, fakeCtx);
+		expect(countActive(h, "ls")).toBe(0);
 	});
 });

@@ -43,6 +43,7 @@ import {
 	createBashToolDefinition,
 	createFindToolDefinition,
 	createGrepToolDefinition,
+	createLsToolDefinition,
 	createWriteToolDefinition,
 	DEFAULT_MAX_BYTES,
 	formatSize,
@@ -76,6 +77,7 @@ import {
 	pruneLocalSearchTools,
 	restoreLocalSearchTools,
 	resolveHost,
+	resolveLsPath,
 	statusLineText,
 	trackCwd,
 	type RemoteConfig,
@@ -101,6 +103,7 @@ import {
 	type TunnelState,
 } from "../lib/remote-tunnel.js";
 import { execRemoteHome } from "./remote-exec.js";
+import { formatLsEntries } from "./ls.js";
 import { hasAtPrefix, wrapRemoteAutocompleteProvider } from "./autocomplete.js";
 import {
 	formatRemoteCwdForFooter,
@@ -668,6 +671,48 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 	});
 }
 
+function registerLs(pi: ExtensionAPI, config: RemoteConfig): void {
+	const src = createLsToolDefinition(config.localCwd);
+	const parameters = Type.Object({ ...src.parameters.properties, host: hostParameter() });
+	pi.registerTool({
+		...src,
+		description: remoteDescription(src.description, config),
+		parameters,
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			const { host, ...rest } = params;
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: the built-in ls over pi's local ops (step 5a).
+				const toolResult = await createLsToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx);
+				return appendResultText(toolResult, [envLine(config, undefined, ctx?.cwd)]);
+			}
+			const { ops, host: hostCfg } = opsForHost(config, target);
+			// The live cwd/home mirrors. A tilde input needs a home; only then
+			// is the remote $HOME lookup run, and only against a live remote cwd.
+			let remoteCwd = remoteCwdOf(hostCfg.name);
+			let remoteHome = remoteHomeOf(hostCfg.name);
+			const rawPath = typeof rest.path === "string" ? rest.path : undefined;
+			const tildeInput = (rawPath?.startsWith("@") ? rawPath.slice(1) : rawPath);
+			const needsHome = tildeInput === "~" || tildeInput?.startsWith("~/") === true;
+			if (needsHome && (remoteHome === undefined || remoteHome === "" || !path.posix.isAbsolute(remoteHome)) && remoteCwd !== undefined && remoteCwd !== "" && path.posix.isAbsolute(remoteCwd)) {
+				remoteHome = await execRemoteHome(config, hostCfg.name, ops, remoteCwd, remoteHome);
+			}
+			const decision = resolveLsPath(config, hostCfg, rawPath, ctx?.cwd, remoteCwd ?? "", remoteHome);
+			if (decision.kind === "error") throw new Error(decision.message);
+			let entries;
+			try {
+				entries = await ops.readdir(decision);
+			} catch (err) {
+				const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+				if (code === "not_found" || code === "ENOENT") throw new Error(`Path not found: ${decision.path}`);
+				if (code === "not_a_directory" || code === "ENOTDIR") throw new Error(`Not a directory: ${decision.path}`);
+				throw err;
+			}
+			return appendResultText(formatLsEntries(entries, rest.limit), [envLine(config, target)]);
+		},
+	});
+}
+
 /**
  * The environment report (the `set_environment` no-argument form and
  * `/remote-env` with no argument): the current environment, its cwd, and the
@@ -722,7 +767,7 @@ function registerSetEnvironment(pi: ExtensionAPI, config: RemoteConfig): void {
 		name: "set_environment",
 		label: "Set Environment",
 		description:
-			"Show or move the session's environment — the axis every routed tool (bash, write, grep, find, read, edit, undo_last_edit, on_halt) follows. " +
+			"Show or move the session's environment — the axis every routed tool (bash, write, grep, find, ls, read, edit, undo_last_edit, on_halt) follows. " +
 			"With `environment`: move it to \"local\" (this machine) or a configured host; an optional `cwd` sets a remote target's cwd as part of the switch. " +
 			"Without it: report the current environment, its cwd and the host list. The per-call `host` parameter never moves the environment.",
 		promptSnippet: "Show or move the session's environment (local or a named host) that every routed tool follows",
@@ -837,6 +882,7 @@ export default function (pi: ExtensionAPI): void {
 	registerWrite(pi, cfg);
 	registerGrep(pi, cfg);
 	registerFind(pi, cfg);
+	registerLs(pi, cfg);
 	registerSetEnvironment(pi, cfg);
 	registerRemoteEnvCommand(pi, cfg);
 
