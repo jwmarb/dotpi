@@ -764,6 +764,27 @@ describe("run lifecycle: sweep", () => {
     expect(w.log.filter((l) => l.includes("sub-000a"))).toEqual([]);
     expect(w.saved.map((x) => x.runId)).toEqual(["sub-000b"]);
   });
+  test("a sidecarOnly sweep skips running records without a sidecar and probes nothing", async () => {
+    const w = world();
+    const a = rec({ runId: "sub-0d01" }); // running, no sidecar
+    const b = rec({ runId: "sub-0d02" }); // running, sidecar on disk
+    w.sidecars.add("sub-0d02");
+    w.results.set("sub-0d02", [CLEAN]);
+    const res = await w.lifecycle.sweep([a, b], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d02"]);
+    expect(res.finished[0].transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(a.status).toBe("running");
+    expect(w.count("probe")).toBe(0);
+  });
+
+  test("a sidecarOnly sweep still examines revivable failed records", async () => {
+    const w = world();
+    const f = rec({ runId: "sub-0d03", status: "failed", finishedAt: NOW - 1_000 });
+    w.results.set("sub-0d03", [CLEAN]);
+    const res = await w.lifecycle.sweep([f], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d03"]);
+  });
+
 });
 
 describe("run lifecycle: no polling", () => {
