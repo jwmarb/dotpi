@@ -8,7 +8,7 @@
  *
  * Run from the repo root: `bun test agent/extensions/kanban/async-suppression.test.ts`
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -76,6 +76,11 @@ afterEach(() => {
 	else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRootSessionId;
 	resetWatchesForTesting();
 	resetSessionAsyncForTesting();
+});
+
+afterAll(() => {
+	// Restore the process-wide module mock so later suites see the real lib.js.
+	mock.module("./lib.js", () => realLibExports);
 });
 
 /** Boot a fresh kanban instance and add one actionable card to its board. */
