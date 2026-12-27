@@ -959,6 +959,38 @@ export function createChildDoneHandshake(
   }
 
   /**
+   * Whether this run is waiting on a reply. Re-checked against the injected
+   * clock rather than trusted as "active": a marker carrying a stale
+   * `timeoutAt` must not hold the run past its bound. A `NaN` clock makes
+   * every `now < timeoutAt` comparison false, so no hold is provable — the
+   * same fail-closed reading `activeRunHolds` gives a broken clock. A read
+   * that throws, or a missing run dir / effect, likewise proves no hold
+   * and must not wedge the run, as a failed spawn scan must not.
+   */
+  function hasActiveReplyWait(): boolean {
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    const readHolds = effects.readHolds;
+    if (!runDir || !readHolds) return false;
+    let holds: readonly RunHold[];
+    try {
+      holds = readHolds(runDir);
+    } catch {
+      return false;
+    }
+    const now = nowFn();
+    return holds.some((h) => h.kind === "reply-wait" && now < h.timeoutAt);
+  }
+
+  function replyWaitHeldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
+    return {
+      kind: "held",
+      hold: "reply-wait",
+      guidance:
+        "You are waiting for a reply to a report you sent, so your run is held. Do not call subagent_done again and do not close this session: an authorized reply will wake you, and the hold times out on its own if no reply comes. End your turn.",
+    };
+  }
+
+  /**
    * Submit a planner's plan for review, or `undefined` when this run has
    * no plan to hold. A held plan writes the marker before appending and
    * notifying, never writes the `.exit` sidecar, and never closes the pane.
@@ -1094,6 +1126,12 @@ export function createChildDoneHandshake(
         // flag. This child did answer; it is the guidance text that says so.
         return { kind: "no-answer", guidance: pendingSpawnsGuidance(pending) };
       }
+      // A reply-wait hold is a waiting state like pending spawns: unbounded,
+      // and it never spends the answer gate's budget. Checked before the
+      // plan hold so a child already waiting on a reply does not submit a
+      // plan on top of it, and before the answer gate so a call with no
+      // answer context cannot slip past it to the sidecar.
+      if (hasActiveReplyWait()) return replyWaitHeldOutcome();
       if (answer) {
         const held = holdPlan(answer.messages);
         if (held) return held;
@@ -1213,6 +1251,12 @@ export function createChildDoneHandshake(
     // orchestrator to fix/disable/remove them: no sidecar, no notice, no
     // nudge, no close, no shutdown — the same deferral as pending spawns.
     if ((effects.pausedRules?.() ?? []).length > 0) return;
+
+    // A child waiting on a reply to a report it sent is WAITING, not
+    // finished: no sidecar, no notice, no nudge, no close, no shutdown.
+    // The authorized reply (or the hold's timeout) is what releases it;
+    // finishing here would close the pane before the reply could arrive.
+    if (hasActiveReplyWait()) return;
 
     // A child that ends a turn while its own launches are out is WAITING, not
     // finished — and this is precisely the moment its own agent file tells it to
