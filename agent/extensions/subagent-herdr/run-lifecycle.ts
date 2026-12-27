@@ -254,8 +254,10 @@ export interface RunLifecycle {
    *
    * With a `guard`, the approval is atomic with the serialized
    * transition: inside the queue the record's status and pane are
-   * checked, the guard is evaluated, the pane is probed, and the guard
-   * is evaluated again synchronously before `finishDone` runs — with
+   * transition: inside the queue the record's status and pane are checked,
+   * the guard is evaluated, the pane is probed, status and the probed pane
+   * id are rechecked (independently of the guard), the guard is evaluated
+   * again synchronously before `finishDone` runs — with
    * no `await` between the last guard evaluation and the transition.
    * The guard returns a refusal reason or `undefined`, and must read
    * fresh state on every call (hold expiry, reply-waits and pending
@@ -590,6 +592,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       }
       if (before !== undefined) return observe(rec, { kind: "none" }, undefined, undefined, before);
       let pane: AgentProbe;
+      const probedPaneId = rec.paneId;
       try {
         pane = await effects.probe(rec.paneId);
       } catch {
@@ -599,6 +602,14 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       if (pane.kind !== "state" || (pane.status !== "idle" && pane.status !== "done")) {
         return observe(rec, pane, undefined, undefined, pane.kind === "state" ? `pane is ${pane.status}` : `pane is ${pane.kind}`);
       }
+      // Lifecycle-owned rechecks, independent of the guard: a settle or a
+      // pane change during the probe must not be approved just because the
+      // caller's guard happens not to look at status/paneId. The probe
+      // answered for `probedPaneId`; approving a different pane would close
+      // a pane that was never probed.
+      if (rec.status !== "running") return observe(rec, pane, undefined, undefined, `run is ${rec.status}, not running`);
+      if (!rec.paneId) return observe(rec, pane, undefined, undefined, "no pane recorded");
+      if (rec.paneId !== probedPaneId) return observe(rec, pane, undefined, undefined, "pane changed during probe");
       // Authoritative re-evaluation: a hold can expire, a reply-wait or a
       // pending spawn can appear, and the record can be cancelled while
       // the probe is in flight. No `await` between here and `finishDone`.
