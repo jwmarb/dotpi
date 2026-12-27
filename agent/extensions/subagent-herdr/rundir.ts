@@ -84,6 +84,20 @@ export function metaPath(runDirPath: string): string {
 	return join(runDirPath, "meta.json");
 }
 
+/** The fixed file name of the early launch marker. */
+export const LAUNCHING_FILE = "launching.json";
+
+/**
+ * The early launch marker for a run: a snapshot of its record written at
+ * registration, before the long launch window in which it has no pane and
+ * no `meta.json` yet. It exists so another process (the root approving a
+ * planner that is itself spawning) can see the in-flight spawn as a
+ * pending candidate. `meta.json` is authoritative whenever readable; the
+ * marker is only a fallback, and is removed when the launch settles.
+ */
+export function launchingPath(runDirPath: string): string {
+	return join(runDirPath, LAUNCHING_FILE);
+}
 /** The child's composed system prompt, passed to pi by path, not by value. */
 export function systemPromptPath(runDirPath: string): string {
 	return join(runDirPath, "system-prompt.md");
@@ -584,6 +598,32 @@ export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord
 }
 
 /**
+ * Read a run's early launch marker (`launching.json`) from a runs dir.
+ *
+ * The marker is only the pre-`meta.json` view of a spawn: it is admitted
+ * solely when the record it names is still `running` and its `runId`
+ * matches the directory, with the same run-id gate as
+ * {@link readRunRecordFromDisk}. A settled, mismatched, corrupt, or
+ * missing marker answers `undefined` — a launch that has settled is
+ * represented by its `meta.json`, never by a stale marker.
+ *
+ * @param runsDir - The runs directory (the `subagent-runs` dir).
+ * @param runId - The run id; must match `RUN_ID_PATTERN`.
+ */
+export function readLaunchingRecordFromDisk(runsDir: string, runId: string): RunRecord | undefined {
+	if (!RUN_ID_PATTERN.test(runId)) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(launchingPath(join(runsDir, runId)), "utf-8"));
+	} catch {
+		return undefined;
+	}
+	return hasRunId(parsed) && parsed.runId === runId && (parsed as { status?: unknown }).status === "running"
+		? asRunRecord(parsed)
+		: undefined;
+}
+
+/**
  * Is this entry a directory in its own right, rather than a link to one?
  *
  * `lstatSync`, not `statSync`: the stat that follows a link reports the target,
@@ -621,11 +661,21 @@ function isRealDirectory(path: string): boolean {
  * at a run id is refused here ({@link isRealDirectory}), because the record read
  * below follows the link and would admit the target's fields as a run's.
  *
+ * The launch-marker fallback is on by default (every pending-spawn question
+ * needs it); the registry rebuild opts out, so a marker-only spawn does not
+ * enter a process's `runs` map before its spawning process has settled it.
+ *
+ * A run whose `meta.json` is not yet readable falls back to its early
+ * launch marker ({@link readLaunchingRecordFromDisk}): the spawn is
+ * visible to another process for the whole launch window, before its
+ * first `meta.json`. `meta.json` always wins when readable, so a stale
+ * marker left beside a settled record is never surfaced.
+ *
  * Deduped by run id with the first base winning — the same rule
  * `findRunRecordInAnyBase` applies — so a record present in both this process's
  * dir and a foreign base is counted once.
  */
-export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; dir: string }[] {
+export function listRunCandidates(bases: readonly string[], opts?: { includeLaunchMarkers?: boolean }): { rec: RunRecord; dir: string }[] {
 	const out: { rec: RunRecord; dir: string }[] = [];
 	const seen = new Set<string>();
 	for (const base of bases) {
@@ -639,7 +689,7 @@ export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; d
 			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
 			// The name is a run id; the entry still has to be a run *directory*.
 			if (!isRealDirectory(join(base, name))) continue;
-			const rec = readRunRecordFromDisk(base, name);
+			const rec = readRunRecordFromDisk(base, name) ?? (opts?.includeLaunchMarkers === false ? undefined : readLaunchingRecordFromDisk(base, name));
 			if (!rec) continue;
 			seen.add(name);
 			out.push({ rec, dir: join(base, name) });

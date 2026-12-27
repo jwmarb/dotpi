@@ -59,6 +59,7 @@ import {
   isTerminalRecord,
   launchedBy,
   listRunCandidates,
+  launchingPath,
   pendingSpawnsOf,
   readExitSidecarAt,
   readRunRecordFromDisk,
@@ -642,6 +643,55 @@ describe("listRunCandidates", () => {
   test("a plain file planted at a run id is not admitted", () => {
     const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
     writeFileSync(join(base, "sub-eeee"), "{}");
+    writeFileSync(join(base, "sub-eeee"), "{}");
+    expect(listRunCandidates([base])).toEqual([]);
+  });
+
+  /** One run dir holding only a `launching.json` marker, no `meta.json`. */
+  const runDirWithLaunchMarker = (base: string, over: Partial<RunRecord> & { runId: string }): string => {
+    const dir = join(base, over.runId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(launchingPath(dir), JSON.stringify(record(over), null, 2));
+    return dir;
+  };
+
+  test("a launching.json marker with no meta.json is admitted as a candidate", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWithLaunchMarker(base, { runId: "sub-b111", parentRunId: "sub-1111" });
+    const candidates = listRunCandidates([base]);
+    expect(candidates.map((c) => c.rec.runId)).toEqual(["sub-b111"]);
+    expect(candidates[0]!.rec).toMatchObject({ status: "running", parentRunId: "sub-1111" });
+    expect(existsSync(join(base, "sub-b111", "meta.json"))).toBe(false);
+  });
+
+  test("pendingSpawnsOf sees a marker-only spawn of its parent", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWithLaunchMarker(base, { runId: "sub-b111", parentRunId: "sub-1111" });
+    const pending = pendingSpawnsOf(
+      { runId: "sub-1111", paneId: "w9:pPlanner" },
+      listRunCandidates([base]),
+      NOW,
+    );
+    expect(pending.map((r) => r.runId)).toEqual(["sub-b111"]);
+  });
+
+  test("a readable meta.json wins over a stale launching.json marker", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const dir = runDirWithLaunchMarker(base, { runId: "sub-b111", parentRunId: "sub-1111" });
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(record({ runId: "sub-b111", paneId: "w9:pChild", parentRunId: "sub-1111" }), null, 2));
+    const candidates = listRunCandidates([base]);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.rec).toMatchObject({ paneId: "w9:pChild" });
+  });
+
+  test("a marker naming another run, or not running, is not admitted", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWithLaunchMarker(base, { runId: "sub-b222", parentRunId: "sub-1111" });
+    // Rewrite the marker to name a different run than its directory.
+    writeFileSync(launchingPath(join(base, "sub-b222")), JSON.stringify(record({ runId: "sub-b333" }), null, 2));
+    runDirWithLaunchMarker(base, { runId: "sub-b444", status: "done" });
+    mkdirSync(join(base, "sub-b555"), { recursive: true });
+    writeFileSync(launchingPath(join(base, "sub-b555")), "not json");
     expect(listRunCandidates([base])).toEqual([]);
   });
 });

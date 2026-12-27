@@ -117,7 +117,7 @@
  *
  * @module subagent-herdr
  */
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,6 +182,7 @@ import {
   launchedBy,
   listRunCandidates,
   metaPath,
+  launchingPath,
   pendingSpawnsOf,
   readExitSidecarAt,
   readEnforcementPaused,
@@ -438,6 +439,36 @@ function saveMeta(rec: RunRecord): void {
 }
 
 /**
+ * Persist the early launch marker for `rec` in `dir`, so another process
+ * sees the in-flight spawn before its first `meta.json`. Best-effort like
+ * {@link saveMeta}: losing it only falls back to the spawning process's
+ * in-memory `launchingRunIds` overlay, never blocks the launch.
+ */
+function writeLaunchMarker(rec: RunRecord, dir: string): void {
+  try {
+    writeFileSync(launchingPath(dir), JSON.stringify(rec, null, 2));
+  } catch {
+    // See saveMeta: the in-memory registry still covers this process.
+  }
+  invalidateRunScan();
+}
+
+/**
+ * Remove the early launch marker for a run dir whose launch has settled.
+ * `meta.json` is authoritative from that point, so a leftover marker is
+ * harmless (the scan prefers it), but removing it keeps the run dir to
+ * one source of truth. Best-effort.
+ */
+function removeLaunchMarker(dir: string): void {
+  try {
+    rmSync(launchingPath(dir), { force: true });
+  } catch {
+    // A stale marker beside a readable meta.json is never surfaced.
+  }
+  invalidateRunScan();
+}
+
+/**
  * Rebuilds the in-memory registry from `meta.json` files. A record that says
  * `running` may be stale (the parent restarted, or the child died silently);
  * it is reclassified lazily by the next `status` / `wait` / `result` call,
@@ -447,7 +478,10 @@ function saveMeta(rec: RunRecord): void {
  * below the load call.
  */
 function loadRegistry(): void {
-  for (const { rec } of listRunCandidates([RUNS_DIR])) runs.set(rec.runId, rec);
+  // Launch markers are excluded: a spawn still launching in another process
+  // must not enter this registry as a paneless record before its owner
+  // settles it (pending-spawn scans read markers separately).
+  for (const { rec } of listRunCandidates([RUNS_DIR], { includeLaunchMarkers: false })) runs.set(rec.runId, rec);
 }
 
 loadRegistry();
@@ -471,14 +505,15 @@ const runDirBases = (): string[] => runDirBasesOf(RUNS_DIR);
  * records it, so a later transcript or sidecar read for that run looks in the
  * directory it was actually enumerated from.
  *
- * In-flight launches are appended from the in-memory registry, not the
- * scan: `spawnRun` registers a record and marks it launching long before
- * its first `saveMeta`, so a disk-only candidate set leaves a pending
- * spawn invisible for the whole launch window — exactly when a parent
- * waiting on it must not be settled or approved. The append reads the
- * live `launchingRunIds` set, not the memo, so it cannot go stale;
- * `pendingSpawnsOf` then applies its own sidecar/terminal/defer rules
- * to the in-memory record as it would to a scanned one.
+ * The scan itself includes early launch markers, so another process's
+ * in-flight spawn is visible before its first `meta.json` (see
+ * `listRunCandidates`). This process's launches are also appended from
+ * the in-memory registry as a fallback if a marker write was lost:
+ * `spawnRun` registers a record and marks it launching long before its
+ * first `saveMeta`. The append reads the live `launchingRunIds` set, not
+ * the memo, so it cannot go stale; `pendingSpawnsOf` then applies its own
+ * sidecar/terminal/defer rules to the in-memory record as it would to a
+ * scanned one.
  */
 const allRunCandidates = (): { rec: RunRecord; dir: string }[] => {
   const scanned = (runCandidateScan ??= listRunCandidates(runDirBases()));
@@ -987,11 +1022,13 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   launchingRunIds.add(rec.runId);
   launchingAbortControllers.set(rec.runId, launchAbort);
   runs.set(rec.runId, rec);
+  writeLaunchMarker(rec, dir);
   try {
     return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal);
   } finally {
     launchingRunIds.delete(rec.runId);
     launchingAbortControllers.delete(rec.runId);
+    removeLaunchMarker(dir);
   }
 }
 

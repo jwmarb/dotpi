@@ -5600,6 +5600,70 @@ describe("run-hold parent orchestration (Task 4)", () => {
     }
   });
 
+  test("approve in a separate extension instance refuses a planner spawn still launching, before any meta.json exists", async () => {
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    let openPrompt!: (v: { ok: boolean; error: string | null }) => void;
+    const promptGate = new Promise<{ ok: boolean; error: string | null }>((res) => {
+      openPrompt = res;
+    });
+    const savedPrompt = herdrState.promptAgent;
+    const savedProbe = herdrState.probeAgent;
+    const savedClose = herdrState.closePane;
+    const closed: string[] = [];
+    let plannerStub: ReturnType<typeof stubPi> | undefined;
+    let approverStub: ReturnType<typeof stubPi> | undefined;
+    herdrState.promptAgent = () => promptGate;
+    herdrState.probeAgent = async () => live("idle");
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+      ]);
+      plannerStub = stubPi();
+      factory(plannerStub.pi);
+      process.env.PI_SUBAGENT_RUN_ID = "sub-1111";
+      const spawnP = plannerStub.getTool("subagent").execute("t1", { agent: "healthcheck", task: "a self-contained task" }, undefined, () => {}, toolCtx) as Promise<{ details: { ok: boolean } }>;
+      await drain();
+      const tasks = await listTasks(plannerStub);
+      const child = tasks.find((t) => t.task !== "sub-1111");
+      expect(child).toBeDefined();
+      const childId = child!.task as string;
+      // The launch is visible on disk only through its marker: no meta.json
+      // yet, and no in-memory record in any other process.
+      expect(existsSync(join(dir, "subagent-runs", childId, "meta.json"))).toBe(false);
+      expect(JSON.parse(readFileSync(join(dir, "subagent-runs", childId, "launching.json"), "utf-8"))).toMatchObject({
+        runId: childId,
+        parentRunId: "sub-1111",
+        status: "running",
+      });
+      // A fresh module instance in the same agent dir: its own empty
+      // `launchingRunIds` and a registry rebuilt from meta.json only, so
+      // it can see the in-flight spawn solely through the marker.
+      const approverFactory = await loadExtensionInDir(dir);
+      approverStub = stubPi();
+      approverFactory(approverStub.pi);
+      delete process.env.PI_SUBAGENT_RUN_ID; // the root, not the planner
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await approverStub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("pending");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+      openPrompt({ ok: true, error: null });
+      expect((await spawnP).details.ok).toBe(true);
+      expect(existsSync(join(dir, "subagent-runs", childId, "meta.json"))).toBe(true);
+      expect(existsSync(join(dir, "subagent-runs", childId, "launching.json"))).toBe(false);
+    } finally {
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+      herdrState.promptAgent = savedPrompt;
+      herdrState.probeAgent = savedProbe;
+      herdrState.closePane = savedClose;
+      plannerStub?.getShutdownHandler()();
+      approverStub?.getShutdownHandler()();
+    }
+  });
+
   test("plan-review feedback reaches the same held run without releasing it", async () => {
     const { factory, dir } = await freshExtensionWithDir([
       { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },

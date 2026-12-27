@@ -1148,4 +1148,32 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.log.length).toBe(before);
   });
 
+  test("guarded approve rechecks status after the probe, independently of the guard", async () => {
+    const w = world();
+    const r = rec();
+    w.setProbe(async () => {
+      r.status = "cancelled"; // settled while the probe was in flight
+      return live("idle");
+    });
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toContain("cancelled");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("guarded approve rechecks paneId after the probe, independently of the guard", async () => {
+    const w = world();
+    const r = rec();
+    w.setProbe(async () => {
+      r.paneId = "w1:pOther"; // the probed pane is no longer the recorded one
+      return live("idle");
+    });
+    const o = await w.lifecycle.approve(r, () => undefined);
+    expect(o.transition).toBeUndefined();
+    expect(o.refusal).toBe("pane changed during probe");
+    expect(w.count("save")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
 });
