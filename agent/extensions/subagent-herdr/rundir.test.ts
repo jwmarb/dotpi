@@ -41,6 +41,11 @@ import {
   activeRunHolds,
   findActiveReplyWait,
   formatReplyKeys,
+  activeStaleReplyWait,
+  isReplyWaitKeyRotated,
+  PROCESS_REPLY_KEYPAIR_KEY,
+  processReplyKeyPair,
+  staleReplyWaitFor,
   generateReplyKeyPair,
   makeReplyNonce,
   parseReplyKeys,
@@ -905,7 +910,59 @@ describe("run holds and reply directives", () => {
     removeAllRunHolds(dir);
     expect(existsSync(runHoldPath(dir))).toBe(false);
   });
+  test("processReplyKeyPair is stable within a process and rotates only when the cache is cleared", () => {
+    const cache = globalThis as unknown as Record<symbol, unknown>;
+    const previous = cache[PROCESS_REPLY_KEYPAIR_KEY];
+    try {
+      delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+      const first = processReplyKeyPair();
+      // Repeated calls — a reloaded module instance in the same process —
+      // return the identical keypair.
+      expect(processReplyKeyPair()).toBe(first);
+      // Clearing the slot simulates a fresh OS process: a new key is minted.
+      delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+      const restarted = processReplyKeyPair();
+      expect(restarted).not.toBe(first);
+      expect(restarted.publicKey).not.toBe(first.publicKey);
+    } finally {
+      if (previous === undefined) delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+      else cache[PROCESS_REPLY_KEYPAIR_KEY] = previous;
+    }
+  });
 
+  test("targetPublicKey round-trips on reply-wait holds, legacy holds without it load, and a malformed stamp drops the hold", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-target-key-"));
+    const kp = generateReplyKeyPair();
+    const stamped = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: makeReplyNonce(), targetPublicKey: kp.publicKey });
+    upsertRunHold(dir, stamped);
+    expect(readRunHold(dir).holds).toEqual([stamped]);
+    // Legacy: no stamp at all still loads.
+    const legacy = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: makeReplyNonce() });
+    writeFileSync(runHoldPath(dir), JSON.stringify({ holds: [{ ...legacy, timeoutAt: legacy.timeoutAt }] }));
+    expect(readRunHold(dir).holds).toEqual([legacy]);
+    // A malformed stamp is not trusted: the entry is dropped, not repaired.
+    writeFileSync(runHoldPath(dir), JSON.stringify({ holds: [{ ...stamped, targetPublicKey: "ZZZ" }, legacy] }));
+    expect(readRunHold(dir).holds).toEqual([legacy]);
+  });
+
+  test("stale reply-wait detection: only active stamped holds whose key differs count", () => {
+    const current = generateReplyKeyPair();
+    const old = generateReplyKeyPair();
+    const staleHold = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: makeReplyNonce(), targetPublicKey: old.publicKey });
+    const freshHold = { ...staleHold, nonce: makeReplyNonce(), targetPublicKey: current.publicKey };
+    const legacyHold = { ...staleHold, nonce: makeReplyNonce() };
+    delete (legacyHold as { targetPublicKey?: string }).targetPublicKey;
+    const expiredStale = { ...staleHold, nonce: makeReplyNonce(), createdAt: NOW - DEFER_MAX_MS - 1, timeoutAt: NOW - 1 };
+    const state = { holds: [staleHold, freshHold, legacyHold] };
+    expect(isReplyWaitKeyRotated(staleHold, current.publicKey)).toBe(true);
+    expect(isReplyWaitKeyRotated(freshHold, current.publicKey)).toBe(false);
+    expect(isReplyWaitKeyRotated(legacyHold, current.publicKey)).toBe(false);
+    expect(activeStaleReplyWait(state, current.publicKey, NOW)).toEqual(staleHold);
+    expect(activeStaleReplyWait({ holds: [expiredStale] }, current.publicKey, NOW)).toBeUndefined();
+    expect(staleReplyWaitFor(state, { target: "orchestrator", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: NOW }, current.publicKey)).toEqual(staleHold);
+    expect(staleReplyWaitFor(state, { target: "parent", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: NOW }, current.publicKey)).toBeUndefined();
+    expect(staleReplyWaitFor(state, { target: "orchestrator", targetRunId: "sub-9999", fromPane: "w1:p1", fromRunId: "", now: NOW }, current.publicKey)).toBeUndefined();
+  });
   test("malformed holds are ignored and timeoutAt is clamped to DEFER_MAX_MS", () => {
     const dir = mkdtempSync(join(tmpdir(), "rundir-hold-bad-"));
     writeFileSync(runHoldPath(dir), JSON.stringify({ holds: [

@@ -2731,7 +2731,7 @@ const SIGNED_CHILD_ENV: NodeJS.ProcessEnv = { ...ANCESTOR_ENV, PI_SUBAGENT_RUN_D
 function replyWaitHold(
   target: "orchestrator" | "parent",
   targetPane: string,
-  opts: { createdAt?: number; nonce?: string; ownerPane?: string; ownerRunId?: string; targetRunId?: string } = {},
+  opts: { createdAt?: number; nonce?: string; ownerPane?: string; ownerRunId?: string; targetRunId?: string; targetPublicKey?: string } = {},
 ): RunHold {
   return makeRunHold({
     kind: "reply-wait",
@@ -2742,9 +2742,9 @@ function replyWaitHold(
     targetPane,
     targetRunId: opts.targetRunId ?? (target === "orchestrator" ? "" : "sub-96ba"),
     nonce: opts.nonce ?? makeReplyNonce(),
+    ...(opts.targetPublicKey !== undefined ? { targetPublicKey: opts.targetPublicKey } : {}),
   });
 }
-
 function signedDirective(
   keypair: ReturnType<typeof generateReplyKeyPair>,
   fields: { targetRunId?: string; fromRunId: string; fromPane: string; text: string; nonce: string },
@@ -2899,11 +2899,11 @@ describe("child-side reply-wait reports", () => {
     const { effects, calls } = makeRecordingEffects({
       writeHold: (_dir, h) => { written.push(h); return true; },
     });
-    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
     const outcome = handshake.report("clarify the scope?", "/tmp/run", { to: "orchestrator", wait: true });
     expect(outcome.kind).toBe("delivered");
     if (outcome.kind === "delivered") expect(outcome.held).toBe(true);
-    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "orchestrator", targetPane: "w1:p1", targetRunId: "" });
+    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", targetPublicKey: ROOT_KEYPAIR.publicKey });
     expect(written[0]?.nonce).toMatch(/^[0-9a-f]{32}$/);
     expect(calls.map((c) => c.name)).toEqual(["writeHold", "appendReport", "sendNotice"]);
     const route = calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
@@ -2915,11 +2915,11 @@ describe("child-side reply-wait reports", () => {
     const { effects, calls } = makeRecordingEffects({
       writeHold: (_dir, h) => { written.push(h); return true; },
     });
-    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
     const outcome = handshake.report("need a decision", "/tmp/run", { to: "parent", wait: true });
     expect(outcome.kind).toBe("delivered");
     if (outcome.kind === "delivered") expect(outcome.held).toBe(true);
-    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "parent", targetPane: "w5:p3", targetRunId: "sub-96ba" });
+    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "parent", targetPane: "w5:p3", targetRunId: "sub-96ba", targetPublicKey: PARENT_KEYPAIR.publicKey });
     expect(written[0]?.nonce).toMatch(/^[0-9a-f]{32}$/);
     expect(calls.map((c) => c.name)).toEqual(["writeHold", "appendReport", "sendNotice"]);
   });
@@ -2935,7 +2935,7 @@ describe("child-side reply-wait reports", () => {
 
   test("a hold write failure returns hold-write-failed and sends nothing", () => {
     const { effects, calls } = makeRecordingEffects({ writeHold: () => false });
-    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
     const outcome = handshake.report("clarify?", "/tmp/run", { to: "orchestrator", wait: true });
     expect(outcome.kind).toBe("hold-write-failed");
     if (outcome.kind === "hold-write-failed") expect(outcome.guidance.length).toBeGreaterThan(0);
@@ -2951,6 +2951,36 @@ describe("child-side reply-wait reports", () => {
     expect(calls.some((c) => c.name === "writeHold")).toBe(false);
     expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
   });
+
+  test("wait with no matching reply key in the launch env fails closed and writes no marker", () => {
+    // Verified ancestry, but PI_SUBAGENT_REPLY_KEYS is absent entirely.
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const root = handshake.report("?", "/tmp/run", { to: "orchestrator", wait: true });
+    const parent = handshake.report("?", "/tmp/run", { to: "parent", wait: true });
+    expect(root.kind).toBe("hold-write-failed");
+    expect(parent.kind).toBe("hold-write-failed");
+    if (root.kind === "hold-write-failed") expect(root.guidance).toContain("no matching reply key");
+    if (parent.kind === "hold-write-failed") expect(parent.guidance).toContain("no matching reply key");
+    expect(calls.some((c) => c.name === "writeHold")).toBe(false);
+    expect(calls.some((c) => c.name === "appendReport")).toBe(false);
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
+  });
+
+  test("wait for a target whose key is absent from the launch env fails closed, while a stamped target still holds", () => {
+    const rootOnlyEnv: NodeJS.ProcessEnv = {
+      ...ANCESTOR_ENV,
+      [REPLY_KEYS_ENV]: formatReplyKeys([{ pane: "w1:p1", runId: "", agent: "", publicKey: ROOT_KEYPAIR.publicKey }]),
+    };
+    const { effects, calls } = makeRecordingEffects({ writeHold: () => true });
+    const handshake = createChildDoneHandshake(effects, rootOnlyEnv);
+    expect(handshake.report("?", "/tmp/run", { to: "parent", wait: true }).kind).toBe("hold-write-failed");
+    expect(calls.filter((c) => c.name === "writeHold")).toHaveLength(0);
+    const root = handshake.report("?", "/tmp/run", { to: "orchestrator", wait: true });
+    expect(root.kind).toBe("delivered");
+    if (root.kind === "delivered") expect(root.held).toBe(true);
+    expect(calls.filter((c) => c.name === "writeHold")).toHaveLength(1);
+  });
 });
 
 describe("child-side reply release (onInput)", () => {
@@ -2963,6 +2993,24 @@ describe("child-side reply release (onInput)", () => {
     expect(calls.filter((c) => c.name === "clearHold")).toEqual([
       { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
     ]);
+  });
+  test("a tampered hold targetPublicKey neither authorises nor blocks a directive: verification stays env-anchored", () => {
+    const forged = generateReplyKeyPair();
+    // Tamper: the on-disk hold now stamps an unrelated key. A directive
+    // signed by the launch-env root key must still release, and one signed
+    // by the tampered key must not — the hold file never becomes a trust anchor.
+    const tamperedHold = replyWaitHold("orchestrator", "w1:p1", { targetPublicKey: forged.publicKey });
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [tamperedHold] });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
+    const good = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: tamperedHold.nonce! });
+    expect(handshake.onInput(good)).toEqual({ handled: true, text: good });
+    expect(calls.filter((c) => c.name === "clearHold")).toHaveLength(1);
+
+    const forgedHold = replyWaitHold("orchestrator", "w1:p1", { targetPublicKey: forged.publicKey });
+    const forgedRec = makeRecordingEffects({ readHolds: () => [forgedHold] });
+    const forgedText = signedDirective(forged, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: forgedHold.nonce! });
+    expect(createChildDoneHandshake(forgedRec.effects, { ...SIGNED_CHILD_ENV }).onInput(forgedText)).toEqual({ handled: false });
+    expect(forgedRec.calls.some((c) => c.name === "clearHold")).toBe(false);
   });
 
   test("a parent-signed directive does not release a root-target hold", () => {
