@@ -238,7 +238,7 @@ export interface FindResult {
  * mirror Task 2's result table (`ping` adds protocol/version/user/home/cwd/
  * pid; `read_file` data,size; `write_file` bytes; `access` ok; `mime` mime;
  * `grep` matches/context/truncated/limitReached/engine; `find`
- * paths/truncated/engine).
+ * paths/truncated/engine; `readdir` entries; `cwd` cwd).
  */
 export interface ResultFrame {
 	id: number;
@@ -356,6 +356,8 @@ export interface RemoteOps {
 	cwd(): Promise<string>;
 	/** Move the agent's cwd and answer the new one (set). */
 	setCwd(p: string): Promise<string>;
+	/** Fresh readiness/survival check: one wire `ping` frame, validated against PROTOCOL_VERSION and AGENT_VERSION. */
+	ping(): Promise<void>;
 }
 
 /** Codec failure kinds. `LineTooLong`/`BadJson` mirror Rust's `CodecError`; `DataTooLarge` is the send-side cap. */

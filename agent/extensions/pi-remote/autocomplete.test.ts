@@ -137,6 +137,9 @@ function setup(opts: SetupOpts = {}): Harness {
 		setCwd: async () => {
 			throw new Error("fakeOps: setCwd unused");
 		},
+		ping: async () => {
+			throw new Error("fakeOps: ping unused");
+		},
 	};
 	const opsForCalls: string[] = [];
 	const remoteHomeCalls: string[] = [];

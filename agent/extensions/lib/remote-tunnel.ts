@@ -1831,7 +1831,21 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		// never `mapPath`. A remote path rides one `readdir` frame unchanged;
 		// a local exception reads locally. Malformed results are loud.
 		readdir: async (p) => {
+			// Fail closed before any I/O: a non-null object with kind exactly
+			// "local" or "remote" and a string absolute path — remote paths
+			// must be absolute POSIX and reject NUL/CR/LF; local paths must
+			// be host-absolute. Never call gate/mapPath here.
+			if (
+				typeof p !== "object" || p === null ||
+				(p.kind !== "local" && p.kind !== "remote") ||
+				typeof p.path !== "string"
+			) {
+				throw new Error("unexpected readdir path");
+			}
 			if (p.kind === "remote") {
+				if (!path.posix.isAbsolute(p.path) || /[\0\r\n]/.test(p.path)) {
+					throw new Error("unexpected readdir path");
+				}
 				const r = await opFrame(t, { op: "readdir", path: p.path });
 				const entries = r.entries;
 				if (
@@ -1842,6 +1856,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 				}
 				return entries;
 			}
+			if (!path.isAbsolute(p.path)) throw new Error("unexpected readdir path");
 			return localReaddir(p.path);
 		},
 	// The cwd client (T5): the mirror IS the agent's copy (get/set through the
@@ -1855,6 +1870,13 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		const r = await opFrame(t, { op: "cwd", set: p });
 		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
 		return mirrorCwd(t, r.cwd);
+		},
+	ping: async () => {
+		const r = await opFrame(t, { op: "ping" });
+		if (r.protocol !== PROTOCOL_VERSION || r.version !== AGENT_VERSION) {
+			throw new Error(`unexpected ping result: protocol ${String(r.protocol)}, version ${String(r.version)}`);
+		}
+		return undefined;
 	},
 };
 }

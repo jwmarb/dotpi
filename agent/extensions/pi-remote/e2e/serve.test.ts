@@ -534,6 +534,7 @@ live("serve ops over a real sshd tunnel", () => {
 		await execCollect(PRIMARY, `mkdir -p "$HOME/readdir-small" && printf 'x\\n' > "$HOME/readdir-small/only.txt"`);
 		expect(await opsFor(PRIMARY).readdir({ kind: "remote", path: `${home}/readdir-small` })).toEqual([{ name: "only.txt", isDir: false }]);
 		expect((await execCollect(PRIMARY, `"$HOME/.pi-remote/bin/pi-remote-agent" --version`)).trim()).toBe(EXPECTED_VERSION_LINE);
+		await expect(opsFor(PRIMARY).ping()).resolves.toBeUndefined();
 	});
 
 

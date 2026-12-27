@@ -1,5 +1,5 @@
 //! Filesystem ops (Task 4): `read_file`, `write_file`, `mkdir`, `access`,
-//! `mime`. Paths are used **as given** — the extension owns the path policy
+//! `mime`, `readdir`. Paths are used **as given** — the extension owns the path policy
 //! (Global Constraints). Error codes follow the wire table; `write_file` is
 //! atomic (temp in the same directory, then rename).
 

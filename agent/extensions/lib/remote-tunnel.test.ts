@@ -1022,11 +1022,46 @@ describe("classified readdir", () => {
 		expect((err as { code?: unknown }).code).toBe("bad_request");
 		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("ready");
 		expect(await ops.cwd()).toBe("/srv/a");
+		// A fresh ping succeeds after the clean cap error (not inferred
+		// from state/cwd): exactly one additional ping frame resolves.
+		const pingBefore = writtenFrames(serve).filter((f) => f.op === "ping").length;
+		await expect(ops.ping()).resolves.toBeUndefined();
+		expect(writtenFrames(serve).filter((f) => f.op === "ping")).toHaveLength(pingBefore + 1);
+
 		const again = ops.readdir({ kind: "remote", path: "/srv/a" });
+
 		await tick();
 		const frame2 = writtenFrames(serve).filter((f) => f.op === "readdir").at(-1)! as { id: number };
 		reply(serve, { id: frame2.id, type: "result", entries: [] });
 		await expect(again).resolves.toEqual([]);
+	});
+
+	test("malformed classified readdir paths fail closed before I/O", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const fixture = join(env.agentDir, "ls-fixture-malformed");
+		mkdirSync(fixture, { recursive: true });
+		writeFileSync(join(fixture, "must-not-be-read.txt"), "x");
+		const framesBefore = writtenFrames(serve).length;
+		const malformed: unknown[] = [
+			undefined,
+			null,
+			{ kind: "bogus", path: fixture },
+			{ kind: "local" },
+			{ kind: "remote", path: 123 },
+			{ kind: "local", path: "relative/dir" },
+			{ kind: "remote", path: "srv/a" },
+			{ kind: "remote", path: "/srv/a\r\n" },
+			{ kind: "remote", path: "/srv/a\n" },
+		];
+		for (const input of malformed) {
+			await expect(ops.readdir(input as never)).rejects.toThrow("unexpected readdir path");
+		}
+		// No malformed input emitted a wire frame (and the bogus kind did
+		// not fall through to a local read of the fixture).
+		expect(writtenFrames(serve)).toHaveLength(framesBefore);
 	});
 });
 

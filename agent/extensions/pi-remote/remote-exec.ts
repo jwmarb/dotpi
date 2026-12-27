@@ -17,7 +17,7 @@
  *
  * @module extensions/pi-remote/remote-exec
  */
-import { mapPath, type RemoteConfig } from "../lib/remote-config.js";
+import { isValidRemoteHome, mapPath, type RemoteConfig } from "../lib/remote-config.js";
 import type { RemoteOps } from "../lib/remote-protocol.js";
 
 /** The `$HOME` fallback's bound: a hung remote must not hang the caller. */
@@ -25,11 +25,6 @@ const HOME_EXEC_TIMEOUT_SEC = 20;
 
 /** Per-stream collection cap (PATH_MAX-ish): a chatty remote cannot grow the heap. */
 const HOME_OUTPUT_CAP_BYTES = 4096;
-
-/** A valid remote home: a single line starting with `/` (absolute POSIX). */
-function isValidRemoteHome(value: string): boolean {
-	return value.startsWith("/") && !/[\r\n]/.test(value);
-}
 
 /**
  * Verify `remoteCwd` is a valid remote mapping for `host`.
@@ -136,8 +131,8 @@ export async function execRemoteHome(
 		throw new Error(`execRemoteHome: host "${host}": $HOME lookup exited with exit code ${result.exitCode}${detail ? `: ${detail}` : ""}`);
 	}
 	const home = stdout.text();
+	const reason = home === "" ? "missing" : !home.startsWith("/") ? "non-absolute" : "multiline";
 	if (!isValidRemoteHome(home)) {
-		const reason = home === "" ? "missing" : !home.startsWith("/") ? "non-absolute" : "multiline";
 		throw new Error(`execRemoteHome: host "${host}": invalid $HOME output (${reason}): ${JSON.stringify(home)}`);
 	}
 	return home;

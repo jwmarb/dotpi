@@ -96,7 +96,7 @@ interface CapturedTool {
 	name: string;
 	description?: string;
 	parameters?: { properties?: Record<string, unknown> };
-	execute: (toolCallId: string, params: Record<string, unknown>, signal?: undefined, onUpdate?: undefined, ctx?: unknown) => Promise<unknown>;
+	execute: (toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal | undefined, onUpdate?: undefined, ctx?: unknown) => Promise<unknown>;
 }
 
 /** One `getAllTools` row, as the self-check reads it. */
@@ -362,10 +362,10 @@ function lsCtx(h: Harness, ctxCwd?: string) {
 	};
 }
 
-async function startLs(h: Harness, params: Record<string, unknown>, ctxCwd?: string): Promise<{ pending: Promise<unknown> }> {
+async function startLs(h: Harness, params: Record<string, unknown>, ctxCwd?: string, signal?: AbortSignal): Promise<{ pending: Promise<unknown> }> {
 	const ls = h.tools.find((t) => t.name === "ls");
 	if (!ls) throw new Error("the ls tool was not registered");
-	const pending = ls.execute("call-ls", params, undefined, undefined, lsCtx(h, ctxCwd));
+	const pending = ls.execute("call-ls", params, signal, undefined, lsCtx(h, ctxCwd));
 	await tick();
 	// Wrap in an object: returning `pending` directly from an async
 	// function would adopt it, so `await startLs` would wait on the
@@ -903,6 +903,54 @@ describe("ls routing (step 6)", () => {
 		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a" }, "bad_request", "readdir response exceeds the 1048576-byte frame cap")).rejects.toThrow("readdir response exceeds the 1048576-byte frame cap");
 		await expect(runLsRemoteError(h, "devhost", { host: "devhost", path: "/srv/a" }, "internal", "tunnel boom")).rejects.toThrow("tunnel boom");
 	});
+	test("remote ls rejects a pre-aborted call before any readdir", async () => {
+		const h = await bringUp();
+		const controller = new AbortController();
+		controller.abort();
+		const before = readdirFramesOn(h, "devhost");
+		const { pending } = await startLs(h, { host: "devhost", path: "/srv/a" }, undefined, controller.signal);
+		await expect(pending).rejects.toThrow("Operation aborted");
+		expect(readdirFramesOn(h, "devhost")).toBe(before);
+	});
+
+	test("remote ls rejects when aborted while readdir is in flight", async () => {
+		const h = await bringUp();
+		const controller = new AbortController();
+		const { pending } = await startLs(h, { host: "devhost", path: "/srv/a" }, undefined, controller.signal);
+		const frame = lastReaddirFrame(h, "devhost");
+		controller.abort();
+		// The late answer must not turn the aborted call into a normal result.
+		reply(h.serveFor("devhost"), { id: frame.id, type: "result", entries: [{ name: "late", isDir: false }] } as Frame);
+		await expect(pending).rejects.toThrow("Operation aborted");
+	});
+
+	test("remote ls abort during home lookup forwards cancellation", async () => {
+		const h = await bringUp({ pingHome: null, execHome: "/home/exec-u" });
+		const ls = h.tools.find((t) => t.name === "ls");
+		if (!ls) throw new Error("the ls tool was not registered");
+		const controller = new AbortController();
+		// execute's synchronous prefix writes the $HOME exec frame and
+		// registers the abort listener, so aborting immediately after it
+		// returns aborts the lookup while it is still pending.
+		const pending = ls.execute("call-ls", { host: "devhost", path: "~/sub" }, controller.signal, undefined, lsCtx(h));
+		const execFrame = writtenFrames(h.serveFor("devhost")).filter((x) => "op" in x && x.op === "exec").at(-1) as { id: number } | undefined;
+		expect(execFrame).toBeDefined();
+		controller.abort();
+		await expect(pending).rejects.toThrow("Operation aborted");
+		expect(writtenFrames(h.serveFor("devhost"))).toContainEqual({ id: execFrame!.id, type: "cancel" });
+		expect(readdirFramesOn(h, "devhost")).toBe(0);
+	});
+
+	test("multiline ping home falls back to validated exec home", async () => {
+		const h = await bringUp({ pingHome: "/home/u\n/home/v", execHome: "/srv/a" });
+		const { pending } = await startLs(h, { host: "devhost", path: "~/sub" });
+		expect(execFramesOn(h, "devhost")).toBe(1);
+		expect(lastReaddirFrame(h, "devhost").path).toBe("/srv/a/sub");
+		reply(h.serveFor("devhost"), { id: lastReaddirFrame(h, "devhost").id, type: "result", entries: [{ name: "remote-marker", isDir: false }] } as Frame);
+		const out = textOf(await pending);
+		expect(out).toContain("remote-marker");
+	});
+
 });
 
 /** How many times `name` appears in the stateful active set. */

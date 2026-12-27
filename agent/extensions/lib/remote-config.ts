@@ -40,6 +40,7 @@
  */
 
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
@@ -276,7 +277,13 @@ function isWithin(root: string, p: string): boolean {
 	if (relative === "") return true;
 	if (path.isAbsolute(relative)) return false;
 	// Only a `..` *segment* is an escape — `..data` is a valid in-root name.
-	return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !relative.startsWith("../") && !relative.startsWith("..\\");
+	// The host separator is the only separator: on POSIX `..\name` is an
+	// ordinary filename, while on win32 both separator forms count.
+	if (relative !== ".." && !relative.startsWith(`..${path.sep}`)) {
+		if (path.sep === "\\" && relative.startsWith("../")) return false;
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -355,6 +362,10 @@ function lsEscapeError(host: RemoteHostConfig, rawPath: string | undefined, join
 			`Nothing was resolved on any host.`,
 	};
 }
+/** A valid remote home: a single-line absolute POSIX path. */
+export function isValidRemoteHome(value: string | undefined): value is string {
+	return value !== undefined && value !== "" && value.startsWith("/") && !/[\r\n]/.test(value);
+}
 
 type AbsoluteClassification =
 	| { kind: "local"; path: string; root: string }
@@ -370,21 +381,24 @@ type AbsoluteClassification =
  * `mapPath` is only ever called from here, never on a joined relative path.
  */
 function classifyAbsolute(cfg: RemoteConfig, host: RemoteHostConfig, absPath: string, remoteCwd: string): AbsoluteClassification {
-	const normalized = path.normalize(absPath);
-	if (isWithin(cfg.agentDir, normalized)) return { kind: "local", path: normalized, root: cfg.agentDir };
-	if (isWithin(cfg.projectPiDir, normalized)) return { kind: "local", path: normalized, root: cfg.projectPiDir };
+	// Dual normalization: the host flavor for local roots / `mapPath`,
+	// the POSIX flavor for remote containment — win32 backslashes must
+	// never enter POSIX containment.
+	const hostNormalized = path.normalize(absPath);
+	const posixPath = path.posix.normalize(absPath);
+	if (isWithin(cfg.agentDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.agentDir };
+	if (isWithin(cfg.projectPiDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.projectPiDir };
 	const validRemoteCwd = remoteCwd !== "" && path.posix.isAbsolute(remoteCwd);
 	if (validRemoteCwd) {
 		const liveCwd = path.posix.normalize(remoteCwd);
-		const posixPath = path.posix.normalize(normalized);
 		if (isWithinPosix(liveCwd, posixPath)) return { kind: "remote", path: posixPath };
 	}
-	const decision = mapPath(cfg, host, normalized, validRemoteCwd ? remoteCwd : "");
+	const decision = mapPath(cfg, host, hostNormalized, validRemoteCwd ? remoteCwd : "");
 	if (decision.kind === "remote") return { kind: "remote", path: decision.path };
 	if (decision.kind === "error") return decision;
 	// Defensive: the local exception was checked above, so `mapPath` should
-	// not reach its local arm here; if it does, the normalized path is local.
-	return { kind: "local", path: normalized, root: isWithin(cfg.agentDir, normalized) ? cfg.agentDir : cfg.projectPiDir };
+	// not reach its local arm here; if it does, the host-normalized path is local.
+	return { kind: "local", path: hostNormalized, root: isWithin(cfg.agentDir, hostNormalized) ? cfg.agentDir : cfg.projectPiDir };
 }
 
 /**
@@ -412,12 +426,26 @@ export function resolveLsPath(
 	let raw = rawPath ?? ".";
 	if (raw.startsWith("@")) raw = raw.slice(1);
 	raw = raw.replace(UNICODE_SPACES, " ");
-	if (raw === "~" || raw.startsWith("~/")) {
-		if (remoteHome === undefined || remoteHome === "" || !path.posix.isAbsolute(remoteHome)) {
+	if (raw.startsWith("file://")) {
+		try {
+			raw = fileURLToPath(raw);
+		} catch {
 			return {
 				kind: "error",
 				message:
-					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} expands "~" but the target's home is not established. ` +
+					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} is a malformed file URL. ` +
+					`Nothing was resolved on any host.`,
+			};
+		}
+	}
+	const isWin32 = process.platform === "win32" || path.sep === "\\";
+	const isWin32Tilde = isWin32 && raw.startsWith("~\\");
+	if (raw === "~" || raw.startsWith("~/") || isWin32Tilde) {
+		if (!isValidRemoteHome(remoteHome)) {
+			return {
+				kind: "error",
+				message:
+					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} expands "~" but the target's home is invalid home ${JSON.stringify(remoteHome ?? "")} (not a single-line absolute POSIX path). ` +
 					`Nothing was resolved on any host.`,
 			};
 		}

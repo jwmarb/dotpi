@@ -378,6 +378,26 @@ describe("resolveLsPath (ls path classification)", () => {
 		expect(o("/srv/.pi", undefined)).toEqual({ kind: "local", path: "/srv/.pi" });
 		expect(o("sub", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/sub" });
 	});
+	test("file URLs decode before ls classification", () => {
+		expect(resolve("file:///srv/a", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("file:///srv/a/sub%20dir", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub dir" });
+		expect(resolve("file:///home/joe/pi/.pi", undefined)).toEqual({ kind: "local", path: "/home/joe/pi/.pi" });
+		const malformed = resolve("file://host/srv", undefined);
+		expect(malformed.kind).toBe("error");
+		expect((malformed as { message: string }).message).toContain("file URL");
+	});
+
+	test("POSIX backslash is a filename character, not an escape separator", () => {
+		expect(resolve("/home/joe/.pi/agent/..\\literal", undefined)).toEqual({ kind: "local", path: "/home/joe/.pi/agent/..\\literal" });
+		expect(resolve("..\\literal", "/home/joe/.pi/agent")).toEqual({ kind: "local", path: "/home/joe/.pi/agent/..\\literal" });
+	});
+
+	test("multiline cached home is rejected instead of mapped", () => {
+		const d = resolve("~/settings.json", undefined, "/srv/a", "/home/joe/pi/.pi\n");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("invalid home");
+	});
+
 });
 
 describe("ssh argv, askpass, staleness, ownership", () => {

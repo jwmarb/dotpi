@@ -74,6 +74,20 @@ describe("formatLsEntries", () => {
 		expect(result.details?.entryLimitReached).toBe(500);
 	});
 
+	test("zero and negative limits clamp to one entry", () => {
+		for (const limit of [0, -3]) {
+			const result = formatLsEntries([entry("beta"), entry("Alpha")], limit);
+			expect(textOf(result)).toBe("Alpha\n\n[1 entries limit reached. Use limit=2 for more]");
+			expect(result.details?.entryLimitReached).toBe(1);
+		}
+	});
+
+	test("fractional limits floor before enforcing the entry cap", () => {
+		const result = formatLsEntries([entry("delta"), entry("Alpha"), entry("beta")], 2.9);
+
+		expect(textOf(result)).toBe("Alpha\nbeta\n\n[2 entries limit reached. Use limit=4 for more]");
+		expect(result.details?.entryLimitReached).toBe(2);
+	});
 	test("a name over DEFAULT_MAX_BYTES truncates with pi's byte-limit notice", () => {
 		const result = formatLsEntries([entry("a".repeat(60_000))], undefined);
 

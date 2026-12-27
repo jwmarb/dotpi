@@ -78,6 +78,7 @@ import {
 	restoreLocalSearchTools,
 	resolveHost,
 	resolveLsPath,
+	isValidRemoteHome,
 	statusLineText,
 	trackCwd,
 	type RemoteConfig,
@@ -671,6 +672,30 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 	});
 }
 
+/** Race `work` against an abort signal, rejecting with exactly `Error("Operation aborted")`. The listener is removed in `finally`; the underlying promise may still settle late (its rejection is absorbed by the race), but its result is never used after an abort. No wire cancel is added for `readdir` — the protocol has none. A no-op catch is attached to the returned promise so a caller that attaches a rejection handler after a tick does not trip unhandled-rejection detection; the promise's state is unchanged for later handlers. */
+function withAbort<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+	if (!signal) return work();
+	if (signal.aborted) {
+		const rejected = Promise.reject<T>(new Error("Operation aborted"));
+		rejected.catch(() => {});
+		return rejected;
+	}
+	const raced = (async (): Promise<T> => {
+		let onAbort: (() => void) | undefined;
+		const abortPromise = new Promise<never>((_resolve, reject) => {
+			onAbort = () => reject(new Error("Operation aborted"));
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			return await Promise.race([work(), abortPromise]);
+		} finally {
+			if (onAbort) signal.removeEventListener("abort", onAbort);
+		}
+	})();
+	raced.catch(() => {});
+	return raced;
+}
+
 function registerLs(pi: ExtensionAPI, config: RemoteConfig): void {
 	const src = createLsToolDefinition(config.localCwd);
 	const parameters = Type.Object({ ...src.parameters.properties, host: hostParameter() });
@@ -678,37 +703,45 @@ function registerLs(pi: ExtensionAPI, config: RemoteConfig): void {
 		...src,
 		description: remoteDescription(src.description, config),
 		parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
+		execute(toolCallId, params, signal, onUpdate, ctx) {
 			const { host, ...rest } = params;
 			const target = host ?? currentEnvHost();
 			if (target === undefined) {
 				// LOCAL branch: the built-in ls over pi's local ops (step 5a).
-				const toolResult = await createLsToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx);
-				return appendResultText(toolResult, [envLine(config, undefined, ctx?.cwd)]);
+				return createLsToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx).then((toolResult) =>
+					appendResultText(toolResult, [envLine(config, undefined, ctx?.cwd)]),
+				);
 			}
 			const { ops, host: hostCfg } = opsForHost(config, target);
-			// The live cwd/home mirrors. A tilde input needs a home; only then
-			// is the remote $HOME lookup run, and only against a live remote cwd.
-			let remoteCwd = remoteCwdOf(hostCfg.name);
-			let remoteHome = remoteHomeOf(hostCfg.name);
-			const rawPath = typeof rest.path === "string" ? rest.path : undefined;
-			const tildeInput = (rawPath?.startsWith("@") ? rawPath.slice(1) : rawPath);
-			const needsHome = tildeInput === "~" || tildeInput?.startsWith("~/") === true;
-			if (needsHome && (remoteHome === undefined || remoteHome === "" || !path.posix.isAbsolute(remoteHome)) && remoteCwd !== undefined && remoteCwd !== "" && path.posix.isAbsolute(remoteCwd)) {
-				remoteHome = await execRemoteHome(config, hostCfg.name, ops, remoteCwd, remoteHome);
-			}
-			const decision = resolveLsPath(config, hostCfg, rawPath, ctx?.cwd, remoteCwd ?? "", remoteHome);
-			if (decision.kind === "error") throw new Error(decision.message);
-			let entries;
-			try {
-				entries = await ops.readdir(decision);
-			} catch (err) {
-				const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
-				if (code === "not_found" || code === "ENOENT") throw new Error(`Path not found: ${decision.path}`);
-				if (code === "not_a_directory" || code === "ENOTDIR") throw new Error(`Not a directory: ${decision.path}`);
-				throw err;
-			}
-			return appendResultText(formatLsEntries(entries, rest.limit), [envLine(config, target)]);
+			return withAbort(signal, async () => {
+				if (signal?.aborted) throw new Error("Operation aborted");
+				// The live cwd/home mirrors. A tilde input needs a home; only then
+				// is the remote $HOME lookup run, and only against a live remote cwd.
+				let remoteCwd = remoteCwdOf(hostCfg.name);
+				let remoteHome = remoteHomeOf(hostCfg.name);
+				const rawPath = typeof rest.path === "string" ? rest.path : undefined;
+				const tildeInput = (rawPath?.startsWith("@") ? rawPath.slice(1) : rawPath);
+				const isWin32 = process.platform === "win32" || path.sep === "\\";
+				const needsHome = tildeInput === "~" || tildeInput?.startsWith("~/") === true || (isWin32 && tildeInput?.startsWith("~\\") === true);
+				if (needsHome && !isValidRemoteHome(remoteHome) && remoteCwd !== undefined && remoteCwd !== "" && path.posix.isAbsolute(remoteCwd)) {
+					remoteHome = await execRemoteHome(config, hostCfg.name, ops, remoteCwd, remoteHome, signal);
+				}
+				if (signal?.aborted) throw new Error("Operation aborted");
+				const decision = resolveLsPath(config, hostCfg, rawPath, ctx?.cwd, remoteCwd ?? "", remoteHome);
+				if (decision.kind === "error") throw new Error(decision.message);
+				if (signal?.aborted) throw new Error("Operation aborted");
+				let entries;
+				try {
+					entries = await ops.readdir(decision);
+				} catch (err) {
+					const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+					if (code === "not_found" || code === "ENOENT") throw new Error(`Path not found: ${decision.path}`);
+					if (code === "not_a_directory" || code === "ENOTDIR") throw new Error(`Not a directory: ${decision.path}`);
+					throw err;
+				}
+				if (signal?.aborted) throw new Error("Operation aborted");
+				return appendResultText(formatLsEntries(entries, rest.limit), [envLine(config, target)]);
+			});
 		},
 	});
 }

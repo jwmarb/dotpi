@@ -7,7 +7,8 @@
  * `isDir`, includes dotfiles, caps the entry count, and byte-truncates the
  * joined output with pi's notices. It performs no I/O and never stats an
  * entry — the entries already carry the metadata — and it imports no
- * operations adapter.
+ * operations adapter. The entry cap follows pi 1.10/1.11: floor the
+ * requested limit and clamp it to at least one entry.
  *
  * @module extensions/pi-remote/ls
  */
@@ -36,7 +37,7 @@ export function formatLsEntries(
 	entries: readonly ReaddirEntry[],
 	limit: number | undefined,
 ): AgentToolResult<LsToolDetails | undefined> {
-	const effectiveLimit = limit ?? DEFAULT_LIMIT;
+	const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
 	// Sort alphabetically, case-insensitive — on a copy, never the input.
 	const sorted = [...entries].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 	const results: string[] = [];

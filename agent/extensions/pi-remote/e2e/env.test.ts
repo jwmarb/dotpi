@@ -327,6 +327,12 @@ live("the environment axis over real tunnels", () => {
 		expect(textOf(limited)).toContain(`[env ${DEV}`);
 		expect(detailsOf(limited)?.entryLimitReached).toBe(2);
 		expect(detailsOf(limited)?.truncation).toBeUndefined();
+		const zero = await callToolResult(h, "ls", { host: DEV, path: LS_REMOTE_DIR, limit: 0 });
+		expect(textOf(zero)).toContain(".remote-hidden\n\n[1 entries limit reached. Use limit=2 for more]");
+		expect(detailsOf(zero)?.entryLimitReached).toBe(1);
+		const fractional = await callToolResult(h, "ls", { host: DEV, path: LS_REMOTE_DIR, limit: 2.9 });
+		expect(textOf(fractional)).toContain(".remote-hidden\nempty/\n\n[2 entries limit reached. Use limit=4 for more]");
+		expect(detailsOf(fractional)?.entryLimitReached).toBe(2);
 		// Truncation: 2000 long-named entries exceed DEFAULT_MAX_BYTES
 		// (50.0KB) only when the entry limit does not cap them first —
 		// pass a limit above the entry count.

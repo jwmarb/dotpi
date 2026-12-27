@@ -83,6 +83,9 @@ function fakeOps(respond: (req: ExecCall) => Promise<RemoteExecResult>): FakeOps
 		setCwd: async () => {
 			throw new Error("fakeOps: setCwd unused");
 		},
+		ping: async () => {
+			throw new Error("fakeOps: ping unused");
+		},
 	};
 	return { ops, calls };
 }
