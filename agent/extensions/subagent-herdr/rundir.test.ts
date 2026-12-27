@@ -938,14 +938,14 @@ describe("run holds and reply directives", () => {
     expect(upsertRunHold(dir, replacement).holds).toEqual([replacement]);
   });
 
-  test("expiredRunHold returns undefined for a non-finite now instead of expiring a hold", () => {
+  test("expiredRunHold rejects NaN but preserves infinity boundary semantics", () => {
     const dir = mkdtempSync(join(tmpdir(), "rundir-hold-expired-"));
     const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "orchestrator" as const, targetPane: "w1:pRoot" };
     upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
     const state = readRunHold(dir);
     expect(state.holds).toHaveLength(1);
     expect(expiredRunHold(state, Number.NaN)).toBeUndefined();
-    expect(expiredRunHold(state, Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(expiredRunHold(state, Number.POSITIVE_INFINITY)).toEqual(state.holds[0]);
     expect(expiredRunHold(state, Number.NEGATIVE_INFINITY)).toBeUndefined();
     // The finite boundary is unchanged.
     expect(expiredRunHold(state, NOW + DEFER_MAX_MS)).toEqual(state.holds[0]);

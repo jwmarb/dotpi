@@ -1571,13 +1571,13 @@ export function removeAllRunHolds(runDirPath: string): void {
  * The earliest hold whose deadline has passed at `now` (`now >=
  * timeoutAt`), or `undefined` while every hold is still in time.
  *
- * A non-finite `now` (NaN, ±Infinity) fails closed to `undefined`:
- * `NaN < timeoutAt` is false, so without the guard a broken clock
- * would report the earliest hold as expired. A hold is only expired
- * on a finite timestamp that has actually reached its deadline.
+ * `NaN` fails closed to `undefined`: `NaN < timeoutAt` is false, so without
+ * the guard a broken clock would report the earliest hold as expired.
+ * `+Infinity` expires every finite hold and `-Infinity` expires none, matching
+ * the `now >= timeoutAt` contract.
  */
 export function expiredRunHold(state: RunHoldState, now: number): RunHold | undefined {
-	if (!Number.isFinite(now)) return undefined;
+	if (Number.isNaN(now)) return undefined;
 	let earliest: RunHold | undefined;
 	for (const hold of state.holds) {
 		if (now < hold.timeoutAt) continue;
