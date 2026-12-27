@@ -768,11 +768,12 @@ describe("extension factory startup seeding", () => {
 });
 
 describe("S 1.4 parity (no 1.11-only methods invented)", () => {
-	test("S resource-loader has no reloadResources and S agent-session has no _currentBaseSystemPromptOptions", () => {
+	test("Task 5 adds reloadResources to S resource-loader; _currentBaseSystemPromptOptions stays K-only", () => {
 		const resourceLoaderSource = readFileSync(`${S_ROOT}/resource-loader.js`, "utf-8");
 		const agentSessionSource = readFileSync(`${S_ROOT}/agent-session.js`, "utf-8");
-		expect(resourceLoaderSource).not.toContain("reloadResources");
-		expect(agentSessionSource).not.toContain("_currentBaseSystemPromptOptions");
+		expect(resourceLoaderSource).toContain("reloadResources");
+		expect(agentSessionSource).not.toContain("this._currentBaseSystemPromptOptions =");
+		expect(agentSessionSource).toContain("_currentBaseSystemPromptOptions");
 		expect(resourceLoaderSource).toContain("refreshRemoteSnapshot");
 		expect(agentSessionSource).toContain("refreshRemoteSnapshot");
 	});

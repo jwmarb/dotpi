@@ -32,6 +32,7 @@ import {
 	createRemoteResourceErrorSnapshot,
 	isRemoteResourceMode,
 	makeRemoteResourceSnapshotKey,
+	registerRemoteResourceProvider as registerRemoteResourceProviderInBridge,
 	type RemotePrepareCallbacks,
 	type RemoteResourceDiagnostic,
 	type RemoteResourcePrepareInput,
@@ -554,6 +555,13 @@ const createdProviders = new Set<{ reset(): void }>();
 
 export function resetRemoteResourceViewForTesting(): void {
 	for (const provider of createdProviders) provider.reset();
+}
+
+/** Create the provider for `config` and register it in the shared bridge store. */
+export function registerRemoteResourceViewProvider(config: RemoteConfig): RemoteResourceProvider {
+	const provider = createRemoteResourceProvider(config);
+	registerRemoteResourceProviderInBridge(provider);
+	return provider;
 }
 
 export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteResourceViewDeps = {}): RemoteResourceProvider {

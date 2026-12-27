@@ -864,7 +864,7 @@ describe("ls routing (step 6)", () => {
 		expect(statFramesOn(h, "prodhost")).toBe(0);
 	});
 
-	test("remote .pi/agent listings never read local config; an explicit local absolute .pi lists the local marker with no readdir wire", async () => {
+	test("remote .pi/agent listings never read local config; an explicit local absolute .pi maps into the live cwd on the wire", async () => {
 		const h = await bringUp();
 		mkdirSync(join(h.projDir, ".pi"), { recursive: true });
 		writeFileSync(join(h.projDir, ".pi", "local-only.txt"), "local");
@@ -893,11 +893,18 @@ describe("ls routing (step 6)", () => {
 			expect(p).not.toContain(h.projDir);
 			expect(p).not.toContain(h.agentDir);
 		}
+		// Task 5: the factory registers the resource-view provider, so once the
+		// environment is remote the virtual-resource policy is active and an
+		// explicit local absolute .pi path maps into the live cwd (no local
+		// exception for project .pi) — the listing is answered on the wire.
 		const before = readdirFramesOn(h, "devhost");
-		const local = await runLsDirect(h, { host: "devhost", path: join(h.projDir, ".pi") });
-		expect(local).toContain("local-only.txt");
-		expect(local).not.toContain("remote-pi-only");
-		expect(readdirFramesOn(h, "devhost")).toBe(before);
+		const { pending } = await startLs(h, { host: "devhost", path: join(h.projDir, ".pi") });
+		reply(h.serveFor("devhost"), { id: lastReaddirFrame(h, "devhost").id, type: "result", entries: remotePi } as Frame);
+		const local = textOf(await pending);
+		expect(local).toContain("remote-pi-only");
+		expect(local).not.toContain("local-only");
+		expect(readdirFramesOn(h, "devhost")).toBe(before + 1);
+		expect(lastReaddirFrame(h, "devhost").path).toBe("/srv/a/.pi");
 		expect(statFramesOn(h, "devhost")).toBe(0);
 	});
 

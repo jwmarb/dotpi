@@ -167,6 +167,21 @@ export function clearRemoteResourceRuntimeHooks(): void {
 
 export function getRemoteResourceSnapshot(): RemoteResourceSnapshot | undefined {
 	return getRemoteResourceProvider()?.current();
+	return getRemoteResourceProvider()?.current();
+}
+
+/** Whether the provider holds a non-error snapshot for exactly the current host/cwd. */
+export function currentRemoteResourceSnapshotIsValid(): boolean {
+	const provider = getRemoteResourceProvider();
+	if (!provider) return false;
+	const host = process.env.PI_REMOTE_ENV;
+	if (!host || host === "local") return false;
+	const snapshot = provider.current();
+	if (!snapshot || snapshot.error) return false;
+	const expectedCwd = provider.currentCwd?.();
+	return expectedCwd !== undefined
+		? isRemoteResourceSnapshotFor(snapshot, host, expectedCwd)
+		: isRemoteResourceSnapshotFor(snapshot, host, snapshot.cwd);
 }
 
 export function commitRemoteResourceSnapshot(snapshot: RemoteResourceSnapshot): void {
