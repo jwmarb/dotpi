@@ -850,6 +850,8 @@ function replySenderAuthorized(
   const runId = env.PI_SUBAGENT_RUN_ID;
   if (!ownerPane || !runId || !RUN_ID_PATTERN.test(runId)) return false;
   if (hold.ownerPane !== ownerPane || hold.ownerRunId !== runId) return false;
+  // A NaN clock fails closed, as in `activeRunHolds`/`expiredRunHold`: `NaN >= timeoutAt` is false, so without this a broken clock would pass the TTL leg.
+  if (Number.isNaN(now)) return false;
   if (now >= hold.timeoutAt) return false;
   if (!hold.nonce || directive.nonce !== hold.nonce) return false;
   let expectedAgent: string;
@@ -1016,18 +1018,33 @@ export function createChildDoneHandshake(
     if (!runId || !RUN_ID_PATTERN.test(runId) || directive.targetRunId !== runId) return { handled: false };
     const runDir = env.PI_SUBAGENT_RUN_DIR;
     if (!runDir) return { handled: false };
-    const hold = (effects.readHolds?.(runDir) ?? []).find((h) => h.kind === "reply-wait");
+    // A hand-written marker can carry several reply-wait entries, so do not
+    // trust the first: evaluate every reply-wait hold against this directive
+    // (nonce binding makes at most one authorise) and release only the match.
+    const now = nowFn();
+    let hold: RunHold | undefined;
+    for (const candidate of (effects.readHolds?.(runDir) ?? []).filter((h) => h.kind === "reply-wait")) {
+      if (replySenderAuthorized(env, directive, candidate, now)) {
+        hold = candidate;
+        break;
+      }
+    }
     if (!hold) return { handled: false };
-    if (!replySenderAuthorized(env, directive, hold, nowFn())) return { handled: false };
     // Delivery precedes clearing: a failed steer leaves the hold in place
     // (pi then delivers the text as ordinary input); the hold is removed
-    // only after the reply has been delivered.
+    // only after the reply has been delivered. Once delivery has succeeded,
+    // the input is handled even if clearing fails or throws: returning
+    // unhandled would make pi deliver the raw signed envelope a second time
+    // on top of the steer. A failed clear leaves the hold on disk (it is
+    // still TTL-bounded), but must never cause a duplicate delivery.
+    let delivered = false;
     if (deliver) {
       try {
         if (!deliver(text)) return { handled: false };
       } catch {
         return { handled: false };
       }
+      delivered = true;
     }
     const owner: RunHoldOwner = { ownerPane: env.HERDR_PANE_ID!, ownerRunId: runId };
     let cleared = false;
@@ -1036,7 +1053,7 @@ export function createChildDoneHandshake(
     } catch {
       cleared = false;
     }
-    return cleared ? { handled: true, text } : { handled: false };
+    return delivered || cleared ? { handled: true, text } : { handled: false };
   }
 
   function complete(
@@ -1953,6 +1970,7 @@ export default function (pi: ExtensionAPI) {
       "A report does not block your run — keep working after sending one; the orchestrator may reply, and the reply arrives here as a normal message in this session.",
       "Your final answer is your final message, not a report. Never restate your answer in a report.",
       "By default a report goes to your parent and does not wait. Set `to: \"orchestrator\"` to address the root orchestrator directly, and set `wait: true` only when you need a reply before proceeding: a waiting report records a bounded reply-wait hold, and only an authorised reply from that target releases it.",
+      "A direct child of the root orchestrator (no intermediate parent) must use `to: \"orchestrator\"` for waits: `to: \"parent\"` with `wait: true` has no verified non-root parent target, so the hold cannot be written and the report is not sent as a waiting report."
     ],
     parameters: Type.Object({
       message: Type.String({ description: "The message to send to the orchestrator" }),

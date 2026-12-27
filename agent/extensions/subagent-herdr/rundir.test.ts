@@ -934,6 +934,37 @@ describe("run holds and reply directives", () => {
     expect(verifySignedReplyDirective(d, [])).toBe(false);
   });
 
+  test("reply-wait holds and directives reject malformed or legacy nonces", () => {
+    const kp = generateReplyKeyPair();
+    const envelope = (fields: Record<string, unknown>) => `[subagent-reply] ${JSON.stringify(fields)}`;
+    // Six-field directives whose nonce is not 32 lowercase hex chars.
+    for (const nonce of ["not-a-nonce", "0123456789ABCDEF0123456789ABCDEF", "0123", "", 123]) {
+      expect(parseReplyDirective(envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce, signature: "0".repeat(128) }))).toBeUndefined();
+    }
+    // Legacy envelopes: five fields with a signature but no nonce, and the
+    // unsigned four-field shape, are ordinary input, never a release.
+    expect(parseReplyDirective(envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", signature: "0".repeat(128) }))).toBeUndefined();
+    expect(parseReplyDirective(envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x" }))).toBeUndefined();
+    // Signing and signature verification refuse malformed nonces too.
+    expect(() => signReplyDirective(kp.privateKey, { targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce: "not-a-nonce" })).toThrow();
+    const good = signReplyDirective(kp.privateKey, { targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce: makeReplyNonce() });
+    expect(verifyReplyDirectiveSignature({ ...good, nonce: "not-a-nonce" }, kp.publicKey)).toBe(false);
+    expect(wrapReplyForHold(kp.privateKey, { ...makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: "bad" }), }, "sub-9331", "approved", { pane: "w1:p1", runId: "" })).toBeUndefined();
+    // A reply-wait hold with a missing or malformed nonce never loads, while
+    // a well-formed sibling survives; upserting a bad one throws.
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-bad-nonce-"));
+    const valid = makeRunHold({ kind: "reply-wait", createdAt: NOW, ownerPane: "pane-1", ownerRunId: "sub-9331", target: "orchestrator", targetPane: "w1:p1", targetRunId: "", nonce: "0123456789abcdef0123456789abcdef" });
+    writeFileSync(runHoldPath(dir), JSON.stringify({ holds: [
+      { ...valid, nonce: undefined },
+      { ...valid, nonce: "not-a-nonce" },
+      { ...valid, nonce: "0123456789ABCDEF0123456789ABCDEF" },
+      valid,
+    ] }));
+    expect(readRunHold(dir).holds).toEqual([valid]);
+    expect(() => upsertRunHold(dir, { ...valid, nonce: "bad" })).toThrow();
+    expect(readRunHold(dir).holds).toEqual([valid]);
+  });
+
   test("reply keys round-trip and wrapReplyForHold signs only target-matching holds", () => {
     const kp = generateReplyKeyPair();
     const entries = [{ pane: "w1:p1", runId: "", agent: "", publicKey: kp.publicKey }];

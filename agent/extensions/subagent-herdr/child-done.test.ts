@@ -45,7 +45,6 @@ import childDone, {
 import {
   type EnforcementPausedEntry,
   formatNotice,
-  formatNotice,
   formatReplyDirective,
   findActiveReplyWait,
   formatReplyKeys,
@@ -3001,13 +3000,16 @@ describe("child-side reply release (onInput)", () => {
       // Replayed nonce from a different hold.
       { env: { ...SIGNED_CHILD_ENV }, text: signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: otherHold.nonce! }) },
       // Missing key stamp: a correctly signed directive cannot be verified.
-      { env: { ...ANCESTOR_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" }, text: signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! }) },
+      { env: { ...ANCESTOR_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" }, text: signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "missing-key reply", nonce: hold.nonce! }) },
       // Wrong target pane / run id on the hold itself.
       { env: { ...SIGNED_CHILD_ENV }, text: signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! }) },
     ];
-    for (const c of cases) {
+    for (const [index, c] of cases.entries()) {
+      // Select the fixture by index, not by text: cases share signing inputs
+      // (and Ed25519 signatures are deterministic), so text equality can
+      // not tell the missing-key case from the wrong-target-pane case.
       const { effects, calls } = makeRecordingEffects({
-        readHolds: () => [c.text === cases[6].text ? replyWaitHold("orchestrator", "w5:p3") : hold],
+        readHolds: () => [index === 6 ? replyWaitHold("orchestrator", "w5:p3") : hold],
       });
       expect(createChildDoneHandshake(effects, c.env).onInput(c.text)).toEqual({ handled: false });
       expect(calls.some((x) => x.name === "clearHold")).toBe(false);
@@ -3048,6 +3050,106 @@ describe("child-side reply release (onInput)", () => {
     expect(handshake.onInput(text, (t) => { delivered = t === text; return true; })).toEqual({ handled: true, text });
     expect(delivered).toBe(true);
     expect(calls.filter((c) => c.name === "clearHold")).toHaveLength(1);
+  });
+
+  test("a successful delivery is handled even when clearHold fails or throws", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
+    for (const clearHold of [() => false, () => { throw new Error("clear failed"); }]) {
+      let deliveries = 0;
+      const { effects, calls } = makeRecordingEffects({ readHolds: () => [hold], clearHold });
+      const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
+      // The steer already happened: returning unhandled would make pi
+      // deliver the raw signed envelope a second time.
+      expect(handshake.onInput(text, () => { deliveries += 1; return true; })).toEqual({ handled: true, text });
+      expect(deliveries).toBe(1);
+      expect(calls.filter((c) => c.name === "clearHold")).toHaveLength(1);
+    }
+    // Without a delivery callback there is no steer to duplicate, so a
+    // failed clear still leaves the input unhandled for ordinary delivery.
+    const rec = makeRecordingEffects({ readHolds: () => [hold], clearHold: () => false });
+    expect(createChildDoneHandshake(rec.effects, { ...SIGNED_CHILD_ENV }).onInput(text)).toEqual({ handled: false });
+  });
+
+  test("a valid directive releases a later reply-wait entry, not only the first", () => {
+    const now = Date.now();
+    const lists: RunHold[][] = [
+      // Expired first entry, fresh second entry with a different nonce.
+      [
+        replyWaitHold("orchestrator", "w1:p1", { createdAt: now - 76 * 60_000 }),
+        replyWaitHold("orchestrator", "w1:p1"),
+      ],
+      // Parent-target first entry shadowing an orchestrator-target second.
+      [
+        replyWaitHold("parent", "w5:p3"),
+        replyWaitHold("orchestrator", "w1:p1"),
+      ],
+    ];
+    for (const holds of lists) {
+      const { effects, calls } = makeRecordingEffects({ readHolds: () => holds });
+      const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: holds[1]!.nonce! });
+      expect(createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }).onInput(text)).toEqual({ handled: true, text });
+      expect(calls.filter((c) => c.name === "clearHold")).toEqual([
+        { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
+      ]);
+    }
+  });
+
+  test("malformed and legacy (nonce-less) directives release nothing", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [hold] });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
+    const envelope = (fields: Record<string, unknown>) => `[subagent-reply] ${JSON.stringify(fields)}`;
+    const cases = [
+      // Six fields, but the nonce is not 32 lowercase hex chars.
+      envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce: "not-a-nonce", signature: "0".repeat(128) }),
+      envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce: "0123456789ABCDEF0123456789ABCDEF", signature: "0".repeat(128) }),
+      envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", nonce: "0123", signature: "0".repeat(128) }),
+      // Legacy five-field envelope: signed in shape, but carries no nonce.
+      envelope({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "x", signature: "0".repeat(128) }),
+    ];
+    for (const text of cases) {
+      expect(handshake.onInput(text)).toEqual({ handled: false });
+    }
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+  });
+
+  test("a mismatched ancestry head releases nothing", () => {
+    // PI_SUBAGENT_PARENT_PANE names w5:p3, but the stamped chain's head is
+    // a different pane/run id: no verified parent or root entry exists.
+    const env: NodeJS.ProcessEnv = { ...SIGNED_CHILD_ENV, PI_SUBAGENT_ANCESTRY: "w9:p9|sub-1111|worker;w1:p1||" };
+    const parentHold = replyWaitHold("parent", "w5:p3");
+    const rec1 = makeRecordingEffects({ readHolds: () => [parentHold] });
+    const parentText = signedDirective(PARENT_KEYPAIR, { fromRunId: "sub-96ba", fromPane: "w5:p3", text: "from the parent", nonce: parentHold.nonce! });
+    expect(createChildDoneHandshake(rec1.effects, { ...env }).onInput(parentText)).toEqual({ handled: false });
+    expect(rec1.calls.some((c) => c.name === "clearHold")).toBe(false);
+    const rootHold = replyWaitHold("orchestrator", "w1:p1");
+    const rec2 = makeRecordingEffects({ readHolds: () => [rootHold] });
+    const rootText = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: rootHold.nonce! });
+    expect(createChildDoneHandshake(rec2.effects, { ...env }).onInput(rootText)).toEqual({ handled: false });
+    expect(rec2.calls.some((c) => c.name === "clearHold")).toBe(false);
+  });
+
+  test("absent ancestry releases nothing", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
+    for (const env of [
+      { ...SIGNED_CHILD_ENV, PI_SUBAGENT_ANCESTRY: undefined },
+      { ...SIGNED_CHILD_ENV, PI_SUBAGENT_PARENT_PANE: undefined },
+    ]) {
+      const { effects, calls } = makeRecordingEffects({ readHolds: () => [hold] });
+      expect(createChildDoneHandshake(effects, env).onInput(text)).toEqual({ handled: false });
+      expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+    }
+  });
+
+  test("a NaN clock fails closed even for an otherwise authorised directive", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [hold] });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => Number.NaN });
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
+    expect(handshake.onInput(text)).toEqual({ handled: false });
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
   });
 
   test("plain and malformed text returns handled:false and clears nothing", () => {
