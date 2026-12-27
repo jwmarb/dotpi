@@ -876,6 +876,40 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.count("extract")).toBe(2);
   });
 
+  test("a hold appearing during revival extraction and released before the next sweep still revives", async () => {
+    const w = world();
+    w.stamps.set("sub-0001", "s1");
+    const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
+    let release!: () => void;
+    let enter!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    let first = true;
+    w.setExtract(async () => {
+      if (first) {
+        first = false;
+        enter();
+        await gate;
+      }
+      return CLEAN;
+    });
+    const sweeping = w.lifecycle.sweep([r]);
+    await entered; // extraction is in flight, keyed as unheld
+    w.held.add("sub-0001"); // hold appears during extraction
+    release();
+    expect((await sweeping).transitions).toEqual([]);
+    expect(r.status).toBe("failed");
+    expect(w.count("extract")).toBe(1);
+    // Hold released before the next sweep, stamp unchanged: the final
+    // (held) state must not let the unheld pre-extraction key skip it.
+    w.held.delete("sub-0001");
+    const revived = await w.lifecycle.sweep([r]);
+    expect(revived.transitions).toHaveLength(1);
+    expect(revived.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion" });
+    expect(r.status).toBe("done");
+    expect(w.count("extract")).toBe(2);
+  });
+
   test("approve mutates, saves, closes, and never extracts or probes", async () => {
     const w = world();
     const r = rec();

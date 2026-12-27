@@ -458,11 +458,19 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     // unchanged, instead of skipping a clean run inside the revival window.
     const key = JSON.stringify([stamp ?? null, effects.isHeld?.(rec) ?? false]);
     const changed = !examined.has(rec.runId) || examinedStamps.get(rec.runId) !== key;
-    examined.add(rec.runId);
-    examinedStamps.set(rec.runId, key);
     if (!changed) return undefined;
     const result = await extract(rec);
-    if (!completed(rec, result)) return undefined;
+    if (!completed(rec, result)) {
+      // Record the examination only now, on the final hold state: a hold
+      // that appeared during extraction and is released before the next
+      // sweep must not leave the pre-extraction (unheld) key behind, or
+      // that sweep would skip the clean run. The re-read is in the same
+      // synchronous segment as the `completed` decision, so nothing can
+      // interleave between the decision and the memo.
+      examined.add(rec.runId);
+      examinedStamps.set(rec.runId, JSON.stringify([stamp ?? null, effects.isHeld?.(rec) ?? false]));
+      return undefined;
+    }
     const t = await finishDone(rec, "late-completion");
     return t ? observe(rec, { kind: "none" }, t, result) : undefined;
   };
