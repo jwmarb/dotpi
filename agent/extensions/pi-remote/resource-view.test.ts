@@ -118,8 +118,9 @@ class FakeTree {
 		return cur;
 	}
 
-	dir(p: string): this {
-		this.ensureDir(p);
+	dir(p: string, permission = false): this {
+		const node = this.ensureDir(p);
+		if (node.kind === "dir" && permission) node.permission = true;
 		return this;
 	}
 
@@ -671,5 +672,305 @@ describe("allowLocalResource / registerGlobalResourceRoot", () => {
 		await preparedProvider.prepare(input);
 		expect(preparedProvider.currentCwd()).toBe("/srv/a/proj");
 		delete process.env.PI_REMOTE_ENV;
+	});
+});
+
+// ── Core `isEnabledByOverrides` port (per-root baseDir, ! glob, +/- exact) ──
+
+describe("settings overrides: core isEnabledByOverrides", () => {
+	test("! matches by basename, relative path, parent name/dir and absolute path, per root", async () => {
+		const tree = new FakeTree()
+			.file(
+				"/srv/a/proj/.pi/settings.json",
+				JSON.stringify({ skills: ["!alpha", "!skills/beta/SKILL.md", "!/srv/a/.agents/skills/gamma/SKILL.md", "!**/delta"] }),
+			)
+			.file("/srv/a/proj/.pi/skills/alpha/SKILL.md", skillContent("alpha", "A.")) // parentName `alpha`
+			.file("/srv/a/proj/.pi/skills/beta/SKILL.md", skillContent("beta", "B.")) // relative `skills/beta/SKILL.md` from .pi
+			.file("/srv/a/proj/.pi/skills/kept/SKILL.md", skillContent("kept", "K."))
+			.file("/srv/a/.agents/skills/gamma/SKILL.md", skillContent("gamma", "G.")) // absolute path
+			.file("/srv/a/.agents/skills/delta/SKILL.md", skillContent("delta", "D.")) // parentDirPosix glob `**/delta`
+			.file("/srv/a/.agents/skills/epsilon/SKILL.md", skillContent("epsilon", "E.")); // kept: .agents baseDir is the .agents dir
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name).sort()).toEqual(["epsilon", "kept"]);
+	});
+
+	test("a relative ! pattern applies from each root's own baseDir, not just .pi", async () => {
+		const tree = new FakeTree()
+			.file("/srv/a/proj/.pi/settings.json", JSON.stringify({ skills: ["!skills/beta/SKILL.md"] }))
+			.file("/srv/a/proj/.pi/skills/beta/SKILL.md", skillContent("beta-pi", "Pi beta."))
+			.file("/srv/a/.agents/skills/beta/SKILL.md", skillContent("beta-agents", "Agents beta.")); // rel `skills/beta/SKILL.md` from the .agents dir
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		// Both roots share the relative shape `skills/beta/SKILL.md` from their own baseDir.
+		expect(snapshot.skills.map((s) => s.name)).toEqual([]);
+	});
+
+	test("+ and - are exact matches only; bare globs are inert", async () => {
+		const tree = new FakeTree()
+			.file(
+				"/srv/a/proj/.pi/settings.json",
+				JSON.stringify({
+					skills: [
+						"!skills/alpha/SKILL.md", // disables alpha
+						"+alpha", // parentName only: NOT exact, must not re-include
+						"+skills/*", // glob: NOT exact, must not re-include
+						"!skills/beta/SKILL.md",
+						"+skills/beta", // parentRel exact: re-includes beta
+						"-beta", // parentName only: NOT exact, must not force-exclude beta
+						"-skills/beta/SKILL.md", // relative exact: force-excludes beta again
+						"!skills/gamma/SKILL.md",
+						"+skills/gamma/SKILL.md", // relative exact re-include
+						"skills/delta/*", // bare glob: inert, delta stays enabled
+					],
+				}),
+			)
+			.file("/srv/a/proj/.pi/skills/alpha/SKILL.md", skillContent("alpha", "A."))
+			.file("/srv/a/proj/.pi/skills/beta/SKILL.md", skillContent("beta", "B."))
+			.file("/srv/a/proj/.pi/skills/gamma/SKILL.md", skillContent("gamma", "G."))
+			.file("/srv/a/proj/.pi/skills/delta/SKILL.md", skillContent("delta", "D."));
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name).sort()).toEqual(["delta", "gamma"]);
+	});
+});
+
+// ── Git-root existence-only stopping and findGitPaths error handling ───────
+
+describe("git root stopping and findGitPaths errors", () => {
+	test("ancestor discovery stops at a HEAD-less .git directory (existence only)", async () => {
+		const tree = new FakeTree()
+			.dir("/srv/repo/.git") // no HEAD
+			.file("/srv/repo/.agents/skills/inside/SKILL.md", skillContent("inside", "Inside."))
+			.file("/srv/.agents/skills/outside/SKILL.md", skillContent("outside", "Above."));
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/repo/sub");
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name)).toEqual(["inside"]);
+	});
+
+	test("ancestor discovery stops at a HEAD-less .git file; shadow detection tolerates it", async () => {
+		const tree = new FakeTree()
+			.file("/srv/repo/.git", "gitdir: /srv/repo/.git/worktrees/wt\n") // target has no HEAD
+			.file("/srv/repo/.agents/skills/inside/SKILL.md", skillContent("inside", "Inside."))
+			.file("/srv/.agents/skills/outside/SKILL.md", skillContent("outside", "Above."))
+			.file("/srv/repo/AGENTS.md", "REPO")
+			.file("/srv/AGENTS.md", "ABOVE");
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/repo/sub");
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name)).toEqual(["inside"]);
+		// No valid gitPaths -> no shadow suppression; both ancestors load.
+		expect(snapshot.contextFiles.map((f) => f.content)).toEqual(["ABOVE", "REPO"]);
+	});
+
+	test("permission error stat-ing .git aborts instead of being treated as absence", async () => {
+		const tree = new FakeTree()
+			.dir("/srv/repo/.git", true)
+			.file("/srv/repo/.agents/skills/inside/SKILL.md", skillContent("inside", "Inside."));
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/repo/sub");
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toMatch(/permission/);
+		expect(snapshot.skills).toEqual([]);
+	});
+
+	test("permission error reading a worktree commondir aborts", async () => {
+		const tree = new FakeTree()
+			.file("/srv/main/worktree/.git", "gitdir: /srv/main/.git/worktrees/worktree\n")
+			.file("/srv/main/.git/worktrees/worktree/HEAD", "ref: refs/heads/wt\n")
+			.file("/srv/main/.git/worktrees/worktree/commondir", "../..\n", true)
+			.file("/srv/main/worktree/AGENTS.md", "WORKTREE");
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/main/worktree");
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toMatch(/permission/);
+	});
+
+	test("malformed gitdir and commondir return null (no abort); absolute commondir works", async () => {
+		const malformed = new FakeTree()
+			.file("/srv/repo/.git", "not a gitdir\n")
+			.file("/srv/repo/AGENTS.md", "REPO");
+		const first = prepareInput(malformed, "/home/u", "/srv/repo");
+		const malformedSnapshot = await first.provider.prepare(first.input);
+		expect(malformedSnapshot.error).toBeUndefined();
+		expect(malformedSnapshot.contextFiles.map((f) => f.content)).toEqual(["REPO"]);
+
+		const absolute = new FakeTree()
+			.file("/srv/main/worktree/.git", "gitdir: /srv/main/.git/worktrees/worktree\n")
+			.file("/srv/main/.git/worktrees/worktree/HEAD", "ref: refs/heads/wt\n")
+			.file("/srv/main/.git/worktrees/worktree/commondir", "/srv/main/.git\n") // absolute, not relative
+			.file("/srv/main/worktree/AGENTS.md", "WORKTREE")
+			.file("/srv/main/AGENTS.md", "MAIN");
+		const second = prepareInput(absolute, "/home/u", "/srv/main/worktree");
+		const absoluteSnapshot = await second.provider.prepare(second.input);
+		expect(absoluteSnapshot.error).toBeUndefined();
+		expect(absoluteSnapshot.contextFiles.map((f) => [f.path, f.content])).toEqual([["/srv/main/worktree/AGENTS.md", "WORKTREE"]]);
+	});
+});
+
+// ── Explicit settings entries ───────────────────────────────────────────────
+
+describe("explicit settings entries", () => {
+	test("explicit directory and .md file entries load; an absolute .md file outside the cwd passes canonicalization", async () => {
+		const tree = new FakeTree()
+			.file("/srv/a/proj/.pi/settings.json", JSON.stringify({ skills: ["skills/explicit-dir", "/srv/external/standalone.md"] }))
+			.file("/srv/a/proj/.pi/skills/explicit-dir/SKILL.md", skillContent("explicit-dir", "Dir entry."))
+			.file("/srv/external/standalone.md", skillContent("standalone", "Outside file."))
+			.file("/srv/a/proj/.pi/skills/auto/SKILL.md", skillContent("auto", "Auto."));
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name)).toEqual(["explicit-dir", "standalone", "auto"]);
+		expect(snapshot.remoteAllowedRoots).toContain("/srv/a/proj/.pi/skills/explicit-dir");
+		expect(snapshot.remoteAllowedRoots).toContain("/srv/external"); // dirname of the explicit .md file
+		provider.commit(snapshot);
+		expect(provider.skillContent("/srv/external/standalone.md")).toContain("Outside file.");
+	});
+});
+
+// ── Loose Markdown in subdirectories without SKILL.md ───────────────────────
+
+describe("loose Markdown in subdirectories without SKILL.md", () => {
+	test(".pi subdirectory loose Markdown is excluded even without SKILL.md; .agents subdirectory loose Markdown is included", async () => {
+		const tree = new FakeTree()
+			.file("/srv/a/proj/.pi/skills/alpha/loose.md", skillContent("pi-alpha-loose", "Pi alpha."))
+			.file("/srv/a/.agents/skills/beta/loose.md", skillContent("agents-beta-loose", "Agents beta."))
+			.file("/srv/a/.agents/skills/beta/nested/deep.md", skillContent("agents-deep", "Deep."));
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name).sort()).toEqual(["agents-beta-loose", "agents-deep"]); // pi-alpha-loose stays out
+	});
+});
+
+// ── Global rank ordering (shuffled input) and 2/3/4 collisions ──────────────
+
+describe("global rank ordering", () => {
+	const globalSkill = (name: string, filePath: string, source: string, origin: "top-level" | "package", scope: string = "user"): RemoteResourceSkill => ({
+		name,
+		description: `${name} global.`,
+		filePath,
+		baseDir: filePath.slice(0, filePath.lastIndexOf("/")),
+		sourceInfo: { source, scope, origin },
+		disableModelInvocation: false,
+	});
+
+	test("shuffled loadLocal input is sorted by global rank 2, then 3, then 4", async () => {
+		const tree = new FakeTree().dir("/srv/a/proj");
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/a/proj", {
+			loadLocal: async () => ({
+				skills: [
+					globalSkill("rank4-package", "/home/joe/.pi/agent/packages/pk/SKILL.md", "local", "package"),
+					globalSkill("rank3-auto", "/home/joe/.pi/agent/skills/ga/SKILL.md", "auto", "top-level"),
+					globalSkill("rank2-settings", "/home/joe/.pi/agent/skills/gs/SKILL.md", "local", "top-level"),
+				],
+				diagnostics: [],
+				contextFiles: [],
+			}),
+		});
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => s.name)).toEqual(["rank2-settings", "rank3-auto", "rank4-package"]);
+	});
+
+	test("same name at global ranks 2, 3 and 4: rank 2 wins, both losers diagnosed", async () => {
+		const tree = new FakeTree().dir("/srv/a/proj");
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/a/proj", {
+			loadLocal: async () => ({
+				skills: [
+					globalSkill("dup", "/home/joe/.pi/agent/packages/pk/dup/SKILL.md", "local", "package"), // rank 4
+					globalSkill("dup", "/home/joe/.pi/agent/skills/auto-dup/SKILL.md", "auto", "top-level"), // rank 3
+					globalSkill("dup", "/home/joe/.pi/agent/skills/settings-dup/SKILL.md", "local", "top-level"), // rank 2
+				],
+				diagnostics: [],
+				contextFiles: [],
+			}),
+		});
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills.map((s) => [s.name, s.filePath])).toEqual([
+			["dup", "/home/joe/.pi/agent/skills/settings-dup/SKILL.md"],
+		]);
+		const collisions = snapshot.diagnostics.filter((d) => d.type === "collision");
+		expect(collisions).toHaveLength(2);
+		expect(collisions.map((d) => d.collision!.loserPath).sort()).toEqual([
+			"/home/joe/.pi/agent/packages/pk/dup/SKILL.md",
+			"/home/joe/.pi/agent/skills/auto-dup/SKILL.md",
+		]);
+		for (const d of collisions) expect(d.collision).toMatchObject({ winnerPath: "/home/joe/.pi/agent/skills/settings-dup/SKILL.md", name: "dup" });
+	});
+
+	test("non-user scope follows core scopeBase: temporary+local ranks 2, ahead of user auto rank 3", async () => {
+		const tree = new FakeTree().dir("/srv/a/proj");
+		const { provider, input } = prepareInput(tree, "/home/u", "/srv/a/proj", {
+			loadLocal: async () => ({
+				skills: [
+					globalSkill("user-auto", "/home/joe/.pi/agent/skills/ga/SKILL.md", "auto", "top-level", "user"),
+					globalSkill("temp-local", "/tmp/temp-local/SKILL.md", "local", "top-level", "temporary"),
+				],
+				diagnostics: [],
+				contextFiles: [],
+			}),
+		});
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.skills.map((s) => s.name)).toEqual(["temp-local", "user-auto"]);
+	});
+});
+
+// ── Context case precedence and ancestor canonicalization ───────────────────
+
+describe("context case precedence and canonicalization", () => {
+	test("AGENTS.md beats AGENTS.MD and CLAUDE.md beats CLAUDE.MD in one directory", async () => {
+		const tree = new FakeTree()
+			.file("/srv/a/proj/AGENTS.md", "AGENTS_LOWER")
+			.file("/srv/a/proj/AGENTS.MD", "AGENTS_UPPER")
+			.file("/srv/a/proj/CLAUDE.md", "CLAUDE_LOWER")
+			.file("/srv/a/proj/CLAUDE.MD", "CLAUDE_UPPER")
+			.file("/srv/a/CLAUDE.md", "PARENT_CLAUDE_LOWER")
+			.file("/srv/a/CLAUDE.MD", "PARENT_CLAUDE_UPPER");
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.contextFiles.map((f) => [f.path, f.content])).toEqual([
+			["/srv/a/CLAUDE.md", "PARENT_CLAUDE_LOWER"],
+			["/srv/a/proj/AGENTS.md", "AGENTS_LOWER"],
+		]);
+	});
+
+	test("an ancestor context file symlinked outside the cwd aborts", async () => {
+		const tree = new FakeTree()
+			.symlink("/srv/a/AGENTS.md", "/srv/elsewhere/AGENTS.md")
+			.file("/srv/elsewhere/AGENTS.md", "ESCAPED")
+			.dir("/srv/a/proj");
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toMatch(/canonical|escape|realpath/i);
+		expect(snapshot.contextFiles).toEqual([]);
+	});
+
+	test("a context symlink staying inside the cwd is legitimately allowed", async () => {
+		const tree = new FakeTree()
+			.symlink("/srv/a/proj/AGENTS.md", "/srv/a/proj/real/AGENTS.md")
+			.file("/srv/a/proj/real/AGENTS.md", "REAL");
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.contextFiles.map((f) => [f.path, f.content])).toEqual([["/srv/a/proj/AGENTS.md", "REAL"]]);
+	});
+});
+
+// ── projectResourcesPresent when parsing yields no skills ───────────────────
+
+describe("projectResourcesPresent", () => {
+	test("true when B resources are discovered even if every parse yields null", async () => {
+		const tree = new FakeTree().file("/srv/a/proj/.pi/skills/broken/SKILL.md", "---\nname: broken\n---\n# broken\n");
+		const { provider, input } = prepareInput(tree);
+		const snapshot = await provider.prepare(input);
+		expect(snapshot.error).toBeUndefined();
+		expect(snapshot.skills).toEqual([]);
+		expect(snapshot.skillContents.has("/srv/a/proj/.pi/skills/broken/SKILL.md")).toBe(true);
+		expect(snapshot.projectResourcesPresent).toBe(true);
 	});
 });

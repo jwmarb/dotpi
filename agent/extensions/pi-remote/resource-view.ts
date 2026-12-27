@@ -247,6 +247,7 @@ async function collectSkillEntries(
 	root: string,
 	ig: IgnoreState,
 ): Promise<string[]> {
+	allowExact(dir);
 	let entries: Array<{ name: string; isDir: boolean }>;
 	try {
 		entries = await ops.readdir({ kind: "remote", path: dir });
@@ -297,6 +298,28 @@ interface GitPaths {
 	headPath: string;
 }
 
+/**
+ * Existence-only git-root walk, porting core `findGitRepoRoot`: any `.git`
+ * (directory or file) stops the ancestor `.agents/skills` walk, whether or
+ * not it is a valid repo (no HEAD check). `statOrUndefined` returns
+ * `undefined` only on `not_found`; permission/other errors throw and abort.
+ */
+async function findGitRepoRootRemote(ops: RemoteOps, allowExact: AllowExact, cwd: string): Promise<string | null> {
+	let dir = norm(cwd);
+	for (;;) {
+		if (await statOrUndefined(ops, allowExact, joinPosix(dir, ".git"))) return dir;
+		const parent = dirnamePosix(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
+}
+
+/**
+ * Port of core `findGitPaths` (HEAD-valid) for worktree shadow detection.
+ * Only `not_found` (absent `.git`/`HEAD`/`commondir`) or malformed
+ * `gitdir:`/`commondir` content returns `null`; permission and other
+ * errors throw and abort the prepare — no catch-all swallow.
+ */
 async function findGitPathsRemote(ops: RemoteOps, allowExact: AllowExact, cwd: string): Promise<GitPaths | null> {
 	let dir = norm(cwd);
 	for (;;) {
@@ -307,8 +330,9 @@ async function findGitPathsRemote(ops: RemoteOps, allowExact: AllowExact, cwd: s
 				let content: string;
 				try {
 					content = await readFileText(ops, allowExact, gitPath);
-				} catch {
-					return null;
+				} catch (err) {
+					if (isNotFound(err)) return null;
+					throw err;
 				}
 				const trimmed = content.trim();
 				if (!trimmed.startsWith("gitdir: ")) return null;
@@ -318,12 +342,18 @@ async function findGitPathsRemote(ops: RemoteOps, allowExact: AllowExact, cwd: s
 				const commondirPath = joinPosix(gitDir, "commondir");
 				let commonGitDir = gitDir;
 				const commondir = await statOrUndefined(ops, allowExact, commondirPath);
-				if (commondir && !commondir.isDir) {
+				if (commondir) {
+					if (commondir.isDir) return null;
+					let commondirContent: string;
 					try {
-						commonGitDir = joinPosix(gitDir, (await readFileText(ops, allowExact, commondirPath)).trim());
-					} catch {
-						return null;
+						commondirContent = await readFileText(ops, allowExact, commondirPath);
+					} catch (err) {
+						if (isNotFound(err)) return null;
+						throw err;
 					}
+					const target = commondirContent.trim();
+					if (!target) return null;
+					commonGitDir = resolvePosix(gitDir, target);
 				}
 				return { repoDir: dir, commonGitDir, headPath };
 			}
@@ -413,9 +443,12 @@ async function readBSettings(
 	if (!Array.isArray(skills) || skills.some((entry) => typeof entry !== "string")) {
 		throw new Error(`remote host "${hostName}": malformed .pi/settings.json at ${settingsPath}: "skills" must be an array of strings`);
 	}
+	// `patterns` is the full `skills` array, mirroring core passing
+	// `projectSettings.skills` to `isEnabledByOverrides`; that function keeps
+	// only `!`/`+`/`-` overrides, so bare glob/plain entries are inert there.
 	return {
 		explicit: skills.filter((entry) => !isSettingsPattern(entry)),
-		patterns: skills.filter((entry) => isSettingsPattern(entry)),
+		patterns: [...skills],
 	};
 }
 
@@ -444,29 +477,75 @@ function globMatches(pattern: string, value: string): boolean {
 	return walk(0, 0);
 }
 
-function matchesSettingsPattern(filePath: string, pattern: string, baseDir: string): boolean {
-	const resolved = path.posix.isAbsolute(pattern) ? norm(pattern) : joinPosix(baseDir, pattern);
-	return globMatches(resolved, norm(filePath));
+/** Strip a leading `./` and POSIX-normalize, as core `normalizePattern` does. */
+function normalizePattern(pattern: string): string {
+	const stripped = pattern.startsWith("./") ? pattern.slice(2) : pattern;
+	return norm(stripped);
 }
 
-/** Core `isEnabledByOverrides` semantics against auto-discovered B skills. */
+/** Core `matchesAnyPattern`: minimatch against relative path, basename, and absolute path — plus, for SKILL.md, its parent's relative path, name, and absolute path. */
+function matchesAnyPattern(filePath: string, patterns: readonly string[], baseDir: string): boolean {
+	const rel = relativePosix(baseDir, filePath);
+	const name = basenamePosix(filePath);
+	const filePathPosix = norm(filePath);
+	const isSkillFile = name === "SKILL.md";
+	const parentDir = isSkillFile ? dirnamePosix(filePath) : undefined;
+	const parentRel = isSkillFile ? relativePosix(baseDir, parentDir!) : undefined;
+	const parentName = isSkillFile ? basenamePosix(parentDir!) : undefined;
+	const parentDirPosix = isSkillFile ? norm(parentDir!) : undefined;
+	return patterns.some((pattern) => {
+		const normalizedPattern = normalizePattern(pattern);
+		if (globMatches(normalizedPattern, rel) || globMatches(normalizedPattern, name) || globMatches(normalizedPattern, filePathPosix)) return true;
+		if (!isSkillFile) return false;
+		return globMatches(normalizedPattern, parentRel!) || globMatches(normalizedPattern, parentName!) || globMatches(normalizedPattern, parentDirPosix!);
+	});
+}
+
+/** Core `matchesAnyExactPattern` (`+`/`-` only): exact equality against relative or absolute path — plus, for SKILL.md, the parent's relative or absolute path. No basename, no glob. */
+function matchesAnyExactPattern(filePath: string, patterns: readonly string[], baseDir: string): boolean {
+	if (patterns.length === 0) return false;
+	const rel = relativePosix(baseDir, filePath);
+	const filePathPosix = norm(filePath);
+	const isSkillFile = basenamePosix(filePath) === "SKILL.md";
+	const parentDir = isSkillFile ? dirnamePosix(filePath) : undefined;
+	const parentRel = isSkillFile ? relativePosix(baseDir, parentDir!) : undefined;
+	const parentDirPosix = isSkillFile ? norm(parentDir!) : undefined;
+	return patterns.some((pattern) => {
+		const normalized = normalizePattern(pattern);
+		if (normalized === rel || normalized === filePathPosix) return true;
+		if (!isSkillFile) return false;
+		return normalized === parentRel || normalized === parentDirPosix;
+	});
+}
+
+/**
+ * Core `isEnabledByOverrides` against auto-discovered B skills, per root:
+ * `.pi/skills` candidates use the `.pi` directory as `baseDir`, ancestor
+ * `.agents/skills` candidates use the `.agents` directory. Only `!`/`+`/`-`
+ * entries are overrides — bare glob/plain entries are inert (core
+ * `getOverridePatterns`). `!` matches by minimatch, `+`/`-` are exact only,
+ * in `!` -> `+` -> `-` order.
+ */
 function isEnabledBySettingsPatterns(filePath: string, patterns: readonly string[], baseDir: string): boolean {
-	if (patterns.length === 0) return true;
-	const excludes = patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
-	const forceIncludes = patterns.filter((p) => p.startsWith("+")).map((p) => p.slice(1));
-	const forceExcludes = patterns.filter((p) => p.startsWith("-")).map((p) => p.slice(1));
+	const overrides = patterns.filter((p) => p.startsWith("!") || p.startsWith("+") || p.startsWith("-"));
+	if (overrides.length === 0) return true;
+	const excludes = overrides.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+	const forceIncludes = overrides.filter((p) => p.startsWith("+")).map((p) => p.slice(1));
+	const forceExcludes = overrides.filter((p) => p.startsWith("-")).map((p) => p.slice(1));
 	let enabled = true;
-	if (excludes.some((p) => matchesSettingsPattern(filePath, p, baseDir))) enabled = false;
-	if (forceIncludes.some((p) => matchesSettingsPattern(filePath, p, baseDir))) enabled = true;
-	if (forceExcludes.some((p) => matchesSettingsPattern(filePath, p, baseDir))) enabled = false;
+	if (excludes.length > 0 && matchesAnyPattern(filePath, excludes, baseDir)) enabled = false;
+	if (forceIncludes.length > 0 && matchesAnyExactPattern(filePath, forceIncludes, baseDir)) enabled = true;
+	if (forceExcludes.length > 0 && matchesAnyExactPattern(filePath, forceExcludes, baseDir)) enabled = false;
 	return enabled;
 }
 
+/** Port of core `resourcePrecedenceRank` for global-local skills: builtin 5, package 4, scope base 0 for `project` else 2 (so `temporary`/other scopes are not collapsed to global-auto), plus 0 for `source: "local"` else 1. */
 function globalRank(skill: RemoteResourceSkill): number {
 	const info = (skill.sourceInfo ?? {}) as Record<string, unknown>;
+	if (info.source === "builtin") return 5;
 	if (info.origin === "package") return 4;
-	if (info.scope === "user") return info.source === "local" ? 2 : 3;
-	return 3;
+	const scopeBase = info.scope === "project" ? 0 : 2;
+	return scopeBase + (info.source === "local" ? 0 : 1);
 }
 
 // ── Provider ────────────────────────────────────────────────────────────────
@@ -494,22 +573,29 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 		if (parts.length === 3 && parts[0] === "remote" && parts[2] === snapshot.cwd) return { host: parts[1]!, cwd: snapshot.cwd };
 		return undefined;
 	};
+	/** Store an empty error snapshot from an explicit target only — never a stale `lastTarget`. */
+	const storeErrorSnapshot = (reason: string, target: { host: string; cwd: string } | undefined): RemoteResourceSnapshot => {
+		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, target?.host ?? process.env.PI_REMOTE_ENV ?? undefined);
+		return current;
+	};
 	const provider: RemoteResourceProvider = {
 		async prepare(input: RemoteResourcePrepareInput): Promise<RemoteResourceSnapshot> {
 			const envHost = process.env.PI_REMOTE_ENV;
 			const hostName = input.target?.host ?? (envHost !== undefined && envHost !== "" && envHost !== "local" ? envHost : config.default);
-			let liveCwdForError: string | undefined = input.target?.cwd;
+			// Only a fully resolved {host, cwd} may build the error snapshot;
+			// failures before resolution must not reuse a stale `lastTarget`.
+			let resolvedTarget: { host: string; cwd: string } | undefined;
 			try {
 				const host = config.hosts[hostName];
 				if (!host) throw new Error(`unknown host "${hostName}" — configured hosts: ${Object.keys(config.hosts).join(", ")} (default: ${config.default})`);
-				if (input.target?.cwd) lastTarget = { host: hostName, cwd: input.target.cwd };
 				const ops = await getOps(hostName);
-				const liveCwd = input.target?.cwd ?? (await ops.cwd());
+				// Resolve and normalize the live cwd exactly once, then use it everywhere.
+				const liveCwd = norm(input.target?.cwd ?? (await ops.cwd()));
 				if (!path.posix.isAbsolute(liveCwd)) {
 					throw new Error(`remote host "${hostName}": live cwd is not an absolute path: ${JSON.stringify(liveCwd)}`);
 				}
-				liveCwdForError = liveCwd;
-				lastTarget = { host: hostName, cwd: liveCwd };
+				resolvedTarget = { host: hostName, cwd: liveCwd };
+				lastTarget = resolvedTarget;
 				return await withPendingRemoteTarget({ host: hostName, cwd: liveCwd }, () =>
 					withRemoteDiscoveryAllowance(
 						hostName,
@@ -519,8 +605,7 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 				);
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
-				provider.invalidate(message);
-				return provider.current()!;
+				return storeErrorSnapshot(message, resolvedTarget);
 			}
 		},
 
@@ -535,9 +620,7 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 		},
 
 		invalidate(reason: string): void {
-			const target = lastTarget ?? targetOf(current);
-			const host = target?.host ?? process.env.PI_REMOTE_ENV ?? undefined;
-			current = createRemoteResourceErrorSnapshot(target?.cwd ?? current?.cwd ?? "", reason, host);
+			storeErrorSnapshot(reason, lastTarget ?? targetOf(current));
 		},
 
 		skillContent(filePath: string): string | undefined {
@@ -583,6 +666,8 @@ interface Candidate {
 	filePath: string;
 	rank: number;
 	source: "local" | "auto";
+	/** `isEnabledByOverrides` baseDir for rank-1 candidates: `.pi` for `.pi/skills`, the `.agents` dir for ancestor `.agents/skills`. */
+	baseDir: string;
 }
 
 async function discoverRemoteB(
@@ -601,19 +686,19 @@ async function discoverRemoteB(
 	}
 	const home = norm(homeRaw);
 
-	const gitPaths = await findGitPathsRemote(ops, allowExact, liveCwd);
+	const gitRepoRoot = await findGitRepoRootRemote(ops, allowExact, liveCwd);
 	const settings = await readBSettings(ops, allowExact, hostName, liveCwd);
 
 	// Candidate skill roots, live-first: `.pi/skills`, then ancestor
 	// `.agents/skills` down to (and including) the git root, excluding the
 	// remote global ~/.agents/skills.
-	const rootCandidates: Array<{ root: string; mode: "pi" | "agents" }> = [{ root: joinPosix(piDir, "skills"), mode: "pi" }];
+	const rootCandidates: Array<{ root: string; mode: "pi" | "agents"; baseDir: string }> = [{ root: joinPosix(piDir, "skills"), mode: "pi", baseDir: piDir }];
 	{
 		let dir = liveCwd;
 		for (;;) {
 			const root = joinPosix(dir, ".agents/skills");
-			if (root !== joinPosix(home, ".agents/skills")) rootCandidates.push({ root, mode: "agents" });
-			if (gitPaths && dir === gitPaths.repoDir) break;
+			if (root !== joinPosix(home, ".agents/skills")) rootCandidates.push({ root, mode: "agents", baseDir: dirnamePosix(root) });
+			if (gitRepoRoot && dir === gitRepoRoot) break;
 			const parent = dirnamePosix(dir);
 			if (parent === dir) break;
 			dir = parent;
@@ -632,22 +717,27 @@ async function discoverRemoteB(
 			continue;
 		}
 		if (!st.isDir) {
-			if (resolved.endsWith(".md")) candidates.push({ filePath: resolved, rank: 0, source: "local" });
+			if (resolved.endsWith(".md")) {
+				// Register the file's dirname so canonicalization accepts an
+				// explicit `.md` file outside the live cwd (core `loadSkillFromFile`).
+				discoveredSkillRoots.push(dirnamePosix(resolved));
+				candidates.push({ filePath: resolved, rank: 0, source: "local", baseDir: piDir });
+			}
 			continue;
 		}
 		discoveredSkillRoots.push(resolved);
 		for (const found of await collectSkillEntries(ops, allowExact, input, resolved, "pi", resolved, new IgnoreState())) {
-			candidates.push({ filePath: found, rank: 0, source: "local" });
+			candidates.push({ filePath: found, rank: 0, source: "local", baseDir: piDir });
 		}
 	}
 
 	// Rank 1: auto-discovery.
-	for (const { root, mode } of rootCandidates) {
+	for (const { root, mode, baseDir } of rootCandidates) {
 		const st = await statOrUndefined(ops, allowExact, root);
 		if (!st?.isDir) continue;
 		discoveredSkillRoots.push(root);
 		for (const found of await collectSkillEntries(ops, allowExact, input, root, mode, root, new IgnoreState())) {
-			candidates.push({ filePath: found, rank: 1, source: "auto" });
+			candidates.push({ filePath: found, rank: 1, source: "auto", baseDir });
 		}
 	}
 
@@ -665,7 +755,7 @@ async function discoverRemoteB(
 	const seenPaths = new Set<string>();
 	const winnersByName = new Map<string, string>();
 	for (const candidate of candidates) {
-		if (candidate.rank === 1 && !isEnabledBySettingsPatterns(candidate.filePath, settings.patterns, piDir)) continue;
+		if (candidate.rank === 1 && !isEnabledBySettingsPatterns(candidate.filePath, settings.patterns, candidate.baseDir)) continue;
 		if (seenPaths.has(candidate.filePath)) continue;
 		seenPaths.add(candidate.filePath);
 		discoveredPaths.push(candidate.filePath);
@@ -752,7 +842,7 @@ async function discoverRemoteB(
 		contextFiles: [...(local.contextFiles ?? []), ...remoteContextFiles],
 		skillContents,
 		diagnostics,
-		projectResourcesPresent: skills.some((s) => skillContents.has(s.filePath)) || remoteContextFiles.length > 0,
+		projectResourcesPresent: discoveredPaths.length > 0 || remoteContextFiles.length > 0,
 		remoteAllowedRoots: [...new Set(allowedRoots)],
 		remoteAllowedFiles: remoteContextFiles.map((f) => f.path),
 	};
