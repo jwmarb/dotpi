@@ -9,9 +9,11 @@
  * Run from the repo root: `bun test agent/extensions/subagent-herdr/rundir.test.ts`
  */
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   DEFER_MAX_MS,
@@ -29,6 +31,7 @@ import {
   removeAllRunHolds,
   removeEnforcementPauseByPath,
   removeRunHold,
+  type RunHold,
   runHoldPath,
   upsertRunHold,
   writeRunHold,
@@ -792,6 +795,92 @@ describe("enforcement pause marker", () => {
   });
 });
 
+/**
+ * Subprocess-isolated probe for `writeRunHold`'s Windows rename behaviour,
+ * mirroring `rundir-win-rename.test.ts` for the enforcement-pause marker:
+ * a `mock.module("node:fs")` rename that throws EPERM/EACCES when the
+ * destination exists, then checks that EPERM retries once and EACCES is
+ * not retried (old marker preserved, temp cleaned). No template literals
+ * inside, so the parent test can hold it as one template literal.
+ */
+const WRITE_RUN_HOLD_PROBE_SOURCE = `
+import { mock } from "bun:test";
+import * as realFs from "node:fs";
+
+const [runDir, rundirPath] = process.argv.slice(2);
+
+// Capture the real functions BEFORE mocking: the namespace object is live,
+// so after mock.module its bindings point back at the mock.
+const real = {
+	existsSync: realFs.existsSync,
+	readFileSync: realFs.readFileSync,
+	readdirSync: realFs.readdirSync,
+	renameSync: realFs.renameSync,
+	rmSync: realFs.rmSync,
+	writeFileSync: realFs.writeFileSync,
+};
+
+let failMode = "EPERM";
+
+const renameSync = (from, to) => {
+	if (real.existsSync(to)) {
+		throw Object.assign(
+			new Error(failMode + ": operation not permitted, rename '" + from + "' -> '" + to + "'"),
+			{ code: failMode },
+		);
+	}
+	real.renameSync(from, to);
+};
+
+mock.module("node:fs", () => ({ ...real, renameSync }));
+
+const rundir = await import(rundirPath);
+
+const hold = (kind, createdAt) => ({
+	kind,
+	createdAt,
+	timeoutAt: createdAt + rundir.DEFER_MAX_MS,
+	ownerPane: "w1:pP",
+	target: "orchestrator",
+	targetPane: "w1:pR",
+});
+const readHolds = () => rundir.readRunHold(runDir).holds;
+const temps = () => real.readdirSync(runDir).filter((n) => n.endsWith(".tmp"));
+
+// 1. The first write lands (the destination does not exist yet).
+rundir.writeRunHold(runDir, { holds: [hold("plan-review", 1700000000000)] });
+const first = readHolds();
+if (first.length !== 1 || first[0].kind !== "plan-review" || first[0].createdAt !== 1700000000000) {
+	throw new Error("first hold write did not land: " + JSON.stringify(first));
+}
+
+// 2. A second write over the existing marker succeeds after the EPERM retry.
+rundir.writeRunHold(runDir, { holds: [hold("plan-review", 1700000060000), hold("reply-wait", 1700000060000)] });
+const second = readHolds();
+if (second.length !== 2 || second[0].kind !== "plan-review" || second[0].createdAt !== 1700000060000 || second[1].kind !== "reply-wait") {
+	throw new Error("second write over an existing marker did not replace it: " + JSON.stringify(second));
+}
+if (temps().length !== 0) throw new Error("temp files left behind: " + temps().join(","));
+
+// 3. An EACCES rename failure is not retried: the old marker is preserved
+// and the temp file is cleaned.
+failMode = "EACCES";
+let threw = false;
+try {
+	rundir.writeRunHold(runDir, { holds: [hold("reply-wait", 1700000120000)] });
+} catch {
+	threw = true;
+}
+if (!threw) throw new Error("EACCES rename failure was swallowed");
+const kept = readHolds();
+if (kept.length !== 2 || kept[0].createdAt !== 1700000060000) {
+	throw new Error("old marker not preserved after EACCES: " + JSON.stringify(kept));
+}
+if (temps().length !== 0) throw new Error("temp file not cleaned after EACCES: " + temps().join(","));
+
+console.log("PROBE-OK");
+`;
+
 describe("run holds and reply directives", () => {
   test("run-hold round-trips both kinds and preserves other kinds on upsert", () => {
     const dir = mkdtempSync(join(tmpdir(), "rundir-hold-"));
@@ -823,5 +912,107 @@ describe("run holds and reply directives", () => {
     expect(parseReplyDirective(formatReplyDirective(d))).toEqual(d);
     expect(parseReplyDirective("ordinary human input")).toBeUndefined();
     expect(parseReplyDirective("[subagent-reply] {not-json")).toBeUndefined();
+  });
+
+  test("a malformed same-kind upsert throws and preserves the old valid hold", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-upsert-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "orchestrator" as const, targetPane: "w1:pRoot" };
+    const original = makeRunHold({ ...base, kind: "plan-review" });
+    upsertRunHold(dir, original);
+    const before = readFileSync(runHoldPath(dir), "utf-8");
+    const malformed: RunHold[] = [
+      { ...original, ownerPane: "" },
+      { ...original, createdAt: Number.NaN, timeoutAt: Number.NaN },
+      { ...original, timeoutAt: NOW },
+      { ...original, kind: "bogus" as RunHold["kind"] },
+      { ...original, ownerRunId: "not-a-run-id" },
+      { ...original, target: "someone-else" as RunHold["target"] },
+    ];
+    for (const bad of malformed) {
+      expect(() => upsertRunHold(dir, bad)).toThrow();
+      expect(readRunHold(dir).holds).toEqual([original]);
+      expect(readFileSync(runHoldPath(dir), "utf-8")).toBe(before);
+    }
+    // A valid same-kind replacement still lands after the rejected attempts.
+    const replacement = makeRunHold({ ...base, kind: "plan-review", createdAt: NOW + 1_000 });
+    expect(upsertRunHold(dir, replacement).holds).toEqual([replacement]);
+  });
+
+  test("expiredRunHold returns undefined for a non-finite now instead of expiring a hold", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-expired-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "orchestrator" as const, targetPane: "w1:pRoot" };
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
+    const state = readRunHold(dir);
+    expect(state.holds).toHaveLength(1);
+    expect(expiredRunHold(state, Number.NaN)).toBeUndefined();
+    expect(expiredRunHold(state, Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(expiredRunHold(state, Number.NEGATIVE_INFINITY)).toBeUndefined();
+    // The finite boundary is unchanged.
+    expect(expiredRunHold(state, NOW + DEFER_MAX_MS)).toEqual(state.holds[0]);
+  });
+
+  test("writeRunHold normalises before writing: clamps timeoutAt, drops malformed entries, keeps run ids", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-write-"));
+    const clamped: RunHold = {
+      kind: "plan-review", createdAt: NOW, timeoutAt: NOW + DEFER_MAX_MS * 10,
+      ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR",
+    };
+    const withIds: RunHold = {
+      kind: "reply-wait", createdAt: NOW + 1_000, timeoutAt: NOW + 1_000 + DEFER_MAX_MS,
+      ownerPane: "w1:pP", ownerRunId: "sub-9331", target: "parent", targetPane: "w1:pR", targetRunId: "",
+    };
+    const malformed: RunHold[] = [
+      { kind: "bogus", createdAt: NOW, timeoutAt: NOW + 1, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" } as unknown as RunHold,
+      { kind: "plan-review", createdAt: NOW, timeoutAt: NOW + 1, ownerPane: "", target: "orchestrator", targetPane: "w1:pR" },
+      { kind: "plan-review", createdAt: NOW, timeoutAt: NOW, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" },
+      { kind: "plan-review", createdAt: Number.NaN, timeoutAt: Number.NaN, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" },
+      { kind: "plan-review", createdAt: NOW, timeoutAt: NOW + 1, ownerPane: "w1:pP", ownerRunId: "not-a-run-id", target: "orchestrator", targetPane: "w1:pR" },
+    ];
+    writeRunHold(dir, { holds: [clamped, ...malformed, withIds] });
+    const expected: RunHold[] = [{ ...clamped, timeoutAt: NOW + DEFER_MAX_MS }, withIds];
+    expect(readRunHold(dir)).toEqual({ holds: expected });
+    expect(JSON.parse(readFileSync(runHoldPath(dir), "utf-8"))).toEqual({ holds: expected });
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("writeRunHold deletes the marker when the normalised list is empty", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-empty-"));
+    const hold = makeRunHold({ createdAt: NOW, kind: "plan-review", ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" });
+    writeRunHold(dir, { holds: [hold] });
+    expect(existsSync(runHoldPath(dir))).toBe(true);
+    writeRunHold(dir, { holds: [] });
+    expect(existsSync(runHoldPath(dir))).toBe(false);
+    // A list that normalises to empty (every entry malformed) deletes too.
+    writeRunHold(dir, { holds: [hold] });
+    writeRunHold(dir, { holds: [{ ...hold, ownerPane: "" }] });
+    expect(existsSync(runHoldPath(dir))).toBe(false);
+  });
+
+  test("writeRunHold throws on an fs write error and cleans up its temp file", () => {
+    const missing = mkdtempSync(join(tmpdir(), "rundir-hold-missing-"));
+    const hold = makeRunHold({ createdAt: NOW, kind: "plan-review", ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" });
+    expect(() => writeRunHold(join(missing, "no-such-dir"), { holds: [hold] })).toThrow();
+    // A destination that is a directory makes the rename fail after the temp
+    // file was written; the temp must be removed and the failure must throw.
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-rename-"));
+    mkdirSync(runHoldPath(dir));
+    expect(() => writeRunHold(dir, { holds: [hold] })).toThrow();
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    expect(existsSync(runHoldPath(dir))).toBe(true);
+  });
+
+  test("writeRunHold: EPERM over an existing marker retries once; EACCES is not retried", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-win-rename-"));
+    const probe = join(dir, "probe.ts");
+    const runDir = join(dir, "run");
+    mkdirSync(runDir);
+    writeFileSync(probe, WRITE_RUN_HOLD_PROBE_SOURCE, "utf-8");
+    try {
+      const res = spawnSync(process.execPath, [probe, runDir, join(dirname(fileURLToPath(import.meta.url)), "rundir.ts")], { encoding: "utf-8" });
+      expect(res.stdout + res.stderr).toContain("PROBE-OK");
+      expect(res.status).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

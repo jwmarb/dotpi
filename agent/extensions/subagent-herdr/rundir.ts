@@ -1523,11 +1523,21 @@ export function writeRunHold(runDirPath: string, state: RunHoldState): void {
  * Insert or replace a hold, keyed by `kind`: an existing entry of the
  * same kind is replaced in place and every other kind is preserved.
  * Returns the resulting state.
+ *
+ * The incoming hold is validated and normalised *before* any existing
+ * entry is touched: a malformed hold throws and leaves the marker
+ * exactly as it was, so a bad replacement can never erase a valid
+ * same-kind hold (or collapse the marker to empty).
  */
 export function upsertRunHold(runDirPath: string, hold: RunHold): RunHoldState {
+	const normalised = normalizeRunHold(hold);
+	if (normalised === undefined) {
+		const kind = typeof hold === "object" && hold !== null ? String((hold as RunHold).kind) : "unknown";
+		throw new Error(`invalid run hold (kind=${kind})`);
+	}
 	const current = readRunHold(runDirPath);
-	const holds = current.holds.filter((h) => h.kind !== hold.kind);
-	holds.push(hold);
+	const holds = current.holds.filter((h) => h.kind !== normalised.kind);
+	holds.push(normalised);
 	const state: RunHoldState = { holds };
 	writeRunHold(runDirPath, state);
 	return readRunHold(runDirPath);
@@ -1560,8 +1570,14 @@ export function removeAllRunHolds(runDirPath: string): void {
 /**
  * The earliest hold whose deadline has passed at `now` (`now >=
  * timeoutAt`), or `undefined` while every hold is still in time.
+ *
+ * A non-finite `now` (NaN, ±Infinity) fails closed to `undefined`:
+ * `NaN < timeoutAt` is false, so without the guard a broken clock
+ * would report the earliest hold as expired. A hold is only expired
+ * on a finite timestamp that has actually reached its deadline.
  */
 export function expiredRunHold(state: RunHoldState, now: number): RunHold | undefined {
+	if (!Number.isFinite(now)) return undefined;
 	let earliest: RunHold | undefined;
 	for (const hold of state.holds) {
 		if (now < hold.timeoutAt) continue;
