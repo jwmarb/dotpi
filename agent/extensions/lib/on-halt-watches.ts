@@ -14,8 +14,8 @@
  * per-module-copy and share nothing; `Symbol.for` is process-wide.
  *
  * The registry holds watch ids (`halt-N` strings) published by the on-halt
- * watchdog through its `HaltEffects.onWatch`/`onSettle` hooks: one `add` per
- * successful spawn, one `delete` per settle. Each entry is tagged with the
+ * watchdog through its `HaltEffects.onWatch`/`onSettle` hooks: one `Map.set`
+ * per successful spawn, one `Map.delete` per settle. Each entry is tagged with the
  * valid root session id that owned the watch, when one was known; untagged
  * entries are legacy or unowned and never match a session probe. The
  * ralph-loop reads `pendingWatchIds()` at settle and pauses only on ids

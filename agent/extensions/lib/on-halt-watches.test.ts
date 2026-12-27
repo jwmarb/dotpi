@@ -61,7 +61,6 @@ describe("on-halt watch registry", () => {
 		trackWatch("halt-1");
 		trackWatch("halt-1");
 		expect(pendingWatchIds()).toEqual(["halt-1"]);
-		expect(pendingWatchIds()).toEqual(["halt-1"]);
 	});
 
 	test("tagged watches are filtered by root session and legacy or foreign entries are ignored", () => {
