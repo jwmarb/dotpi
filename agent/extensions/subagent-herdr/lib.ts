@@ -50,6 +50,11 @@ import {
   type AncestorEntry,
   MAX_ANCESTRY,
   parseAncestry,
+  formatReplyKeys,
+  isReplyPublicKey,
+  parseReplyKeys,
+  REPLY_KEYS_ENV,
+  type ReplyKeyEntry,
 } from "./rundir.js";
 
 export type { ChildReport };
@@ -164,6 +169,7 @@ export function buildChildEnv(
   fallbackChain?: readonly string[],
   card?: string,
   ancestry: readonly AncestorEntry[] = [],
+  replyKeys: readonly ReplyKeyEntry[] = [],
 ): Record<string, string> {
   const env: Record<string, string> = {
     PI_SUBAGENT_RUN_ID: rec.runId,
@@ -190,6 +196,7 @@ export function buildChildEnv(
     env.PI_KANBAN_CARD = card;
   }
   if (ancestry.length > 0) env[ANCESTRY_ENV] = formatAncestry(ancestry);
+  if (replyKeys.length > 0) env[REPLY_KEYS_ENV] = formatReplyKeys(replyKeys);
   return env;
 }
 
@@ -212,6 +219,25 @@ export function childAncestry(env: NodeJS.ProcessEnv): AncestorEntry[] {
     pane,
     runId: env.PI_SUBAGENT_RUN_ID ?? "",
     agent: env.PI_SUBAGENT_AGENT ?? "",
+  };
+  return [self, ...chain].slice(0, MAX_ANCESTRY);
+}
+
+/**
+ * The reply-key chain to stamp into a child: this process's own public key
+ * (identity from env, empty run id/agent for the root) followed by the chain
+ * its parent stamped, truncated to `MAX_ANCESTRY`. The private key never
+ * crosses — only the public hex. An invalid self key passes the chain through.
+ */
+export function childReplyKeys(env: NodeJS.ProcessEnv, selfPublicKeyHex: string): ReplyKeyEntry[] {
+  const chain = parseReplyKeys(env[REPLY_KEYS_ENV]);
+  const pane = env.HERDR_PANE_ID;
+  if (!pane || !isReplyPublicKey(selfPublicKeyHex)) return chain;
+  const self: ReplyKeyEntry = {
+    pane,
+    runId: env.PI_SUBAGENT_RUN_ID ?? "",
+    agent: env.PI_SUBAGENT_AGENT ?? "",
+    publicKey: selfPublicKeyHex,
   };
   return [self, ...chain].slice(0, MAX_ANCESTRY);
 }
