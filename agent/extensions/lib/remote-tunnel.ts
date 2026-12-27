@@ -156,6 +156,41 @@ let stateListener: ((s: TunnelState) => void) | undefined;
 
 /** The mux-unsupported flag: once a probe proves the ssh binary cannot do ControlMaster (measured Windows OpenSSH 9.5p2 — exit 127 "getsockname failed: Not a socket"), every ssh call of this process runs DIRECT. Reset by `setTunnelDepsForTesting`. */
 let muxDisabled = false;
+
+/**
+ * The discovery-only allowance (Task 2): a per-host active set of normalized
+ * exact paths, plus exact ancestor `.agents/skills` roots for directory
+ * enumeration only. Transient by construction — `withRemoteDiscoveryAllowance`
+ * installs one entry and restores the previous entry in `finally`; an
+ * allowance never becomes part of the committed `remoteAllowedRoots`, and
+ * `buildOps.gate` consults it only before falling through to `mapPath`.
+ */
+interface DiscoveryAllowance {
+	exact: Set<string>;
+	skillRoots: Set<string>;
+}
+const discoveryAllowances = new Map<string, DiscoveryAllowance>();
+
+export async function withRemoteDiscoveryAllowance<T>(
+	host: string,
+	input: { exact: readonly string[]; skillRoots?: readonly string[] },
+	fn: (allowExact: (path: string) => void) => Promise<T>,
+): Promise<T> {
+	const previous = discoveryAllowances.get(host);
+	const allowance: DiscoveryAllowance = { exact: new Set(), skillRoots: new Set() };
+	for (const p of input.exact) allowance.exact.add(path.posix.normalize(p));
+	for (const root of input.skillRoots ?? []) allowance.skillRoots.add(path.posix.normalize(root));
+	const allowExact = (p: string): void => {
+		allowance.exact.add(path.posix.normalize(p));
+	};
+	discoveryAllowances.set(host, allowance);
+	try {
+		return await fn(allowExact);
+	} finally {
+		if (previous === undefined) discoveryAllowances.delete(host);
+		else discoveryAllowances.set(host, previous);
+	}
+}
 /** A request without its id — the shape `request()` stamps and writes. */
 type RequestSpec =
 	| { op: "ping" }
@@ -212,6 +247,7 @@ export function setTunnelDepsForTesting(next: Partial<TunnelDeps> | undefined): 
 	buildPromise = undefined;
 	stateListener = undefined;
 	muxDisabled = false;
+	discoveryAllowances.clear();
 	for (const t of tunnels.values()) {
 		t.stopping = true;
 		clearReconnect(t);
@@ -1226,7 +1262,7 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
  * marked down with the reason in its state, and calls aimed at it error
  * naming it (Review Focus 3).
  */
-export async function startAll(onState: (s: TunnelState) => void): Promise<void> {
+export async function startAll(onState: (s: TunnelState) => void, options?: { preserveReady?: boolean }): Promise<void> {
 	stateListener = onState;
 	const cfg = remoteConfig();
 	if (!cfg || refusal !== undefined) return;
@@ -1234,7 +1270,46 @@ export async function startAll(onState: (s: TunnelState) => void): Promise<void>
 	// re-resolve (and re-fail) on every transition, and a process with no
 	// configuration never gets here at all.
 	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
-	await Promise.all(Object.values(cfg.hosts).map((h) => installHost(h).catch(() => {})));
+	await Promise.all(Object.values(cfg.hosts).map((h) => {
+		// `preserveReady` (Task 2): a host already `ready` with a live child
+		// keeps its channel — the early `ensureReady` install is not restarted.
+		if (options?.preserveReady) {
+			const t = tunnels.get(h.name);
+			if (t && t.current.state === "ready" && t.child) return Promise.resolve();
+		}
+		return installHost(h).catch(() => {});
+	}));
+}
+
+/**
+ * Ready ops for one host (default: the primary), installing it first if
+ * needed. Initializes `deps.statesDir` exactly like `startAll` (so an early
+ * caller does not depend on `session_start`), awaits an in-flight
+ * `installHost` (or starts one), rechecks readiness, and throws the
+ * existing `tunnelUnavailable` grammar when the host is not ready — never
+ * a local fallback.
+ */
+export async function ensureReady(host?: string): Promise<RemoteOps> {
+	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
+	const cfg = remoteConfig();
+	if (!cfg) {
+		const problem = configProblem();
+		throw new Error(
+			problem
+				? `remote mode is not configured — settings problem: ${problem}`
+				: "remote mode is not configured (settings.json has no remoteAgent.hosts)",
+		);
+	}
+	if (refusal !== undefined) throw new Error(`remote mode refused: ${refusal}`);
+	const resolved = resolveHost(cfg, host ?? cfg.default);
+	if ("error" in resolved) throw new Error(resolved.error);
+	const h = resolved.host;
+	const existing = tunnels.get(h.name);
+	if (existing && existing.current.state === "ready" && existing.child) return opsFor(h.name);
+	await installHost(h);
+	const t = tunnels.get(h.name);
+	if (t && t.current.state === "ready" && t.child) return opsFor(h.name);
+	throw new Error(tunnelUnavailable(h.name, t?.current.detail ?? "not started — pi-remote installs tunnels at session_start"));
 }
 
 /**
@@ -1685,7 +1760,18 @@ async function localReaddir(dir: string): Promise<ReaddirEntry[]> {
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
 	const child = t.child!;
 	const generation = t.generation;
-	const gate = (p: string): { remote: string } | { local: true } => {
+	const gate = (p: string, enumeration = false): { remote: string } | { local: true } => {
+		// Discovery allowance first (Task 2): an exact match bypasses `mapPath`
+		// and rides the tunnel as the normalized remote path; a skill root
+		// matches only for enumeration probes (stat/isDirectory/access), never
+		// for reads. Directory traversal itself goes through classified
+		// `readdir`, which never passes here.
+		const allowance = discoveryAllowances.get(h.name);
+		if (allowance) {
+			const candidate = path.posix.normalize(p);
+			if (allowance.exact.has(candidate)) return { remote: candidate };
+			if (enumeration && allowance.skillRoots.has(candidate)) return { remote: candidate };
+		}
 		const d = mapPath(cfg, h, p, t.cwd ?? "");
 		if (d.kind === "error") throw new Error(d.message);
 		return d.kind === "remote" ? { remote: d.path } : { local: true };
@@ -1708,7 +1794,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return Buffer.concat(chunks);
 		},
 		access: async (p) => {
-			const g = gate(p);
+			const g = gate(p, true);
 			if ("local" in g) {
 				await fsAccess(p);
 				return;
@@ -1771,7 +1857,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return r.mime ?? null;
 		},
 		stat: async (p) => {
-			const g = gate(p);
+			const g = gate(p, true);
 			if ("local" in g) {
 				const meta = await fsStat(p);
 				return {
@@ -1792,7 +1878,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			};
 		},
 		isDirectory: async (p) => {
-			const g = gate(p);
+			const g = gate(p, true);
 			if ("local" in g) return isDirectoryLocal(p);
 			// The stat op answers the directory question with one round trip.
 			return (await opFrame(t, { op: "stat", path: g.remote })).isDir ?? false;
