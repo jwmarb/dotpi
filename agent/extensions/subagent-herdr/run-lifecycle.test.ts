@@ -16,6 +16,8 @@ import {
 } from "./run-lifecycle.js";
 
 const NOW = 1_000_000_000;
+/** Default readable-sidecar timestamp: distinct from `effects.now()`, so a test can tell a sidecar stamp from the clock. */
+const SIDECAR_AT = NOW - 1_000;
 
 const NO_SESSION: RunResult = { found: false, answered: false, text: "" };
 const NO_ANSWER: RunResult = { found: true, answered: false, text: "", sessionFile: "s.jsonl" };
@@ -43,6 +45,8 @@ function world() {
   const probes = new Map<string, AgentProbe[]>();
   const results = new Map<string, RunResult[]>();
   const sidecars = new Set<string>();
+  /** Readable-sidecar timestamps by run id; an explicit entry wins over the `sidecars` default (including `undefined` for a torn/malformed sidecar). */
+  const sidecarAts = new Map<string, number | undefined>();
   const stamps = new Map<string, string | undefined>();
   const saved: { runId: string; status: string; finishedAt?: number; failedAttempts?: unknown; diagnostic?: string }[] = [];
   let now = NOW;
@@ -79,6 +83,8 @@ function world() {
       return extractImpl ? extractImpl(runId) : next(results, runId, NO_SESSION);
     },
     hasSidecar: (_dir, runId) => sidecars.has(runId),
+    sidecarAt: (_dir, runId) =>
+      sidecarAts.has(runId) ? sidecarAts.get(runId) : sidecars.has(runId) ? SIDECAR_AT : undefined,
     evidenceStamp: (_dir, runId) => {
       log.push(`stamp ${runId}`);
       return stamps.get(runId);
@@ -112,6 +118,7 @@ function world() {
     paused,
     held,
     sidecars,
+    sidecarAts,
     stamps,
     saved,
     setNow: (n: number) => {
@@ -368,9 +375,10 @@ describe("run lifecycle: reading a running record", () => {
     w.results.set("sub-0001", [CLEAN]);
     const r = rec();
     const o = await w.lifecycle.read(r);
-    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: SIDECAR_AT });
     expect(o.pane).toEqual({ kind: "none" });
     expect(r.status).toBe("done");
+    expect(r.finishedAt).toBe(SIDECAR_AT);
     expect(w.count("probe")).toBe(0);
     expect(w.count("close")).toBe(0);
   });
@@ -393,6 +401,98 @@ describe("run lifecycle: reading a running record", () => {
     expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
     expect(w.count("probe")).toBe(0);
     expect(w.count("close")).toBe(0);
+  });
+
+  test("a readable sidecar stamps finishedAt with its own at, not effects.now()", async () => {
+    const w = world();
+    w.setNow(NOW + 123_456);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", NOW - 42_000);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: NOW - 42_000 });
+    expect(r.finishedAt).toBe(NOW - 42_000);
+    expect(w.saved).toEqual([{ runId: "sub-0001", status: "done", finishedAt: NOW - 42_000, failedAttempts: undefined, diagnostic: undefined }]);
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a directory-entry sidecar that does not read as a timestamp leaves a working run running", async () => {
+    // `hasSidecar` is true (the `.exit` entry exists) but `sidecarAt` is
+    // undefined: a torn/partial/failed write proves nothing. The read must
+    // fall through to the pane probe instead of settling `done`.
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(o.pane).toEqual(live("working"));
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("extract")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("an unreadable sidecar falls through to a live done pane's clean answer, at the clock", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal", at: NOW });
+    expect(r.finishedAt).toBe(NOW);
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a non-finite sidecar timestamp is not proof", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", Number.NaN);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a throwing sidecarAt leaves the record running and falls through to the probe", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(o.pane).toEqual(live("working"));
+    expect(r.status).toBe("running");
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a sidecarOnly sweep does not settle a record whose sidecar does not read as a timestamp", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const res = await w.lifecycle.sweep([r], { sidecarOnly: true });
+    expect(res.transitions).toEqual([]);
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.count("probe")).toBe(1);
+    expect(w.saved).toEqual([]);
   });
 
   test("a gone pane with a signal closes nothing", async () => {
@@ -772,7 +872,7 @@ describe("run lifecycle: sweep", () => {
     w.results.set("sub-0d02", [CLEAN]);
     const res = await w.lifecycle.sweep([a, b], { sidecarOnly: true });
     expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d02"]);
-    expect(res.finished[0].transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(res.finished[0].transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: SIDECAR_AT });
     expect(a.status).toBe("running");
     expect(w.count("probe")).toBe(0);
   });

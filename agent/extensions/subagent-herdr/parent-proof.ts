@@ -66,14 +66,14 @@
  *   and expires at {@link PARENT_PROOF_TTL_MS} — a hit past the TTL re-proves;
  * - a `false` is computed, returned and never stored. It is a liveness
  *   inference that goes stale the moment the parent exits, and serving one
- *   silently deletes a reroute note: a pair's `done` lands inside the 1.2 s
+ *   silently deletes a reroute note: a pair's `done` lands inside the 300 ms
  *   coalesce window, so a parent that finishes between the pair's report and
  *   its done would lose the note for the whole TTL. `wake.test.ts` pins exactly
  *   this (both notices keep the note; a live parent pays one probe per notice).
  *
  * The map is never pruned: its entries are bounded by the distinct run ids ever
  * proven (hundreds, not a growth path). One liveness tick bounds the staleness
- * that survives the TTL check — the wake path's own clocks are the 1.2 s
+ * that survives the TTL check — the wake path's own clocks are the 300 ms
  * coalesce window and this 60 s tick, so a stale entry dies within a tick of
  * whatever re-proves it. What the memo buys is the documented nested-owner
  * case: a foreign `running` parent no process ever ticks would otherwise

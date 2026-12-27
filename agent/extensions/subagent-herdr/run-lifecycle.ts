@@ -25,8 +25,10 @@
  *   and never classified; only a paneless record *not* in flight — one left
  *   by a crash mid-spawn — settles as `no-pane`.
  *
- * It never polls and never waits for a run to finish: a read is one pane probe
- * plus, only when the pane is gone or absent, a short bounded settle (two
+ * It never polls and never waits for a run to finish: a read first
+ * validates the `.exit` sidecar (no probe), and only when that proves
+ * nothing does it make at most one pane probe, plus, only when the pane
+ * is gone or absent, a short bounded settle (two
  * {@link SETTLE_DELAY_MS} re-reads) for the sidecar write that races herdr's
  * detection of the exit.
  *
@@ -62,6 +64,16 @@ export interface RunLifecycleEffects {
   extract(runDir: string, runId: string): Promise<RunResult>;
   /** Is the run's `.exit` sidecar on disk? */
   hasSidecar(runDir: string, runId: string): boolean;
+  /**
+   * When the run's `.exit` sidecar was written — the timestamp proof, as
+   * opposed to {@link hasSidecar}'s directory-entry existence check.
+   * `undefined` when there is no readable sidecar, its JSON is malformed,
+   * or its `at` is not a finite number (a torn/partial write proves
+   * nothing). Production binds `readExitSidecarAt`; the sidecar-first
+   * arm settles only on a finite value from here and stamps
+   * `finishedAt` with it.
+   */
+  sidecarAt(runDir: string, runId: string): number | undefined;
   /**
    * A cheap fingerprint of the run's completion evidence — the session
    * file's and the prompt file's size/mtime (`undefined` when there is none
@@ -225,7 +237,9 @@ export interface RunLifecycle {
    * `exclude` suppresses both. With `sidecarOnly`, a `running` record is a
    * candidate only when its `.exit` sidecar is proven present: a missing
    * sidecar — or a `hasSidecar`/`runDirOf` throw, which proves no sidecar —
-   * skips only that record, never the sweep. Revival candidates are examined
+   * skips only that record, never the sweep. The filter is only a
+   * pre-filter: {@link read} re-validates the sidecar through
+   * `sidecarAt` before settling on it. Revival candidates are examined
    * either way.
    */
   sweep(recs: readonly RunRecord[], opts?: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }): Promise<SweepResult>;
@@ -383,14 +397,17 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
 
   /**
    * done: persist, then close — the run no longer owns its pane, and the
-   * evidence (sidecar or clean answer) is already on disk.
+   * evidence (sidecar or clean answer) is already on disk. `at` defaults
+   * to the injected clock; the sidecar-first arm passes the sidecar's
+   * own timestamp.
    */
   const finishDone = async (
     rec: RunRecord,
     cause: LifecycleCause,
     close = true,
+    at?: number,
   ): Promise<LifecycleTransition | undefined> => {
-    const t = transition(rec, "done", cause);
+    const t = transition(rec, "done", cause, at);
     if (!t) return undefined;
     effects.saveMeta(rec);
     if (close) await closeQuietly(rec.paneId);
@@ -438,12 +455,22 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     // evidence of anything — classifying it here is what failed live runs and
     // health-checked them before their first turn.
     if (!rec.paneId && effects.isLaunching(rec.runId)) return observe(rec, { kind: "launching" });
-    // Sidecar-first: the child's own completion write is unconditional evidence
-    // and outranks whatever the pane reports. No probe, and no close: the pane
-    // was not observed, and a pane id outlives its run.
-    if (effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId)) {
+    // Sidecar-first: the child's own completion write is evidence only
+    // once it parses with a finite `at` — a directory entry alone can be
+    // a torn/partial write from a child that is still running. A readable
+    // sidecar outranks whatever the pane reports, stamps `finishedAt`
+    // with the sidecar's own time, and needs no probe and no close: the
+    // pane was not observed, and a pane id outlives its run. Anything
+    // else falls through to the ordinary pane/evidence classification.
+    let sidecarAtValue: number | undefined;
+    try {
+      sidecarAtValue = effects.sidecarAt(effects.runDirOf(rec.runId), rec.runId);
+    } catch {
+      sidecarAtValue = undefined; // an unreadable sidecar proves nothing
+    }
+    if (sidecarAtValue !== undefined && Number.isFinite(sidecarAtValue)) {
       const result = await extract(rec);
-      const t = await finishDone(rec, "sidecar-settle", false);
+      const t = await finishDone(rec, "sidecar-settle", false, sidecarAtValue);
       return observe(rec, { kind: "none" }, t, result);
     }
     // No pane was ever recorded: nothing will ever report, so classify from disk.

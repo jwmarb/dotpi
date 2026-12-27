@@ -67,6 +67,7 @@ function lifecycleOver(base: string) {
     },
     extract: async () => ({ found: false, answered: false, text: "" }),
     hasSidecar: hasExitSidecar,
+    sidecarAt: readExitSidecarAt,
     evidenceStamp: () => undefined,
     saveMeta: (rec) => {
       saves.push(rec.runId);
