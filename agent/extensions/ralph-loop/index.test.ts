@@ -19,6 +19,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import activate from "./index.js";
 import { releaseWatch, resetWatchesForTesting, trackWatch } from "../lib/on-halt-watches.js";
 import { resetSessionAsyncForTesting } from "../lib/session-async.js";
+import { RECONCILE_POLL_MS, RESUME_GRACE_MS } from "./reconciliation.js";
 
 const ROOT_ID = "root-async-1";
 const OTHER_ID = "root-other-9";
@@ -96,9 +97,12 @@ function makeCtx(seen: Seen, sessionId = ROOT_ID, sessionFile = `/sessions/${ses
 	return ctx;
 }
 
+const booted: Seen[] = [];
+
 function boot(): Seen {
 	const { api, seen } = stubApi();
 	activate(api);
+	booted.push(seen);
 	return seen;
 }
 
@@ -106,9 +110,9 @@ async function startLoop(seen: Seen, ctx: TestCtx, command = "ralph-loop"): Prom
 	await seen.commands[command]!("do the thing", ctx);
 }
 
-function messageEnd(seen: Seen, text: string): void {
+function messageEnd(seen: Seen, text: string, stopReason = "stop"): void {
 	seen.handlers["message_end"]!(
-		{ message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } },
+		{ message: { role: "assistant", content: [{ type: "text", text }], stopReason } },
 		makeCtx(seen),
 	);
 }
@@ -122,7 +126,11 @@ function agentStart(seen: Seen, ctx: TestCtx): void {
 }
 
 function flush(): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, 10));
+	return wait(10);
+}
+
+function wait(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
@@ -131,6 +139,7 @@ const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 let isolatedAgentDir: string | undefined;
 
 beforeEach(() => {
+	booted.length = 0;
 	delete process.env.PI_SUBAGENT_RUN_ID;
 	delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
 	isolatedAgentDir = mkdtempSync(join(tmpdir(), "ralph-loop-index-"));
@@ -138,8 +147,12 @@ beforeEach(() => {
 	resetWatchesForTesting();
 	resetSessionAsyncForTesting();
 });
-
 afterEach(() => {
+	// Cancel every reconciler a paused test left running: their timers
+	// are unref'd, but a stale resume must not fire into a later test.
+	for (const seen of booted) {
+		seen.handlers["session_shutdown"]?.({ reason: "shutdown" });
+	}
 	if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
 	else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
 	if (savedRootId === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
@@ -249,6 +262,54 @@ describe("ralph-loop pause on pending async work", () => {
 		await flush();
 		expect(seen.sent).toHaveLength(1);
 	});
+
+	test("a queued user message ignores the settle even while async work is pending", async () => {
+		trackWatch("halt-queued", ROOT_ID);
+		const seen = boot();
+		const ctx = makeCtx(seen);
+		await startLoop(seen, ctx);
+		ctx.queued = true;
+		messageEnd(seen, "working");
+		settle(seen, ctx);
+		await flush();
+		expect(seen.sent).toHaveLength(1);
+		// Ignored, not paused: a pause would feed the reconciler, so the
+		// next settle (work cleared) would only start the grace period
+		// instead of dispatching. An ignore leaves the loop ready to
+		// continue on that next settle. (`startLoop` already painted
+		// the ⏸ marker, so the footer cannot distinguish the two.)
+		// Once the queue drains and the work clears, the loop is still alive.
+		ctx.queued = false;
+		releaseWatch("halt-queued");
+		messageEnd(seen, "working again");
+		settle(seen, ctx);
+		await flush();
+		expect(seen.sent).toHaveLength(2);
+	});
+
+	for (const [stopReason, notice] of [
+		["aborted", "cancelled at iteration 0"],
+		["error", "the agent errored"],
+	] as const) {
+		test(`${stopReason} stops the loop even while async work is pending`, async () => {
+			trackWatch("halt-terminal", ROOT_ID);
+			const seen = boot();
+			const ctx = makeCtx(seen);
+			await startLoop(seen, ctx);
+			messageEnd(seen, "working", stopReason);
+			settle(seen, ctx);
+			await flush();
+			expect(seen.sent).toHaveLength(1); // no continuation dispatched
+			expect(seen.statuses.get("ralph-loop")).toBeUndefined(); // stopped, not paused
+			expect(seen.notifications.join("\n")).toContain(notice);
+			// The terminal settle is not forgotten when the work clears.
+			releaseWatch("halt-terminal");
+			messageEnd(seen, "working again");
+			settle(seen, ctx);
+			await flush();
+			expect(seen.sent).toHaveLength(1);
+		});
+	}
 });
 
 describe("nested loop ownership", () => {
@@ -294,6 +355,16 @@ describe("session lifecycle", () => {
 		// Reload: shutdown reaches the old closure, teardown only.
 		first.handlers["session_shutdown"]!({ reason: "reload" }, ctx1);
 
+		// Give a stale reconciler every chance to fire: clear the work
+		// and wait past a poll plus the full resume grace. The old
+		// closure must not resume (or dispatch) into the reloaded one.
+		releaseWatch("halt-durable");
+		await wait(RECONCILE_POLL_MS + RESUME_GRACE_MS + 50);
+		expect(first.sent).toHaveLength(1);
+
+		// The watch is durable across reload, so re-arm it for the
+		// restarted loop to rediscover.
+		trackWatch("halt-durable", ROOT_ID);
 		const second = boot();
 		const ctx2 = makeCtx(second);
 		await startLoop(second, ctx2);

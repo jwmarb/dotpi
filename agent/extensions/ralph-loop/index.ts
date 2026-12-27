@@ -336,9 +336,9 @@ export default function activate(pi: ExtensionAPI): void {
 		// The send landed and a turn is really running — disarm the watchdog.
 		state.dispatchedAt = undefined;
 		resetObservations();
-		// Refresh the footer the moment the [on_halt] wake starts its turn:
-		// showStatus re-reads the registry, so a marker for a watch that has
-		// since settled does not survive into the wake turn.
+		// Refresh the footer the moment a resumed turn starts:
+		// showStatus re-reads the probe, so a marker for async work
+		// that has since finished does not survive into the new turn.
 		showStatus(ctx);
 	});
 
@@ -403,7 +403,10 @@ export default function activate(pi: ExtensionAPI): void {
 	 * activity pauses (or feeds the reconciler while already paused);
 	 * `reconciler` mode is entered only by the reconciler's `resume`, after
 	 * its epoch/queued/zero checks, and applies the ordinary `settlePlan`
-	 * side effects. There is no second continuation path.
+	 * side effects. There is no second continuation path. Queued user
+	 * messages and aborted/error settles are handled before the pending
+	 * pause below, mirroring `settlePlan`'s order: a pause must never
+	 * swallow a turn the user or the runtime has already decided.
 	 */
 	const evaluateSettle = (ctx: ExtensionContext, mode: "event" | "reconciler"): void => {
 		lastCtx = ctx;
@@ -413,6 +416,28 @@ export default function activate(pi: ExtensionAPI): void {
 		// throw — pi's accessor asserts the run is still active.
 		if (state.stopping || state.awaitingDecision || state.verifying) return;
 		const activity = probeActivity(ctx);
+		// Queued messages and aborted/error settles outrank the async
+		// pause, exactly as in `settlePlan`: a queued message owns the
+		// next turn, and an aborted/error turn must stop the loop
+		// instead of being forgotten while the reconciler polls for
+		// pending work to clear. Check both before pausing or feeding
+		// the reconciler. A throw from `hasPendingMessages` means the
+		// runtime is gone, so ignore the settle rather than pausing.
+		let hasPending: boolean;
+		try {
+			hasPending = ctx.hasPendingMessages();
+		} catch {
+			return;
+		}
+		if (hasPending) return;
+		if (lastStop === "aborted") {
+			stop(ctx, "cancelled");
+			return;
+		}
+		if (lastStop === "error") {
+			stop(ctx, "error");
+			return;
+		}
 		if (mode === "event" && activity.pending) {
 			reconciler.pause(loopEpoch, activity);
 			showStatus(ctx);
@@ -437,12 +462,8 @@ export default function activate(pi: ExtensionAPI): void {
 		// The decision is the pure `settlePlan` in lib.ts — its order (latches,
 		// queued user message, aborted/error, the async pause, progress
 		// accounting, completion, stall ceiling, cap) is unit-tested there.
-		let hasPending: boolean;
-		try {
-			hasPending = ctx.hasPendingMessages();
-		} catch {
-			return;
-		}
+		// `hasPending` was already read above, ahead of the pause, so it
+		// is reused here rather than re-queried.
 		const plan = settlePlan(state, {
 			lastStop,
 			lastText,
