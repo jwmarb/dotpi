@@ -3183,6 +3183,98 @@ describe("child-side reply release (onInput)", () => {
   });
 });
 
+
+describe("child-side reply-wait completion hold (complete/onAgentEnd)", () => {
+  const NOW = 1_700_000_000_000;
+  const FRESH = { createdAt: NOW };
+  const EXPIRED = { createdAt: NOW - 76 * 60_000 };
+  const BOUNDARY = { createdAt: NOW - 75 * 60_000 }; // timeoutAt === NOW
+  const ANSWER = { messages: [withText("<result>\nthe report\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+
+  test("complete with an active orchestrator reply-wait returns held and performs no side effect", () => {
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => [replyWaitHold("orchestrator", "w1:p1", FRESH)],
+    });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let shutdownCalled = false;
+    const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; }, ANSWER);
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") {
+      expect(outcome.hold).toBe("reply-wait");
+      expect(outcome.guidance.length).toBeGreaterThan(0);
+    }
+    expect(shutdownCalled).toBe(false);
+    // No .exit, no notice, no pane close, no nudge, no new hold: still waiting.
+    expect(calls).toEqual([]);
+    // A repeated call stays held rather than spending the answer-gate budget.
+    expect(handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; }, ANSWER).kind).toBe("held");
+    expect(shutdownCalled).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  test("complete with an active reply-wait holds even without an answer context", () => {
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => [replyWaitHold("parent", "w5:p3", FRESH)],
+    });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let shutdownCalled = false;
+    const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; });
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") expect(outcome.hold).toBe("reply-wait");
+    expect(shutdownCalled).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  test("onAgentEnd with an active parent reply-wait returns early: no sidecar, nudge, close, or shutdown", () => {
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => [replyWaitHold("parent", "w5:p3", FRESH)],
+    });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let shutdownCalled = false;
+    handshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { shutdownCalled = true; }, RESULT_PROMPT);
+    expect(shutdownCalled).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  test("onAgentEnd with an active reply-wait sends no nudge for an unanswered or truncated end", () => {
+    for (const messages of [[thinkingOnly("tidying up")], [withText("half an answer", "length")]]) {
+      const { effects, calls } = makeRecordingEffects({
+        readHolds: () => [replyWaitHold("orchestrator", "w1:p1", FRESH)],
+      });
+      const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+      let shutdownCalled = false;
+      handshake.onAgentEnd(messages, "/tmp/s.jsonl", () => { shutdownCalled = true; }, RESULT_PROMPT);
+      expect(shutdownCalled).toBe(false);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  test("complete with an expired reply-wait completes normally, including at the timeout boundary", () => {
+    for (const opts of [EXPIRED, BOUNDARY]) {
+      const { effects, calls } = makeRecordingEffects({
+        readHolds: () => [replyWaitHold("orchestrator", "w1:p1", opts)],
+      });
+      const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+      let shutdownCalled = false;
+      const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; }, ANSWER);
+      expect(outcome.kind).toBe("completed");
+      expect(shutdownCalled).toBe(true);
+      expect(calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    }
+  });
+
+  test("onAgentEnd with an expired reply-wait finishes the run normally", () => {
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => [replyWaitHold("orchestrator", "w1:p1", EXPIRED)],
+    });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let shutdownCalled = false;
+    handshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { shutdownCalled = true; }, RESULT_PROMPT);
+    expect(shutdownCalled).toBe(true);
+    expect(calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  });
+});
+
 test("Task 4 interop: a parent wrap from an active hold releases the child", () => {
   const hold = replyWaitHold("orchestrator", "w1:p1");
   const found = findActiveReplyWait({ holds: [hold] }, { target: "orchestrator", targetRunId: "sub-9331", fromPane: "w1:p1", fromRunId: "", now: Date.now() });
