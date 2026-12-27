@@ -64,7 +64,7 @@ import {
   type RunRecord,
 } from "./rundir.js";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
-import type { RunLifecycle, RunObservation } from "./run-lifecycle.js";
+import { completionSignal, type RunLifecycle, type RunObservation } from "./run-lifecycle.js";
 
 /**
  * The reroute note a briefing carries for a notice that was delivered to
@@ -438,8 +438,14 @@ export type ReleasedTarget =
 
 /** The effectful block renderers; the ledger decides *what* renders, these decide *how*. */
 export interface ReleaseRenderer {
-  /** One finished run's full block (header, answer, diagnostics, reports). */
-  done(rec: RunRecord, result?: RunResult): Promise<string>;
+  /**
+   * One finished run's full block (header, answer, diagnostics, reports).
+   * `note` is the display-only inference label the foreign stale-running
+   * `done` path passes under the header (`completed (...)`): the header
+   * itself still shows the record's on-disk `running` status, because this
+   * pane never settled it. Omitted for every settled record.
+   */
+  done(rec: RunRecord, result?: RunResult, note?: string): Promise<string>;
   /** A released target's block when its result could not be read. */
   degraded(rec: RunRecord): Promise<string>;
   /** The minimal, I/O-free briefing used when composing the full one threw. */
@@ -475,6 +481,21 @@ export interface ReleaseLedgerDeps {
   spawnHealthCheck(target: RunRecord, trigger: HealthCheckTrigger): Promise<HealthCheckSpawnOutcome>;
   /** Read a run's result directly (a release target outside the current sweep). */
   extractRunResult(rec: RunRecord): Promise<RunResult>;
+  /**
+   * The `completionSignal` inputs for a foreign stale-running `done`,
+   * beyond the extraction itself: sidecar, pending spawns, enforcement
+   * pause and hold, read (after the extraction) against the record's own
+   * run dir by the factory. Required, with no `answered`-only fallback:
+   * retiring a foreign result on `answered` alone would brief a salvaged,
+   * delegating, paused or held run as finished. The factory binds each
+   * to the same disk reads the lifecycle and evidence reader use.
+   */
+  hasExitSidecar(rec: RunRecord): boolean;
+  hasPendingSpawns(rec: RunRecord): boolean;
+  isEnforcementPaused(rec: RunRecord): boolean;
+  isHeld(rec: RunRecord): boolean;
+  /** The display clause naming the evidence a completed verdict rested on. */
+  inferredFromClause(from: "sidecar" | "answer"): string;
   /** This process's herdr pane; `undefined` owns nothing. */
   ownerPane: string | undefined;
   /**
@@ -876,17 +897,54 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
           ]);
           continue;
         }
-        // A done notice — even when the cached status still says "running"
-        // (the adoption may predate the owner's settlement) — or any notice
-        // for a terminal record: render from a read-only result extraction,
-        // without a lifecycle read, a health check, or a target release.
+        // A `done` notice for a record the cache still says is `running`
+        // (the adoption may predate the owner's settlement). The status is
+        // an inference, not a settlement: judge it with the same
+        // `completionSignal` the lifecycle and evidence reader use —
+        // sidecar, or a clean answer with no salvagedFrom, no pending
+        // spawns, no enforcement pause and no hold — read after the
+        // extraction, as the evidence reader reads them. Only a finished
+        // verdict retires the run; a salvaged, delegating, paused or held
+        // answer renders display-only and stays unbriefed, so a later
+        // notice can still deliver the corrected verdict. The completed
+        // note rides under the header, which keeps the on-disk `running`
+        // status: this pane never wrote a `done` status.
+        if (rec.status === "running" && notice.kind === "done") {
+          if (alreadyBriefed(rec.runId)) continue;
+          try {
+            const result = await deps.extractRunResult(rec);
+            const sidecar = deps.hasExitSidecar(rec);
+            const finished = completionSignal(
+              sidecar,
+              result,
+              deps.hasPendingSpawns(rec),
+              deps.isEnforcementPaused(rec),
+              deps.isHeld(rec),
+            );
+            const note = finished
+              ? `completed (${deps.inferredFromClause(sidecar ? "sidecar" : "answer")})`
+              : undefined;
+            pushNoticed(notice, [await deps.renderer.done(rec, result, note)]);
+            if (finished) composedBriefed.add(rec.runId);
+          } catch {
+            // A foreign extraction or renderer failure must not fail the
+            // whole compose (which would mark this run in the fallback) or
+            // retire it: surface the notice itself and leave it unbriefed.
+            pushNoticed(notice, [
+              noticeBlock(notice, "Its result could not be read by this pane; the record was left untouched and will be re-read on a later notice."),
+            ]);
+          }
+          continue;
+        }
+        // Any notice for a terminal record: render from a read-only result
+        // extraction, without a lifecycle read, a health check, or a target
+        // release. The owner's settlement already decided completion, so
+        // an answered result retires it; a no-answer result may be corrected
+        // by a later notice, so it must not be marked briefed here.
         if (alreadyBriefed(rec.runId)) continue;
         try {
           const result = await deps.extractRunResult(rec);
           pushNoticed(notice, [await deps.renderer.done(rec, result)]);
-          // Only an answered result retires the run: a no-answer result
-          // may be corrected by a later done/report notice, so it must not
-          // be marked briefed here.
           if (result.answered) composedBriefed.add(rec.runId);
         } catch {
           // A foreign extraction or renderer failure must not fail the

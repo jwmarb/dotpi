@@ -205,7 +205,7 @@ export function createEvidenceReader(deps: RunEvidenceDeps): EvidenceReader {
     // The fifth input, read after the sidecar short-circuit alongside the pause:
     // a held run is waiting on its owner, so its clean waiting-turn answer is
     // not completion yet.
-    const held = deps.isHeld?.(dir, runId) ?? false;
+    const held = deps.isHeld(dir, runId);
     const key = `${dir}\u0000${runId}`;
     const hit = memo.get(key);
     if (hit !== undefined && hit.stamp === stamp && hit.paused === paused && hit.held === held) return hit.value;

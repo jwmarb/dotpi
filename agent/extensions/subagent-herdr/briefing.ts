@@ -236,9 +236,9 @@ export function createBriefing(effects: BriefingEffects): Briefing {
    * Renders one completed run's block as a single string (joined with "\n").
    * Used by the wake briefing where each block is an independent paragraph.
    */
-  async function doneBlock(rec: RunRecord, result?: RunResult): Promise<string> {
+  async function doneBlock(rec: RunRecord, result?: RunResult, note?: string): Promise<string> {
     const out: string[] = [];
-    await renderResultBlock(rec, out, result);
+    await renderResultBlock(rec, out, result, note);
     return out.join("\n");
   }
 
