@@ -70,8 +70,10 @@ export interface RunLifecycleEffects {
    * `undefined` when there is no readable sidecar, its JSON is malformed,
    * or its `at` is not a finite number (a torn/partial write proves
    * nothing). Production binds `readExitSidecarAt`; the sidecar-first
-   * arm settles only on a finite value from here and stamps
-   * `finishedAt` with it.
+   * `finishedAt` with it. The live and dead completion arms and the
+   * `sidecarOnly` sweep pre-filter take their sidecar proof from here too:
+   * only a finite value proves completion, and a malformed or throwing
+   * sidecar proves nothing anywhere.
    */
   sidecarAt(runDir: string, runId: string): number | undefined;
   /**
@@ -235,11 +237,12 @@ export interface RunLifecycle {
    * Reconcile running records and examine revival candidates, in input order,
    * {@link SWEEP_CONCURRENCY} at a time; one bad record never aborts the sweep.
    * `exclude` suppresses both. With `sidecarOnly`, a `running` record is a
-   * candidate only when its `.exit` sidecar is proven present: a missing
-   * sidecar — or a `hasSidecar`/`runDirOf` throw, which proves no sidecar —
-   * skips only that record, never the sweep. The filter is only a
-   * pre-filter: {@link read} re-validates the sidecar through
-   * `sidecarAt` before settling on it. Revival candidates are examined
+   * candidate only when its `.exit` sidecar validates through `sidecarAt`:
+   * a missing, malformed or non-finite sidecar — or a `sidecarAt`/`runDirOf`
+   * throw, which proves no sidecar — skips only that record, never the
+   * sweep, and without probing it. The filter is only a pre-filter:
+   * {@link read} re-validates the sidecar through `sidecarAt` before
+   * settling on it. Revival candidates are examined
    * either way.
    */
   sweep(recs: readonly RunRecord[], opts?: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }): Promise<SweepResult>;
@@ -305,10 +308,25 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     return result;
   };
 
+  /**
+   * The sidecar as completion proof: only a readable, finite `at` counts. A
+   * directory entry alone ({@link RunLifecycleEffects.hasSidecar}) can be a
+   * torn/partial write, so the live and dead arms must not settle on it,
+   * and a throwing read proves nothing either.
+   */
+  const hasValidatedSidecar = (rec: RunRecord): boolean => {
+    try {
+      const at = effects.sidecarAt(effects.runDirOf(rec.runId), rec.runId);
+      return at !== undefined && Number.isFinite(at);
+    } catch {
+      return false; // an unreadable sidecar proves nothing
+    }
+  };
+
   /** THE completion predicate: {@link completionSignal} through this lifecycle's effects. */
   const completed = (rec: RunRecord, result: RunResult, held?: boolean): boolean =>
     completionSignal(
-      effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId),
+      hasValidatedSidecar(rec),
       result,
       effects.hasPendingSpawns?.(rec) ?? false,
       effects.isEnforcementPaused?.(rec) ?? false,
@@ -329,7 +347,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
    * settlement is deliberately unchanged.
    */
   const completedDead = (rec: RunRecord, result: RunResult): boolean =>
-    completionSignal(effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId), result);
+    completionSignal(hasValidatedSidecar(rec), result);
 
   const extract = (rec: RunRecord): Promise<RunResult> =>
     effects.extract(effects.runDirOf(rec.runId), rec.runId);
@@ -533,16 +551,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       if (exclude.has(rec.runId)) return false;
       if (rec.status === "running") {
         if (opts?.sidecarOnly) {
-          let proven: boolean;
-          try {
-            proven = effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId);
-          } catch {
-            // This check runs before the per-record try/catch below, so a
-            // throwing effect must be contained here: a throw proves no
-            // sidecar, and only this candidate is skipped.
-            return false;
-          }
-          if (!proven) return false;
+          if (!hasValidatedSidecar(rec)) return false;
         }
         return true;
       }
