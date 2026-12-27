@@ -61,6 +61,8 @@ function stubApi(): { api: ExtensionAPI; seen: Seen } {
 
 interface TestCtx {
 	queued: boolean;
+	/** When true, `hasPendingMessages()` throws, as on an invalidated runtime. */
+	queuedThrows: boolean;
 	ui: {
 		setStatus: (key: string, value: string | undefined) => void;
 		notify: (message: string, type?: string) => void;
@@ -76,6 +78,7 @@ interface TestCtx {
 function makeCtx(seen: Seen, sessionId = ROOT_ID, sessionFile = `/sessions/${sessionId}.jsonl`): TestCtx {
 	const ctx: TestCtx = {
 		queued: false,
+		queuedThrows: false,
 		ui: {
 			setStatus: (key, value) => {
 				seen.statuses.set(key, value);
@@ -86,7 +89,10 @@ function makeCtx(seen: Seen, sessionId = ROOT_ID, sessionFile = `/sessions/${ses
 			input: async () => undefined,
 			confirm: async () => true,
 		},
-		hasPendingMessages: () => ctx.queued,
+		hasPendingMessages: () => {
+			if (ctx.queuedThrows) throw new Error("runtime gone");
+			return ctx.queued;
+		},
 		cwd: "/repo",
 		hasUI: true,
 		sessionManager: {
@@ -340,6 +346,75 @@ describe("nested loop ownership", () => {
 		expect(seen.sent).toHaveLength(2);
 	});
 });
+
+describe("dispatchPrompt races at fire time", () => {
+	// The settle-time checks in `evaluateSettle` pass, so a continuation
+	// is queued on a macrotask. These tests change the world between
+	// `settle()` returning and that timer firing, which is exactly when
+	// the guards inside `dispatchPrompt` must re-check.
+	test("a user message queued after the settle suppresses the queued continuation", async () => {
+		const seen = boot();
+		const ctx = makeCtx(seen);
+		await startLoop(seen, ctx);
+		messageEnd(seen, "working");
+		settle(seen, ctx);
+		ctx.queued = true; // arrives before the setTimeout(0) fires
+		await flush();
+		expect(seen.sent).toHaveLength(1); // opening only
+	});
+
+	test("a throwing hasPendingMessages at fire time suppresses the continuation", async () => {
+		const seen = boot();
+		const ctx = makeCtx(seen);
+		await startLoop(seen, ctx);
+		messageEnd(seen, "working");
+		settle(seen, ctx);
+		ctx.queuedThrows = true; // runtime invalidated before the timer fires
+		await flush();
+		expect(seen.sent).toHaveLength(1);
+		// The throw abandons this dispatch only; the loop is still alive.
+		ctx.queuedThrows = false;
+		messageEnd(seen, "working again");
+		settle(seen, ctx);
+		await flush();
+		expect(seen.sent).toHaveLength(2);
+	});
+
+	test("replacing the loop before the timer fires does not dispatch the old continuation", async () => {
+		const seen = boot();
+		const ctx = makeCtx(seen);
+		await startLoop(seen, ctx, "ralph-loop");
+		messageEnd(seen, "working");
+		settle(seen, ctx); // old continuation queued, not yet fired
+		// `startLoop` bumps the epoch but does not clear the pending
+		// continuation timer, so the identity/epoch guards are the only
+		// thing standing between the old timer and the new loop.
+		await seen.commands["ulw-loop"]!("do the other thing", ctx);
+		expect(seen.sent).toHaveLength(2); // both openings
+		expect(seen.sent[1]).toContain("do the other thing");
+		await flush();
+		expect(seen.sent).toHaveLength(2);
+		expect(seen.sent.join("\n")).not.toContain("Your last turn did not end");
+		// The replacement loop itself continues normally.
+		messageEnd(seen, "new loop working");
+		settle(seen, ctx);
+		await flush();
+		expect(seen.sent).toHaveLength(3);
+	});
+
+	test("a second settle before the first timer fires supersedes the first dispatch", async () => {
+		const seen = boot();
+		const ctx = makeCtx(seen);
+		await startLoop(seen, ctx);
+		messageEnd(seen, "working");
+		settle(seen, ctx);
+		messageEnd(seen, "working again");
+		settle(seen, ctx); // cancels the first queued continuation
+		await flush();
+		expect(seen.sent).toHaveLength(2); // opening + exactly one continuation
+	});
+});
+
 
 describe("session lifecycle", () => {
 	test("reload cancels stale reconciliation and same-session restart rediscovers durable activity", async () => {

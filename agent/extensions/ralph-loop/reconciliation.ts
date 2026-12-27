@@ -10,10 +10,22 @@
  * period — strictly longer than the completion-coalesce window — before
  * resuming exactly once.
  *
- * Exactly one timer exists at any instant, every handle is `unref`'d
- * so reconciliation never keeps pi alive, and every callback is
+ * Logically exactly one timer exists at any instant, every handle is
+ * `unref`'d so reconciliation never keeps pi alive, and every callback is
  * generation-guarded so a stale timer cannot dispatch into a newer
  * epoch. Timer callbacks contain their exceptions.
+ *
+ * Timer faults are contained explicitly, not just caught:
+ *
+ *  - `clearTimer` failures are retried on the next clear attempt and
+ *    the generation is bumped before clearing, so a timer that could
+ *    not be cancelled is logically dead even while still physically
+ *    outstanding.
+ *  - `setTimer` failures retry on a deferred timer of their own (see
+ *    `MAX_SCHEDULE_RETRIES`) instead of leaving the reconciler paused
+ *    until another event happens to arrive.
+ *  - A throwing `unref` does not strand the timer it was called on:
+ *    the timer is live, only its process-lifetime flag failed.
  */
 
 import { NOTICE_COALESCE_MS } from "../subagent-herdr/release-ledger.js";
@@ -52,16 +64,40 @@ export function createAsyncReconciler(deps: AsyncReconcilerDeps): AsyncReconcile
 	let paused = false;
 	let zeroSince: number | undefined;
 	let handle: unknown;
+	/** Handles whose `clearTimer` threw; retried on the next clear. */
+	let staleHandles: unknown[] = [];
 	let generation = 0;
+	/**
+	 * How many deferred retry timers a single failed schedule may spawn
+	 * before giving up. The initial attempt plus these retries bounds
+	 * `setTimer` calls per schedule episode; the reconciler stays paused
+	 * and the next event retries if the budget runs out.
+	 */
+	const MAX_SCHEDULE_RETRIES = 3;
+
+	const tryClearHandle = (target: unknown): boolean => {
+		try {
+			deps.clearTimer(target);
+			return true;
+		} catch {
+			return false;
+		}
+	};
 
 	const clearTimer = (): void => {
+		// Retry previously failed clears first, then the live handle.
+		// Every attempt is made even if an earlier one throws: a fault
+		// on one handle must not strand the others. Handles whose clear
+		// still throws are kept in `staleHandles` so a later clear can
+		// retry them, instead of the reference being dropped and the
+		// timer becoming permanently unaccounted for.
+		if (staleHandles.length > 0) {
+			staleHandles = staleHandles.filter((stale) => !tryClearHandle(stale));
+		}
 		if (handle !== undefined) {
-			try {
-				deps.clearTimer(handle);
-			} catch {
-				// A failing clear must not strand the reconciler state.
-			}
+			const current = handle;
 			handle = undefined;
+			if (!tryClearHandle(current)) staleHandles.push(current);
 		}
 	};
 
@@ -72,16 +108,62 @@ export function createAsyncReconciler(deps: AsyncReconcilerDeps): AsyncReconcile
 		zeroSince = undefined;
 	};
 
-	const schedule = (delayMs: number): void => {
-		clearTimer();
-		const gen = generation;
+	/**
+	 * Attempt one real schedule. Returns false (with `handle` left
+	 * undefined) if `setTimer` threw. A throwing `unref` is contained
+	 * separately: the timer was created and is live, so the failure
+	 * must not be reported as a scheduling failure.
+	 */
+	const trySchedule = (gen: number, delayMs: number): boolean => {
 		try {
 			const next = deps.setTimer(() => tick(gen), Math.max(0, delayMs));
 			handle = next;
-			next.unref();
+			try {
+				next.unref();
+			} catch {
+				// Live timer, failed lifetime flag: nothing to retry.
+			}
+			return true;
 		} catch {
-			// If scheduling fails the reconciler stays paused and the
-			// next settle/pause call can try again.
+			handle = undefined;
+			return false;
+		}
+	};
+
+	const scheduleRetry = (gen: number, delayMs: number, retriesLeft: number): void => {
+		if (retriesLeft <= 0) return;
+		try {
+			const retry = deps.setTimer(() => {
+				if (gen !== generation || !paused || activeEpoch === undefined) return;
+				handle = undefined;
+				if (!trySchedule(gen, delayMs)) scheduleRetry(gen, delayMs, retriesLeft - 1);
+			}, RECONCILE_POLL_MS);
+			handle = retry;
+			try {
+				retry.unref();
+			} catch {
+				// Same containment as in `trySchedule`.
+			}
+		} catch {
+			// Even creating the retry timer failed. Consume one retry
+			// and try again synchronously — bounded by `retriesLeft`,
+		// so this cannot loop forever on a persistent fault.
+			scheduleRetry(gen, delayMs, retriesLeft - 1);
+		}
+	};
+
+	const schedule = (delayMs: number): void => {
+		// Bump the generation before clearing: if the clear below throws,
+		// the timer that could not be cancelled is already generation-stale
+		// and its callback will no-op, rather than living on under the
+		// same generation as its replacement.
+		generation += 1;
+		clearTimer();
+		const gen = generation;
+		if (!trySchedule(gen, delayMs)) {
+			// Stay paused and retry on a timer of our own instead of
+			// waiting for the next settle/pause to notice the failure.
+			scheduleRetry(gen, delayMs, MAX_SCHEDULE_RETRIES);
 		}
 	};
 

@@ -84,11 +84,32 @@ interface Harness {
 	resumeCalls: () => number;
 }
 
+interface Harness {
+	clock: FakeClock;
+	reconciler: ReturnType<typeof createAsyncReconciler>;
+	setActivity: (activity: SessionAsyncActivity) => void;
+	setQueued: (queued: boolean) => void;
+	resumeCalls: () => number;
+	/** Set how many upcoming `deps.setTimer` calls throw (assign, not add). */
+	failNextSetTimers: (count: number) => void;
+	/** Set how many upcoming `deps.clearTimer` calls throw (assign, not add). */
+	failNextClearTimers: (count: number) => void;
+	/** Set how many upcoming `unref()` calls throw (assign, not add). */
+	failNextUnrefs: (count: number) => void;
+	setTimerAttempts: () => number;
+	clearTimerAttempts: () => number;
+}
+
 function makeHarness(options: { resumeThrows?: boolean } = {}): Harness {
 	const clock = new FakeClock();
 	let activity: SessionAsyncActivity = { pending: true, count: 1 };
 	let queued = false;
 	let resumeCount = 0;
+	let setTimerFailures = 0;
+	let clearTimerFailures = 0;
+	let unrefFailures = 0;
+	let setTimerAttempts = 0;
+	let clearTimerAttempts = 0;
 	const reconciler = createAsyncReconciler({
 		probe: () => activity,
 		resume: () => {
@@ -98,14 +119,38 @@ function makeHarness(options: { resumeThrows?: boolean } = {}): Harness {
 		hasPendingMessages: () => queued,
 		now: () => clock.now,
 		setTimer: (cb, delayMs) => {
+			setTimerAttempts += 1;
+			if (setTimerFailures > 0) {
+				setTimerFailures -= 1;
+				throw new Error("setTimer fault");
+			}
 			const handle = clock.setTimer(cb, delayMs);
 			// The clock tracks unref on the timer it created; link the
 			// handle object back to it for clearTimer.
 			const created = clock.timers[clock.timers.length - 1]!;
 			handleByObject.set(handle, created);
-			return handle;
+			const wrapper = {
+				unref: () => {
+					if (unrefFailures > 0) {
+						unrefFailures -= 1;
+						throw new Error("unref fault");
+					}
+					handle.unref();
+				},
+			};
+			// clearTimer receives the wrapper, so map it (not the raw
+			// clock handle) back to the timer it stands for.
+			handleByObject.set(wrapper, created);
+			return wrapper;
 		},
-		clearTimer: (handle) => clock.clearTimer(handle),
+		clearTimer: (handle) => {
+			clearTimerAttempts += 1;
+			if (clearTimerFailures > 0) {
+				clearTimerFailures -= 1;
+				throw new Error("clearTimer fault");
+			}
+			clock.clearTimer(handle);
+		},
 	});
 	return {
 		clock,
@@ -117,6 +162,17 @@ function makeHarness(options: { resumeThrows?: boolean } = {}): Harness {
 			queued = next;
 		},
 		resumeCalls: () => resumeCount,
+		failNextSetTimers: (count) => {
+			setTimerFailures = count;
+		},
+		failNextClearTimers: (count) => {
+			clearTimerFailures = count;
+		},
+		failNextUnrefs: (count) => {
+			unrefFailures = count;
+		},
+		setTimerAttempts: () => setTimerAttempts,
+		clearTimerAttempts: () => clearTimerAttempts,
 	};
 }
 
@@ -283,4 +339,99 @@ describe("createAsyncReconciler", () => {
 		expect(h.resumeCalls()).toBe(0);
 		expect(h.reconciler.isPaused(1)).toBe(true);
 	});
+	describe("timer fault injection", () => {
+		test("a failed clear leaves the old timer generation-stale, not a second live timer", () => {
+			const h = makeHarness();
+			h.reconciler.pause(1, pending());
+			h.failNextClearTimers(1);
+			h.reconciler.settled(1, pending());
+			// The clear fault prevented a physical cancel, so the orphan is
+			// still counted until it fires — but it must be logically dead.
+			expect(h.clearTimerAttempts()).toBeGreaterThanOrEqual(1);
+			expect(h.clock.outstanding()).toBe(2);
+			// Both timers are due: the stale one must no-op and the live
+			// one must leave exactly one successor, not one per timer.
+			h.clock.advance(RECONCILE_POLL_MS);
+			expect(h.clock.outstanding()).toBe(1);
+			expect(h.reconciler.isPaused(1)).toBe(true);
+			h.clock.advance(RECONCILE_POLL_MS);
+			expect(h.clock.outstanding()).toBe(1);
+			// And the loop still resumes exactly once when work clears.
+			h.setActivity(zero);
+			h.clock.advance(RECONCILE_POLL_MS);
+			h.clock.advance(RESUME_GRACE_MS);
+			expect(h.resumeCalls()).toBe(1);
+			h.clock.advance(10_000);
+			expect(h.resumeCalls()).toBe(1);
+		});
+
+		test("a failed clear on cancel is retried when a new epoch schedules", () => {
+			const h = makeHarness();
+			h.reconciler.pause(1, pending());
+			h.failNextClearTimers(1);
+			h.reconciler.cancel(1);
+			expect(h.reconciler.isPaused(1)).toBe(false);
+			// The fault left the timer physically outstanding, but its
+			// generation was bumped, so firing it must do nothing.
+			expect(h.clock.timers[0]?.cleared).toBe(false);
+			h.clock.advance(10_000);
+			expect(h.resumeCalls()).toBe(0);
+			// A new epoch's schedule retries the failed clear.
+			h.reconciler.pause(2, pending());
+			expect(h.clock.timers[0]?.cleared).toBe(true);
+			expect(h.clock.outstanding()).toBe(1);
+			expect(h.reconciler.isPaused(2)).toBe(true);
+		});
+
+		test("a failed setTimer retries on its own timer instead of waiting for another event", () => {
+			const h = makeHarness();
+			h.failNextSetTimers(1);
+			h.reconciler.pause(1, pending());
+			// No `settled` follows: the retry timer is the only thing
+			// standing between the pause and a dead reconciler.
+			expect(h.reconciler.isPaused(1)).toBe(true);
+			expect(h.setTimerAttempts()).toBe(2);
+			expect(h.clock.outstanding()).toBe(1);
+			h.setActivity(zero);
+			h.clock.advance(RECONCILE_POLL_MS); // retry fires, poll scheduled
+			expect(h.resumeCalls()).toBe(0);
+			expect(h.clock.outstanding()).toBe(1);
+			h.clock.advance(RECONCILE_POLL_MS); // poll fires, zero recorded
+			h.clock.advance(RESUME_GRACE_MS); // grace expires
+			expect(h.resumeCalls()).toBe(1);
+			h.clock.advance(10_000);
+			expect(h.resumeCalls()).toBe(1);
+		});
+
+		test("persistent setTimer failure is bounded, then a later event recovers", () => {
+			const h = makeHarness();
+			h.failNextSetTimers(99);
+			h.reconciler.pause(1, pending());
+			expect(h.reconciler.isPaused(1)).toBe(true);
+			expect(h.clock.outstanding()).toBe(0);
+			// A retry was attempted, but not an unbounded loop.
+			expect(h.setTimerAttempts()).toBeGreaterThan(1);
+			expect(h.setTimerAttempts()).toBeLessThanOrEqual(4);
+			// Once the fault clears, the next event schedules normally.
+			h.failNextSetTimers(0);
+			h.reconciler.settled(1, pending());
+			expect(h.clock.outstanding()).toBe(1);
+			h.setActivity(zero);
+			h.clock.advance(RECONCILE_POLL_MS);
+			h.clock.advance(RESUME_GRACE_MS);
+			expect(h.resumeCalls()).toBe(1);
+		});
+
+		test("a throwing unref does not strand a scheduled timer", () => {
+			const h = makeHarness();
+			h.failNextUnrefs(1);
+			h.reconciler.pause(1, pending());
+			expect(h.clock.outstanding()).toBe(1);
+			h.setActivity(zero);
+			h.clock.advance(RECONCILE_POLL_MS);
+			h.clock.advance(RESUME_GRACE_MS);
+			expect(h.resumeCalls()).toBe(1);
+		});
+	});
+
 });
