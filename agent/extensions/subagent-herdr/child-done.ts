@@ -483,8 +483,10 @@ export function cardDoneRefusal(
 
 /**
  * The card clause of a refusal that already carries the answer guidance:
- * the same settlement demand in refusal tone, without the standalone opening
- * (the answer guidance's opening is the refusal's own there).
+ * the card detail and the shared budget, without the standalone opening
+ * (the answer guidance's opening is the refusal's own there) and without
+ * repeating the settle-then-`subagent_done` remedy — the card branch of
+ * `answerGuidance` already carries it, once.
  */
 function cardRefusalClause(
   card: string,
@@ -495,7 +497,7 @@ function cardRefusalClause(
   const clause = accounting.empty
     ? `Your first action is a \`todo\` \`add\` of one item per step of card ${card}: build the list before any other work, and finish every item before you close the run.`
     : cardOpenClause(card, accounting.open);
-  return `\n\nCard ${card}: ${clause} This refusal counts against the same ${max}-refusal budget as a missing answer (${left} left after this one). Ending your turn now does not complete your run while this list is unsettled — settle it, then call \`subagent_done\` again.`;
+  return `\n\nCard ${card}: ${clause} This refusal counts against the same ${max}-refusal budget as a missing answer (${left} left after this one).`;
 }
 /**
  * How many times a card child may ask the orchestrator for guidance about its
@@ -617,9 +619,11 @@ export const MAX_REFUSED_COMPLETIONS = 2;
  * The remedy is a visible answer and a clean turn end, not another
  * `subagent_done` call: ending the turn with the answer visible completes
  * the run for a non-card child, and the parent recovers that answer after
- * the refusal. For a card child with an unsettled list it does not — the
- * turn end is nudged back, so the child settles the list and calls
- * `subagent_done` again instead of relying on the clean end.
+ * the refusal. For a card child with an unsettled list a *first* clean
+ * turn end is nudged back instead — the nudge is one-shot, so a later
+ * clean end finishes whatever the list state — and the child is told to
+ * settle the list and call `subagent_done` again rather than rely on
+ * that first clean end.
  */
 export function answerGuidance(requiresResult: boolean, attemptsLeft: number, cardId?: string): string {
   const shape = requiresResult
@@ -633,7 +637,7 @@ export function answerGuidance(requiresResult: boolean, attemptsLeft: number, ca
     `(\`subagent_done\` takes no arguments and discards anything passed to it).`,
     ``,
     cardId !== undefined
-      ? `Then END YOUR TURN with that answer visible. A clean turn end completes a non-card run with a visible answer — but while kanban card ${cardId} is unsettled it does not complete this run, so settle the list and call \`subagent_done\` again.`
+      ? `Then END YOUR TURN with that answer visible. A clean turn end completes a non-card run with a visible answer — but a first clean turn end while kanban card ${cardId} is unsettled does not complete this run: you are nudged back, so settle the list and call \`subagent_done\` again.`
       : `Then END YOUR TURN. A clean turn end with a visible answer completes your run — no second \`subagent_done\` call is needed.`,
     attemptsLeft > 0
       ? `If you call it without an answer again, it will be refused ${attemptsLeft} more time(s) and then allowed through — at which point the orchestrator receives nothing.`
@@ -861,7 +865,7 @@ export function createChildDoneHandshake(
       // answer would strand the report the model already wrote.
       const cardOnly = answered && cardBlocking && card !== undefined && acct !== undefined;
       const guidance =
-        answered && cardBlocking && card !== undefined && acct
+        cardOnly
           ? cardDoneRefusal(card, acct, left, MAX_REFUSED_COMPLETIONS)
           : answerGuidance(
               requiresResultBlock(answer.systemPrompt),

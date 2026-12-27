@@ -812,6 +812,25 @@ describe("extractRunResult", () => {
       expect(r.salvagedFrom).toBeUndefined();
     });
 
+    test("an answer-refusal does not widen past a qualifying answer already on the done call", async () => {
+      // The kind/finite-attemptsLeft checks all pass here, so only
+      // `hasQualifyingAtOrBeforeDone` keeps the boundary at `doneIdx`:
+      // deleting that guard would widen to the trailing "Done." (which
+      // qualifies as salvage under this non-result prompt) and shadow the
+      // pre-done answer. The card-only tests above cannot catch that, as
+      // their kind is rejected before the guard is ever consulted.
+      const r = await runWith("sub-0142", [
+        doneCallEntry("call_refused", "the real answer before done"),
+        refusalEntry({ details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("Done."),
+      ]);
+      expect(r.found).toBe(true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("the real answer before done");
+      expect(r.stopReason).toBe("toolUse");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
     test("an answer-refusal recovers the post-refusal answer over a trailing short remark", async () => {
       const r = await runWith("sub-0141", [
         doneCallEntry(),

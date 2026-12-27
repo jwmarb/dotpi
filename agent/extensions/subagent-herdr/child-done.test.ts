@@ -1997,10 +1997,14 @@ describe("completion gate: card children", () => {
     expect(outcome.attemptsLeft).toBe(1);
     if (outcome.kind !== "no-answer") throw new Error("unreachable");
     expect(outcome.refusalKind).toBe("answer-refusal");
-    // The card clause overrides the clean-end claim: ending the turn now
-    // does not finish a card run with an unsettled list.
-    expect(outcome.guidance).toContain("Ending your turn now does not complete your run while this list is unsettled");
-    expect(outcome.guidance).toContain("settle it, then call `subagent_done` again");
+    // The card branch overrides the unqualified clean-end claim, scoped to
+    // the one-shot nudge: a first clean turn end is nudged back while the
+    // list is unsettled (a later one finishes). The settle remedy is
+    // carried once, by that branch — the appended card clause does not
+    // repeat it.
+    expect(outcome.guidance).toContain("a first clean turn end while kanban card k42 is unsettled does not complete this run");
+    expect(outcome.guidance).toContain("settle the list and call `subagent_done` again");
+    expect(outcome.guidance.match(/call `subagent_done` again/g)).toHaveLength(1);
     expect(outcome.guidance).not.toContain("no second `subagent_done` call is needed");
   });
 });
@@ -2508,10 +2512,11 @@ describe("answerGuidance", () => {
     expect(text).toContain("END YOUR TURN");
     expect(text).not.toContain("Then call `subagent_done` again");
   });
-  test("a card-child refusal qualifies the clean-end claim: an unsettled list does not complete on a turn end", () => {
+  test("a card-child refusal qualifies the clean-end claim to the first clean turn end: an unsettled list is nudged back", () => {
     const text = answerGuidance(true, 1, "k42");
     expect(text).toContain("kanban card k42");
-    expect(text).toContain("does not complete this run");
+    expect(text).toContain("a first clean turn end while kanban card k42 is unsettled does not complete this run");
+    expect(text).toContain("you are nudged back");
     expect(text).toContain("settle the list and call `subagent_done` again");
     expect(text).not.toContain("no second `subagent_done` call is needed");
     expect(text).not.toContain("Then write that visible answer");
