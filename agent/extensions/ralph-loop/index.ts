@@ -50,7 +50,6 @@ import {
 	decideVerificationTransition,
 	nextVerificationRound,
 	renderExtensionQuestion,
-	armedWatchCount,
 	settlePlan,
 	type VerificationSource,
 } from "./lib.js";
@@ -58,7 +57,9 @@ import { type Baseline, captureBaseline, runGate } from "./gate.js";
 import { ensureImage } from "./image.js";
 import { runRuntimeGate } from "./runtime-gate.js";
 import { piExecutable } from "../lib/runtime.js";
-import { pendingWatchIds } from "../lib/on-halt-watches.js";
+import { probeSessionAsync, type SessionAsyncActivity } from "../lib/session-async.js";
+import { rootSessionIdForProcess } from "../lib/session-identity.js";
+import { createAsyncReconciler } from "./reconciliation.js";
 
 /** Footer status key. */
 const STATUS_KEY = "ralph-loop";
@@ -116,6 +117,52 @@ export default function activate(pi: ExtensionAPI): void {
 	 * outside any event) has a UI to report through.
 	 */
 	let lastCtx: ExtensionContext | undefined;
+
+	/** Increments whenever the loop is stopped, replaced, or the session changes. */
+	let loopEpoch = 0;
+
+	/** Probe the shared session activity for `ctx`'s root session. Fails open to zero. */
+	const probeActivity = (ctx?: ExtensionContext): SessionAsyncActivity => {
+		try {
+			const rootSessionId = rootSessionIdForProcess(
+				process.env,
+				ctx?.sessionManager?.getSessionId?.(),
+			);
+			return rootSessionId === undefined ? { pending: false, count: 0 } : probeSessionAsync(rootSessionId);
+		} catch {
+			return { pending: false, count: 0 };
+		}
+	};
+
+	/**
+	 * Polls the shared probe while a settle has paused the loop on pending
+	 * async work and resumes once the work is gone and the grace elapsed.
+	 * The `resume` callback re-checks the epoch, queued messages, and the
+	 * probe before delegating to reconciler-mode `evaluateSettle`.
+	 */
+	const reconciler = createAsyncReconciler({
+		probe: () => probeActivity(lastCtx),
+		resume: () => {
+			const ctx = lastCtx;
+			if (!ctx || !state || state.stopping || state.awaitingDecision || state.verifying) return;
+			const epochAtResume = loopEpoch;
+			try {
+				if (ctx.hasPendingMessages()) return;
+			} catch {
+				return;
+			}
+			if (loopEpoch !== epochAtResume) return;
+			if (probeActivity(ctx).pending) return;
+			evaluateSettle(ctx, "reconciler");
+		},
+		hasPendingMessages: () => lastCtx?.hasPendingMessages() ?? false,
+		now: () => Date.now(),
+		setTimer: (callback, delayMs) => {
+			const handle = setTimeout(callback, delayMs);
+			return { unref: () => handle.unref() };
+		},
+		clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+	});
 
 	/**
 	 * Repository state when the current loop started, so the gate can tell the
@@ -182,14 +229,13 @@ export default function activate(pi: ExtensionAPI): void {
 	};
 
 	/**
-	 * Update (or clear) the footer status. The ⏸ marker counts the ARMED
-	 * watches — the pending ids outside the loop's start baseline — so the
-	 * marker a user sees is the watches the loop is waiting on, not every
-	 * watch the process happens to hold. `agent_start` refreshes it too, so
-	 * ⏸ can render mid-turn: it marks waiting, not idleness.
+	 * Update (or clear) the footer status. The ⏸ marker counts the pending
+	 * async work owned by the current root session, so the marker a user
+	 * sees is the work the loop is waiting on. `agent_start` refreshes it
+	 * too, so ⏸ can render mid-turn: it marks waiting, not idleness.
 	 */
 	const showStatus = (ctx: ExtensionContext): void => {
-		ctx.ui.setStatus(STATUS_KEY, state ? statusLine(state, armedWatchCount(pendingWatchIds(), state.watchBaseline)) : undefined);
+		ctx.ui.setStatus(STATUS_KEY, state ? statusLine(state, probeActivity(ctx).count) : undefined);
 	};
 
 	/**
@@ -200,6 +246,8 @@ export default function activate(pi: ExtensionAPI): void {
 	 */
 	const stop = (ctx: ExtensionContext, reason: StopReason): void => {
 		if (!state) return;
+		reconciler.cancel(loopEpoch);
+		loopEpoch += 1;
 		state.stopping = true;
 		const message = stopMessage(state, reason);
 		state = undefined;
@@ -228,13 +276,21 @@ export default function activate(pi: ExtensionAPI): void {
 	const dispatchPrompt = (prompt: string): void => {
 		if (!state || state.stopping) return;
 		const snapshot = state;
+		const dispatchEpoch = loopEpoch;
 		cancelPendingContinuation();
 		pendingContinuation = setTimeout(() => {
 			pendingContinuation = undefined;
 			// Identity check, not just a null check: `startLoop` replaces `state`
 			// wholesale, so a timer from the previous loop must not fire into its
 			// successor (it would send the old goal and wipe the new buffers).
-			if (state !== snapshot || snapshot.stopping) return;
+			if (state !== snapshot || snapshot.stopping || loopEpoch !== dispatchEpoch) return;
+			try {
+				// A queued user message owns the next turn, and a throw from
+				// hasPendingMessages means the runtime is gone: send nothing.
+				if (lastCtx?.hasPendingMessages()) return;
+			} catch {
+				return;
+			}
 			resetObservations();
 			snapshot.dispatchedAt = Date.now();
 			try {
@@ -253,7 +309,7 @@ export default function activate(pi: ExtensionAPI): void {
 		// would advertise a loop that is actually dead. `agent_start` clears
 		// `dispatchedAt`; if it is still set well after the send, give up cleanly.
 		setTimeout(() => {
-			if (state !== snapshot || snapshot.stopping) return;
+			if (state !== snapshot || snapshot.stopping || loopEpoch !== dispatchEpoch) return;
 			if (snapshot.dispatchedAt === undefined) return;
 			if (!lastCtx) return;
 			stop(lastCtx, "error");
@@ -274,6 +330,8 @@ export default function activate(pi: ExtensionAPI): void {
 	// inflate apparent progress — and a stale `lastStop`/`lastText` could be read
 	// as completion one settle too late.
 	pi.on("agent_start", (_event, ctx) => {
+		reconciler.agentStart(loopEpoch);
+		cancelPendingContinuation();
 		if (!state) return;
 		// The send landed and a turn is really running — disarm the watchdog.
 		state.dispatchedAt = undefined;
@@ -340,38 +398,63 @@ export default function activate(pi: ExtensionAPI): void {
 
 	// --- The loop edge -------------------------------------------------------
 
-	pi.on("agent_settled", (_event, ctx) => {
+	/**
+	 * The settle decision. `event` mode is the `agent_settled` edge: pending
+	 * activity pauses (or feeds the reconciler while already paused);
+	 * `reconciler` mode is entered only by the reconciler's `resume`, after
+	 * its epoch/queued/zero checks, and applies the ordinary `settlePlan`
+	 * side effects. There is no second continuation path.
+	 */
+	const evaluateSettle = (ctx: ExtensionContext, mode: "event" | "reconciler"): void => {
 		lastCtx = ctx;
-		// The decision is the pure `settlePlan` in lib.ts — its order (latches,
-		// queued user message, aborted/error, the on_halt pause, progress
-		// accounting, completion, stall ceiling, cap) is unit-tested there. This
-		// handler keeps only the side effects of the plan it returns.
 		if (!state) return;
-		// Latches before the bag: settlePlan ignores a latched-down settle
+		// Latches before the probe: settlePlan ignores a latched-down settle
 		// anyway, and on an invalidated runtime `ctx.hasPendingMessages()` can
-		// throw — pi's accessor asserts the run is still active. The gate keeps
-		// the throw off the path that ends in `ignore` regardless.
+		// throw — pi's accessor asserts the run is still active.
 		if (state.stopping || state.awaitingDecision || state.verifying) return;
+		const activity = probeActivity(ctx);
+		if (mode === "event" && activity.pending) {
+			reconciler.pause(loopEpoch, activity);
+			showStatus(ctx);
+			return;
+		}
+		if (mode === "event" && reconciler.isPaused(loopEpoch)) {
+			reconciler.settled(loopEpoch, activity);
+			return;
+		}
+		if (mode === "reconciler") {
+			if (activity.pending) {
+				reconciler.pause(loopEpoch, activity);
+				showStatus(ctx);
+				return;
+			}
+			if (reconciler.isPaused(loopEpoch)) {
+				reconciler.settled(loopEpoch, activity);
+				return;
+			}
+			reconciler.cancel(loopEpoch);
+		}
+		// The decision is the pure `settlePlan` in lib.ts — its order (latches,
+		// queued user message, aborted/error, the async pause, progress
+		// accounting, completion, stall ceiling, cap) is unit-tested there.
+		let hasPending: boolean;
+		try {
+			hasPending = ctx.hasPendingMessages();
+		} catch {
+			return;
+		}
 		const plan = settlePlan(state, {
 			lastStop,
 			lastText,
 			toolNames: tools,
 			filePaths: files,
 			wroteFiles: wrote,
-			hasPendingMessages: ctx.hasPendingMessages(),
-			pendingWatchIds: pendingWatchIds(),
+			hasPendingMessages: hasPending,
+			pendingAsyncCount: activity.count,
 		});
 		if (plan.kind === "ignore") return;
 		if (plan.kind === "pause") {
-			// A background watch the loop armed itself is pending: this turn ended
-			// to WAIT, not to report. Pause — no fingerprint update, no stall
-			// accounting, no dispatch. The [on_halt] wake starts the next turn;
-			// that turn's settle decides.
-			//
-			// Before completion on purpose: a <promise>DONE</promise> emitted while a
-			// watched process may still be writing the tree is not auditable — the
-			// gate's baseline and evidence would race that process — so the claim is
-			// dropped and the verification budget is not spent.
+			reconciler.pause(loopEpoch, activity);
 			showStatus(ctx);
 			return;
 		}
@@ -396,13 +479,14 @@ export default function activate(pi: ExtensionAPI): void {
 				dispatchContinuation(plan.stalled);
 				return;
 			default: {
-				// Exhaustiveness: a future SettlePlan kind must not silently do
-				// nothing — the compiler refuses the build until this applier
-				// grows an arm for it.
 				const _never: never = plan;
 				void _never;
 			}
 		}
+	};
+
+	pi.on("agent_settled", (_event, ctx) => {
+		evaluateSettle(ctx, "event");
 	});
 
 	/**
@@ -642,6 +726,8 @@ export default function activate(pi: ExtensionAPI): void {
 	// A new or switched session has its own transcript; a loop carried over from
 	// the previous one would be prompting into a context it never saw.
 	pi.on("session_start", (_event, ctx) => {
+		reconciler.cancel(loopEpoch);
+		loopEpoch += 1;
 		if (state) stop(ctx, "cancelled");
 	});
 
@@ -651,6 +737,8 @@ export default function activate(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		state = undefined;
 		cancelPendingContinuation();
+		reconciler.cancel(loopEpoch);
+		loopEpoch += 1;
 	});
 
 	// --- Commands ------------------------------------------------------------
@@ -687,6 +775,8 @@ export default function activate(pi: ExtensionAPI): void {
 				"warning",
 			);
 			state.stopping = true;
+			reconciler.cancel(loopEpoch);
+			loopEpoch += 1;
 		}
 
 		state = {
@@ -703,11 +793,6 @@ export default function activate(pi: ExtensionAPI): void {
 			verifyPhase: undefined,
 			verifications: 0,
 			maxVerifications: DEFAULT_MAX_VERIFICATIONS,
-			// Watches already pending at the start never pause this loop — a wake
-			// armed across a switch/reload may have been dropped by the invalidated
-			// runtime — so only watches armed after this point do. See LoopState.
-			// watchBaseline.
-			watchBaseline: new Set(pendingWatchIds()),
 		};
 		resetObservations();
 		touchedPaths = new Set();

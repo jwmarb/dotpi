@@ -8,12 +8,13 @@ the internals. Line refs were checked on 2026-12-26.
 | File | Owns |
 |---|---|
 | `index.ts` | Session wiring only: loop state, footer, the three `registerCommand`s (`:735`, `:743`, `:751`), and the `agent_settled` handler (`:343-406`), which is the whole contract |
-| `lib.ts` | Pure logic with **zero imports**: `parseArgs` (`:190`, the one place verify mode is decided), `detectCompletion` (`:274`), fingerprinting, prompt rendering, verdict parsing, `decideVerificationTransition` (`:638`), the settle decision — `settlePlan` (`:789`) and `armedWatchCount` (`:755`) — and `statusLine(state, pendingWatches)` (`:977`; the footer, a positive watch count appends `⏸ on_halt×N`) |
+| `lib.ts` | Pure logic with **zero imports**: `parseArgs`, `detectCompletion`, fingerprinting, prompt rendering, verdict parsing, `decideVerificationTransition`, the settle decision — `settlePlan` (pauses on `pendingAsyncCount > 0`) — and `statusLine(state, pendingAsync?)` (the footer, a positive count appends the generic `⏸ async×N`) |
+| `reconciliation.ts` | The async reconciler: `createAsyncReconciler` with one unref'd timer, a 500 ms poll (`RECONCILE_POLL_MS`) and a `RESUME_GRACE_MS` (= `NOTICE_COALESCE_MS + 300`) after the first zero probe, generation-guarded against stale epochs; tested in `reconciliation.test.ts` |
 | `gate-agent.ts` | `resolveGateAgent` (`:68`) reads `agents/<name>.md` via `join(agentsDir(), …)` (`:79`) and returns `{chain, tools, promptBody}`. It is the one seam both gates use |
 | `gate.ts` | Static gate (`advisor`): `captureBaseline` (`:108`), `withChainEnv` (`:70`), `runGate` |
 | `runtime-gate.ts` | Runtime gate (`verifier`, `RUNTIME_TIMEOUT_MS` 600 s `:61`, `parseRuntimeVerdict` `:74`). The docker-run recipe is *prompt text* for the verifier. This code never runs the tests itself |
 | `image.ts` | `ensureImage` (`:513`): project profile and digest, web detection, Dockerfile synthesis, base-image build. Docker is used only for `image inspect`/`version`/`build` |
-| `lib.test.ts` | The only suite (it also imports `index.js` for `GATE_FALLBACK_MODEL`) |
+| `lib.test.ts` | Pure-logic suite (it also imports `index.js` for `GATE_FALLBACK_MODEL`); `reconciliation.test.ts` covers the reconciler with a fake clock, `index.test.ts` drives both loop commands through a stub `ExtensionAPI` against the real probe |
 
 ## THE SETTLE HANDLER (`index.ts:343-406`), in order
 
@@ -22,7 +23,7 @@ and it is unit-tested; `index.ts` keeps only the side effects of the plan.
 
 1. Bail while `stopping`/`awaitingDecision`/`verifying`. Yield if `ctx.hasPendingMessages()`.
 2. If `lastStop` is `aborted`, stop as cancelled. If it is `error`, stop as error.
-3. A watch the loop armed is pending: `armedWatchCount(pendingWatchIds(), watchBaseline) > 0` → `showStatus` and return. A turn that ended to wait for a wake is not an iteration: no fingerprint update, no stall count, no nudge, no dispatch; the wake starts the next turn. Runs before progress/completion so a gate audit never races a watched process. The baseline (`watchBaseline`, snapshotted at `startLoop`) keeps a watch armed across a session switch/reload — whose wake the invalidated runtime may have dropped — from pausing the loop forever.
+3. Pending async work owned by the current root session (`probeSessionAsync(rootSessionIdForProcess(process.env, ctx.sessionManager.getSessionId()))`) → pause via `evaluateSettle` and `reconciler.pause`, `showStatus` and return. A turn that ended to wait is not an iteration: no fingerprint update, no stall count, no nudge, no dispatch. The reconciler polls the shared probe and resumes once the work is gone and the grace elapses, so a dropped wake cannot wedge the loop; there is no watch baseline — pre-existing work pauses too. Runs before progress/completion so a gate audit never races pending work.
 4. Progress accounting (`fingerprint`/`isProgress`) runs **before** the completion check.
 5. Completion: `detectCompletion` looks only at the last `COMPLETION_TAIL_CHARS` = 600 (`lib.ts:54`). It requires the tag (or a documented near-miss) as the sign-off. Prose such as "Done." never matches.
 6. Stall: `stallCount >= STALL_LIMIT` (4). Before that, one *nudge*, which is only reworded continuation text (`renderContinuation(state, stalled)`), not a handler. **No `agent_before_settle` guard exists here.** That guard is kanban's alone.
@@ -41,7 +42,7 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
 ## CONVENTIONS (local)
 
 - This is the only extension that spawns pi children **directly** (`pi.exec`), not through `subagent-herdr`. It imports only `childFallbackChain` from that extension (`gate-agent.ts:32`). The chain grammar, `CHAIN_ENV` and `FALLBACK_MODEL_REF` come from `../model-fallback/lib.js`.
-- The loop reads process-wide watch state from `../lib/on-halt-watches.js` (a `globalThis` + `Symbol.for` carrier, like kanban's board registry), because pi loads each extension through its own module cache — extension modules are not shared. It snapshots `pendingWatchIds()` into `watchBaseline` at `startLoop` and pauses (and marks the footer) only on ids OUTSIDE the baseline: a pre-existing watch's wake may have been dropped by an invalidated runtime, and pausing on it could wedge the loop.
+- The loop reads session-owned async activity from the shared probe `../lib/session-async.ts` (`probeSessionAsync`), keyed by `rootSessionIdForProcess` from `../lib/session-identity.ts` — a nested process uses only its inherited root id. It pauses (and marks the footer `⏸ async×N`) on any pending count, including work already pending at loop start; `reconciliation.ts` polls the probe and resumes after the grace period, so a dropped wake cannot wedge the loop.
 - `withChainEnv` mutates `process.env` and **restores the previous value** rather than deleting it, because a loop running inside a delegated child inherits that child's chain. It is not reentrant, so gates must run one at a time.
 - The `verifying` latch is cleared in `finally` (`index.ts:578`; `finish` clears it too at `:437`). Else the loop wedges.
 - Gate agents come from `agentsDir()`. They never come from a repo's `.pi/agents/` (by design, `gate-agent.ts`): a repo that could rewrite its own gate could make it approve everything.

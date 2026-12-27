@@ -39,7 +39,6 @@ import {
 	renderExtensionQuestion,
 	type VerificationSource,
 	type VerificationTransition,
-	armedWatchCount,
 	settlePlan,
 	type SettleObservations,
 } from "./lib.js";
@@ -77,7 +76,6 @@ function makeState(overrides: Partial<LoopState> = {}): LoopState {
 		verifyPhase: undefined,
 		verifications: 0,
 		maxVerifications: DEFAULT_MAX_VERIFICATIONS,
-		watchBaseline: new Set(),
 		...overrides,
 	};
 }
@@ -375,20 +373,20 @@ describe("statusLine", () => {
 	test("surfaces a stall streak", () => {
 		expect(statusLine(makeState({ iteration: 5, stallCount: 2 }))).toContain("⚠2");
 	});
-	test("the pending-watch default is the bare line", () => {
+	test("the pending-async default is the bare line", () => {
 		expect(statusLine(makeState({ iteration: 3 }), 0)).toBe("ralph 3/25");
 	});
 
-	test("a pending watch appends the pause marker", () => {
-		expect(statusLine(makeState({ iteration: 3 }), 2)).toBe("ralph 3/25 ⏸ on_halt×2");
+	test("pending async work appends the pause marker", () => {
+		expect(statusLine(makeState({ iteration: 3 }), 2)).toBe("ralph 3/25 ⏸ async×2");
 	});
 
 	test("the pause marker comes after the stall marker", () => {
 		const line = statusLine(makeState({ iteration: 5, stallCount: 2 }), 1);
 		expect(line).toContain("⚠2");
-		expect(line).toContain("⏸ on_halt×1");
+		expect(line).toContain("⏸ async×1");
 		// Order is the contract: stall first, then the pause marker.
-		expect(line.indexOf("⚠2")).toBeLessThan(line.indexOf("⏸ on_halt×1"));
+		expect(line.indexOf("⚠2")).toBeLessThan(line.indexOf("⏸ async×1"));
 	});
 
 	test("the pause marker never rides the verifying line", () => {
@@ -729,7 +727,7 @@ describe("gate-aware status and stop messages", () => {
 		).toBe("ralph running tests 1/3");
 	});
 
-	test("a pending watch never paints over the audit phase", () => {
+	test("pending async work never paints over the audit phase", () => {
 		// The pause ordering makes `verifying && pending > 0` unreachable — a
 		// settle during a gate audit is ignored before the pause is reached —
 		// but the audit line must not grow a marker even if it is ever called
@@ -1413,8 +1411,7 @@ describe("decideVerificationTransition", () => {
 			verifyPhase: undefined,
 			verifications: 1,
 			maxVerifications: DEFAULT_MAX_VERIFICATIONS,
-			watchBaseline: new Set(),
-			...overrides,
+				...overrides,
 		};
 	}
 
@@ -1516,17 +1513,10 @@ describe("nextVerificationRound", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Settle transition policy (armedWatchCount, settlePlan)
+// Settle transition policy (settlePlan)
 // ---------------------------------------------------------------------------
 
-describe("armedWatchCount", () => {
-	test("counts only the pending ids outside the baseline", () => {
-		expect(armedWatchCount([], new Set())).toBe(0);
-		expect(armedWatchCount(["halt-1"], new Set())).toBe(1);
-		expect(armedWatchCount(["halt-1"], new Set(["halt-1"]))).toBe(0);
-		expect(armedWatchCount(["halt-1", "halt-2"], new Set(["halt-1"]))).toBe(1);
-	});
-});
+
 
 describe("settlePlan", () => {
 	/** A quiet turn: some text, no writes, no user message, no watches. */
@@ -1537,7 +1527,7 @@ describe("settlePlan", () => {
 		filePaths: [],
 		wroteFiles: false,
 		hasPendingMessages: false,
-		pendingWatchIds: [],
+		pendingAsyncCount: 0,
 		...overrides,
 	});
 
@@ -1563,27 +1553,26 @@ describe("settlePlan", () => {
 		expect(settlePlan(makeState(), obs({ lastStop: "aborted" }))).toEqual({ kind: "stop", reason: "cancelled" });
 		expect(settlePlan(makeState(), obs({ lastStop: "error" }))).toEqual({ kind: "stop", reason: "error" });
 		expect(
-			settlePlan(makeState(), obs({ lastStop: "aborted", pendingWatchIds: ["halt-9"] })),
+			settlePlan(makeState(), obs({ lastStop: "aborted", pendingAsyncCount: 1 })),
 		).toEqual({ kind: "stop", reason: "cancelled" });
 	});
 
-	test("a watch the loop armed pauses the settle", () => {
-		expect(settlePlan(makeState(), obs({ pendingWatchIds: ["halt-7"] }))).toEqual({ kind: "pause" });
+	test("pending async work pauses the settle", () => {
+		expect(settlePlan(makeState(), obs({ pendingAsyncCount: 1 }))).toEqual({ kind: "pause" });
 	});
 
-	test("a watch pending at the loop's start never pauses it — the lost-wake wedge stays unreachable", () => {
-		const state = makeState({ watchBaseline: new Set(["halt-1", "halt-2"]) });
-		expect(settlePlan(state, obs({ pendingWatchIds: [] })).kind).toBe("continue");
-		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1"] })).kind).toBe("continue");
-		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1", "halt-2"] })).kind).toBe("continue");
-		// The first id armed AFTER the start pauses, baseline or not.
-		expect(settlePlan(state, obs({ pendingWatchIds: ["halt-1", "halt-3"] }))).toEqual({ kind: "pause" });
+	test("pending async work present at loop start still pauses — there is no baseline exemption", () => {
+		expect(settlePlan(makeState(), obs({ pendingAsyncCount: 2 }))).toEqual({ kind: "pause" });
+	});
+
+	test("zero pending async work continues the loop", () => {
+		expect(settlePlan(makeState(), obs({ pendingAsyncCount: 0 })).kind).toBe("continue");
 	});
 
 	test("pause precedes completion: a DONE claim signed while a watch is pending is dropped, not verified", () => {
 		const plan = settlePlan(
 			makeState({ verify: "both" }),
-			obs({ lastText: "all done\n<promise>DONE</promise>", pendingWatchIds: ["halt-7"] }),
+			obs({ lastText: "all done\n<promise>DONE</promise>", pendingAsyncCount: 1 }),
 		);
 		expect(plan).toEqual({ kind: "pause" });
 	});
@@ -1705,8 +1694,7 @@ describe("renderExtensionQuestion", () => {
 			verifyPhase: undefined,
 			verifications: 1,
 			maxVerifications: 5,
-			watchBaseline: new Set(),
-			...overrides,
+				...overrides,
 		};
 	}
 
