@@ -454,7 +454,8 @@ loadRegistry();
 const runDirBases = (): string[] => runDirBasesOf(RUNS_DIR);
 
 /**
- * Every run record on disk under {@link runDirBases}, with its directory.
+ * Every run record on disk under {@link runDirBases}, with its directory,
+ * plus this process's in-flight launches, which have no `meta.json` yet.
  *
  * The candidate set of the pending-spawn question, the spawns block, and the
  * orphan settle. Records this process never spawned are included on purpose —
@@ -462,13 +463,30 @@ const runDirBases = (): string[] => runDirBasesOf(RUNS_DIR);
  * in `adoptedRunDirs` on the way past, the same way {@link adoptRunFromDisk}
  * records it, so a later transcript or sidecar read for that run looks in the
  * directory it was actually enumerated from.
+ *
+ * In-flight launches are appended from the in-memory registry, not the
+ * scan: `spawnRun` registers a record and marks it launching long before
+ * its first `saveMeta`, so a disk-only candidate set leaves a pending
+ * spawn invisible for the whole launch window — exactly when a parent
+ * waiting on it must not be settled or approved. The append reads the
+ * live `launchingRunIds` set, not the memo, so it cannot go stale;
+ * `pendingSpawnsOf` then applies its own sidecar/terminal/defer rules
+ * to the in-memory record as it would to a scanned one.
  */
 const allRunCandidates = (): { rec: RunRecord; dir: string }[] => {
   const scanned = (runCandidateScan ??= listRunCandidates(runDirBases()));
   for (const { rec, dir } of scanned) {
     if (dir !== dirFor(rec.runId) && !adoptedRunDirs.has(rec.runId)) adoptedRunDirs.set(rec.runId, dir);
   }
-  return scanned;
+  if (launchingRunIds.size === 0) return scanned;
+  const seen = new Set(scanned.map(({ rec }) => rec.runId));
+  const out: { rec: RunRecord; dir: string }[] = [...scanned];
+  for (const runId of launchingRunIds) {
+    if (seen.has(runId)) continue;
+    const rec = runs.get(runId);
+    if (rec) out.push({ rec, dir: dirFor(runId) });
+  }
+  return out;
 };
 
 /**
@@ -2214,21 +2232,31 @@ async function dispatchTasks(
           out.push(`${rec.runId} (${rec.agent}): approve refused — ${why}`);
           details[rec.runId] = { approved: false, status: rec.status };
         };
-        if (!isOwnedBy(rec, ownerPane)) { refuse("not owned by this pane"); continue; }
-        if (rec.status !== "running") { refuse(`run is ${rec.status}, not running`); continue; }
-        if (!rec.paneId) { refuse("no pane recorded"); continue; }
-        const active = activeRunHolds(readRunHold(dirFor(rec.runId)), Date.now());
-        if (!active.some((h) => h.kind === "plan-review")) { refuse("no active plan-review hold"); continue; }
-        if (active.some((h) => h.kind === "reply-wait")) { refuse("an active reply-wait is still waiting"); continue; }
-        if (pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0) { refuse("pending spawns exist"); continue; }
-        const probe = await probeAgent(rec.paneId);
-        if (probe.kind !== "state" || (probe.status !== "idle" && probe.status !== "done")) {
-          refuse(probe.kind === "state" ? `pane is ${probe.status}` : `pane is ${probe.kind}`);
-          continue;
+        // Every guard is re-evaluated by `lifecycle.approve` inside its
+        // serialized transition — after the pane probe, with no `await`
+        // between the last evaluation and the transition — so a hold
+        // expiring, a reply-wait or a pending spawn appearing, or a
+        // concurrent cancel during the probe cannot slip past. The
+        // guard reads fresh state on every call; the pending-spawn
+        // scan is forced fresh too, so a spawn written to disk during
+        // the probe is seen.
+        const observation = await lifecycle.approve(rec, (candidate) => {
+          if (!isOwnedBy(candidate, ownerPane)) return "not owned by this pane";
+          if (candidate.status !== "running") return `run is ${candidate.status}, not running`;
+          if (!candidate.paneId) return "no pane recorded";
+          const active = activeRunHolds(readRunHold(dirFor(candidate.runId)), Date.now());
+          if (!active.some((h) => h.kind === "plan-review")) return "no active plan-review hold";
+          if (active.some((h) => h.kind === "reply-wait")) return "an active reply-wait is still waiting";
+          invalidateRunScan();
+          if (pendingSpawnsOf(candidate, allRunCandidates(), Date.now()).length > 0) return "pending spawns exist";
+          return undefined;
+        });
+        if (observation.transition?.from === "running" && observation.transition.to === "done") {
+          out.push(`${rec.runId} (${rec.agent}): approved — planner closed without a new turn`);
+          details[rec.runId] = { approved: true, status: observation.run.status };
+        } else {
+          refuse(observation.refusal ?? `run is ${rec.status}, not running`);
         }
-        const observation = await lifecycle.approve(rec);
-        out.push(`${rec.runId} (${rec.agent}): approved — planner closed without a new turn`);
-        details[rec.runId] = { approved: true, status: observation.run.status };
       }
       return { content: [{ type: "text", text: unknownNote + out.join("\n") }], details };
     }
