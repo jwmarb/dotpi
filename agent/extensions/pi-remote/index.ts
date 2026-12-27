@@ -712,8 +712,11 @@ function registerLs(pi: ExtensionAPI, config: RemoteConfig): void {
 					appendResultText(toolResult, [envLine(config, undefined, ctx?.cwd)]),
 				);
 			}
-			const { ops, host: hostCfg } = opsForHost(config, target);
 			return withAbort(signal, async () => {
+				// Inside the callback (not the synchronous prefix): an
+				// unknown host / down tunnel must reject the returned
+				// promise, never throw out of `execute` before one exists.
+				const { ops, host: hostCfg } = opsForHost(config, target);
 				if (signal?.aborted) throw new Error("Operation aborted");
 				// The live cwd/home mirrors. A tilde input needs a home; only then
 				// is the remote $HOME lookup run, and only against a live remote cwd.

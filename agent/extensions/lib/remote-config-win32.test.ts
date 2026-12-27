@@ -26,7 +26,9 @@ const { resolveLsPath } = await import("./remote-config.js");
 
 afterAll(() => {
 	Object.defineProperty(process, "platform", { value: originalPlatform });
-	mock.module("node:path", () => realPath);
+	// Restore the real `node:path` module including its default export:
+	// a bare `realPath` return drops the default shape other suites rely on.
+	mock.module("node:path", () => ({ ...realPath, default: realPath.default }));
 });
 
 const DEVBOX: RemoteHostConfig = { name: "devbox", target: "joseph@devbox" };
@@ -52,5 +54,52 @@ describe("resolveLsPath on win32", () => {
 			kind: "remote",
 			path: "/srv/a/sub",
 		});
+	});
+
+	test("a file:// URL decoded by win32 fileURLToPath stays remote under the live cwd", () => {
+		// On win32 fileURLToPath yields backslash paths (`\\srv\\a`); the
+		// POSIX derivation must convert them before containment, not feed
+		// them raw to path.posix.normalize.
+		expect(resolveLsPath(CONFIG, DEVBOX, "file:///srv/a", undefined, "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a",
+		});
+		expect(resolveLsPath(CONFIG, DEVBOX, "file:///srv/a/sub", undefined, "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub",
+		});
+	});
+
+	test("a backslash absolute path from win32 fileURLToPath stays remote under the live cwd", () => {
+		// The exact shape win32 fileURLToPath produces for file:///srv/a/sub:
+		// backslashes, not slashes. POSIX containment must see /srv/a/sub.
+		expect(resolveLsPath(CONFIG, DEVBOX, "\\srv\\a\\sub", undefined, "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub",
+		});
+	});
+
+	test("nested win32 tilde-backslash expands each segment against the POSIX remote home", () => {
+		expect(resolveLsPath(CONFIG, DEVBOX, "~\\sub\\child", undefined, "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub/child",
+		});
+	});
+
+	test("win32 relative backslashes join as POSIX segments under a remote ctx.cwd", () => {
+		expect(resolveLsPath(CONFIG, DEVBOX, "sub\\child", "/srv/a", "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub/child",
+		});
+		expect(resolveLsPath(CONFIG, DEVBOX, "sub\\child", undefined, "/srv/a", "/srv/a")).toEqual({
+			kind: "remote",
+			path: "/srv/a/sub/child",
+		});
+	});
+
+	test("win32 tilde-backslash traversal escapes the remote home loudly", () => {
+		const d = resolveLsPath(CONFIG, DEVBOX, "~\\..\\x", undefined, "/srv/a", "/srv/a");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("devbox");
 	});
 });

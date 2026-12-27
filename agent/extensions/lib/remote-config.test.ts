@@ -34,6 +34,7 @@ import {
 	fileKey,
 	hostsPromptSection,
 	isLocalBinaryStale,
+	isValidRemoteHome,
 	mapPath,
 	parseRemoteAgent,
 	parseTarget,
@@ -398,6 +399,13 @@ describe("resolveLsPath (ls path classification)", () => {
 		expect((d as { message: string }).message).toContain("invalid home");
 	});
 
+	test("a NUL-bearing cached home is invalid and rejected instead of mapped", () => {
+		expect(isValidRemoteHome("/home/joe/pi/.pi\0")).toBe(false);
+		expect(isValidRemoteHome("/srv/a")).toBe(true);
+		const d = resolve("~/settings.json", undefined, "/srv/a", "/home/joe/pi/.pi\0");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("invalid home");
+	});
 });
 
 describe("ssh argv, askpass, staleness, ownership", () => {

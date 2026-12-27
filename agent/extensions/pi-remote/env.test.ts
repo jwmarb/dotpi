@@ -813,6 +813,21 @@ describe("ls routing (step 6)", () => {
 		expect(JSON.stringify(props.limit)).toContain("Maximum number of entries");
 	});
 
+	test("remote ls with an unknown host rejects instead of throwing synchronously", async () => {
+		const h = await bringUp();
+		const ls = h.tools.find((t) => t.name === "ls");
+		if (!ls) throw new Error("the ls tool was not registered");
+		// opsForHost used to run in execute's synchronous prefix, so an
+		// unknown host threw before any promise existed. The call must now
+		// return a rejected promise (with or without an abort signal).
+		let pending: Promise<unknown> | undefined;
+		expect(() => {
+			pending = ls.execute("call-ls", { host: "nope", path: "/srv/a" }, undefined, undefined, lsCtx(h));
+		}).not.toThrow();
+		expect(pending).toBeDefined();
+		await expect(pending).rejects.toThrow('unknown host "nope"');
+	});
+
 	test("local ls lists real local files and directories with a / suffix and [env local …], no tunnel frames", async () => {
 		const h = await bringUp();
 		mkdirSync(join(h.projDir, "adir"), { recursive: true });

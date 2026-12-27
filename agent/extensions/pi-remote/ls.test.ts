@@ -88,6 +88,15 @@ describe("formatLsEntries", () => {
 		expect(textOf(result)).toBe("Alpha\nbeta\n\n[2 entries limit reached. Use limit=4 for more]");
 		expect(result.details?.entryLimitReached).toBe(2);
 	});
+	test("NaN and non-finite limits fall back to the default 500", () => {
+		for (const limit of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			const entries = Array.from({ length: 501 }, (_, i) => entry(`file-${String(i).padStart(3, "0")}`));
+			const result = formatLsEntries(entries, limit);
+			expect(textOf(result).endsWith("\n\n[500 entries limit reached. Use limit=1000 for more]")).toBe(true);
+			expect(result.details?.entryLimitReached).toBe(500);
+		}
+	});
+
 	test("a name over DEFAULT_MAX_BYTES truncates with pi's byte-limit notice", () => {
 		const result = formatLsEntries([entry("a".repeat(60_000))], undefined);
 
