@@ -187,7 +187,6 @@ import {
   readExitSidecarAt,
   readEnforcementPaused,
   activeRunHolds,
-  activeStaleReplyWait,
   expiredRunHold,
   findActiveReplyWait,
   processReplyKeyPair,
@@ -1664,13 +1663,26 @@ export default function (pi: ExtensionAPI): void {
    * immediately, without waiting for its TTL: a reply signed with the new
    * key would be rejected by the child, so the hold is already dead. Only
    * owned, still-running records are touched; foreign held runs are left
-   * to their owner, untouched.
+   * to their owner, untouched. The key-rotation leg is scoped by
+   * {@link staleReplyWaitFor} to holds that actually target this process
+   * (`targetPane`/`targetRunId` are this pane and run id), so a
+   * grandchild's wait on an ancestor — stamped with the ancestor's key,
+   * which this process will never match — is never cancelled here. And
+   * cancelling a whole run for a rotated hold happens only when that hold
+   * is the run's only live reply-wait: another live reply-wait may still
+   * be answered, so the run survives until that wait resolves or expires.
    */
   const expireOwnedHolds = async (now: number): Promise<void> => {
     for (const rec of [...runs.values()]) {
       if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
       const holdState = readRunHold(dirFor(rec.runId));
-      if (activeStaleReplyWait(holdState, replyKeyPair.publicKey, now)) {
+      const sender = { pane: ownerPane ?? "", runId: process.env.PI_SUBAGENT_RUN_ID ?? "" };
+      let stale: ReturnType<typeof staleReplyWaitFor> | undefined;
+      for (const target of ["orchestrator", "parent"] as const) {
+        stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now }, replyKeyPair.publicKey);
+        if (stale) break;
+      }
+      if (stale && activeRunHolds(holdState, now).filter((h) => h.kind === "reply-wait").length === 1) {
         await lifecycle.cancel(rec, {
           cause: "reply-key-rotated",
           diagnostic: "reply wait key rotated: the parent restarted with a new reply-signing key and the hold's stamped target public key no longer matches; cancelled instead of waiting for the reply-wait timeout",
