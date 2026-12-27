@@ -77,6 +77,9 @@ export interface RemoteResourceProvider {
 	skillContent(filePath: string): string | undefined;
 	isRemoteRequested(): boolean;
 	currentCwd(): string | undefined;
+	observeLiveCwd?(host: string, cwd: string): void;
+	getLastTarget?(): { host: string; cwd: string } | undefined;
+	setLastTarget?(target: { host: string; cwd: string } | undefined): void;
 	allowLocalResource(path: string, metadata?: unknown): boolean;
 	registerGlobalResourceRoot(root: string): void;
 }
@@ -86,11 +89,14 @@ export interface RemoteResourceRuntimeHooks {
 	captureLocalSnapshot(): RemoteResourceSnapshot;
 	reloadLocalResources(): Promise<void>;
 	rebuildSystemPrompt(): void;
+	applyRemoteSnapshot?(snapshot: RemoteResourceSnapshot): void;
 }
 
 interface RemoteResourceStore {
 	provider?: RemoteResourceProvider;
 	runtimeHooks?: RemoteResourceRuntimeHooks;
+	/** Monotonic epoch bumped on every environment switch; refreshes capture it and discard if it moved. */
+	switchGeneration?: number;
 }
 
 function getStore(): RemoteResourceStore {
@@ -167,7 +173,16 @@ export function clearRemoteResourceRuntimeHooks(): void {
 
 export function getRemoteResourceSnapshot(): RemoteResourceSnapshot | undefined {
 	return getRemoteResourceProvider()?.current();
-	return getRemoteResourceProvider()?.current();
+}
+
+export function getRemoteResourceSwitchGeneration(): number {
+	return getStore().switchGeneration ?? 0;
+}
+
+export function bumpRemoteResourceSwitchGeneration(): number {
+	const next = (getStore().switchGeneration ?? 0) + 1;
+	getStore().switchGeneration = next;
+	return next;
 }
 
 /** Whether the provider holds a non-error snapshot for exactly the current host/cwd. */

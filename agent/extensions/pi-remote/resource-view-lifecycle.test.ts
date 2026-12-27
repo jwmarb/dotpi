@@ -24,6 +24,7 @@ import {
 	type RemoteResourceSnapshot,
 } from "../lib/remote-resource-view.js";
 import { currentEnv, currentEnvHost, resetEnvForTesting, setEnv } from "../lib/remote-env.js";
+import { createRemoteResourceProvider, resetRemoteResourceViewForTesting } from "./resource-view.js";
 
 const INDEX_TS = "/home/joseph/.pi/.worktrees/remote-resource-view/agent/extensions/pi-remote/index.ts";
 
@@ -46,6 +47,8 @@ function makeConfig(): AnyModule {
 			prodhost: { name: "prodhost", target: "u@prodhost" },
 		},
 		localCwd: "/local/a",
+		agentDir: "/local/agent",
+		globalResourceRoots: [],
 	};
 }
 
@@ -116,6 +119,7 @@ afterEach(() => {
 	resetEnvForTesting();
 	clearRemoteResourceProvider();
 	clearRemoteResourceRuntimeHooks();
+	resetRemoteResourceViewForTesting();
 });
 
 describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
@@ -169,21 +173,32 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		expect(getRemoteResourceProvider()?.current()).toBe(previous);
 	});
 
-	test("default preparation restores the previous snapshot when the bridge prepare fails", async () => {
+	test("default preparation restores the previous snapshot and lastTarget when the bridge prepare fails", async () => {
 		resetEnvForTesting();
 		let stored: AnyModule | undefined;
+		let lastTarget: { host: string; cwd: string } | undefined;
 		let prepareCalls = 0;
 		const failingProvider: AnyModule = {
 			prepare: async () => {
 				prepareCalls++;
-				return { ...makeSnapshot("devhost", "/srv/b/proj"), error: "prepare failed" };
+				// Simulate the real provider: it records the new target and
+				// stores an error snapshot before discovery fails.
+				lastTarget = { host: "devhost", cwd: "/srv/b/proj" };
+				stored = { ...makeSnapshot("devhost", "/srv/b/proj"), error: "prepare failed" };
+				return stored;
 			},
 			current: () => stored,
 			commit: (snap: AnyModule) => {
 				stored = snap;
+				const parts = snap.key.split("\u0000");
+				if (parts.length === 3) lastTarget = { host: parts[1], cwd: snap.cwd };
 			},
 			invalidate: (reason: string) => {
 				stored = { ...makeSnapshot("devhost", "/srv/b/proj"), error: reason };
+			},
+			getLastTarget: () => lastTarget,
+			setLastTarget: (target: { host: string; cwd: string } | undefined) => {
+				lastTarget = target;
 			},
 			skillContent: () => undefined,
 			isRemoteRequested: () => true,
@@ -193,6 +208,7 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		};
 		const previous = makeSnapshot("prodhost", "/srv/p/proj");
 		stored = previous;
+		lastTarget = { host: "prodhost", cwd: "/srv/p/proj" };
 		registerRemoteResourceProvider(failingProvider);
 		registerRemoteResourceRuntimeHooks({
 			prepareCallbacks: () => ({ loadLocal: async () => ({ skills: [], diagnostics: [], contextFiles: [] }), parseSkillContent: () => ({ skill: null, diagnostics: [] }), ignoreRulesFromContent: () => [] }),
@@ -206,6 +222,7 @@ describe("switchEnvironment (async, serialized, prepare-before-move)", () => {
 		expect(prepareCalls).toBe(1);
 		expect(currentEnv()).toBe("local");
 		expect(failingProvider.current()).toBe(previous);
+		expect(failingProvider.getLastTarget()).toEqual({ host: "prodhost", cwd: "/srv/p/proj" });
 	});
 
 	test("concurrent switches serialize: the second prepares only after the first commits", async () => {
@@ -369,6 +386,113 @@ describe("/remote-env reload and lifecycle handlers", () => {
 	});
 });
 
+describe("switchEnvironment review fixes", () => {
+	test("concurrent switches with a real provider end on the second target's snapshot and lastTarget", async () => {
+		resetEnvForTesting();
+		const provider = createRemoteResourceProvider(makeConfig(), { ensureReady: async () => ({ cwd: async () => "/unused" }) as AnyModule });
+		registerRemoteResourceProvider(provider);
+		const slowPrepare = async (target: AnyModule) => {
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			return makeSnapshot(target.host, target.cwd);
+		};
+		await Promise.all([
+			piRemote.switchEnvironment(makeConfig(), "devhost", fakePi(), () => {}, undefined, { gateTarget: async () => "/srv/b/proj", prepareTarget: slowPrepare }),
+			piRemote.switchEnvironment(makeConfig(), "prodhost", fakePi(), () => {}, undefined, { gateTarget: async () => "/srv/p/proj", prepareTarget: slowPrepare }),
+		]);
+		expect(currentEnv()).toBe("prodhost");
+		expect(provider.current()?.key).toBe(makeRemoteResourceSnapshotKey("remote", "prodhost", "/srv/p/proj"));
+		expect(provider.current()?.skills.map((s: AnyModule) => s.name)).toEqual(["prodhost-skill"]);
+		expect(provider.getLastTarget()).toEqual({ host: "prodhost", cwd: "/srv/p/proj" });
+	});
+
+	test("tunnel setCwd moves only after preparation succeeds", async () => {
+		resetEnvForTesting();
+		const order: string[] = [];
+		registerRemoteResourceProvider(makeFakeProvider(order));
+		await piRemote.switchEnvironment(makeConfig(), "devhost", fakePi(), () => {}, undefined, {
+			cwd: "/srv/b/proj",
+			gateTarget: async () => "/srv/b/proj",
+			prepareTarget: async () => {
+				order.push("prepare");
+				return makeSnapshot("devhost", "/srv/b/proj");
+			},
+			moveTargetCwd: async () => {
+				order.push("move");
+			},
+		});
+		expect(order.indexOf("prepare")).toBeLessThan(order.indexOf("move"));
+		// A failed preparation must not move the tunnel cwd at all.
+		order.length = 0;
+		await expect(
+			piRemote.switchEnvironment(makeConfig(), "prodhost", fakePi(), () => {}, undefined, {
+				cwd: "/srv/p/proj",
+				gateTarget: async () => "/srv/p/proj",
+				prepareTarget: async () => {
+					order.push("prepare");
+					throw new Error("prepare boom");
+				},
+				moveTargetCwd: async () => {
+					order.push("move");
+				},
+			}),
+		).rejects.toThrow("prepare boom");
+		expect(order).toEqual(["prepare"]);
+		expect(currentEnv()).toBe("devhost");
+	});
+
+	test("local switch reload failure rolls back env and snapshot", async () => {
+		resetEnvForTesting();
+		setEnv("devhost");
+		const provider = makeFakeProvider([]);
+		const previous = makeSnapshot("devhost", "/srv/b/proj");
+		provider.commit(previous);
+		registerRemoteResourceProvider(provider);
+		registerRemoteResourceRuntimeHooks({
+			prepareCallbacks: () => ({ loadLocal: async () => ({ skills: [], diagnostics: [], contextFiles: [] }), parseSkillContent: () => ({ skill: null, diagnostics: [] }), ignoreRulesFromContent: () => [] }),
+			captureLocalSnapshot: () => makeSnapshot("devhost", "/srv/b/proj"),
+			reloadLocalResources: async () => {
+				throw new Error("local reload boom");
+			},
+			rebuildSystemPrompt: () => {},
+		});
+		await expect(piRemote.switchEnvironment(makeConfig(), "local", fakePi(), () => {}, undefined)).rejects.toThrow("local reload boom");
+		expect(currentEnv()).toBe("devhost");
+		expect(getRemoteResourceProvider()?.current()).toBe(previous);
+	});
+
+	test("switches succeed with no UI handler at all", async () => {
+		resetEnvForTesting();
+		registerRemoteResourceProvider(makeFakeProvider([]));
+		await piRemote.switchEnvironment(makeConfig(), "devhost", fakePi(), () => {}, undefined, {
+			gateTarget: async () => "/srv/b/proj",
+			prepareTarget: async () => makeSnapshot("devhost", "/srv/b/proj"),
+		});
+		expect(currentEnv()).toBe("devhost");
+		await piRemote.switchEnvironment(makeConfig(), "local", fakePi(), () => {}, undefined);
+		expect(currentEnv()).toBe("local");
+	});
+
+	test("set_environment switch completes while a streaming turn is in flight, without reload", async () => {
+		resetEnvForTesting();
+		registerRemoteResourceProvider(makeFakeProvider([]));
+		let reloadCalls = 0;
+		let streamingDone = false;
+		const streaming = (async () => {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			streamingDone = true;
+		})();
+		await piRemote.switchEnvironment(makeConfig(), "devhost", fakePi(), () => {}, { reload: () => { reloadCalls++; } }, {
+			gateTarget: async () => "/srv/b/proj",
+			prepareTarget: async () => makeSnapshot("devhost", "/srv/b/proj"),
+		});
+		await streaming;
+		expect(streamingDone).toBe(true);
+		expect(currentEnv()).toBe("devhost");
+		expect(reloadCalls).toBe(0);
+	});
+});
+
+
 describe("publishRemoteCwdEnv invalidation", () => {
 	test("invalidates only when host/cwd changes outside a switch and no valid snapshot matches", () => {
 		const order: string[] = [];
@@ -386,5 +510,26 @@ describe("publishRemoteCwdEnv invalidation", () => {
 		reportedCwd = "/srv/two";
 		piRemote.publishRemoteCwdEnv();
 		expect(order.some((entry) => entry.startsWith("invalidate:"))).toBe(true);
+	});
+	test("real provider: currentCwd follows live cwd, not the committed snapshot, and publish invalidates on a plain cwd change", async () => {
+		resetEnvForTesting();
+		let liveCwd = "/srv/one";
+		const provider = createRemoteResourceProvider(makeConfig());
+		registerRemoteResourceProvider(provider);
+		process.env.PI_REMOTE_ENV = "devhost";
+		provider.commit(makeSnapshot("devhost", "/srv/one"));
+		provider.observeLiveCwd?.("devhost", "/srv/one");
+		expect(provider.current()?.cwd).toBe("/srv/one");
+		expect(provider.currentCwd()).toBe("/srv/one");
+		piRemote.publishRemoteCwdEnv();
+		expect(provider.current()?.error).toBeUndefined();
+		// Plain cwd change: the live target moves, the committed snapshot does not.
+		liveCwd = "/srv/two";
+		provider.observeLiveCwd?.("devhost", liveCwd);
+		expect(provider.currentCwd()).toBe("/srv/two");
+		expect(provider.current()?.cwd).toBe("/srv/one");
+		piRemote.publishRemoteCwdEnv();
+		expect(provider.current()?.error).toBeTruthy();
+		expect(provider.current()?.skills).toEqual([]);
 	});
 });

@@ -395,3 +395,50 @@ describe("S _prepareRun normalization", () => {
 		}
 	});
 });
+
+
+describe("remote _prepareRun refresh failure is fail-closed (K and S)", () => {
+	for (const name of ["K", "S"] as const) {
+		test(`${name}: refresh error throws before before_agent_start and installs an empty error base`, async () => {
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				const fake = makeFakeSession(name, fixture);
+				const normalize = name === "K" ? (kSession.normalizeBuildSystemPromptOptions ?? (await import(`${K_ROOT}/system-prompt.ts`)).normalizeBuildSystemPromptOptions) : (await import(`${S_ROOT}/system-prompt.js`)).normalizeBuildSystemPromptOptions;
+				fake.session._baseSystemPromptOptions = normalize({ cwd: fixture.root, skills: [A_SKILL(fixture)], contextFiles: [{ path: fixture.aSkillPath, content: "A-CONTEXT" }], selectedTools: ["read"] });
+				fake.loader.refreshRemoteSnapshot = async () => {
+					throw new Error("refresh boom");
+				};
+				let beforeCalls = 0;
+				fake.session._extensionRunner.emitBeforeAgentStart = async () => {
+					beforeCalls++;
+					return { systemPromptOptions: fake.session._baseSystemPromptOptions, messages: [] };
+				};
+				await expect(fake.session._prepareRun({ messageType: "user", prompt: "hello", images: undefined })).rejects.toThrow("refresh boom");
+				expect(beforeCalls).toBe(0);
+				expect(fake.session._baseSystemPromptOptions.skills).toEqual([]);
+				expect(fake.session._baseSystemPromptOptions.contextFiles).toEqual([]);
+				expect(fake.session._baseSystemPromptOptions.cwd).not.toBe(fixture.root);
+			} finally {
+				cleanup(fixture);
+			}
+		});
+
+		test(`${name}: skill-input refresh error does not expand from stale loader skills`, async () => {
+			const fixture = makeFixture();
+			try {
+				setRemoteEnv("devhost");
+				const fake = makeFakeSession(name, fixture);
+				// Mimic the real loader's installRemoteErrorState on refresh failure.
+				fake.loader.refreshRemoteSnapshot = async () => {
+					fake.loader.getSkills = () => ({ skills: [], diagnostics: [{ type: "error", message: "refresh boom" }] });
+					throw new Error("refresh boom");
+				};
+				await fake.session.steer("/skill:b-only");
+				expect(fake.queued).toEqual([{ kind: "steer", text: "/skill:b-only" }]);
+			} finally {
+				cleanup(fixture);
+			}
+		});
+	}
+});

@@ -568,10 +568,12 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 	const getOps = deps.ensureReady ?? ensureReady;
 	let current: RemoteResourceSnapshot | undefined;
 	let lastTarget: { host: string; cwd: string } | undefined;
+	let liveTarget: { host: string; cwd: string } | undefined;
 
 	const reset = (): void => {
 		current = undefined;
 		lastTarget = undefined;
+		liveTarget = undefined;
 	};
 	createdProviders.add({ reset });
 
@@ -604,6 +606,7 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 				}
 				resolvedTarget = { host: hostName, cwd: liveCwd };
 				lastTarget = resolvedTarget;
+				liveTarget = resolvedTarget;
 				return await withPendingRemoteTarget({ host: hostName, cwd: liveCwd }, () =>
 					withRemoteDiscoveryAllowance(
 						hostName,
@@ -641,8 +644,25 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 		},
 
 		currentCwd(): string | undefined {
-			return current?.cwd ?? lastTarget?.cwd;
+			if (liveTarget) {
+				const envHost = process.env.PI_REMOTE_ENV;
+				return !envHost || envHost === "local" || envHost === liveTarget.host ? liveTarget.cwd : undefined;
+			}
+			return undefined;
 		},
+
+		observeLiveCwd(host: string, cwd: string): void {
+			if (host && cwd) liveTarget = { host, cwd };
+		},
+
+		getLastTarget(): { host: string; cwd: string } | undefined {
+			return lastTarget ? { ...lastTarget } : undefined;
+		},
+
+		setLastTarget(target: { host: string; cwd: string } | undefined): void {
+			lastTarget = target ? { ...target } : undefined;
+		},
+
 
 		allowLocalResource(p: string): boolean {
 			if (!path.isAbsolute(p)) return false;

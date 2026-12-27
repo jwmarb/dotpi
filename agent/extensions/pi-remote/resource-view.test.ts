@@ -673,6 +673,28 @@ describe("allowLocalResource / registerGlobalResourceRoot", () => {
 		expect(preparedProvider.currentCwd()).toBe("/srv/a/proj");
 		delete process.env.PI_REMOTE_ENV;
 	});
+
+	test("currentCwd is live, not the committed snapshot: observeLiveCwd moves it without committing", async () => {
+		process.env.PI_REMOTE_ENV = "devbox";
+		const provider = createRemoteResourceProvider(cfg());
+		const snapshot = {
+			key: makeRemoteResourceSnapshotKey("remote", "devbox", "/srv/a/proj"),
+			cwd: "/srv/a/proj",
+			skills: [],
+			contextFiles: [],
+			skillContents: new Map<string, string>(),
+			diagnostics: [],
+			projectResourcesPresent: false,
+			remoteAllowedRoots: [],
+			remoteAllowedFiles: [],
+		};
+		provider.commit(snapshot);
+		provider.observeLiveCwd?.("devbox", "/srv/a/other");
+		expect(provider.current()?.cwd).toBe("/srv/a/proj");
+		expect(provider.currentCwd()).toBe("/srv/a/other");
+		provider.observeLiveCwd?.("otherhost", "/srv/other");
+		expect(provider.currentCwd()).toBeUndefined();
+	});
 });
 
 // ── Core `isEnabledByOverrides` port (per-root baseDir, ! glob, +/- exact) ──
