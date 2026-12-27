@@ -617,7 +617,9 @@ export function isRealDirectory(path: string): boolean {
  * as the candidate scan's: the name must match {@link RUN_ID_PATTERN}
  * and the entry must be a directory in its own right
  * ({@link isRealDirectory}), so a planted symlink is refused here too.
- * Deduped by run id with the first base winning.
+ * Deduped by run id with the first base winning (by directory
+ * existence alone — metadata is not read here, so
+ * {@link listRunCandidates} re-dedupes after a successful read).
  */
 export function listRunCandidateDirs(
 	bases: readonly string[],
@@ -628,8 +630,13 @@ export function listRunCandidateDirs(
 		let names: string[];
 		try {
 			names = readdirSync(base);
-		} catch {
-			continue; // No such runs dir: nothing to enumerate.
+		} catch (err) {
+			// Only a missing runs dir is "nothing to enumerate". Any
+			// other listing error (ENOTDIR, EACCES, ...) is explicit:
+			// propagate it so callers fail open on enumeration instead
+			// of silently treating a broken base as empty.
+			if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw err;
 		}
 		for (const name of names) {
 			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
@@ -662,14 +669,22 @@ export function listRunCandidateDirs(
  *
  * Deduped by run id with the first base winning — the same rule
  * `findRunRecordInAnyBase` applies — so a record present in both this process's
- * dir and a foreign base is counted once.
+ * dir and a foreign base is counted once. Only a successful
+ * metadata read claims an id: a first-base directory with missing
+ * or corrupt `meta.json` does not shadow a valid second-base
+ * record for the same run id.
  */
 export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; dir: string }[] {
 	const out: { rec: RunRecord; dir: string }[] = [];
-	for (const { runId, dir } of listRunCandidateDirs(bases)) {
-		const rec = readRunRecordFromDisk(dirname(dir), runId);
-		if (!rec) continue;
-		out.push({ rec, dir });
+	const seen = new Set<string>();
+	for (const base of bases) {
+		for (const { runId, dir } of listRunCandidateDirs([base])) {
+			if (seen.has(runId)) continue;
+			const rec = readRunRecordFromDisk(dirname(dir), runId);
+			if (!rec) continue;
+			seen.add(runId);
+			out.push({ rec, dir });
+		}
 	}
 	return out;
 }

@@ -26,9 +26,11 @@
  * `deferWithin`). At most every 250 ms the runs dir is enumerated and
  * only unseen or invalid/new candidates are read; settled, foreign,
  * and legacy records are not reread at the discovery interval.
- * `invalidateSessionAsyncRun` drops one run's classification so the
- * next probe re-reads it. Filesystem and metadata errors fail open:
- * the probe returns only the live watch/overlay activity rather than
+ * `invalidateSessionAsyncRun` drops one run's classification and
+ * forces rediscovery on the next probe, whether or not an entry
+ * existed. Filesystem and metadata errors fail open: an
+ * enumeration failure returns only the live watch/overlay
+ * activity (never a stale cached active record) rather than
  * throwing or wedging.
  *
  * @module lib/session-async
@@ -127,10 +129,12 @@ function cacheFor(sessionId: string, runsDir: string): CacheEntry {
 
 /**
  * Classify one freshly read record for `sessionId`. A record that
- * cannot be read, or whose root id is present but malformed, is
- * `invalid` (retried at the next discovery interval); a valid root id
- * for another session is `foreign`; a missing root id is `legacy`; a
- * matching root that is not currently pending is `settled`.
+ * cannot be read is `invalid` (retried at the next discovery
+ * interval); a present but malformed root id is `legacy` — absent
+ * for ownership purposes, like a missing root id, and not retried
+ * at discovery intervals; a valid root id for another session is
+ * `foreign`; a matching root that is not currently pending is
+ * `settled`.
  */
 function classifyRecord(
 	rec: RunRecord | undefined,
@@ -143,7 +147,7 @@ function classifyRecord(
 	if (rec === undefined) return { kind: "invalid", dir };
 	const root = rec.rootSessionId;
 	if (root === undefined) return { kind: "legacy", dir };
-	if (!isSessionId(root)) return { kind: "invalid", dir };
+	if (!isSessionId(root)) return { kind: "legacy", dir };
 	if (root !== sessionId) return { kind: "foreign", dir };
 	if (rec.status !== "running" || !deferWithin(rec, now)) return { kind: "settled", dir };
 	let sidecar: boolean;
@@ -199,6 +203,14 @@ function revalidateActive(
 	return classifyRecord(rec, sessionId, entry.dir, runId, now, hasSidecar);
 }
 
+/**
+ * Enumerate candidates and read the unseen/invalid ones. Returns
+ * `false` only when enumeration itself failed: the caller then
+ * fails open to live watch/overlay activity only. A failed or
+ * empty *forced* scan keeps `forceDiscovery` set, so the
+ * invalidation that forced it is not lost before a scan actually
+ * sees the directory.
+ */
 function discover(
 	cache: CacheEntry,
 	sessionId: string,
@@ -207,17 +219,20 @@ function discover(
 	listDirs: typeof listRunCandidateDirs,
 	readRecord: typeof readRunRecordFromDisk,
 	hasSidecar: typeof hasExitSidecar,
-): void {
-	cache.lastDiscoveryAt = now;
-	cache.forceDiscovery = false;
+): boolean {
+	const wasForced = cache.forceDiscovery;
 	let candidates: Array<{ runId: string; dir: string }>;
 	try {
 		candidates = listDirs([runsDir]);
 	} catch {
-		// Enumeration failed: keep the prior classifications and let the
+		// Enumeration failed: keep the forced flag (and the stale
+		// `lastDiscoveryAt`) so the next probe retries, and let the
 		// live watch/overlay activity answer this probe.
-		return;
+		cache.forceDiscovery = true;
+		return false;
 	}
+	cache.lastDiscoveryAt = now;
+	if (!(wasForced && candidates.length === 0)) cache.forceDiscovery = false;
 	for (const { runId, dir } of candidates) {
 		const existing = cache.records.get(runId);
 		if (existing !== undefined && existing.kind !== "invalid") continue;
@@ -226,6 +241,7 @@ function discover(
 			readAndClassify(runId, dir, runsDir, sessionId, now, readRecord, hasSidecar),
 		);
 	}
+	return true;
 }
 
 /** Is a launch overlay entry pending for `sessionId` at `now`? */
@@ -270,12 +286,13 @@ export function probeSessionAsync(
 		}
 	}
 
+	let enumerationFailed = false;
 	if (
 		cache.forceDiscovery ||
 		cache.lastDiscoveryAt === undefined ||
 		now - cache.lastDiscoveryAt >= DISCOVERY_INTERVAL_MS
 	) {
-		discover(cache, sessionId, runsDir, now, listDirs, readRecord, hasSidecar);
+		enumerationFailed = !discover(cache, sessionId, runsDir, now, listDirs, readRecord, hasSidecar);
 	}
 
 	const keys = new Set<string>();
@@ -288,10 +305,15 @@ export function probeSessionAsync(
 	for (const id of watchIds) keys.add(`watch:${id}`);
 
 	const activeRunIds = new Set<string>();
-	for (const [runId, entry] of cache.records) {
-		if (entry.kind === "active") {
-			keys.add(`run:${runId}`);
-			activeRunIds.add(runId);
+	// On an enumeration failure the cached disk classifications are
+	// not trusted for this probe: only live watches and in-flight
+	// overlays answer, never a stale cached active record.
+	if (!enumerationFailed) {
+		for (const [runId, entry] of cache.records) {
+			if (entry.kind === "active") {
+				keys.add(`run:${runId}`);
+				activeRunIds.add(runId);
+			}
 		}
 	}
 	for (const entry of state().launches.values()) {
@@ -340,13 +362,19 @@ export function endSessionAsyncLaunch(token: symbol): void {
 
 /**
  * Drop `runId`'s cached disk classification from every
- * `(sessionId, runsDir)` cache, forcing the next probe to re-read
- * it. Called on launch begin/end and from `saveMeta`, so a newly
- * stamped or transitioned record is not masked by a stale cache.
+ * `(sessionId, runsDir)` cache and force the next probe to
+ * re-enumerate — whether or not an entry for `runId` existed:
+ * a run written inside the discovery window (or not yet written
+ * when the launch began) has no entry to delete, and an
+ * entry-only force would let the next probe skip discovery and
+ * miss it. Called on launch begin/end and from `saveMeta`, so a
+ * newly stamped or transitioned record is not masked by a stale
+ * cache.
  */
 export function invalidateSessionAsyncRun(runId: string): void {
 	for (const cache of state().caches.values()) {
-		if (cache.records.delete(runId)) cache.forceDiscovery = true;
+		cache.records.delete(runId);
+		cache.forceDiscovery = true;
 	}
 }
 

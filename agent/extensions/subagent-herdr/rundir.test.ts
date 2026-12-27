@@ -656,6 +656,35 @@ describe("listRunCandidates", () => {
     writeFileSync(join(base, "sub-eeee"), "{}");
     expect(listRunCandidates([base])).toEqual([]);
   });
+
+  test("an unreadable first-base record does not shadow a valid second-base record", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    // First base: one id with no meta.json at all, one with corrupt
+    // meta.json. Neither successful read claims the id.
+    mkdirSync(join(first, "sub-a111"), { recursive: true });
+    mkdirSync(join(first, "sub-b222"), { recursive: true });
+    writeFileSync(join(first, "sub-b222", "meta.json"), "{not json");
+    // Second base: valid records for both ids.
+    runDirWith(second, "sub-a111");
+    runDirWith(second, "sub-b222");
+    expect(listRunCandidates([first, second]).map((c) => [c.rec.runId, c.dir] as const).sort()).toEqual([
+      ["sub-a111", join(second, "sub-a111")],
+      ["sub-b222", join(second, "sub-b222")],
+    ]);
+  });
+
+  test("a listing error other than a missing base is explicit, not silently empty", () => {
+    const fileBase = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const filePath = join(fileBase, "sub-eeee");
+    writeFileSync(filePath, "{}");
+    // ENOTDIR: a plain file where a runs dir should be.
+    expect(() => listRunCandidates([filePath])).toThrow();
+    expect(() => listRunCandidateDirs([filePath])).toThrow();
+    // ENOENT: a missing base is still "nothing to enumerate".
+    expect(listRunCandidates([join(fileBase, "missing")])).toEqual([]);
+    expect(listRunCandidateDirs([join(fileBase, "missing")])).toEqual([]);
+  });
 });
 
 describe("listRunCandidateDirs", () => {
@@ -699,6 +728,14 @@ describe("listRunCandidateDirs", () => {
       ["sub-a111", join(first, "sub-a111")],
       ["sub-b222", join(second, "sub-b222")],
     ]));
+  });
+
+  test("a missing base enumerates as empty and a non-ENOENT listing error throws", () => {
+    expect(listRunCandidateDirs([join(tmpdir(), "rundir-missing-base")])).toEqual([]);
+    const fileBase = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const filePath = join(fileBase, "sub-eeee");
+    writeFileSync(filePath, "{}");
+    expect(() => listRunCandidateDirs([filePath])).toThrow();
   });
 });
 

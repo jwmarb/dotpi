@@ -16,6 +16,7 @@ import { pendingWatchIdsForSession, resetWatchesForTesting, trackWatch } from ".
 import {
   beginSessionAsyncLaunch,
   endSessionAsyncLaunch,
+  invalidateSessionAsyncRun,
   probeSessionAsync,
   resetSessionAsyncForTesting,
 } from "./session-async.js";
@@ -39,6 +40,8 @@ function freshBase(): string {
 }
 
 afterEach(() => {
+  resetSessionAsyncForTesting();
+  resetWatchesForTesting();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -352,5 +355,150 @@ describe("probeSessionAsync", () => {
     resetSessionAsyncForTesting();
     expect(ca.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
     expect(ca.readTotal).toBe(4);
+    expect(ca.readTotal).toBe(4);
+  });
+
+  test("invalidation forces rediscovery inside the discovery window even with no cached entry", () => {
+    const base = freshBase();
+    const c = counting(base);
+    // Prime the cache with an empty enumeration.
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
+    expect(c.listCalls).toBe(1);
+
+    // A new running record written inside the 250 ms window is not
+    // seen by a plain probe...
+    writeRun(base, "sub-c001", { rootSessionId: SESSION_A });
+    expect(c.probe(SESSION_A, NOW + 10)).toEqual({ pending: false, count: 0 });
+    expect(c.listCalls).toBe(1);
+
+    // ...but invalidation forces rediscovery even though no cache
+    // entry existed for this run id.
+    invalidateSessionAsyncRun("sub-c001");
+    expect(c.probe(SESSION_A, NOW + 20)).toEqual({ pending: true, count: 1 });
+    expect(c.listCalls).toBe(2);
+    expect(c.readsFor("sub-c001")).toBe(1);
+  });
+
+  test("overlay retirement rediscovers a record written during the launch", () => {
+    const base = freshBase();
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
+
+    const token = beginSessionAsyncLaunch({
+      runId: "sub-a111",
+      rootSessionId: SESSION_A,
+      dir: join(base, "sub-a111"),
+      startedAt: NOW,
+    });
+    expect(c.probe(SESSION_A, NOW + 10)).toEqual({ pending: true, count: 1 });
+
+    // The launch writes its running record, then retires the overlay.
+    // The immediate probe must rediscover the record from disk, not
+    // skip discovery because no cache entry existed for the run.
+    writeRun(base, "sub-a111", { rootSessionId: SESSION_A });
+    endSessionAsyncLaunch(token);
+    expect(c.probe(SESSION_A, NOW + 20)).toEqual({ pending: true, count: 1 });
+    expect(c.readsFor("sub-a111")).toBe(1);
+  });
+
+  test("a failed forced scan retains invalidation for the next probe", () => {
+    const base = freshBase();
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
+    writeRun(base, "sub-c001", { rootSessionId: SESSION_A });
+    invalidateSessionAsyncRun("sub-c001");
+
+    let failEnumeration = true;
+    const probe = (now: number) =>
+      probeSessionAsync(SESSION_A, {
+        runsDir: base,
+        now,
+        listDirs: (bases) => {
+          if (failEnumeration) throw new Error("enumeration boom");
+          return listRunCandidateDirs(bases);
+        },
+        readRecord: readRunRecordFromDisk,
+        hasSidecar: hasExitSidecar,
+      });
+    // The failed forced scan fails open; the invalidation survives it.
+    expect(probe(NOW + 10)).toEqual({ pending: false, count: 0 });
+    failEnumeration = false;
+    expect(probe(NOW + 20)).toEqual({ pending: true, count: 1 });
+  });
+
+  test("an empty forced scan retains invalidation for the next probe", () => {
+    const base = freshBase();
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
+    invalidateSessionAsyncRun("sub-c001");
+
+    let returnEmpty = true;
+    const probe = (now: number) =>
+      probeSessionAsync(SESSION_A, {
+        runsDir: base,
+        now,
+        listDirs: (bases) => (returnEmpty ? [] : listRunCandidateDirs(bases)),
+        readRecord: readRunRecordFromDisk,
+        hasSidecar: hasExitSidecar,
+      });
+    expect(probe(NOW + 10)).toEqual({ pending: false, count: 0 });
+    // The record appears after the empty forced scan, still inside
+    // the window: the retained force must rediscover it.
+    writeRun(base, "sub-c001", { rootSessionId: SESSION_A });
+    returnEmpty = false;
+    expect(probe(NOW + 20)).toEqual({ pending: true, count: 1 });
+  });
+
+  test("enumeration failure fails open to live watches and overlay only, not cached active records", () => {
+    const base = freshBase();
+    writeRun(base, "sub-a111", { rootSessionId: SESSION_A });
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
+    expect(c.readTotal).toBe(1);
+
+    trackWatch("halt-1", SESSION_A);
+    const token = beginSessionAsyncLaunch({
+      runId: "sub-b222",
+      rootSessionId: SESSION_A,
+      dir: join(base, "sub-b222"),
+      startedAt: NOW,
+    });
+
+    let failEnumeration = true;
+    const probe = (now: number) =>
+      probeSessionAsync(SESSION_A, {
+        runsDir: base,
+        now,
+        listDirs: (bases) => {
+          if (failEnumeration) throw new Error("enumeration boom");
+          return listRunCandidateDirs(bases);
+        },
+        readRecord: readRunRecordFromDisk,
+        hasSidecar: hasExitSidecar,
+      });
+    // Past the discovery interval with a failing enumeration: the
+    // cached active record is not trusted, only the live watch and
+    // the in-flight overlay answer.
+    expect(probe(NOW + 251)).toEqual({ pending: true, count: 2 });
+    failEnumeration = false;
+    expect(probe(NOW + 260)).toEqual({ pending: true, count: 3 });
+    endSessionAsyncLaunch(token);
+  });
+
+  test("malformed root ids are legacy and are not reread at discovery intervals", () => {
+    const base = freshBase();
+    writeRun(base, "sub-9999", { rootSessionId: 42 });
+    writeRun(base, "sub-aaaa", { rootSessionId: "bad id!" });
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
+    expect(c.readTotal).toBe(2);
+    // Repeated probes past each discovery interval re-enumerate but
+    // must not reread malformed-root records.
+    expect(c.probe(SESSION_A, NOW + 251)).toEqual({ pending: false, count: 0 });
+    expect(c.probe(SESSION_A, NOW + 501)).toEqual({ pending: false, count: 0 });
+    expect(c.probe(SESSION_A, NOW + 751)).toEqual({ pending: false, count: 0 });
+    expect(c.readsFor("sub-9999")).toBe(1);
+    expect(c.readsFor("sub-aaaa")).toBe(1);
+    expect(c.listCalls).toBe(4);
   });
 });

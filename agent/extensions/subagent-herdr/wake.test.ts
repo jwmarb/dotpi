@@ -78,7 +78,9 @@ afterAll(() => {
 import * as realHerdr from "./herdr.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, readRunRecordFromDisk, runsDir, type RunRecord } from "./rundir.js";
+import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
+import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
@@ -494,6 +496,10 @@ afterEach(() => {
   jest.clearAllTimers();
   jest.useRealTimers();
   readinessState.enabled = false;
+  // Global probe/watch registries survive module busts (Symbol.for),
+  // so restore them here as well as in beforeEach-style setup.
+  resetSessionAsyncForTesting();
+  resetWatchesForTesting();
 });
 
 // ---------------------------------------------------------------------------
@@ -2004,6 +2010,58 @@ describe("root session ownership (public spawn path)", () => {
       }
     }
   });
+
+  test("a failed spawnRun launch leaves no overlay and saveMeta invalidation re-reads the failed record", async () => {
+    const saved = captureOwnershipEnv();
+    const realStart = herdrState.startAgent;
+    const SESSION = "root-failed-1";
+    try {
+      delete process.env.PI_SUBAGENT_RUN_ID;
+      process.env[ROOT_SESSION_ENV] = SESSION;
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const dir = runsDir(process.env.PI_CODING_AGENT_DIR!);
+      const now = Date.now();
+      // Prime the probe cache with an empty enumeration, so the
+      // post-spawn probe is inside the discovery window: only an
+      // invalidation (begin/end/saveMeta) can force rediscovery.
+      resetSessionAsyncForTesting();
+      expect(probeSessionAsync(SESSION, { runsDir: dir, now })).toEqual({ pending: false, count: 0 });
+      // Drive a real spawnRun failure: startAgent refuses, so
+      // launchRegisteredRun marks the record failed via saveMeta.
+      herdrState.startAgent = async () => ({ ok: false, error: null });
+      const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+        details: { ok: boolean };
+      };
+      expect(out.details.ok).toBe(false);
+      const entries = readdirSync(dir);
+      expect(entries.length).toBe(1);
+      const runId = entries[0]!;
+      const meta = readMeta(runId);
+      expect(meta.status).toBe("failed");
+      expect(meta.rootSessionId).toBe(SESSION);
+      // Immediate probe at the same `now`: no overlay may survive
+      // the finally, and the failed record must be re-read (not a
+      // stale running classification, and not skipped discovery).
+      const reads = new Map<string, number>();
+      const probe = probeSessionAsync(SESSION, {
+        runsDir: dir,
+        now,
+        readRecord: (base, id) => {
+          reads.set(id, (reads.get(id) ?? 0) + 1);
+          return readRunRecordFromDisk(base, id);
+        },
+      });
+      expect(probe).toEqual({ pending: false, count: 0 });
+      expect(reads.get(runId)).toBe(1);
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.startAgent = realStart;
+      restoreOwnershipEnv(saved);
+    }
+  });
+
 
   test("legacy records and malformed inherited ids remain absent", async () => {
     // Legacy: no root id in the process env, so no stamp anywhere.
