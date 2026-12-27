@@ -829,7 +829,19 @@ function buildHold(
   const runId = env.PI_SUBAGENT_RUN_ID;
   if (runId && RUN_ID_PATTERN.test(runId)) input.ownerRunId = runId;
   if (targetRunId !== undefined) input.targetRunId = targetRunId;
-  if (kind === "reply-wait") input.nonce = makeReplyNonce();
+  if (kind === "reply-wait") {
+    // Stamp the target public key the child expects from its launch
+    // `PI_SUBAGENT_REPLY_KEYS` env (the existing key-selection helper, keyed
+    // by the verified target pane/run id). A reply-wait with no matching
+    // env key is unreleasable by construction, so fail closed here rather
+    // than writing a hold the parent cannot safely answer. The stamp is
+    // advisory only; verification stays anchored in this env.
+    if (targetRunId === undefined) return undefined;
+    input.nonce = makeReplyNonce();
+    const expected = findReplyKey(parseReplyKeys(env[REPLY_KEYS_ENV]), targetPane, targetRunId);
+    if (!expected) return undefined;
+    input.targetPublicKey = expected.publicKey;
+  }
   return makeRunHold(input);
 }
 
@@ -837,7 +849,9 @@ function buildHold(
  * Whether a signed directive is authentically from the identity the hold waits
  * on. Fail-closed on every leg: verified ancestry, hold target/owner/nonce,
  * TTL, a unique stamped public key matching that ancestry entry, and a valid
- * Ed25519 signature over the canonical payload. Self-asserted pane/run ids
+ * Ed25519 signature over the canonical payload. The stamped key is read
+ * only from this child's launch `PI_SUBAGENT_REPLY_KEYS` env — never from
+ * the mutable hold file, whose `targetPublicKey` is advisory only. Self-asserted pane/run ids
  * alone authorise nothing.
  */
 function replySenderAuthorized(
@@ -1248,7 +1262,9 @@ export function createChildDoneHandshake(
           kind: "hold-write-failed",
           guidance: targetRunId === undefined
             ? `Your reply-wait hold could not be written because no verified ${target} target is available, so the report was not sent as a waiting report. Resend it without \`wait\` or retry; do not assume a reply is coming.`
-            : "Your reply-wait hold could not be written, so the report was not sent as a waiting report. Resend it without `wait` or retry; do not assume a reply is coming.",
+            : hold === undefined && route && writeHold
+              ? `Your reply-wait hold could not be written because no matching reply key for the ${target} target was available in this child's environment, so the report was not sent as a waiting report. Resend it without \`wait\` or retry; do not assume a reply is coming.`
+              : "Your reply-wait hold could not be written, so the report was not sent as a waiting report. Resend it without `wait` or retry; do not assume a reply is coming.",
         };
       }
     }

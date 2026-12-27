@@ -130,6 +130,7 @@ export type LifecycleCause =
   | "plan-approved"
   | "review-timeout"
   | "reply-timeout"
+  | "reply-key-rotated"
   | "owner-shutdown"
   | "late-completion"
   | "sidecar-settle";
@@ -243,7 +244,7 @@ export interface RunLifecycle {
    */
   cancel(
     rec: RunRecord,
-    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "owner-shutdown"; diagnostic?: string },
+    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "reply-key-rotated" | "owner-shutdown"; diagnostic?: string },
   ): Promise<RunObservation>;
   /**
    * Approve a `running` record directly: persist `done` with cause
@@ -552,7 +553,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
 
   const cancel = (
     rec: RunRecord,
-    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "owner-shutdown"; diagnostic?: string },
+    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "reply-key-rotated" | "owner-shutdown"; diagnostic?: string },
   ): Promise<RunObservation> =>
     serialize(rec.runId, async () => {
       const t = transition(rec, "cancelled", opts?.cause ?? "cancelled");

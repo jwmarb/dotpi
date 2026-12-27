@@ -78,7 +78,7 @@ afterAll(() => {
 import * as realHerdr from "./herdr.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, makeReplyNonce, makeRunHold, parseReplyDirective, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, writeRunHold, type RunHold, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, writeRunHold, type RunHold, type RunRecord } from "./rundir.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
@@ -5309,8 +5309,8 @@ describe("run-hold parent orchestration (Task 4)", () => {
     JSON.parse(readFileSync(join(runDirOf(dir, runId), "meta.json"), "utf-8")) as Record<string, unknown>;
   const planReviewHold = (runId: string, paneId: string, createdAt: number = Date.now()): RunHold =>
     makeRunHold({ kind: "plan-review", createdAt, ownerPane: paneId, ownerRunId: runId, target: "orchestrator", targetPane: TEST_OWN_PANE, targetRunId: "" });
-  const replyWaitHold = (runId: string, paneId: string, target: RunHold["target"], targetPane: string, targetRunId: string): RunHold =>
-    makeRunHold({ kind: "reply-wait", createdAt: Date.now(), ownerPane: paneId, ownerRunId: runId, target, targetPane, targetRunId, nonce: makeReplyNonce() });
+  const replyWaitHold = (runId: string, paneId: string, target: RunHold["target"], targetPane: string, targetRunId: string, targetPublicKey?: string): RunHold =>
+    makeRunHold({ kind: "reply-wait", createdAt: Date.now(), ownerPane: paneId, ownerRunId: runId, target, targetPane, targetRunId, nonce: makeReplyNonce(), ...(targetPublicKey !== undefined ? { targetPublicKey } : {}) });
   const expired = (hold: RunHold): RunHold => ({ ...hold, createdAt: Date.now() - 1000, timeoutAt: Date.now() });
 
   test("plan-review hold blocks clean settlement and expires as cancelled with a diagnostic", async () => {
@@ -5705,6 +5705,139 @@ describe("run-hold parent orchestration (Task 4)", () => {
     } finally {
       if (savedPane === undefined) delete process.env.HERDR_PANE_ID; else process.env.HERDR_PANE_ID = savedPane;
       if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID; else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+    }
+  });
+
+  // A restart simulation: dropping the globalThis keypair cache before the
+  // extension module loads mints a new process key, so a hold stamped with
+  // the pre-restart public key is stale. The previous keypair is restored
+  // afterwards so sibling tests keep the shared process key.
+  const restartKeypair = (): { oldPublicKey: string; previous: unknown } => {
+    const cache = globalThis as unknown as Record<symbol, unknown>;
+    const previous = cache[PROCESS_REPLY_KEYPAIR_KEY];
+    const publicKey = (previous as { publicKey?: unknown } | undefined)?.publicKey;
+    delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+    return { oldPublicKey: typeof publicKey === "string" ? publicKey : generateReplyKeyPair().publicKey, previous };
+  };
+  const restoreKeypair = (previous: unknown): void => {
+    const cache = globalThis as unknown as Record<symbol, unknown>;
+    if (previous === undefined) delete cache[PROCESS_REPLY_KEYPAIR_KEY];
+    else cache[PROCESS_REPLY_KEYPAIR_KEY] = previous;
+  };
+
+  test("extension reload in one process keeps the same reply keypair", async () => {
+    const before = processReplyKeyPair();
+    const { factory } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+    expect(processReplyKeyPair()).toBe(before);
+    stub.getShutdownHandler()();
+  });
+
+  test("message to an owned stale-key reply-wait is refused key-rotated and cancels immediately", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv" },
+      ]);
+      const prompts: Array<{ paneId: string; text: string }> = [];
+      const closed: string[] = [];
+      herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.push({ paneId, text }); return { ok: true, error: null }; };
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      // Fresh TTL: only the rotated key makes this hold stale.
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey)] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-2222"], text: "root answer" }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("key-rotated");
+      expect(out.content[0]!.text).toContain("parent restart");
+      expect(out.details["sub-2222"]).toMatchObject({ delivered: false, error: "key-rotated", status: "cancelled" });
+      expect(prompts).toEqual([]);
+      expect(closed).toEqual(["w9:pAdv"]);
+      const meta = readMeta(dir, "sub-2222");
+      expect(meta.status).toBe("cancelled");
+      expect(String(meta.diagnostic)).toContain("key rotated");
+      expect(String(meta.diagnostic)).toContain("parent restarted");
+      expect(existsSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"))).toBe(false);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+    }
+  });
+
+  test("liveness cancels an owned stale-key reply-wait immediately, before its TTL", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: true, hasSidecar: false, paneId: "w9:pAdv" },
+      ]);
+      const closed: string[] = [];
+      herdrState.probeAgent = async () => live("idle");
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey)] });
+      await livenessInterval();
+      await flushWindow();
+      const meta = readMeta(dir, "sub-2222");
+      expect(meta.status).toBe("cancelled");
+      expect(String(meta.diagnostic)).toContain("key rotated");
+      expect(closed).toEqual(["w9:pAdv"]);
+      expect(existsSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"))).toBe(false);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+    }
+  });
+
+  test("message to a foreign stale-key reply-wait is refused key-rotated without any foreign write", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+      ]);
+      const prompts: Array<{ paneId: string; text: string }> = [];
+      herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.push({ paneId, text }); return { ok: true, error: null }; };
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey)] });
+      const metaBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8");
+      const holdBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8");
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-2222"], text: "root answer" }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("key-rotated");
+      expect(out.content[0]!.text).toContain("recovery");
+      expect(out.details["sub-2222"]).toMatchObject({ delivered: false, error: "key-rotated", status: "running" });
+      expect(prompts).toEqual([]);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8")).toBe(holdBefore);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+    }
+  });
+
+  test("liveness leaves a foreign stale-key reply-wait untouched", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+      ]);
+      const closed: string[] = [];
+      herdrState.probeAgent = async () => live("idle");
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey)] });
+      const metaBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8");
+      const holdBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8");
+      await livenessInterval();
+      await flushWindow();
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8")).toBe(holdBefore);
+      expect(closed).toEqual([]);
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
     }
   });
 });

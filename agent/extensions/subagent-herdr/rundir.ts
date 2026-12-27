@@ -1082,6 +1082,35 @@ export function generateReplyKeyPair(): ReplyKeyPair {
 	return { privateKey, publicKey: der.subarray(der.length - 32).toString("hex") };
 }
 
+/**
+ * The `globalThis` slot for the process reply keypair. Keyed by a
+ * `Symbol.for` so every module instance loaded in one OS process — including
+ * an extension reload, which re-evaluates `index.ts` — sees the same cache
+ * entry and therefore the same key. A real process restart starts with an
+ * empty `globalThis` and mints a fresh key, which is what rotates
+ * `targetPublicKey` stamps. The private key never leaves RAM: the cache
+ * lives only in this process's heap.
+ */
+export const PROCESS_REPLY_KEYPAIR_KEY: symbol = Symbol.for("pi.subagent-herdr.replyKeyPair");
+
+/**
+ * The process-wide reply-signing keypair, minted on first use and then
+ * cached on `globalThis` (see {@link PROCESS_REPLY_KEYPAIR_KEY}). Repeated
+ * calls — and reloaded module instances — return the identical keypair;
+ * clearing the cache slot is the only way to get a new key in-process, and
+ * a new OS process always starts uncached.
+ */
+export function processReplyKeyPair(): ReplyKeyPair {
+	const cache = globalThis as unknown as Record<symbol, ReplyKeyPair | undefined>;
+	const cached = cache[PROCESS_REPLY_KEYPAIR_KEY];
+	if (cached !== undefined && typeof cached === "object" && isReplyPublicKey(cached.publicKey) && cached.privateKey !== undefined) {
+		return cached;
+	}
+	const fresh = generateReplyKeyPair();
+	cache[PROCESS_REPLY_KEYPAIR_KEY] = fresh;
+	return fresh;
+}
+
 const ED25519_SPKI_DER_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 export function ed25519PublicKeyFromHex(hex: string): KeyObject | undefined {
@@ -1473,7 +1502,17 @@ export interface RunHold {
 	targetPane: string;
 	targetRunId?: string;
 	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
+	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
 	nonce?: string;
+	/**
+	 * The target's reply-signing public key as stamped from the child's
+	 * launch `PI_SUBAGENT_REPLY_KEYS` env when the `reply-wait` was created.
+	 * Optional for legacy holds written before stamping existed. Advisory
+	 * only: it records which key the holder expected, so a parent whose key
+	 * has rotated can refuse a doomed directive — it is never a trust
+	 * anchor, and child verification stays anchored only in the launch env.
+	 */
+	targetPublicKey?: string;
 }
 
 /** The marker's contents: `{ holds: [...] }`. */
@@ -1523,6 +1562,7 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (h.targetRunId !== undefined && !isRunIdOrEmpty(h.targetRunId)) return undefined;
 	if (h.nonce !== undefined && !isReplyNonce(h.nonce)) return undefined;
 	if (h.kind === "reply-wait" && !isReplyNonce(h.nonce)) return undefined;
+	if (h.targetPublicKey !== undefined && !isReplyPublicKey(h.targetPublicKey)) return undefined;
 	const hold: RunHold = {
 		kind: h.kind,
 		createdAt: h.createdAt,
@@ -1534,6 +1574,7 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (typeof h.ownerRunId === "string") hold.ownerRunId = h.ownerRunId;
 	if (typeof h.targetRunId === "string") hold.targetRunId = h.targetRunId;
 	if (isReplyNonce(h.nonce)) hold.nonce = h.nonce;
+	if (isReplyPublicKey(h.targetPublicKey)) hold.targetPublicKey = h.targetPublicKey;
 	return hold;
 }
 
@@ -1699,6 +1740,45 @@ export function findActiveReplyWait(
 			h.targetPane === input.fromPane &&
 			h.targetRunId === input.fromRunId &&
 			isReplyNonce(h.nonce),
+	);
+}
+
+/**
+ * Whether a `reply-wait`'s stamped expected target key no longer matches
+ * the signing process's current public key. A legacy hold without
+ * `targetPublicKey` is never "rotated": its pre-stamping behaviour is
+ * retained, for better and for worse.
+ */
+export function isReplyWaitKeyRotated(hold: RunHold, currentPublicKey: string): boolean {
+	return hold.kind === "reply-wait" && hold.targetPublicKey !== undefined && hold.targetPublicKey !== currentPublicKey;
+}
+
+/** The first active `reply-wait` whose stamped target key has rotated, if any. */
+export function activeStaleReplyWait(state: RunHoldState, currentPublicKey: string, now: number): RunHold | undefined {
+	return activeRunHolds(state, now).find((h) => isReplyWaitKeyRotated(h, currentPublicKey));
+}
+
+/**
+ * The active `reply-wait` a sender would answer whose stamped target key
+ * has rotated, or `undefined`. Same matching rule as
+ * {@link findActiveReplyWait}, plus the key-rotation leg: a sender whose
+ * key rotated must not be sent a directive signed with a key the child
+ * will reject, even though the hold still looks active by TTL.
+ */
+export function staleReplyWaitFor(
+	state: RunHoldState,
+	input: { target: RunHoldTarget; targetRunId: string; fromPane: string; fromRunId: string; now: number },
+	currentPublicKey: string,
+): RunHold | undefined {
+	return activeRunHolds(state, input.now).find(
+		(h) =>
+			h.kind === "reply-wait" &&
+			h.target === input.target &&
+			h.ownerRunId === input.targetRunId &&
+			h.targetPane === input.fromPane &&
+			h.targetRunId === input.fromRunId &&
+			isReplyNonce(h.nonce) &&
+			isReplyWaitKeyRotated(h, currentPublicKey),
 	);
 }
 

@@ -186,9 +186,11 @@ import {
   readExitSidecarAt,
   readEnforcementPaused,
   activeRunHolds,
+  activeStaleReplyWait,
   expiredRunHold,
   findActiveReplyWait,
-  generateReplyKeyPair,
+  processReplyKeyPair,
+  staleReplyWaitFor,
   readRunHold,
   removeEnforcementPauseByPath,
   readRunRecordFromDisk,
@@ -282,8 +284,13 @@ const dirFor = (runId: string): string => adoptedRunDirs.get(runId) ?? runDir(ag
  * process's public key, via `childReplyKeys` in `buildChildEnv`, so a
  * child can verify a reply signed by this process — and a `subagent_tasks`
  * message to a reply-wait target can be signed with the private key.
+ *
+ * Cached process-wide on `globalThis` (see `processReplyKeyPair`) so an
+ * in-process extension reload keeps the same key; a real process restart
+ * mints a new one, which is what makes pre-restart `targetPublicKey`
+ * stamps stale.
  */
-const replyKeyPair = generateReplyKeyPair();
+const replyKeyPair = processReplyKeyPair();
 
 /**
  * The shared completion-evidence READ (`run-evidence.ts`): the one answer to
@@ -1615,13 +1622,25 @@ export default function (pi: ExtensionAPI): void {
   /**
    * Expire this process's own held runs whose deadline has passed. A hold
    * timeout is a cancellation with a diagnostic — it never auto-approves a
-   * plan. Only owned, still-running records are touched; foreign held runs
-   * are left to their owner.
+   * plan. A reply-wait whose stamped `targetPublicKey` no longer matches
+   * this process's current key (the parent restarted) is cancelled just as
+   * immediately, without waiting for its TTL: a reply signed with the new
+   * key would be rejected by the child, so the hold is already dead. Only
+   * owned, still-running records are touched; foreign held runs are left
+   * to their owner, untouched.
    */
   const expireOwnedHolds = async (now: number): Promise<void> => {
     for (const rec of [...runs.values()]) {
       if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
-      const expired = expiredRunHold(readRunHold(dirFor(rec.runId)), now);
+      const holdState = readRunHold(dirFor(rec.runId));
+      if (activeStaleReplyWait(holdState, replyKeyPair.publicKey, now)) {
+        await lifecycle.cancel(rec, {
+          cause: "reply-key-rotated",
+          diagnostic: "reply wait key rotated: the parent restarted with a new reply-signing key and the hold's stamped target public key no longer matches; cancelled instead of waiting for the reply-wait timeout",
+        });
+        continue;
+      }
+      const expired = expiredRunHold(holdState, now);
       if (!expired) continue;
       const cause = expired.kind === "plan-review" ? "review-timeout" : "reply-timeout";
       const diagnostic = expired.kind === "plan-review" ? "plan review timed out" : "reply wait timed out";
@@ -2077,8 +2096,40 @@ async function dispatchTasks(
         // message — plan-review feedback, no hold, a wait targeted at someone
         // else — goes out byte-identical.
         const sender = { pane: ownerPane ?? "", runId: process.env.PI_SUBAGENT_RUN_ID ?? "" };
-        let deliveryText = text;
         const holdState = readRunHold(dirFor(rec.runId));
+        // A matching reply-wait whose stamped `targetPublicKey` predates a
+        // parent restart would be answered with a signature the child
+        // rejects, so refuse before sending anything: `delivered: false`
+        // with an explicit key-rotated reason. An owned stale hold is
+        // cancelled immediately through the normal lifecycle path; a
+        // foreign one is left completely untouched and the caller is told
+        // the recovery action instead. Legacy holds without a stamp keep
+        // the behaviour below.
+        let stale: ReturnType<typeof staleReplyWaitFor> | undefined;
+        for (const target of ["orchestrator", "parent"] as const) {
+          stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now: Date.now() }, replyKeyPair.publicKey);
+          if (stale) break;
+        }
+        if (stale) {
+          if (isOwnedBy(rec, ownerPane)) {
+            let cancelled = false;
+            try {
+              const observation = await lifecycle.cancel(rec, {
+                cause: "reply-key-rotated",
+                diagnostic: "reply wait key rotated: the parent restarted with a new reply-signing key and the hold's stamped target public key no longer matches; cancelled instead of waiting for the reply-wait timeout",
+              });
+              cancelled = observation.transition?.to === "cancelled";
+            } catch {
+              // The refusal below still stands; the liveness sweep retries the cancel.
+            }
+            lines.push(`${rec.runId} (${rec.agent}): message not delivered — reply-wait key rotated after a parent restart (key-rotated); ${cancelled ? "this run was cancelled" : "cancellation of this run could not be completed and will be retried on the next liveness tick"}`);
+          } else {
+            lines.push(`${rec.runId} (${rec.agent}): message not delivered — reply-wait key rotated after a parent restart (key-rotated); the hold belongs to another session and was left untouched — recovery: ask the owning session to re-issue the reply, or have the child re-send its report so it can be re-held under the current key`);
+          }
+          details[rec.runId] = { delivered: false, status: rec.status, error: "key-rotated" };
+          continue;
+        }
+        let deliveryText = text;
         for (const target of ["orchestrator", "parent"] as const) {
           const hold = findActiveReplyWait(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now: Date.now() });
           if (!hold) continue;
