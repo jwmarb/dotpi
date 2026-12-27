@@ -60,9 +60,11 @@
  * *input* — which is why this extension hooks `input`: it recognises the notice
  * grammar (`rundir.ts` owns it), swallows the raw text, and re-injects a
  * composed briefing carrying the run's state and, for a finished run, its
- * answer. Near-simultaneous notices are coalesced into one turn via a sliding
- * window, and a flush-time registry sweep folds in any sibling that has already
- * finished (sidecar on disk, pane gone) even if its notice has not arrived yet —
+ * answer. A sole `done` notice flushes immediately (no other owned running
+ * record), while fan-out notices coalesce into one turn via a sliding
+ * 300 ms window, and a flush-time registry sweep folds in any sibling that
+ * has already finished (sidecar on disk) even if its notice has not arrived
+ * yet —
  * so a fan-out that finishes together wakes the orchestrator once, not once
  * per child. A later notice for an already-briefed completion is swallowed.
  * `steeringMode: "all"` in settings.json ensures that if two briefings ever

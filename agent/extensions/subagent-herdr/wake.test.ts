@@ -78,7 +78,7 @@ afterAll(() => {
 import * as realHerdr from "./herdr.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, makeRunHold, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, type RunRecord } from "./rundir.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
@@ -529,6 +529,132 @@ describe("wake path (extension factory)", () => {
     getShutdownHandler()();
   });
 
+  test("a sole done notice delivers without waiting out the coalesce window", async () => {
+    const createExtension = await freshExtension([
+      { runId: "sub-cccc", agent: "worker", answer: "solo done", hasSession: true, hasSidecar: true },
+    ]);
+
+    const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+    createExtension(pi);
+
+    getInputHandler()({ text: formatNotice("sub-cccc", "worker", "done") });
+    await advance(0); // the due-now timer, not NOTICE_COALESCE_MS
+    expect(sent.length).toBe(1);
+    expect(sent[0].options?.deliverAs).toBe("steer");
+    expect(sent[0].text).toContain("solo done");
+    getShutdownHandler()();
+  });
+
+  test("a sole done notice with herdr unreachable still settles from the sidecar and wakes", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-dddd", agent: "worker", answer: "sidecar answer", hasSession: true, hasSidecar: true, paneId: "w9:pD" },
+    ]);
+    let probes = 0;
+    const savedProbeAgent = herdrState.probeAgent;
+    const closed: string[] = [];
+    const savedClosePane = herdrState.closePane;
+    herdrState.probeAgent = async () => {
+      probes++;
+      return { kind: "unreachable", error: "herdr exited 1" };
+    };
+    herdrState.closePane = async (paneId: string) => {
+      closed.push(paneId);
+      return true;
+    };
+    try {
+      const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+      factory(pi);
+
+      getInputHandler()({ text: formatNotice("sub-dddd", "worker", "done") });
+      await advance(0);
+      expect(sent.length).toBe(1);
+      expect(sent[0].options?.deliverAs).toBe("steer");
+      expect(sent[0].text).toContain("sidecar answer");
+      // Sidecar-first: the probe was never consulted, and an unprobed pane
+      // is never closed.
+      expect(probes).toBe(0);
+      expect(closed).toEqual([]);
+      const meta = JSON.parse(
+        readFileSync(join(dir, "subagent-runs", "sub-dddd", "meta.json"), "utf-8"),
+      ) as Record<string, unknown>;
+      expect(meta.status).toBe("done");
+      getShutdownHandler()();
+    } finally {
+      herdrState.probeAgent = savedProbeAgent;
+      herdrState.closePane = savedClosePane;
+    }
+  });
+
+  test("a two-child fan-out still coalesces into one briefing within 300 ms", async () => {
+    expect(NOTICE_COALESCE_MS).toBe(300);
+    const createExtension = await freshExtension([
+      { runId: "sub-aaaa", agent: "explorer", answer: "the map is here", hasSession: true, hasSidecar: true },
+      { runId: "sub-bbbb", agent: "librarian", answer: "the docs say so", hasSession: true, hasSidecar: true },
+    ]);
+
+    const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+    createExtension(pi);
+
+    const handler = getInputHandler();
+    handler({ text: formatNotice("sub-aaaa", "explorer", "done") });
+    handler({ text: formatNotice("sub-bbbb", "librarian", "done") });
+    await advance(NOTICE_COALESCE_MS - 1);
+    expect(sent.length).toBe(0);
+    await advance(1);
+    expect(sent.length).toBe(1);
+    expect(sent[0].options?.deliverAs).toBe("steer");
+    expect(sent[0].text).toContain("the map is here");
+    expect(sent[0].text).toContain("the docs say so");
+    getShutdownHandler()();
+  });
+
+  test("a held run's done notice settles nothing and wakes with no completion block", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-0e11", agent: "worker", answer: "held waiting-turn answer", hasSession: true, hasSidecar: false, paneId: "w9:pHeld" },
+    ]);
+    // An active hold: the run is waiting on its owner, so its clean
+    // waiting-turn answer is not completion on a live-pane read.
+    upsertRunHold(join(dir, "subagent-runs", "sub-0e11"), makeRunHold({
+      kind: "plan-review",
+      createdAt: Date.now(),
+      ownerPane: TEST_OWN_PANE,
+      target: "orchestrator",
+      targetPane: TEST_OWN_PANE,
+    }));
+    const savedProbeAgent = herdrState.probeAgent;
+    const closed: string[] = [];
+    const savedClosePane = herdrState.closePane;
+    herdrState.probeAgent = async () => live("done");
+    herdrState.closePane = async (paneId: string) => {
+      closed.push(paneId);
+      return true;
+    };
+    try {
+      const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+      factory(pi);
+
+      getInputHandler()({ text: formatNotice("sub-0e11", "worker", "done") });
+      // The sole-done deadline flushes at once, and the wider window that
+      // follows must not deliver anything more.
+      await advance(0);
+      await flushWindow();
+      expect(sent.length).toBe(1);
+      // A still-working wake only: no completion block, no answer.
+      expect(sent[0].text).toContain("It is still working");
+      expect(sent[0].text).not.toContain("held waiting-turn answer");
+      expect(sent[0].text).not.toContain("=== sub-0e11");
+      expect(closed).toEqual([]);
+      const meta = JSON.parse(
+        readFileSync(join(dir, "subagent-runs", "sub-0e11", "meta.json"), "utf-8"),
+      ) as Record<string, unknown>;
+      expect(meta.status).toBe("running");
+      getShutdownHandler()();
+    } finally {
+      herdrState.probeAgent = savedProbeAgent;
+      herdrState.closePane = savedClosePane;
+    }
+  });
+
   test("renders a finished report notice as a result block", async () => {
     const createExtension = await freshExtension([
       { runId: "sub-5555", agent: "librarian", answer: "final answer", hasSession: true, hasSidecar: true },
@@ -680,8 +806,10 @@ describe("wake path (extension factory)", () => {
       const createExtension = await freshExtension([
         // The target: it has ended, with no visible answer (pane gone).
         { runId: "sub-eeee", agent: "worker", hasSession: true, hasSidecar: true, visibleAnswer: false, status: "running", paneId: "w9:pT" },
-        // An unrelated run that is still live and finishes afterwards.
-        { runId: "sub-9999", agent: "librarian", answer: "unrelated result", hasSession: true, hasSidecar: true, status: "running", paneId: "w9:pR" },
+        // An unrelated run that is still live and finishes afterwards. No
+        // sidecar yet: the flush's sidecar-only sweep must not settle a
+        // still-running sibling, so the target's deferral stands alone.
+        { runId: "sub-9999", agent: "librarian", answer: "unrelated result", hasSession: true, hasSidecar: false, status: "running", paneId: "w9:pR" },
       ]);
       // sub-eeee's pane is gone; sub-9999's pane and any spawned health-check
       // pane are alive.
@@ -770,12 +898,14 @@ describe("wake path (extension factory)", () => {
           status: "running",
           paneId: "w9:pT",
         },
-        // Its health check, still running when the target is deferred.
+        // Its health check, still running when the target is deferred. No
+        // sidecar yet: the flush's sidecar-only sweep must not settle a
+        // still-running check, or it would release the target at once.
         {
           runId: "sub-ffff",
           agent: "healthcheck",
           hasSession: true,
-          hasSidecar: true,
+          hasSidecar: false,
           status: "running",
           healthCheckOf: "sub-eeee",
           paneId: "w9:pHC",
@@ -2180,6 +2310,12 @@ describe("foreign running records answered from completion evidence (display-onl
       const stub = stubPi();
       createExtension(stub.pi);
 
+      let probes = 0;
+      const savedProbeAgent = herdrState.probeAgent;
+      herdrState.probeAgent = async (paneId: string, timeoutMs?: number) => {
+        probes++;
+        return savedProbeAgent(paneId, timeoutMs);
+      };
       const closed: string[] = [];
       const savedClosePane = herdrState.closePane;
       herdrState.closePane = async (paneId: string) => {
@@ -2188,9 +2324,9 @@ describe("foreign running records answered from completion evidence (display-onl
       };
 
       try {
-        // The owned record settles through the ordinary path: the read
-        // probes (gone), reads the sidecar, persists the transition, and
-        // closes the pane.
+        // The owned record settles through the ordinary path, sidecar
+        // first: the read settles from the .exit sidecar without a probe,
+        // persists the transition, and never closes the unprobed pane.
         const status = (await stub
           .getTool("subagent_tasks")
           .execute("t1", { action: "status", ids: ["sub-e005"] }, undefined, () => {}, {})) as {
@@ -2214,8 +2350,10 @@ describe("foreign running records answered from completion evidence (display-onl
           ),
         ) as Record<string, unknown>;
         expect(meta.status).toBe("done");
-        expect(closed).toEqual(["w9:pO"]);
+        expect(probes).toBe(0);
+        expect(closed).toEqual([]);
       } finally {
+        herdrState.probeAgent = savedProbeAgent;
         herdrState.closePane = savedClosePane;
       }
       stub.getShutdownHandler()();
