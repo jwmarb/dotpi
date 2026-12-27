@@ -785,6 +785,39 @@ describe("run lifecycle: sweep", () => {
     expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d03"]);
   });
 
+  test("a throwing hasSidecar in a sidecarOnly sweep skips only that candidate and still settles the others", async () => {
+    const w = world();
+    const bad = rec({ runId: "sub-0d10", paneId: "w1:p10" }); // running; hasSidecar throws for it
+    const good = rec({ runId: "sub-0d11", paneId: "w1:p11" }); // running, sidecar on disk
+    const failed = rec({ runId: "sub-0d12", paneId: "w1:p12", status: "failed", finishedAt: NOW - 1_000 });
+    w.sidecars.add("sub-0d11");
+    w.results.set("sub-0d11", [CLEAN]);
+    w.results.set("sub-0d12", [CLEAN]);
+    // The bad record comes first, so an unguarded filter check would abort
+    // the whole sweep before either sibling is even considered.
+    w.effects.hasSidecar = (_dir, runId) => {
+      if (runId === "sub-0d10") throw new Error("sidecar probe exploded");
+      return w.sidecars.has(runId);
+    };
+    const res = await w.lifecycle.sweep([bad, good, failed], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d11", "sub-0d12"]);
+    expect(res.transitions).toMatchObject([
+      { run: { runId: "sub-0d11" }, to: "done", cause: "sidecar-settle" },
+      { run: { runId: "sub-0d12" }, to: "done", cause: "late-completion" },
+    ]);
+    expect(bad.status).toBe("running");
+    expect(bad.finishedAt).toBeUndefined();
+    expect(good.status).toBe("done");
+    expect(failed.status).toBe("done");
+    // The throwing candidate was never read at all: no probe, extract, stamp,
+    // save, close or hold-clear mentions it.
+    expect(w.log.filter((l) => l.includes("sub-0d10"))).toEqual([]);
+    // Sidecar settlement probes and closes nothing; only the revival closes.
+    expect(w.count("probe")).toBe(0);
+    expect(w.log.filter((l) => l.startsWith("close"))).toEqual(["close w1:p12"]);
+    expect(w.saved.map((s) => `${s.runId}:${s.status}`)).toEqual(["sub-0d11:done", "sub-0d12:done"]);
+  });
+
 });
 
 describe("run lifecycle: no polling", () => {
