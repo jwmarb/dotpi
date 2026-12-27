@@ -41,6 +41,7 @@ import { hostNames, opsFor, remoteConfig } from "./lib/remote-tunnel.js";
 import { currentEnvHost } from "./lib/remote-env.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
 import { releaseWatch, trackWatch } from "./lib/on-halt-watches.js";
+import { rootSessionIdForProcess } from "./lib/session-identity.js";
 
 import { win32TreeKill } from "./lib/win32-kill.js";
 // ---------------------------------------------------------------------------
@@ -290,14 +291,14 @@ export interface HaltEffects {
 	 * timeout, and the id retires at settle whatever the wake says. Never fired
 	 * on the spawn-throw path.
 	 */
-	onWatch?: (id: string) => void;
+	onWatch?: (id: string, rootSessionId?: string) => void;
 	/** Fired synchronously exactly once, inside `settle()`, before the wake is sent. */
 	onSettle?: (id: string) => void;
 }
 
 export interface Watchdog {
 	/** `spawnError` is set only when the spawn threw synchronously (pid stays undefined). */
-	watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string };
+	watch(input: { command: string; cwd: string; timeoutMs: number; rootSessionId?: string }): { id: string; pid: number | undefined; spawnError?: string };
 }
 
 interface WatchRecord {
@@ -340,7 +341,7 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		})();
 	};
 
-	function watch(input: { command: string; cwd: string; timeoutMs: number }): { id: string; pid: number | undefined; spawnError?: string } {
+	function watch(input: { command: string; cwd: string; timeoutMs: number; rootSessionId?: string }): { id: string; pid: number | undefined; spawnError?: string } {
 		const id = effects.nextId();
 		// Read once: the effects bag is stable for the watch's life, and both
 		// wake inputs below carry it as the one `host` field.
@@ -360,10 +361,10 @@ export function createWatchdog(effects: HaltEffects): Watchdog {
 		// Same discipline for the registry hooks: onSettle runs inside a settle
 		// reached from timer and promise callbacks, and an uncaught throw from
 		// one reaches pi's uncaughtException handler. The wired hooks
-		// (trackWatch/releaseWatch) are Set operations that cannot throw; the
+		// (trackWatch/releaseWatch) are Map operations that cannot throw; the
 		// guard is for arbitrary implementations of the optional hooks.
 		const onWatchSafe = (watchId: string): void => {
-			try { effects.onWatch?.(watchId); } catch { /* never propagate */ }
+			try { effects.onWatch?.(watchId, input.rootSessionId); } catch { /* never propagate */ }
 		};
 		const onSettleSafe = (watchId: string): void => {
 			try { effects.onSettle?.(watchId); } catch { /* never propagate */ }
@@ -690,6 +691,7 @@ export function createRemoteHaltEffects(send: (text: string) => void, hostName: 
 /** The tool-context slice on_halt uses; absent outside a session. */
 interface HaltToolContext {
 	cwd?: string;
+	sessionManager?: { getSessionId(): string };
 }
 
 /**
@@ -770,9 +772,13 @@ export const onHaltTool = defineTool({
 		if (!watchdog) {
 			throw new Error("on_halt: no watchdog bound (the extension was not registered)");
 		}
-		// Narrowed to the one field used, so tests can pass a bare stub.
-		const cwd = (ctx as HaltToolContext | undefined)?.cwd ?? process.cwd();
-		const { id, pid, spawnError } = watchdog.watch({ command, cwd, timeoutMs: timeout * 1000 });
+		// Narrowed to the fields used, so tests can pass a bare stub.
+		const toolCtx = ctx as HaltToolContext | undefined;
+		const cwd = toolCtx?.cwd ?? process.cwd();
+		const sessionManager = toolCtx?.sessionManager;
+		const currentSessionId = typeof sessionManager?.getSessionId === "function" ? sessionManager.getSessionId() : undefined;
+		const rootSessionId = rootSessionIdForProcess(process.env, currentSessionId);
+		const { id, pid, spawnError } = watchdog.watch({ command, cwd, timeoutMs: timeout * 1000, ...(rootSessionId !== undefined ? { rootSessionId } : {}) });
 		// The spawn-failed ack fires when the spawn threw. A remote watch's pid
 		// arrives with the tunnel's terminal frame, so an undefined pid alone is
 		// not a failure signal once remote mode is configured; locally it keeps
@@ -847,7 +853,7 @@ export default function (pi: ExtensionAPI): void {
 	};
 	// Publish every live watch id into the process-wide registry
 	// (lib/on-halt-watches.ts) so the completion loop can tell a turn that
-	// ended to WAIT for a wake from one that ended to report. Set.add/Set.delete
+	// ended to WAIT for a wake from one that ended to report. Map.set/Map.delete
 	// cannot throw, but the watchdog wraps them defensively for arbitrary hook
 	// implementations.
 	const hooks = { onWatch: trackWatch, onSettle: releaseWatch };

@@ -8,6 +8,7 @@ import { EXPECTED_VERSION_LINE, encodeB64 } from "./remote-protocol.js";
 import { REMOTE_BINARY } from "./remote-config.js";
 import { currentEnv, resetEnvForTesting, setEnv } from "./remote-env.js";
 import { setTunnelDepsForTesting, startAll, stopAll } from "./remote-tunnel.js";
+import { ROOT_SESSION_ENV } from "./session-identity.js";
 import onHaltDefault, {
 	MAX_OUTPUT_CHARS,
 	MAX_CAPTURED_CHARS,
@@ -301,7 +302,7 @@ function fakeEffects(opts?: {
 	drainMs?: number;
 	exitOnSpawn?: { code: number | null; signal: string | null };
 	spawnThrows?: Error;
-	onWatch?: (id: string) => void;
+	onWatch?: (id: string, rootSessionId?: string) => void;
 	onSettle?: (id: string) => void;
 }): FakeFx {
 	const sent: string[] = [];
@@ -941,6 +942,76 @@ describe("onHaltTool.execute", () => {
 		expect(fx.sent.length).toBe(1);
 		expect(fx.sent[0]).toContain("spawn failed");
 		expect(fx.sent[0]).toContain("spawn bash ENOENT");
+	});
+});
+
+describe("on_halt root-session tagging", () => {
+	function bindRecordingWatchdog(host: string | null, seen: [string, string | undefined][]): void {
+		const fx = fakeEffects({ onWatch: (id, rootSessionId) => { seen.push([id, rootSessionId]); } });
+		const wd = createWatchdog(fx.effects);
+		if (host === null) setWatchdog(wd);
+		else setWatchdogFor(host, wd);
+	}
+
+	test("on_halt tags local and remote watches with inherited root session", async () => {
+		const localSeen: [string, string | undefined][] = [];
+		const remoteSeen: [string, string | undefined][] = [];
+		bindRecordingWatchdog(null, localSeen);
+		bindRecordingWatchdog("dev", remoteSeen);
+		const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+		const savedRoot = process.env[ROOT_SESSION_ENV];
+		try {
+			process.env.PI_SUBAGENT_RUN_ID = "run-child";
+			process.env[ROOT_SESSION_ENV] = "root-inherited";
+			const ctx = { cwd: "/work", sessionManager: { getSessionId: () => "child-session" } } as any;
+			await onHaltTool.execute("call-tag-local", { command: "sleep 30", timeout: 30 }, undefined, undefined, ctx);
+			await onHaltTool.execute("call-tag-remote", { command: "sleep 30", timeout: 30, host: "dev" }, undefined, undefined, ctx);
+			expect(localSeen).toEqual([["halt-1", "root-inherited"]]);
+			expect(remoteSeen).toEqual([["halt-1", "root-inherited"]]);
+		} finally {
+			if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+			if (savedRoot === undefined) delete process.env[ROOT_SESSION_ENV];
+			else process.env[ROOT_SESSION_ENV] = savedRoot;
+		}
+	});
+
+	test("root orchestrator watch falls back to current session id", async () => {
+		const seen: [string, string | undefined][] = [];
+		bindRecordingWatchdog(null, seen);
+		const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+		const savedRoot = process.env[ROOT_SESSION_ENV];
+		try {
+			delete process.env.PI_SUBAGENT_RUN_ID;
+			delete process.env[ROOT_SESSION_ENV];
+			const ctx = { cwd: "/work", sessionManager: { getSessionId: () => "root-current" } } as any;
+			await onHaltTool.execute("call-tag-root", { command: "sleep 30", timeout: 30 }, undefined, undefined, ctx);
+			expect(seen).toEqual([["halt-1", "root-current"]]);
+		} finally {
+			if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+			if (savedRoot === undefined) delete process.env[ROOT_SESSION_ENV];
+			else process.env[ROOT_SESSION_ENV] = savedRoot;
+		}
+	});
+
+	test("nested watch without root metadata stays untagged", async () => {
+		const seen: [string, string | undefined][] = [];
+		bindRecordingWatchdog(null, seen);
+		const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+		const savedRoot = process.env[ROOT_SESSION_ENV];
+		try {
+			process.env.PI_SUBAGENT_RUN_ID = "run-child";
+			delete process.env[ROOT_SESSION_ENV];
+			const ctx = { cwd: "/work", sessionManager: { getSessionId: () => "child-session" } } as any;
+			await onHaltTool.execute("call-tag-nested", { command: "sleep 30", timeout: 30 }, undefined, undefined, ctx);
+			expect(seen).toEqual([["halt-1", undefined]]);
+		} finally {
+			if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+			else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+			if (savedRoot === undefined) delete process.env[ROOT_SESSION_ENV];
+			else process.env[ROOT_SESSION_ENV] = savedRoot;
+		}
 	});
 });
 
