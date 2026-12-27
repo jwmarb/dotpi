@@ -480,7 +480,92 @@ describe("run lifecycle: reading a running record", () => {
     expect(w.count("probe")).toBe(1);
   });
 
-  test("a sidecarOnly sweep does not settle a record whose sidecar does not read as a timestamp", async () => {
+  test("a malformed sidecar does not settle a gone pane as done", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "failed", cause: "pane-gone", at: NOW });
+    expect(r.status).toBe("failed");
+    expect(r.finishedAt).toBe(NOW);
+    expect(w.saved).toEqual([{ runId: "sub-0001", status: "failed", finishedAt: NOW, failedAttempts: undefined, diagnostic: undefined }]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+    // The gone settle re-reads the evidence twice; a directory-entry sidecar
+    // that never reads as a timestamp must not prove completion on any read.
+    expect(w.count("delay")).toBe(2);
+    expect(w.count("extract")).toBe(3);
+  });
+
+  test("a throwing sidecarAt does not settle a gone pane as done", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "failed", cause: "pane-gone" });
+    expect(r.status).toBe("failed");
+    expect(w.saved.map((s) => s.status)).toEqual(["failed"]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a malformed sidecar does not settle a paneless record as done", async () => {
+    const w = world();
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec({ paneId: undefined });
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "failed", cause: "no-pane", at: NOW });
+    expect(r.status).toBe("failed");
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a malformed sidecar does not settle a live done pane without an answer", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("extract")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a throwing sidecarAt does not settle a live done pane without an answer", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecarOnly sweep does not settle a record whose sidecar does not read as a timestamp, and probes nothing", async () => {
     const w = world();
     w.probes.set("w1:p1", [live("working")]);
     w.sidecars.add("sub-0001");
@@ -491,7 +576,8 @@ describe("run lifecycle: reading a running record", () => {
     expect(res.transitions).toEqual([]);
     expect(r.status).toBe("running");
     expect(r.finishedAt).toBeUndefined();
-    expect(w.count("probe")).toBe(1);
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("extract")).toBe(0);
     expect(w.saved).toEqual([]);
   });
 
@@ -885,9 +971,9 @@ describe("run lifecycle: sweep", () => {
     expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d03"]);
   });
 
-  test("a throwing hasSidecar in a sidecarOnly sweep skips only that candidate and still settles the others", async () => {
+  test("a throwing sidecarAt in a sidecarOnly sweep skips only that candidate and still settles the others", async () => {
     const w = world();
-    const bad = rec({ runId: "sub-0d10", paneId: "w1:p10" }); // running; hasSidecar throws for it
+    const bad = rec({ runId: "sub-0d10", paneId: "w1:p10" }); // running; sidecarAt throws for it
     const good = rec({ runId: "sub-0d11", paneId: "w1:p11" }); // running, sidecar on disk
     const failed = rec({ runId: "sub-0d12", paneId: "w1:p12", status: "failed", finishedAt: NOW - 1_000 });
     w.sidecars.add("sub-0d11");
@@ -895,9 +981,9 @@ describe("run lifecycle: sweep", () => {
     w.results.set("sub-0d12", [CLEAN]);
     // The bad record comes first, so an unguarded filter check would abort
     // the whole sweep before either sibling is even considered.
-    w.effects.hasSidecar = (_dir, runId) => {
+    w.effects.sidecarAt = (_dir, runId) => {
       if (runId === "sub-0d10") throw new Error("sidecar probe exploded");
-      return w.sidecars.has(runId);
+      return w.sidecarAts.has(runId) ? w.sidecarAts.get(runId) : w.sidecars.has(runId) ? SIDECAR_AT : undefined;
     };
     const res = await w.lifecycle.sweep([bad, good, failed], { sidecarOnly: true });
     expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d11", "sub-0d12"]);
