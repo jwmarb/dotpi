@@ -76,7 +76,8 @@ export function formatResultHeader(rec: RunRecord): string {
     : "…";
   const healthCheckOf = healthCheckOfId(rec);
   const role = healthCheckOf ? `health check of ${healthCheckOf} — ${rec.status}` : rec.status;
-  return `=== ${rec.runId} (${rec.agent}) — ${role} [${elapsed}] ===`;
+  const suffix = typeof rec.diagnostic === "string" && rec.diagnostic.length > 0 ? ` — ${rec.diagnostic}` : "";
+  return `=== ${rec.runId} (${rec.agent}) — ${role} [${elapsed}]${suffix} ===`;
 }
 
 /**

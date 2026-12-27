@@ -129,6 +129,12 @@ describe("briefing: the header", () => {
         rec({ runId: "sub-cccc", agent: "healthcheck", status: "done", healthCheckOf: "sub-bbbb" }),
       ),
     ).toBe("=== sub-cccc (healthcheck) — health check of sub-bbbb — done [12s] ===");
+    // A diagnostic rides after the elapsed cell, before the closing ` ===`.
+    expect(
+      formatResultHeader(rec({ runId: "sub-aaaa", status: "cancelled", diagnostic: "plan review timed out" })),
+    ).toBe("=== sub-aaaa (worker) — cancelled [12s] — plan review timed out ===");
+    // An empty diagnostic adds nothing.
+    expect(formatResultHeader(rec({ runId: "sub-aaaa", diagnostic: "" }))).toBe("=== sub-aaaa (worker) — done [12s] ===");
   });
 
   test("a `startedAt` that is not a number is measured off the injected now", () => {

@@ -98,6 +98,19 @@ export interface RunLifecycleEffects {
    * completion yet. Absent means "no".
    */
   isEnforcementPaused?(rec: RunRecord): boolean;
+  /**
+   * Is this run held (a `run-hold.json` entry active)? The fifth input to
+   * {@link completionSignal} for live-pane reads and revival: a held run is
+   * waiting on a plan review or a reply, so a clean answer is not completion
+   * yet. The sidecar still wins over it, and the gone-pane arm pins it off
+   * exactly as it pins off the third and fourth inputs. Absent means "no".
+   */
+  isHeld?(rec: RunRecord): boolean;
+  /**
+   * Drop this run's hold marker(s) after a terminal transition. Best-effort:
+   * a failure must not alter the durable transition.
+   */
+  clearHold?(rec: RunRecord): void;
 }
 
 /**
@@ -113,6 +126,10 @@ export type LifecycleCause =
   | "pane-gone"
   | "no-pane"
   | "cancelled"
+  | "plan-approved"
+  | "review-timeout"
+  | "reply-timeout"
+  | "owner-shutdown"
   | "late-completion"
   | "sidecar-settle";
 
@@ -145,6 +162,11 @@ export type LifecycleCause =
  * waits for the orchestrator to fix the rule, so its clean waiting-turn answer
  * is not completion either. The sidecar still wins over it, and the gone-pane
  * arm pins it off exactly as it pins off the third input.
+ *
+ * `isHeld` is the fifth input, and the same reasoning applies to a run held
+ * for plan review or a reply: it is waiting on its owner, so its clean
+ * waiting-turn answer is not completion either. The sidecar still wins over
+ * it, and the gone-pane arm pins it off exactly as it pins off the others.
  * Injected by the caller rather than computed here, so this module stays pi-free
  * and disk-free about the rest of the registry: only the factory can enumerate
  * every run dir.
@@ -154,13 +176,15 @@ export function completionSignal(
   result: RunResult,
   hasPendingSpawns = false,
   isEnforcementPaused = false,
+  isHeld = false,
 ): boolean {
   return (
     hasSidecar ||
     (result.answered &&
       result.salvagedFrom === undefined &&
       !hasPendingSpawns &&
-      !isEnforcementPaused)
+      !isEnforcementPaused &&
+      !isHeld)
   );
 }
 
@@ -206,8 +230,22 @@ export interface RunLifecycle {
     attempt: FailedAttempt,
     pane?: { paneId: string; tabId?: string },
   ): LifecycleTransition;
-  /** Cancel a running record: persist first, then close its pane best-effort. */
-  cancel(rec: RunRecord): Promise<RunObservation>;
+  /**
+   * Cancel a running record: persist first, then close its pane best-effort.
+   * `cause` defaults to `"cancelled"`; `diagnostic`, when provided, is
+   * persisted on the record before saving.
+   */
+  cancel(
+    rec: RunRecord,
+    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "owner-shutdown"; diagnostic?: string },
+  ): Promise<RunObservation>;
+  /**
+   * Approve a `running` record directly: persist `done` with cause
+   * `"plan-approved"`, close its pane, and clear its hold — without
+   * extraction, a probe, or a new child turn. Non-running records are
+   * observed unchanged.
+   */
+  approve(rec: RunRecord): Promise<RunObservation>;
   /**
    * Settle a `running` record as `done` on the strength of its `.exit` sidecar
    * alone, stamping `finishedAt` with the sidecar's own `at`. Persists; **never
@@ -255,12 +293,13 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       result,
       effects.hasPendingSpawns?.(rec) ?? false,
       effects.isEnforcementPaused?.(rec) ?? false,
+      effects.isHeld?.(rec) ?? false,
     );
 
   /**
    * The same rule for a run whose pane is **gone** (or was never recorded): the
-   * The pending and pause inputs pinned off, which is the one place the third
-   * and fourth inputs are not consulted.
+   * The pending, pause and hold inputs pinned off, which is the one place
+   * the third, fourth and fifth inputs are not consulted.
    *
    * A deferral is a promise that the run will be looked at again, and only a live
    * pane can keep that promise. The process behind a gone pane cannot be woken by
@@ -321,6 +360,15 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     }
   };
 
+  /** Drop a terminal run's hold marker; a cleanup failure never alters the transition. */
+  const clearHoldQuietly = (rec: RunRecord): void => {
+    try {
+      effects.clearHold?.(rec);
+    } catch {
+      // Best-effort cleanup: the transition is already durable.
+    }
+  };
+
   /**
    * done: persist, then close — the run no longer owns its pane, and the
    * evidence (sidecar or clean answer) is already on disk.
@@ -330,6 +378,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     if (!t) return undefined;
     effects.saveMeta(rec);
     await closeQuietly(rec.paneId);
+    clearHoldQuietly(rec);
     return t;
   };
 
@@ -339,7 +388,10 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
    */
   const finishFailed = (rec: RunRecord, cause: LifecycleCause): LifecycleTransition | undefined => {
     const t = transition(rec, "failed", cause);
-    if (t) effects.saveMeta(rec);
+    if (t) {
+      effects.saveMeta(rec);
+      clearHoldQuietly(rec);
+    }
     return t;
   };
 
@@ -452,20 +504,29 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     rec.failedAttempts = [attempt];
     const t = transition(rec, "failed", "launch-failure")!;
     effects.saveMeta(rec);
+    clearHoldQuietly(rec);
     return t;
   };
 
-  const cancel = (rec: RunRecord): Promise<RunObservation> =>
+  const cancel = (
+    rec: RunRecord,
+    opts?: { cause?: "cancelled" | "review-timeout" | "reply-timeout" | "owner-shutdown"; diagnostic?: string },
+  ): Promise<RunObservation> =>
     serialize(rec.runId, async () => {
-      const t = transition(rec, "cancelled", "cancelled");
+      const t = transition(rec, "cancelled", opts?.cause ?? "cancelled");
       if (!t) return observe(rec, { kind: "none" });
+      if (opts?.diagnostic !== undefined) rec.diagnostic = opts.diagnostic;
       // Persist BEFORE the close, deliberately: closing is destructive and can
       // hang or fail, and a cancellation must stay durable either way. (The
       // old order — close, then save — lost the cancel on a hung close.)
       effects.saveMeta(rec);
       await closeQuietly(rec.paneId);
+      clearHoldQuietly(rec);
       return observe(rec, { kind: "none" }, t);
     });
+
+  const approve = (rec: RunRecord): Promise<RunObservation> =>
+    serialize(rec.runId, async () => observe(rec, { kind: "none" }, await finishDone(rec, "plan-approved")));
 
   const settleFromSidecar = (rec: RunRecord, at: number): Promise<LifecycleTransition | undefined> =>
     serialize(rec.runId, async () => {
@@ -474,9 +535,12 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       // evidence; this path reads none, so it must not overrule a verdict.
       if (rec.status !== "running" || !Number.isFinite(at)) return undefined;
       const t = transition(rec, "done", "sidecar-settle", at);
-      if (t) effects.saveMeta(rec);
+      if (t) {
+        effects.saveMeta(rec);
+        clearHoldQuietly(rec);
+      }
       return t;
     });
 
-  return { read, sweep, launchFailed, cancel, settleFromSidecar };
+  return { read, sweep, launchFailed, cancel, approve, settleFromSidecar };
 }

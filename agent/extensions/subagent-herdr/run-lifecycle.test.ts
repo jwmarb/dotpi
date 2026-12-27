@@ -44,7 +44,7 @@ function world() {
   const results = new Map<string, RunResult[]>();
   const sidecars = new Set<string>();
   const stamps = new Map<string, string | undefined>();
-  const saved: { runId: string; status: string; finishedAt?: number; failedAttempts?: unknown }[] = [];
+  const saved: { runId: string; status: string; finishedAt?: number; failedAttempts?: unknown; diagnostic?: string }[] = [];
   let now = NOW;
   let closeImpl: (paneId: string) => Promise<boolean> = async () => true;
   let probeImpl: ((paneId: string) => Promise<AgentProbe>) | undefined;
@@ -55,6 +55,8 @@ function world() {
   const pending = new Set<string>();
   /** Run ids with an active enforcement-pause marker (default: none). */
   const paused = new Set<string>();
+  /** Run ids with an active hold (default: none). */
+  const held = new Set<string>();
 
   const next = <T>(m: Map<string, T[]>, key: string, fallback: T): T => {
     const q = m.get(key);
@@ -83,7 +85,7 @@ function world() {
     },
     saveMeta: (r) => {
       log.push(`save ${r.runId} ${r.status}`);
-      saved.push({ runId: r.runId, status: r.status, finishedAt: r.finishedAt, failedAttempts: r.failedAttempts });
+      saved.push({ runId: r.runId, status: r.status, finishedAt: r.finishedAt, failedAttempts: r.failedAttempts, diagnostic: r.diagnostic });
     },
     runDirOf: (runId) => `/runs/${runId}`,
     now: () => now,
@@ -93,6 +95,10 @@ function world() {
     isLaunching: (runId) => launching.has(runId),
     hasPendingSpawns: (rec) => pending.has(rec.runId),
     isEnforcementPaused: (rec) => paused.has(rec.runId),
+    isHeld: (rec) => held.has(rec.runId),
+    clearHold: (rec) => {
+      log.push(`clear ${rec.runId}`);
+    },
   };
 
   return {
@@ -104,6 +110,7 @@ function world() {
     launching,
     pending,
     paused,
+    held,
     sidecars,
     stamps,
     saved,
@@ -430,7 +437,7 @@ describe("run lifecycle: write ordering", () => {
       return true;
     });
     await w.lifecycle.read(r);
-    expect(w.log.filter((l) => !l.startsWith("extract"))).toEqual(["probe w1:p1", "save sub-0001 done", "close w1:p1"]);
+    expect(w.log.filter((l) => !l.startsWith("extract"))).toEqual(["probe w1:p1", "save sub-0001 done", "close w1:p1", "clear sub-0001"]);
   });
 
   test("failed: saves but never closes", async () => {
@@ -449,7 +456,7 @@ describe("run lifecycle: write ordering", () => {
       throw new Error("herdr hung");
     });
     const o = await w.lifecycle.cancel(r);
-    expect(w.log).toEqual(["save sub-0001 cancelled", "close w1:p1"]);
+    expect(w.log).toEqual(["save sub-0001 cancelled", "close w1:p1", "clear sub-0001"]);
     expect(o.transition?.to).toBe("cancelled");
     expect(r.status).toBe("cancelled");
     expect(r.finishedAt).toBe(NOW);
@@ -489,6 +496,7 @@ describe("run lifecycle: settle", () => {
       `delay ${SETTLE_DELAY_MS}`,
       "extract sub-0001",
       "save sub-0001 failed",
+      "clear sub-0001",
     ]);
     expect(SETTLE_DELAY_MS).toBe(750);
   });
@@ -574,7 +582,7 @@ describe("run lifecycle: bounded revival", () => {
     expect(s.transitions).toHaveLength(1);
     expect(s.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion", at: NOW + 60_000 });
     expect(r).toMatchObject({ status: "done", finishedAt: NOW + 60_000 });
-    expect(w.log.slice(-2)).toEqual(["save sub-0001 done", "close w1:p1"]);
+    expect(w.log.slice(-3)).toEqual(["save sub-0001 done", "close w1:p1", "clear sub-0001"]);
     expect(await s.finished[0].result()).toEqual(CLEAN);
   });
 });
@@ -811,6 +819,107 @@ describe("run lifecycle: an enforcement-paused run holds itself open", () => {
     w.setProbe(() => live("done"));
     w.results.set("sub-0001", [CLEAN]);
     w.paused.add("sub-0001"); // the effect is gone; the marker must not matter
+    const r = rec();
+    const o = await lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(r.status).toBe("done");
+  });
+});
+
+describe("run lifecycle: a held run holds itself open", () => {
+  test("completionSignal: a held clean answer is blocked but a sidecar still wins", () => {
+    expect(completionSignal(false, CLEAN, false, false, true)).toBe(false);
+    expect(completionSignal(false, CLEAN, false, false, false)).toBe(true);
+    expect(completionSignal(true, NO_SESSION, false, false, true)).toBe(true);
+  });
+
+  test("a held live done pane stays running until the hold clears or the sidecar arrives", async () => {
+    const w = world();
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN]);
+    w.held.add("sub-0001");
+    const r = rec();
+    expect((await w.lifecycle.read(r)).transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(w.count("save")).toBe(0);
+    w.held.delete("sub-0001");
+    expect((await w.lifecycle.read(r)).transition?.to).toBe("done");
+  });
+
+  test("a gone pane settles from a clean answer despite a hold", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.results.set("sub-0001", [CLEAN]);
+    w.held.add("sub-0001");
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(r.status).toBe("done");
+  });
+
+  test("a held failed run is not revived while held", async () => {
+    const w = world();
+    w.stamps.set("sub-0001", "s1");
+    w.results.set("sub-0001", [CLEAN]);
+    w.held.add("sub-0001");
+    const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
+    expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
+    expect(r.status).toBe("failed");
+  });
+
+  test("approve mutates, saves, closes, and never extracts or probes", async () => {
+    const w = world();
+    const r = rec();
+    const o = await w.lifecycle.approve(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "plan-approved" });
+    expect(w.log).toEqual(["save sub-0001 done", "close w1:p1", "clear sub-0001"]);
+    expect(w.count("extract")).toBe(0);
+    expect(w.count("probe")).toBe(0);
+  });
+
+  test("approve does nothing for a non-running record", async () => {
+    const w = world();
+    const r = rec({ status: "done", finishedAt: NOW - 1 });
+    expect((await w.lifecycle.approve(r)).transition).toBeUndefined();
+    expect(w.log).toEqual([]);
+  });
+
+  test("a failing clearHold cannot alter a durable approval", async () => {
+    const w = world();
+    w.effects.clearHold = () => {
+      throw new Error("hold cleanup failed");
+    };
+    const r = rec();
+    const o = await w.lifecycle.approve(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "plan-approved" });
+    expect(r.status).toBe("done");
+    expect(w.saved.map((s) => s.status)).toEqual(["done"]);
+    expect(w.count("close")).toBe(1);
+  });
+
+  test("timeout cancellation stores its diagnostic and default cancel keeps cause cancelled", async () => {
+    const w = world();
+    const r = rec();
+    await w.lifecycle.cancel(r, { cause: "review-timeout", diagnostic: "plan review timed out" });
+    expect(r.status).toBe("cancelled");
+    expect(r.diagnostic).toBe("plan review timed out");
+    expect(w.saved[0]).toMatchObject({ status: "cancelled", diagnostic: "plan review timed out" });
+    const plain = world();
+    const plainRec = rec();
+    const o = await plain.lifecycle.cancel(plainRec);
+    expect(o.transition).toMatchObject({ cause: "cancelled" });
+    expect(plainRec.diagnostic).toBeUndefined();
+  });
+
+  test("effects without isHeld or clearHold keep the unheld behaviour", async () => {
+    const w = world();
+    const effects: RunLifecycleEffects = { ...w.effects };
+    delete effects.isHeld;
+    delete effects.clearHold;
+    const lifecycle = createRunLifecycle(effects);
+    w.setProbe(() => live("done"));
+    w.results.set("sub-0001", [CLEAN]);
+    w.held.add("sub-0001"); // the effect is gone; the hold must not matter
     const r = rec();
     const o = await lifecycle.read(r);
     expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
