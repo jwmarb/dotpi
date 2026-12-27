@@ -2150,17 +2150,21 @@ async function dispatchTasks(
         // parent restart would be answered with a signature the child
         // rejects, so refuse before sending anything: `delivered: false`
         // with an explicit key-rotated reason. An owned stale hold is
-        // cancelled immediately through the normal lifecycle path; a
-        // foreign one is left completely untouched and the caller is told
-        // the recovery action instead. Legacy holds without a stamp keep
-        // the behaviour below.
+        // cancelled immediately through the normal lifecycle path only
+        // when it is the run's sole live reply-wait: another live
+        // reply-wait may still be answered, so the run is left running
+        // and the message is refused instead. A foreign one is left
+        // completely untouched and the caller is told the recovery
+        // action instead. Legacy holds without a stamp keep the
+        // behaviour below.
+        const now = Date.now();
         let stale: ReturnType<typeof staleReplyWaitFor> | undefined;
         for (const target of ["orchestrator", "parent"] as const) {
-          stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now: Date.now() }, replyKeyPair.publicKey);
+          stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now }, replyKeyPair.publicKey);
           if (stale) break;
         }
         if (stale) {
-          if (isOwnedBy(rec, ownerPane)) {
+          if (isOwnedBy(rec, ownerPane) && activeRunHolds(holdState, now).filter((h) => h.kind === "reply-wait").length === 1) {
             let cancelled = false;
             try {
               const observation = await lifecycle.cancel(rec, {
@@ -2172,6 +2176,8 @@ async function dispatchTasks(
               // The refusal below still stands; the liveness sweep retries the cancel.
             }
             lines.push(`${rec.runId} (${rec.agent}): message not delivered — reply-wait key rotated after a parent restart (key-rotated); ${cancelled ? "this run was cancelled" : "cancellation of this run could not be completed and will be retried on the next liveness tick"}`);
+          } else if (isOwnedBy(rec, ownerPane)) {
+            lines.push(`${rec.runId} (${rec.agent}): message not delivered — reply-wait key rotated after a parent restart (key-rotated); another live reply-wait remains, so this run was left running`);
           } else {
             lines.push(`${rec.runId} (${rec.agent}): message not delivered — reply-wait key rotated after a parent restart (key-rotated); the hold belongs to another session and was left untouched — recovery: ask the owning session to re-issue the reply, or have the child re-send its report so it can be re-held under the current key`);
           }
