@@ -549,12 +549,14 @@ export interface ReleaseLedger {
   /**
    * Buffer one notice into the coalesce window. Returns the absolute
    * deadline to arm a flush for — `now` (due immediately) for a sole `done`
-   * notice with no other owned running record, unless a deadline already
-   * armed by a fresher caller is beyond `now + NOTICE_COALESCE_MS`, in
-   * which case that deadline is preserved rather than pulled backwards;
-   * otherwise `now + NOTICE_COALESCE_MS` (the sliding fan-out window,
-   * never moved backwards, and never pushed back once already due) — or
-   * `undefined` after shutdown.
+   * notice with no other owned running record, unless an existing deadline
+   * is already due (`< now`) or was armed by a fresher caller beyond
+   * `now + NOTICE_COALESCE_MS`, in which case that deadline is preserved
+   * (a past deadline stays past, and a fresher deadline is not pulled
+   * backwards); a future deadline within one window is accelerated to
+   * `now`. Otherwise `now + NOTICE_COALESCE_MS` (the sliding fan-out
+   * window, never moved backwards, and never pushed back once already
+   * due) — or `undefined` after shutdown.
    */
   enqueue(notice: Notice, now: number): number | undefined;
   /**
@@ -1082,9 +1084,12 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
 
     // Fold in only sidecar-proven owned runs that finished since the last
     // wake: the registry is global, and a foreign run's finished state is
-    // its owner's. A notice-driven flush must not probe panes, so a
-    // running sibling with no `.exit` sidecar is left for the liveness
-    // tick's full sweep, which keeps pane probing on that cadence.
+    // its owner's. `sidecarOnly` narrows only this sweep's running
+    // candidates: a running sibling with no `.exit` sidecar is not a
+    // candidate and is left for the liveness tick's full sweep. Revivable
+    // failed records are still examined by this sweep, and the fresh
+    // notices are still read in compose — this does not make the flush
+    // probe-free.
     const swept: RunObservation[] = [];
     try {
       const exclude = new Set([...fresh.map((n) => n.runId), ...briefed]);
@@ -1132,11 +1137,14 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
     const dueNow = deadline !== undefined && deadline <= now;
     if (soleDone(notice)) {
       // Immediate wake for a single/last finished child — unless the
-      // deadline was already armed by a fresher caller: a deadline beyond
-      // `now + NOTICE_COALESCE_MS` was set with a `now` later than this
-      // one (a tick that started before a direct notice arrived), and
-      // pulling it back to this stale `now` would move it backwards.
-      if (deadline === undefined || deadline <= now + NOTICE_COALESCE_MS) {
+      // deadline is already due (`< now`), in which case it is preserved
+      // as-is rather than pushed forward to `now`, or the deadline was
+      // armed by a fresher caller: a deadline beyond `now +
+      // NOTICE_COALESCE_MS` was set with a `now` later than this one (a
+      // tick that started before a direct notice arrived), and pulling it
+      // back to this stale `now` would move it backwards. A future
+      // deadline within one window is accelerated to `now`.
+      if (deadline === undefined || (deadline >= now && deadline <= now + NOTICE_COALESCE_MS)) {
         deadline = now;
       }
     } else if (!dueNow) {

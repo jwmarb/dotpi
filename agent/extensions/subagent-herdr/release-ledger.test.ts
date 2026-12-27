@@ -350,6 +350,27 @@ describe("release ledger: coalescing", () => {
     w.find("sub-0a05").status = "done";
     expect(w.ledger.enqueue(done("sub-0a04"), NOW)).toBe(fresher);
   });
+
+  test("a sole done accelerates a pre-armed fan-out deadline within one window to now", async () => {
+    const w = world([rec({ runId: "sub-0a06" }), rec({ runId: "sub-0a07" })]);
+    w.results.set("sub-0a06", answer("A"));
+    // Fan-out: the sibling is still running, so the window is armed.
+    expect(w.ledger.enqueue(done("sub-0a06"), NOW)).toBe(NOW + NOTICE_COALESCE_MS);
+    // The sibling finishes; the pre-armed deadline is still in the future
+    // and within one window of the sole-done call, so it accelerates to now.
+    w.find("sub-0a07").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a06"), NOW + 100)).toBe(NOW + 100);
+  });
+
+  test("a sole done preserves an already-due deadline instead of pushing it forward to now", async () => {
+    const w = world([rec({ runId: "sub-0a08" }), rec({ runId: "sub-0a09" })]);
+    w.results.set("sub-0a08", answer("A"));
+    expect(w.ledger.enqueue(done("sub-0a08"), NOW)).toBe(NOW + NOTICE_COALESCE_MS);
+    // The sibling finishes, but by the sole-done call the armed deadline is
+    // already in the past: it must stay past, not move forward to now.
+    w.find("sub-0a09").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a08"), NOW + 500)).toBe(NOW + NOTICE_COALESCE_MS);
+  });
 });
 
 describe("release ledger: dedup", () => {
@@ -415,6 +436,11 @@ describe("release ledger: sweep fold", () => {
     expect(text).not.toContain("result B");
     expect(w.ledger.briefedRunIds.has("sub-0c02")).toBe(false);
     expect(w.sweepOpts[0]).toEqual({ exclude: expect.any(Set), sidecarOnly: true });
+    // The non-sidecar sibling was not a sweep candidate at all: it is
+    // still running and its pane was not closed.
+    expect(w.sweeps[0]).toEqual([]);
+    expect(w.find("sub-0c02").status).toBe("running");
+    expect(w.log).not.toContain("close pane-sub-0c02");
   });
 });
 
