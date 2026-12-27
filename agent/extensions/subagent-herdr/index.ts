@@ -1249,10 +1249,12 @@ export default function (pi: ExtensionAPI): void {
     if (event.reason !== "startup" && event.reason !== "new") return;
     try {
       const trusted = ctx.isProjectTrusted();
-      const trustRequired = trustSnapshot.get(ctx.cwd);
       // Task 6: in remote mode the local project's `.pi/agents` is host A,
-      // never the virtual view — do not read it; the notice stays silent.
+      // never the virtual view — do not read it, and do not probe its
+      // trust-requiring resources either (`trustSnapshot.get` walks host
+      // A's disk). The notice stays silent; trust is judged locally only.
       const remote = isRemoteResourceMode();
+      const trustRequired = remote ? false : trustSnapshot.get(ctx.cwd);
       let hasProjectAgentFiles = false;
       if (!remote) {
         try {

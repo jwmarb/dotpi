@@ -94,3 +94,46 @@ failures are pre-existing; every Task 6 check above passed.
 - `resolveRemoteReadPath` runs inside `withHost`, so a `host` parameter
   re-homes the ops slot for the resolution; existence/canonicalization use
   the host that `withHost` selected.
+
+## Re-review fixes (on top of `673bfe0`)
+
+1. **Committed-snapshot validation** — `resolveRemoteReadPath` now goes
+   through a fail-closed `committedSnapshot()` mirroring
+   `committedSnapshotFor` (`lib/remote-config.ts`): missing/throwing provider,
+   `snapshot.error`, or `!isRemoteResourceSnapshotFor(snapshot, ops.host,
+   liveCwd)` commits nothing — no skill candidates and no snapshot roots.
+   Tests: wrong-host, stale-cwd, error, and missing snapshots all fail closed
+   for a skill-only reference while live-cwd resolution still works.
+2. **Span providers in remote mode** — the AST provider's default text read
+   is remote-aware at *call* time (`remoteReadTextFile` through `RemoteOps`),
+   so a provider built locally that later switches environments never reads a
+   remote path through local `node:fs`; its `prefetch` skips the local-cwd
+   `readdirSync` probe in remote mode. `read.ts` skips the selection-range
+   note in remote mode (the composed provider's markdown/bash/paragraph
+   sub-providers still default to local reads) and skips `session_start`
+   prefetch in remote mode. Tests: a fake-grammar AST outline returns the
+   remote (`fromRemote`) symbol and a recorded `readFile` through the fake
+   ops, never the local `fromLocal` file; a windowed remote read never
+   consults a stub span provider.
+3. **Test gaps closed** — a file unique to the global-local skill asserts
+   *not found* (not ambiguous); a `regRead` text read returns B bytes and
+   never the local A marker; down-tunnel (injected ops cleared) resolver,
+   `fileSnap`, image, and text reads all throw with no local fallback; the
+   fake `realpath` parser now unquotes shell single-quoting, and a
+   quote-containing path (`o'clock.md`) round-trips.
+4. **Consistency** — `hasProjectEnforcementFiles` returns `false` without
+   probing local A in remote mode; `subagent-herdr` `session_start` avoids
+   the `trustSnapshot` local disk probe in remote mode; `AbortSignal` is
+   threaded through `resolveRemoteReadPath` → `execText`/`remoteHome`/
+   `realpathRemote`/`canonicalizeRemote` and into `ops.exec`.
+
+Verification (all with `TMPDIR=$HOME/.cache/remote-resource-view-task6b/tmp`
+and `PI_CODING_AGENT_DIR="$PWD/agent"`):
+
+- `bun test agent/extensions/pi-remote/resource-read.test.ts` → **35 pass, 0 fail**
+- `bun test agent/extensions/pi-remote/resource-view.test.ts agent/extensions/lib/project-layer.test.ts agent/extensions/lib/sessions.test.ts agent/extensions/lib/snapshot-prune.test.ts agent/extensions/lib/enforcements.test.ts agent/extensions/subagent-herdr/lib.test.ts` → **501 pass, 0 fail**
+- `bun test agent/extensions/pi-remote/` → **395 pass, 0 fail** (73 skip: real-tunnel e2e)
+- Combined `pi-remote + enforcements-ext + subagent-herdr` sweep → **964 pass, 2 fail, 1 error**, identical to clean `673bfe0` (951 pass, same 2 fail / 1 error) — pre-existing cross-file pollution (`isAgentPromptReady` import, LOCAL write/grep/find axis), not a regression; each suite passes alone.
+- `./node_modules/.bin/tsc -p agent/extensions/pi-better-edit/tsconfig.json` → exit 0
+- `./node_modules/.bin/tsc -p agent/extensions/tsconfig.json` → exit 0
+- `./node_modules/.bin/tsc -p agent/extensions/subagent-herdr/tsconfig.json` → exit 0; `./node_modules/.bin/tsc -p agent/extensions/pi-remote/tsconfig.json` → exit 0

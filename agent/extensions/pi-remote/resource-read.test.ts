@@ -14,6 +14,7 @@
  *   bun test agent/extensions/pi-remote/resource-read.test.ts
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -28,11 +29,13 @@ import {
 	type RemoteResourceSkill,
 	type RemoteResourceSnapshot,
 } from "../lib/remote-resource-view.js";
-import { enforcementRoots } from "../lib/enforcements.js";
+import { enforcementRoots, hasProjectEnforcementFiles } from "../lib/enforcements.js";
 import { projectRoots, resourceRoots } from "../lib/project-layer.js";
 import { fileSnap } from "../pi-better-edit/src/file-content/loader.js";
 import { regRead } from "../pi-better-edit/src/read.js";
 import { resolveRemoteReadPath, setRemoteOps } from "../pi-better-edit/src/remote-ops.js";
+import { createAstSpanProvider } from "../pi-better-edit/src/read-expansion/ast-provider.js";
+import { primeGrammarForTests, type GrammarManifest } from "../pi-better-edit/src/read-expansion/grammar-cache.js";
 import type { RemoteOps } from "../lib/remote-protocol.js";
 import subagentHerdrFactory from "../subagent-herdr/index.js";
 
@@ -45,7 +48,29 @@ function codedError(message: string, code: string): Error & { code: string } {
 	err.code = code;
 	return err;
 }
-
+/** Undo the single-quote shell quoting `shellQuote` produces (`'` -> `'\''`). */
+function unquoteShellSingle(input: string): string {
+	let out = "";
+	let i = 0;
+	while (i < input.length) {
+		const ch = input[i]!;
+		if (ch === "'") {
+			i += 1;
+			while (i < input.length && input[i] !== "'") {
+				out += input[i]!;
+				i += 1;
+			}
+			i += 1; // closing quote
+		} else if (ch === "\\" && input[i + 1] === "'") {
+			out += "'";
+			i += 2;
+		} else {
+			out += ch;
+			i += 1;
+		}
+	}
+	return out;
+}
 /** In-memory POSIX tree behind a fake `RemoteOps`: stat/exec(realpath)/readFile only. */
 class FakeRemote {
 	readonly files = new Map<string, Buffer>();
@@ -107,7 +132,7 @@ class FakeRemote {
 					return { exitCode: 0, signal: null, timedOut: false, aborted: false, pid: 1, stdoutBytes: HOME.length };
 				}
 				if (req.command.startsWith("realpath -- ")) {
-					const target = req.command.slice("realpath -- ".length).trim().replace(/^'|'$/g, "");
+					const target = unquoteShellSingle(req.command.slice("realpath -- ".length).trim());
 					const canonical = self.exists(target) ? self.follow(target) : undefined;
 					if (canonical === undefined) {
 						return { exitCode: 1, signal: null, timedOut: false, aborted: false, pid: 1, stdoutBytes: 0 };
@@ -191,8 +216,8 @@ function skill(name: string, filePath: string): RemoteResourceSkill {
 	};
 }
 
-function snapshotStub(): RemoteResourceProvider {
-	const snapshot: RemoteResourceSnapshot = {
+function baseSnapshot(): RemoteResourceSnapshot {
+	return {
 		key: makeRemoteResourceSnapshotKey("remote", "devbox", LIVE_CWD),
 		cwd: LIVE_CWD,
 		skills: [
@@ -208,6 +233,9 @@ function snapshotStub(): RemoteResourceProvider {
 		remoteAllowedRoots: [LIVE_CWD, "/srv/b/.pi/skills"],
 		remoteAllowedFiles: [],
 	};
+}
+
+function providerFor(snapshot: RemoteResourceSnapshot): RemoteResourceProvider {
 	const provider: RemoteResourceProvider = {
 		prepare: async () => snapshot,
 		current: () => snapshot,
@@ -220,6 +248,10 @@ function snapshotStub(): RemoteResourceProvider {
 		registerGlobalResourceRoot: () => undefined,
 	};
 	return provider;
+}
+
+function snapshotStub(): RemoteResourceProvider {
+	return providerFor(baseSnapshot());
 }
 
 interface Harness {
@@ -264,7 +296,9 @@ function isolate(): Harness {
 		.file("/srv/b/.pi/skills/beta/references/shared.md", "B_SHARED")
 		.file("/srv/b/pic.png", PNG_BYTES)
 		.file("/srv/b/stat-target.txt", "stat")
-		.file("/srv/b/notes.md", "B_HOME_NOTES")
+		.file("/srv/b/notes.md", "# B heading\n\nB body\n")
+		.file("/srv/b/o'clock.md", "B_QUOTE")
+		.file("/home/joe/.pi/agent/skills/global/only-global.md", "GLOBAL_ONLY")
 		.file("/srv/above.md", "B_ABOVE_CWD")
 		.file("/etc/passwd", "root:x:0:0:root:/root:/bin/sh")
 		.symlink("/srv/b/escape.md", "/etc/passwd")
@@ -318,9 +352,57 @@ describe("resolveRemoteReadPath", () => {
 		await expect(resolveRemoteReadPath("references/shared.md", LIVE_CWD, "devbox")).rejects.toThrow(/ambiguous/i);
 	});
 
-	test("a reference present only in the global-local skill is not a remote candidate", async () => {
+	test("a file unique to the global-local skill is not found, never a remote candidate", async () => {
 		isolate();
-		await expect(resolveRemoteReadPath("SKILL.md", LIVE_CWD, "devbox")).rejects.toThrow(/ambiguous|not found/i);
+		// `only-global.md` exists only under the global-local skill's baseDir
+		// in the fake tree; a remote candidate would resolve it, so this
+		// must be a plain not-found, not ambiguous and not a hit.
+		await expect(resolveRemoteReadPath("only-global.md", LIVE_CWD, "devbox")).rejects.toThrow(/not found/i);
+		let message = "";
+		try {
+			await resolveRemoteReadPath("only-global.md", LIVE_CWD, "devbox");
+		} catch (err) {
+			message = err instanceof Error ? err.message : String(err);
+		}
+		expect(message).toMatch(/not found/i);
+		expect(message).not.toMatch(/ambiguous/i);
+	});
+
+	test("a wrong-host committed snapshot contributes no skill candidates", async () => {
+		isolate();
+		const wrongHost = { ...baseSnapshot(), key: makeRemoteResourceSnapshotKey("remote", "otherhost", LIVE_CWD) };
+		registerRemoteResourceProvider(providerFor(wrongHost));
+		// Skill-only reference: with the foreign snapshot rejected, the
+		// resolver has no baseDirs and must fail closed.
+		await expect(resolveRemoteReadPath("references/unique.md", LIVE_CWD, "devbox")).rejects.toThrow(/not found/i);
+		// Live-cwd resolution is independent of the snapshot and still works.
+		expect(await resolveRemoteReadPath("README.md", LIVE_CWD, "devbox")).toBe("/srv/b/README.md");
+	});
+
+	test("a stale-cwd committed snapshot contributes no skill candidates", async () => {
+		isolate();
+		const stale = { ...baseSnapshot(), cwd: "/srv/stale", key: makeRemoteResourceSnapshotKey("remote", "devbox", "/srv/stale") };
+		registerRemoteResourceProvider(providerFor(stale));
+		await expect(resolveRemoteReadPath("references/unique.md", LIVE_CWD, "devbox")).rejects.toThrow(/not found/i);
+	});
+
+	test("an error committed snapshot contributes no skill candidates", async () => {
+		isolate();
+		const failed = { ...baseSnapshot(), error: "boom" };
+		registerRemoteResourceProvider(providerFor(failed));
+		await expect(resolveRemoteReadPath("references/unique.md", LIVE_CWD, "devbox")).rejects.toThrow(/not found/i);
+	});
+
+	test("a missing committed snapshot contributes no skill candidates", async () => {
+		isolate();
+		clearRemoteResourceProvider();
+		await expect(resolveRemoteReadPath("references/unique.md", LIVE_CWD, "devbox")).rejects.toThrow(/not found/i);
+	});
+
+	test("a quote-containing path round-trips through remote realpath", async () => {
+		isolate();
+		expect(await resolveRemoteReadPath("o'clock.md", LIVE_CWD, "devbox")).toBe("/srv/b/o'clock.md");
+		expect(await resolveRemoteReadPath("/srv/b/o'clock.md", LIVE_CWD, "devbox")).toBe("/srv/b/o'clock.md");
 	});
 
 	test("@~/ and ~/ expand against the remote home, then must land inside the allowed roots", async () => {
@@ -359,7 +441,163 @@ describe("fileSnap remote stat", () => {
 		expect(snap.snapshotId).toContain("/srv/b/stat-target.txt|42|111|222|4");
 	});
 });
+describe("regRead remote text", () => {
+	function captureRead(options?: unknown): Map<string, { execute: (...args: never[]) => Promise<unknown> }> {
+		const tools = new Map<string, { execute: (...args: never[]) => Promise<unknown> }>();
+		regRead(
+			{
+				on: () => undefined,
+				registerTool: (tool: { name: string; execute: (...args: never[]) => Promise<unknown> }) => {
+					tools.set(tool.name, tool);
+				},
+			} as never,
+			options as never,
+		);
+		return tools;
+	}
 
+	test("remote text read through regRead returns B bytes and never the local A marker", async () => {
+		const { project, fake } = isolate();
+		const tools = captureRead();
+		const tool = tools.get("read")!;
+		const result = (await tool.execute("call-1", { file: "README.md", mode: "verbatim" } as never, undefined as never, undefined as never, { cwd: project } as never)) as {
+			content: Array<{ type: string; text?: string }>;
+		};
+		const text = result.content.map((block) => block.text ?? "").join("\n");
+		expect(text).toContain("B_README");
+		expect(text).not.toContain("A_README");
+		expect(fake.calls).toContain("readFile:/srv/b/README.md");
+	});
+
+	test("remote selection-range note is skipped: span provider is not consulted", async () => {
+		const { project, fake } = isolate();
+		const calls: string[] = [];
+		const stubProvider = {
+			enclosingChain: async (file: string) => {
+				calls.push(file);
+				return { spans: [{ start: 1, end: 3, kind: "section", name: "A marker", source: "md" as const }] };
+			},
+		};
+		const tools = captureRead({ spanProvider: stubProvider } as never);
+		const tool = tools.get("read")!;
+		const result = (await tool.execute("call-1", { file: "notes.md", mode: "verbatim", windows: [{ offset: 1, limit: 1 }] } as never, undefined as never, undefined as never, { cwd: project } as never)) as {
+			content: Array<{ type: string; text?: string }>;
+		};
+		const text = result.content.map((block) => block.text ?? "").join("\n");
+		expect(text).toContain("B heading");
+		expect(text).not.toContain("A marker");
+		expect(calls).toEqual([]);
+		expect(fake.calls).toContain("readFile:/srv/b/notes.md");
+	});
+
+	test("AST outline reads remote bytes through RemoteOps, never local A", async () => {
+		const { root, fake } = isolate();
+		const codePath = join(root, "code.ts");
+		writeFileSync(codePath, "export function fromLocal() {}\n", "utf-8");
+		fake.file(codePath, "export function fromRemote() {}\n");
+		const bytes = new Uint8Array([1, 2, 3, 4]);
+		const manifest: GrammarManifest = {
+			typescript: {
+				language: "typescript",
+				version: "test",
+				url: "https://example.invalid/tree-sitter-typescript.wasm",
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			},
+		};
+		const cacheRoot = join(root, "grammar-cache");
+		primeGrammarForTests("typescript", bytes, { manifest, cacheRoot });
+		const loadGrammar = async (): Promise<{ parse: (source: string) => unknown }> => ({
+			parse: (source: string) => {
+				const name = source.includes("fromRemote") ? "fromRemote" : "fromLocal";
+				const nameNode: Record<string, unknown> = {
+					type: "identifier",
+					text: name,
+					startPosition: { row: 0, column: 7 },
+					endPosition: { row: 0, column: 7 + name.length },
+					hasError: false,
+					namedChildren: [],
+				};
+				const fn: Record<string, unknown> = {
+					type: "function_declaration",
+					startPosition: { row: 0, column: 0 },
+					endPosition: { row: 0, column: 30 },
+					hasError: false,
+					namedChildren: [],
+					childForFieldName: (field: string) => (field === "name" ? nameNode : null),
+				};
+				const rootNode: Record<string, unknown> = {
+					type: "program",
+					startPosition: { row: 0, column: 0 },
+					endPosition: { row: 0, column: 0 },
+					hasError: false,
+					namedChildren: [fn],
+				};
+				fn.parent = rootNode;
+				return { rootNode };
+			},
+		});
+		const provider = createAstSpanProvider({ loadGrammar: loadGrammar as never, manifest, cacheRoot });
+		const symbols = await provider.outline(codePath);
+		expect(symbols).toEqual([{ name: "fromRemote", kind: "function", line: 1 }]);
+		expect(fake.calls).toContain(`readFile:${codePath}`);
+	});
+});
+
+describe("down-tunnel: no local fallback", () => {
+	test("resolver throws when the tunnel is down", async () => {
+		isolate();
+		setRemoteOps(undefined);
+		await expect(resolveRemoteReadPath("README.md", LIVE_CWD, "devbox")).rejects.toThrow();
+	});
+
+	test("fileSnap throws when the tunnel is down", async () => {
+		isolate();
+		setRemoteOps(undefined);
+		await expect(fileSnap("/srv/b/stat-target.txt")).rejects.toThrow();
+	});
+
+	async function captureTool() {
+		const tools = new Map<string, { execute: (...args: never[]) => Promise<unknown> }>();
+		regRead({
+			on: () => undefined,
+			registerTool: (tool: { name: string; execute: (...args: never[]) => Promise<unknown> }) => {
+				tools.set(tool.name, tool);
+			},
+		} as never);
+		return tools.get("read")!;
+	}
+
+	test("image read through regRead throws when the tunnel is down", async () => {
+		const { project } = isolate();
+		setRemoteOps(undefined);
+		const tool = await captureTool();
+		await expect(
+			tool.execute("call-1", { file: "/srv/b/pic.png", mode: "verbatim" } as never, undefined as never, undefined as never, { cwd: project } as never),
+		).rejects.toThrow();
+	});
+
+	test("text read through regRead throws when the tunnel is down and serves no local A bytes", async () => {
+		const { project } = isolate();
+		setRemoteOps(undefined);
+		const tool = await captureTool();
+		await expect(
+			tool.execute("call-1", { file: "README.md", mode: "verbatim" } as never, undefined as never, undefined as never, { cwd: project } as never),
+		).rejects.toThrow();
+	});
+});
+
+describe("hasProjectEnforcementFiles remote guard", () => {
+	test("returns false without probing local A in remote mode", () => {
+		const { project } = isolate();
+		const dir = join(project, ".pi", "agent", "enforcements");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "demo.ts"), "export {};", "utf-8");
+		process.env.PI_REMOTE_ENV = "devbox";
+		expect(hasProjectEnforcementFiles(project)).toBe(false);
+		delete process.env.PI_REMOTE_ENV;
+		expect(hasProjectEnforcementFiles(project)).toBe(true);
+	});
+});
 describe("read tool image routing", () => {
 	test("remote mode: image reads go through createReadTool with remote operations", async () => {
 		const { project, fake } = isolate();

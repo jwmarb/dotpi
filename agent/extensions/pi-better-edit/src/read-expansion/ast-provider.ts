@@ -24,6 +24,7 @@ import { TYPESCRIPT_DECORATION } from "./typescript-decoration.js";
 import { PYTHON_DECORATION } from "./python-decoration.js";
 import { GO_DECORATION } from "./go-decoration.js";
 import { RUST_DECORATION } from "./rust-decoration.js";
+import { remoteEnabled, remoteReadTextFile } from "../remote-ops.js";
 
 interface LanguageScope {
   readonly decorate: ScopeDecorator;
@@ -239,6 +240,12 @@ function isOffsetWindow(window: SpanWindow): window is OffsetWindow {
 }
 
 async function defaultReadText(path: string): Promise<string | undefined> {
+  // Remote-aware at CALL time, not construction time: a provider built in a
+  // local session that later switches environments must never read a remote
+  // absolute path through local node:fs (host A's bytes). Remote mode goes
+  // through RemoteOps and declines when the tunnel is down; only local mode
+  // reads the local tree.
+  if (remoteEnabled()) return remoteReadTextFile(path);
   try {
     return await readFile(path, "utf-8");
   } catch {
@@ -341,6 +348,10 @@ export function createAstSpanProvider(options: AstSpanProviderOptions = {}): Ast
   };
 
   const prefetch = async (cwd?: string): Promise<void> => {
+    // Remote mode: `cwd` is the local session's cwd (host A), so probing it
+    // with readdirSync would warm grammars from host A only. Skip the local
+    // probe; an on-demand load covers a host-only file's language.
+    if (remoteEnabled() && cwd !== undefined) return;
     const languages =
       cwd === undefined
         ? Object.keys(options.manifest ?? GRAMMAR_MANIFEST)

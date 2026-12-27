@@ -1058,6 +1058,10 @@ export function enforcementRoots(opts: {
 
 /** True when `<cwd>/.pi/agent/enforcements` contains at least one `*.ts` rule file. */
 export function hasProjectEnforcementFiles(cwd: string): boolean {
+	// Remote mode: `<cwd>` is host A's cwd, never the virtual view — probing
+	// it would report host A's enforcement files as if they were the
+	// target's. Fail closed (no project files) without touching local disk.
+	if (isRemoteResourceMode()) return false;
 	const dir = projectEnforcementsDir(cwd);
 	try {
 		return readdirSync(dir, { withFileTypes: true }).some(

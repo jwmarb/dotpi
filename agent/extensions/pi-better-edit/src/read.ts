@@ -394,7 +394,10 @@ async function fullHashesFor(
 export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvider }): void {
   const spanProvider = options?.spanProvider;
   pi.on?.("session_start", (_event, ctx) => {
-    if (ctx.cwd === undefined || resolveSelectionRangeMode(ctx.cwd) === "off") return;
+    // Remote mode: ctx.cwd is host A's cwd — do not let a provider warm
+    // grammars (or any other local probe) from it. The AST provider's
+    // on-demand load covers host-only files.
+    if (ctx.cwd === undefined || remoteEnabled() || resolveSelectionRangeMode(ctx.cwd) === "off") return;
     void spanProvider?.prefetch?.(ctx.cwd);
   });
   const readCallBases = new WeakMap<Component, Component>();
@@ -490,7 +493,7 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
           if (remoteEnabled()) {
             const ops = remoteOps(); // throws loudly when the tunnel is down
             if (ops === undefined) throw new Error("remote read path resolution requires remote operations");
-            targetFile = await resolveRemoteReadPath(request.file, await ops.cwd(), (params as { host?: string }).host);
+            targetFile = await resolveRemoteReadPath(request.file, await ops.cwd(), (params as { host?: string }).host, signal);
           }
           const sessionCtx = ctx as { sessionManager?: { getSessionId(): string } };
           abortIf(signal);
@@ -591,7 +594,14 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
               requested?.length === 1 && requested[0]?.kind === "offset"
                 ? { offset: requested[0].offset, limit: requested[0].limit }
                 : undefined;
+            // Remote mode: skip the selection-range note. The composed span
+            // provider dispatches to markdown/bash/paragraph sub-providers
+            // whose default reader is local node:fs when the provider was
+            // built in a local session, so handing them a remote absolute
+            // path could silently serve host A's bytes. The note is chrome;
+            // outline (AST) is remote-aware in ast-provider.ts instead.
             const noteWanted =
+              !remoteEnabled() &&
               noteMode?.value === "on" &&
               spanProvider !== undefined &&
               plan.windows !== undefined &&

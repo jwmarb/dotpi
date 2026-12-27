@@ -37,7 +37,7 @@ import { Type, type TSchema } from "typebox";
 
 import { hostNames, opsFor, remoteConfig, remoteCwds } from "../../lib/remote-tunnel.js";
 import { LOCAL_ENV, currentEnvHost, envLabel } from "../../lib/remote-env.js";
-import { getRemoteResourceSnapshot } from "../../lib/remote-resource-view.js";
+import { getRemoteResourceSnapshot, isRemoteResourceSnapshotFor, type RemoteResourceSnapshot } from "../../lib/remote-resource-view.js";
 import type { RemoteOps } from "../../lib/remote-protocol.js";
 
 let injected: RemoteOps | undefined;
@@ -138,17 +138,58 @@ function shellQuote(p: string): string {
   return `'${p.replace(/'/g, `'\\''`)}'`;
 }
 
-async function execText(ops: RemoteOps, command: string, cwd: string): Promise<string> {
+async function execText(ops: RemoteOps, command: string, cwd: string, signal?: AbortSignal): Promise<string> {
   const chunks: string[] = [];
-  const result = await ops.exec({ command, cwd, onData: (b: Buffer) => chunks.push(b.toString("utf8")) });
+  const result = await ops.exec({
+    command,
+    cwd,
+    ...(signal !== undefined ? { signal } : {}),
+    onData: (b: Buffer) => chunks.push(b.toString("utf8")),
+  });
   if (result.exitCode !== 0) {
     throw new Error(`remote exec failed (exit ${result.exitCode}): ${command}`);
   }
   return chunks.join("");
 }
 
-async function remoteHome(ops: RemoteOps, liveCwd: string): Promise<string> {
-  const home = normPosix((await execText(ops, `printf '%s' "$HOME"`, liveCwd)).trim());
+/**
+ * The committed snapshot for exactly `ops.host` at `liveCwd`, fail-closed
+ * (mirroring `committedSnapshotFor` in lib/remote-config.ts): a missing or
+ * throwing provider, an error snapshot, or a snapshot whose host/cwd/key
+ * does not match commits nothing — callers see no skill candidates and no
+ * snapshot roots, never a stale or foreign host's discovery.
+ */
+function committedSnapshot(ops: RemoteOps, liveCwd: string): RemoteResourceSnapshot | undefined {
+  try {
+    const snapshot = getRemoteResourceSnapshot();
+    if (!snapshot || snapshot.error) return undefined;
+    if (!isRemoteResourceSnapshotFor(snapshot, ops.host, liveCwd)) return undefined;
+    return snapshot;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read one file as UTF-8 through the ambient host's tunnel, or `undefined`
+ * (a provider decline) when remote mode has no usable ops. Never a local
+ * read: span providers use this in remote mode so a remote absolute path
+ * cannot silently serve host A's bytes. Returns `undefined` locally too —
+ * callers fall back to the local read only when `remoteEnabled()` is false.
+ */
+export async function remoteReadTextFile(path: string): Promise<string | undefined> {
+  if (!remoteEnabled()) return undefined;
+  try {
+    const ops = remoteOps();
+    if (ops === undefined) return undefined;
+    return (await ops.readFile(path)).toString("utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function remoteHome(ops: RemoteOps, liveCwd: string, signal?: AbortSignal): Promise<string> {
+  const home = normPosix((await execText(ops, `printf '%s' "$HOME"`, liveCwd, signal)).trim());
   if (!path.posix.isAbsolute(home)) {
     throw new Error(`remote home is not an absolute path: ${JSON.stringify(home)}`);
   }
@@ -156,8 +197,8 @@ async function remoteHome(ops: RemoteOps, liveCwd: string): Promise<string> {
 }
 
 /** Remote `realpath --` (the resource-view provider's canonicalization), parsed from one line. */
-async function realpathRemote(ops: RemoteOps, liveCwd: string, p: string): Promise<string> {
-  const output = await execText(ops, `realpath -- ${shellQuote(p)}`, liveCwd);
+async function realpathRemote(ops: RemoteOps, liveCwd: string, p: string, signal?: AbortSignal): Promise<string> {
+  const output = await execText(ops, `realpath -- ${shellQuote(p)}`, liveCwd, signal);
   const canonical = output.split(/\r?\n/).find((line) => line.trim() !== "")?.trim() ?? "";
   if (!path.posix.isAbsolute(canonical)) {
     throw new Error(`remote realpath returned a non-absolute path for ${JSON.stringify(p)}: ${JSON.stringify(output)}`);
@@ -183,8 +224,9 @@ async function canonicalizeRemote(
   target: string,
   bases: readonly string[],
   label: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const canonical = await realpathRemote(ops, liveCwd, target);
+  const canonical = await realpathRemote(ops, liveCwd, target, signal);
   if (!bases.some((base) => isWithinPosix(base, canonical))) {
     throw new Error(
       `${label}: canonical path ${JSON.stringify(canonical)} for ${JSON.stringify(target)} escapes the live cwd and committed snapshot roots`,
@@ -207,7 +249,7 @@ async function canonicalizeRemote(
  * inside the live cwd or a committed snapshot root, so a symlink that points
  * out of the virtual view fails before any byte is read.
  */
-export async function resolveRemoteReadPath(file: string, cwd: string, host?: string): Promise<string> {
+export async function resolveRemoteReadPath(file: string, cwd: string, host?: string, signal?: AbortSignal): Promise<string> {
   return withHost(host ?? activeHost(), async () => {
     if (file.includes("\0")) throw new Error(`read path contains a null byte: ${JSON.stringify(file)}`);
     const ops = remoteOps();
@@ -219,25 +261,25 @@ export async function resolveRemoteReadPath(file: string, cwd: string, host?: st
     }
     const liveCwd = normPosix(cwd);
     const label = `remote host ${JSON.stringify(ops.host)}: read path ${JSON.stringify(file)}`;
-    const snapshot = getRemoteResourceSnapshot();
+    const snapshot = committedSnapshot(ops, liveCwd);
     const allowedRoots = (snapshot?.remoteAllowedRoots ?? []).map(normPosix).filter((root) => path.posix.isAbsolute(root));
     const bases = [liveCwd, ...allowedRoots];
     const rest = file.startsWith("@") ? file.slice(1) : file;
     if (rest === "") throw new Error(`${label} is empty after stripping the '@' prefix`);
     if (rest === "~" || rest.startsWith("~/")) {
-      const home = await remoteHome(ops, liveCwd);
+      const home = await remoteHome(ops, liveCwd, signal);
       const target = rest === "~" ? home : joinPosix(home, rest.slice(2));
       if (!(await existsRemote(ops, target))) throw new Error(`${label} not found: ${JSON.stringify(target)}`);
-      return canonicalizeRemote(ops, liveCwd, target, bases, label);
+      return canonicalizeRemote(ops, liveCwd, target, bases, label, signal);
     }
     if (path.posix.isAbsolute(rest)) {
       const target = normPosix(rest);
       if (!(await existsRemote(ops, target))) throw new Error(`${label} not found: ${JSON.stringify(target)}`);
-      return canonicalizeRemote(ops, liveCwd, target, bases, label);
+      return canonicalizeRemote(ops, liveCwd, target, bases, label, signal);
     }
     const liveCandidate = joinPosix(liveCwd, rest);
     if (isWithinPosix(liveCwd, liveCandidate) && (await existsRemote(ops, liveCandidate))) {
-      return canonicalizeRemote(ops, liveCwd, liveCandidate, bases, label);
+      return canonicalizeRemote(ops, liveCwd, liveCandidate, bases, label, signal);
     }
     const candidateBaseDirs = [
       ...new Set(
@@ -256,7 +298,7 @@ export async function resolveRemoteReadPath(file: string, cwd: string, host?: st
       throw new Error(`${label} is ambiguous: it exists under ${hits.length} discovered skill baseDirs (${hits.join(", ")})`);
     }
     if (hits.length === 1) {
-      return canonicalizeRemote(ops, liveCwd, hits[0]!, [...bases, ...candidateBaseDirs], label);
+      return canonicalizeRemote(ops, liveCwd, hits[0]!, [...bases, ...candidateBaseDirs], label, signal);
     }
     throw new Error(`${label} not found under the live cwd or any discovered skill baseDir`);
   });
