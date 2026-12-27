@@ -216,7 +216,7 @@ export type ChildDoneOutcome =
   | { kind: "no-session-file" }
   | { kind: "write-failed"; sessionFile: string }
   /** Refused: no visible answer precedes this call. Carries what to tell the model. */
-  | { kind: "no-answer"; guidance: string; attemptsLeft?: number }
+  | { kind: "no-answer"; guidance: string; attemptsLeft?: number; refusalKind?: "answer-refusal" | "card-refusal" }
   | { kind: "completed"; sessionFile: string };
 
 export { visibleTextOf };
@@ -476,6 +476,8 @@ export function cardDoneRefusal(
     `Card ${card}: ${clause}`,
     ``,
     `This refusal counts against the same ${max}-refusal budget as a missing answer (${left} left after this one).`,
+    ``,
+    `Settle the list first, then call \`subagent_done\` again.`,
   ].join("\n");
 }
 
@@ -493,7 +495,7 @@ function cardRefusalClause(
   const clause = accounting.empty
     ? `Your first action is a \`todo\` \`add\` of one item per step of card ${card}: build the list before any other work, and finish every item before you close the run.`
     : cardOpenClause(card, accounting.open);
-  return `\n\nCard ${card}: ${clause} This refusal counts against the same ${max}-refusal budget as a missing answer (${left} left after this one).`;
+  return `\n\nCard ${card}: ${clause} This refusal counts against the same ${max}-refusal budget as a missing answer (${left} left after this one). Ending your turn now does not complete your run while this list is unsettled — settle it, then call \`subagent_done\` again.`;
 }
 /**
  * How many times a card child may ask the orchestrator for guidance about its
@@ -614,9 +616,12 @@ export const MAX_REFUSED_COMPLETIONS = 2;
  *
  * The remedy is a visible answer and a clean turn end, not another
  * `subagent_done` call: ending the turn with the answer visible completes
- * the run, and the parent recovers that answer after the refusal.
+ * the run for a non-card child, and the parent recovers that answer after
+ * the refusal. For a card child with an unsettled list it does not — the
+ * turn end is nudged back, so the child settles the list and calls
+ * `subagent_done` again instead of relying on the clean end.
  */
-export function answerGuidance(requiresResult: boolean, attemptsLeft: number): string {
+export function answerGuidance(requiresResult: boolean, attemptsLeft: number, cardId?: string): string {
   const shape = requiresResult
     ? "a single `<result>…</result>` element containing your complete write-up"
     : "your complete answer";
@@ -627,7 +632,9 @@ export function answerGuidance(requiresResult: boolean, attemptsLeft: number): s
     `It must NOT be in your reasoning (the orchestrator never sees that) and NOT in a tool argument`,
     `(\`subagent_done\` takes no arguments and discards anything passed to it).`,
     ``,
-    `Then write that visible answer and END YOUR TURN. A clean turn end with a visible answer completes your run — no second \`subagent_done\` call is needed.`,
+    cardId !== undefined
+      ? `Then END YOUR TURN with that answer visible. A clean turn end completes a non-card run with a visible answer — but while kanban card ${cardId} is unsettled it does not complete this run, so settle the list and call \`subagent_done\` again.`
+      : `Then END YOUR TURN. A clean turn end with a visible answer completes your run — no second \`subagent_done\` call is needed.`,
     attemptsLeft > 0
       ? `If you call it without an answer again, it will be refused ${attemptsLeft} more time(s) and then allowed through — at which point the orchestrator receives nothing.`
       : `This is your last refusal: the next call will be allowed through even without an answer, and the orchestrator will receive nothing.`,
@@ -852,17 +859,27 @@ export function createChildDoneHandshake(
       // the answer guidance's opening ("no answer") and closing ("receives
       // nothing") are both lies in that case, and an instruction to re-emit the
       // answer would strand the report the model already wrote.
+      const cardOnly = answered && cardBlocking && card !== undefined && acct !== undefined;
       const guidance =
         answered && cardBlocking && card !== undefined && acct
           ? cardDoneRefusal(card, acct, left, MAX_REFUSED_COMPLETIONS)
-          : answerGuidance(requiresResultBlock(answer.systemPrompt), left) +
+          : answerGuidance(
+              requiresResultBlock(answer.systemPrompt),
+              left,
+              cardBlocking && card !== undefined ? card : undefined,
+            ) +
             (cardBlocking && card !== undefined && acct
               ? cardRefusalClause(card, acct, left, MAX_REFUSED_COMPLETIONS)
               : "");
+      // A card-only refusal carries no `attemptsLeft`: the parent keys its
+      // post-refusal widening on `kind: "answer-refusal"` plus this count,
+      // and a card-only refusal must never widen past a qualifying answer.
+      // Its budget count still rides in the guidance text itself.
       return {
         kind: "no-answer",
         guidance,
-        attemptsLeft: left,
+        ...(cardOnly ? {} : { attemptsLeft: left }),
+        refusalKind: cardOnly ? ("card-refusal" as const) : ("answer-refusal" as const),
       };
     }
 
@@ -1622,7 +1639,13 @@ export default function (pi: ExtensionAPI) {
             // not as a result to acknowledge and move on from.
             isError: true,
             content: [{ type: "text", text: outcome.guidance }],
-            details: outcome.attemptsLeft !== undefined ? { attemptsLeft: outcome.attemptsLeft } : {},
+            details:
+              outcome.refusalKind !== undefined
+                ? {
+                    kind: outcome.refusalKind,
+                    ...(outcome.attemptsLeft !== undefined ? { attemptsLeft: outcome.attemptsLeft } : {}),
+                  }
+                : {},
           };
         case "completed":
           return {

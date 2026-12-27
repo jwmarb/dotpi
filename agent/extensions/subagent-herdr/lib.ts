@@ -770,11 +770,16 @@ export interface RunResult {
  * Text *after* a successful done call is still excluded: the model frequently emits one
  * short closing remark ("Done.") that would otherwise shadow the real answer.
  * The one exception is an explicit answer refusal: when the matching
- * `subagent_done` tool result is a failure carrying a finite numeric
- * `details.attemptsLeft`, the last assistant message after that refusal becomes
- * the boundary, because the child was told to write its answer and end its
- * turn instead of calling the tool again. A pending-spawn or paused refusal
- * carries no `attemptsLeft`, so it never widens the boundary.
+ * `subagent_done` tool result is a failure whose `details.kind` keys the refusal
+ * as `kind: "answer-refusal"` and carry a finite numeric
+ * `details.attemptsLeft`, and no qualifying answer already sits at or
+ * before the done call, the last *salvageable* assistant message after
+ * that refusal becomes the boundary, because the child was told to write
+ * its answer and end its turn instead of calling the tool again. A
+ * card-only refusal (`kind: "card-refusal"`, and no `attemptsLeft`) and
+ * the pending-spawn / paused refusals (no `attemptsLeft`, no kind) never
+ * widen the boundary, so a short closing remark after them cannot shadow
+ * the answer the child already wrote.
  * When the child finished by ending its turn cleanly there is no tool call, and
  * the search simply starts at the final message.
  *
@@ -814,7 +819,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
       toolName?: string;
       toolCallId?: string;
       isError?: boolean;
-      details?: { attemptsLeft?: unknown };
+      details?: { kind?: unknown; attemptsLeft?: unknown };
     };
   }
   const parsed: Entry[] = [];
@@ -879,13 +884,25 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
 
   // The answer boundary for every backward search below. Normally `doneIdx`,
   // but an explicit answer refusal — the matching failed `subagent_done`
-  // tool result, keyed by `doneCall.id`, with a finite numeric
-  // `details.attemptsLeft` — moves it to the last assistant entry after that
-  // refusal, so an answer written on the refused turn is still recoverable.
-  // `doneMessage` and the done-argument salvage stay keyed to the original
-  // `doneCall` at `doneIdx`; only the search boundary moves.
+  // tool result, keyed by `doneCall.id`, with `details.kind` of
+  // `"answer-refusal"` and a finite numeric `details.attemptsLeft` — moves
+  // it to the last salvageable assistant entry after that refusal, so an
+  // answer written on the refused turn is still recoverable without letting
+  // a trailing short remark shadow it. Widening is skipped entirely when a
+  // qualifying answer already sits at or before `doneIdx`: that is exactly
+  // the card-only shape (the answer exists, only the list blocks), where
+  // the pre-done answer must win. `doneMessage` and the done-argument
+  // salvage stay keyed to the original `doneCall` at `doneIdx`; only the
+  // search boundary moves.
   let answerBoundaryIdx = doneIdx;
-  if (doneIdx >= 0 && doneCall?.id) {
+  const hasQualifyingAtOrBeforeDone = (() => {
+    for (let i = 0; i <= doneIdx; i++) {
+      const m = parsed[i].message;
+      if (m?.role === "assistant" && qualifiesAsAnswer(visibleTextOf(m), systemPrompt)) return true;
+    }
+    return false;
+  })();
+  if (doneIdx >= 0 && doneCall?.id && !hasQualifyingAtOrBeforeDone) {
     for (let i = doneIdx + 1; i < parsed.length; i++) {
       const m = parsed[i].message;
       if (
@@ -893,13 +910,15 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
         m.toolName !== DONE_TOOL_NAME ||
         m.toolCallId !== doneCall.id ||
         m.isError !== true ||
+        m.details?.kind !== "answer-refusal" ||
         typeof m.details?.attemptsLeft !== "number" ||
         !Number.isFinite(m.details.attemptsLeft)
       ) {
         continue;
       }
       for (let j = parsed.length - 1; j > i; j--) {
-        if (parsed[j].message?.role === "assistant") {
+        const after = parsed[j].message;
+        if (after?.role === "assistant" && qualifiesAsSalvage(visibleTextOf(after), systemPrompt)) {
           answerBoundaryIdx = j;
           break;
         }
