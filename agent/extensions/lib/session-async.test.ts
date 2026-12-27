@@ -355,7 +355,6 @@ describe("probeSessionAsync", () => {
     resetSessionAsyncForTesting();
     expect(ca.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
     expect(ca.readTotal).toBe(4);
-    expect(ca.readTotal).toBe(4);
   });
 
   test("invalidation forces rediscovery inside the discovery window even with no cached entry", () => {

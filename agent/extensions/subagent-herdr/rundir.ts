@@ -673,12 +673,29 @@ export function listRunCandidateDirs(
  * metadata read claims an id: a first-base directory with missing
  * or corrupt `meta.json` does not shadow a valid second-base
  * record for the same run id.
+ *
+ * A listing error on one base is contained per base: records
+ * already gathered are kept and later bases are still read, so a
+ * broken base (ENOTDIR, EACCES, ...) neither throws nor hides a
+ * valid base behind it. Callers such as `loadRegistry` run at
+ * module load with no guard, so this scan must not throw on a
+ * bad base. Strict propagation stays in `listRunCandidateDirs`,
+ * which the session-async probe calls directly so an enumeration
+ * failure there fails open instead of looking empty.
  */
 export function listRunCandidates(bases: readonly string[]): { rec: RunRecord; dir: string }[] {
 	const out: { rec: RunRecord; dir: string }[] = [];
 	const seen = new Set<string>();
 	for (const base of bases) {
-		for (const { runId, dir } of listRunCandidateDirs([base])) {
+		let dirs: Array<{ runId: string; dir: string }>;
+		try {
+			dirs = listRunCandidateDirs([base]);
+		} catch {
+			// Contain the listing error to this base: keep what
+			// earlier bases gathered and still read later bases.
+			continue;
+		}
+		for (const { runId, dir } of dirs) {
 			if (seen.has(runId)) continue;
 			const rec = readRunRecordFromDisk(dirname(dir), runId);
 			if (!rec) continue;

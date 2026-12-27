@@ -674,16 +674,47 @@ describe("listRunCandidates", () => {
     ]);
   });
 
-  test("a listing error other than a missing base is explicit, not silently empty", () => {
+  test("a listing error other than a missing base is contained per base, not thrown", () => {
     const fileBase = mkdtempSync(join(tmpdir(), "rundir-scan-"));
     const filePath = join(fileBase, "sub-eeee");
     writeFileSync(filePath, "{}");
-    // ENOTDIR: a plain file where a runs dir should be.
-    expect(() => listRunCandidates([filePath])).toThrow();
+    const valid = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWith(valid, "sub-a111");
+    // ENOTDIR: a plain file where a runs dir should be. `listRunCandidates`
+    // contains the error per base — records already gathered are kept and a
+    // later valid base is still read — so a broken base cannot make the
+    // module-load `loadRegistry` scan throw or hide a valid base behind it.
+    expect(listRunCandidates([filePath])).toEqual([]);
+    expect(listRunCandidates([valid, filePath]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
+    expect(listRunCandidates([filePath, valid]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
+    // The strict half stays strict: `listRunCandidateDirs` is what the
+    // session-async probe enumerates, and its non-ENOENT errors must still
+    // propagate so the probe can fail open instead of treating a broken
+    // base as empty.
     expect(() => listRunCandidateDirs([filePath])).toThrow();
     // ENOENT: a missing base is still "nothing to enumerate".
     expect(listRunCandidates([join(fileBase, "missing")])).toEqual([]);
     expect(listRunCandidateDirs([join(fileBase, "missing")])).toEqual([]);
+  });
+
+  test("duplicate ids in both bases keep the first base's record", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    // Same id in both bases, distinguishable by the record's agent: the
+    // first base wins, and a second-base-only id still comes through.
+    const writeWithAgent = (base: string, runId: string, agent: string) => {
+      const dir = join(base, runId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "meta.json"), JSON.stringify(record({ runId, agent }), null, 2));
+    };
+    writeWithAgent(first, "sub-a111", "first");
+    writeWithAgent(second, "sub-a111", "second");
+    writeWithAgent(second, "sub-b222", "second");
+    const found = listRunCandidates([first, second]);
+    expect(found.map((c) => [c.rec.runId, c.dir, c.rec.agent] as const).sort()).toEqual([
+      ["sub-a111", join(first, "sub-a111"), "first"],
+      ["sub-b222", join(second, "sub-b222"), "second"],
+    ]);
   });
 });
 

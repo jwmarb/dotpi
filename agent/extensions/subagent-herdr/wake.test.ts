@@ -80,6 +80,7 @@ import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
 import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, readRunRecordFromDisk, runsDir, type RunRecord } from "./rundir.js";
 import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
+import * as realSessionAsync from "../lib/session-async.js";
 import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
@@ -173,6 +174,17 @@ test("the prompt-readiness mock preserves real named exports for sibling suites"
 // when `lifecycle.cancel(rec)` is dispatched first. This transparent wrapper
 // records the *call itself*, in the same timeline as the abort signal, so a
 // test can prove dispatch order rather than completion order.
+// Invalidation spy for `session-async`: `saveMeta`, launch begin, and
+// launch end all call `invalidateSessionAsyncRun`, so a post-spawn probe
+// alone cannot prove `saveMeta`'s invalidation ran. `inSaveMeta` is set
+// by the lifecycle mock below around every `effects.saveMeta` call, so
+// the session-async mock can tag which invalidation came from `saveMeta`
+// itself. Delegates to the real module whenever `enabled` is false.
+const sessionAsyncInvalidationState = {
+  enabled: false,
+  inSaveMeta: false,
+  calls: [] as Array<{ runId: string; viaSaveMeta: boolean }>,
+};
 const lifecycleState = {
   order: [] as string[],
 };
@@ -184,7 +196,19 @@ const realRunLifecycleExports = { ...realRunLifecycle };
 mock.module("./run-lifecycle.js", () => ({
   ...realRunLifecycleExports,
   createRunLifecycle: (effects: RunLifecycleEffects): RunLifecycle => {
-    const lifecycle = realRunLifecycleExports.createRunLifecycle(effects);
+    // Tag every `effects.saveMeta` call so the session-async invalidation
+    // spy can tell a `saveMeta`-driven invalidation from begin/end's.
+    const lifecycle = realRunLifecycleExports.createRunLifecycle({
+      ...effects,
+      saveMeta: (rec: RunRecord) => {
+        sessionAsyncInvalidationState.inSaveMeta = true;
+        try {
+          effects.saveMeta(rec);
+        } finally {
+          sessionAsyncInvalidationState.inSaveMeta = false;
+        }
+      },
+    });
     return {
       ...lifecycle,
       cancel: (rec: RunRecord) => {
@@ -192,6 +216,22 @@ mock.module("./run-lifecycle.js", () => ({
         return lifecycle.cancel(rec);
       },
     };
+  },
+}));
+// Invalidation spy (see `sessionAsyncInvalidationState` above): snapshot
+// the real exports before registering, as with the mocks above, so the
+// factory delegating to them cannot recurse into itself.
+const realSessionAsyncExports = { ...realSessionAsync };
+mock.module("../lib/session-async.js", () => ({
+  ...realSessionAsyncExports,
+  invalidateSessionAsyncRun: (runId: string) => {
+    if (sessionAsyncInvalidationState.enabled) {
+      sessionAsyncInvalidationState.calls.push({
+        runId,
+        viaSaveMeta: sessionAsyncInvalidationState.inSaveMeta,
+      });
+    }
+    return realSessionAsyncExports.invalidateSessionAsyncRun(runId);
   },
 }));
 // ---------------------------------------------------------------------------
@@ -2025,9 +2065,13 @@ describe("root session ownership (public spawn path)", () => {
       const now = Date.now();
       // Prime the probe cache with an empty enumeration, so the
       // post-spawn probe is inside the discovery window: only an
-      // invalidation (begin/end/saveMeta) can force rediscovery.
+      // invalidation can force rediscovery. The spy is armed only
+      // for the spawn below, so the calls it records are the
+      // spawn's own begin / saveMeta / end invalidations.
       resetSessionAsyncForTesting();
       expect(probeSessionAsync(SESSION, { runsDir: dir, now })).toEqual({ pending: false, count: 0 });
+      sessionAsyncInvalidationState.enabled = true;
+      sessionAsyncInvalidationState.calls = [];
       // Drive a real spawnRun failure: startAgent refuses, so
       // launchRegisteredRun marks the record failed via saveMeta.
       herdrState.startAgent = async () => ({ ok: false, error: null });
@@ -2041,6 +2085,18 @@ describe("root session ownership (public spawn path)", () => {
       const meta = readMeta(runId);
       expect(meta.status).toBe("failed");
       expect(meta.rootSessionId).toBe(SESSION);
+      // Require `saveMeta`'s invalidation itself, not just the
+      // overlay's: begin and end invalidate too, and either alone
+      // would make the probe below rediscover the failed record,
+      // so the probe alone cannot catch a deleted `saveMeta`
+      // invalidation. The spawn must invalidate exactly three
+      // times for this run — begin, then `saveMeta` (tagged by
+      // the lifecycle mock), then end — in that order.
+      expect(sessionAsyncInvalidationState.calls).toEqual([
+        { runId, viaSaveMeta: false },
+        { runId, viaSaveMeta: true },
+        { runId, viaSaveMeta: false },
+      ]);
       // Immediate probe at the same `now`: no overlay may survive
       // the finally, and the failed record must be re-read (not a
       // stale running classification, and not skipped discovery).
@@ -2057,6 +2113,8 @@ describe("root session ownership (public spawn path)", () => {
       expect(reads.get(runId)).toBe(1);
       stub.getShutdownHandler()();
     } finally {
+      sessionAsyncInvalidationState.enabled = false;
+      sessionAsyncInvalidationState.calls = [];
       herdrState.startAgent = realStart;
       restoreOwnershipEnv(saved);
     }
