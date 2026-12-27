@@ -5971,4 +5971,43 @@ describe("run-hold parent orchestration (Task 4)", () => {
     }
   });
 
+  test("message to an owned stale-key reply-wait with another live reply-wait refuses key-rotated without cancelling the run", async () => {
+    const { oldPublicKey, previous } = restartKeypair();
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv" },
+      ]);
+      const currentPublicKey = processReplyKeyPair().publicKey;
+      expect(currentPublicKey).not.toBe(oldPublicKey);
+      const prompts: Array<{ paneId: string; text: string }> = [];
+      const closed: string[] = [];
+      herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.push({ paneId, text }); return { ok: true, error: null }; };
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      const stub = stubPi();
+      factory(stub.pi);
+      // One stale (rotated) reply-wait and one fresh reply-wait for this
+      // same process: the stale hold must still refuse the message, but
+      // cancelling the whole run would kill the wait that can be answered.
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [
+        replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", oldPublicKey),
+        replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "", currentPublicKey),
+      ] });
+      const metaBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8");
+      const holdBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8");
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-2222"], text: "root answer" }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("key-rotated");
+      expect(out.content[0]!.text).not.toContain("this run was cancelled");
+      expect(out.content[0]!.text).not.toContain("will be retried");
+      expect(out.details["sub-2222"]).toMatchObject({ delivered: false, error: "key-rotated", status: "running" });
+      expect(prompts).toEqual([]);
+      expect(closed).toEqual([]);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+      expect(readFileSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"), "utf-8")).toBe(holdBefore);
+      expect(readMeta(dir, "sub-2222").status).toBe("running");
+      stub.getShutdownHandler()();
+    } finally {
+      restoreKeypair(previous);
+    }
+  });
+
 });
