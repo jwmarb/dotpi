@@ -533,6 +533,13 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   // Read off disk through `dirFor` (adoption-aware), which is why it is an
   // effect — the lifecycle must not learn to read run dirs itself.
   isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
+  // The fifth input to the completion predicate: a run with an active
+  // `run-hold.json` entry is waiting on its owner, so a clean waiting-turn
+  // answer is not completion. Same predicate as the evidence reader's
+  // `isHeld` above (any entry counts, including one past its `timeoutAt`;
+  // expiry-driven cancellation is Task 4's wiring), read off disk through
+  // `dirFor` (adoption-aware).
+  isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
 });
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1443,14 @@ export default function (pi: ExtensionAPI): void {
     }),
     spawnHealthCheck: spawnHealthCheckRun,
     extractRunResult: (rec) => extractRunResult(dirFor(rec.runId), rec.runId),
+    // The foreign stale-running `done` verdict's five `completionSignal`
+    // inputs, bound to the same disk reads as the lifecycle and evidence
+    // reader above.
+    hasExitSidecar: (rec) => hasExitSidecar(dirFor(rec.runId), rec.runId),
+    hasPendingSpawns: (rec) => pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0,
+    isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
+    isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
+    inferredFromClause: evidence.inferredFromClause,
     renderer: briefing,
   });
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;

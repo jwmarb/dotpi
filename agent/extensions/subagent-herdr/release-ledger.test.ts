@@ -78,6 +78,14 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
   const doneThrows = new Set<string>();
   /** Run ids whose direct `extractRunResult` throws (a degraded release). */
   const extractThrows = new Set<string>();
+  /** Run ids whose `.exit` sidecar is on disk (foreign `done` verdict input). */
+  const sidecars = new Set<string>();
+  /** Run ids with unfinished spawns of their own (foreign `done` verdict input). */
+  const pendingSpawns = new Set<string>();
+  /** Run ids paused by a broken enforcement rule (foreign `done` verdict input). */
+  const pausedRuns = new Set<string>();
+  /** Run ids with an active `run-hold.json` entry (foreign `done` verdict input). */
+  const heldRuns = new Set<string>();
   const sweeps: string[][] = [];
   let now = NOW;
   let spawnSeq = 0;
@@ -101,12 +109,14 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
       r.status = to;
       r.finishedAt = now;
       // Record the lifecycle's settlement effects the way the production
-      // lifecycle performs them for a `done` transition: persist first,
-      // then close the pane. Without this the `close`/`save` counts below
-      // would be vacuous for the owned path.
+      // lifecycle performs them: persist first, and close the pane only on
+      // `done` — `finishFailed` never closes, because herdr destroys the
+      // scrollback with the pane and a failure nobody can read is a
+      // diagnosis nobody can do. Without this the `close`/`save` counts
+      // below would be vacuous (or wrong) for the owned path.
       log.push(`save ${r.runId} ${to}`);
-      log.push(`close ${r.paneId}`);
-      return { run: r, from: "running", to, cause: "completion-signal", at: now };
+      if (to === "done") log.push(`close ${r.paneId}`);
+      return { run: r, from: "running", to, cause: to === "done" ? "completion-signal" : "pane-gone", at: now };
     }
     if (r.status === "failed" && revives.has(r.runId)) {
       revives.delete(r.runId);
@@ -172,11 +182,11 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
       },
     },
     renderer: {
-      done: async (r, result) => {
+      done: async (r, result, note) => {
         log.push(`render ${r.runId}`);
         if (doneThrows.has(r.runId)) throw new Error(`render ${r.runId} failed`);
         const head = r.agent === "healthcheck" ? `health check of ${r.healthCheckOf} ` : "";
-        return `=== ${r.runId} ${head}${result?.answered ? result.text : "(no final answer in transcript)"}`;
+        return `=== ${r.runId} ${head}${note ? `\n${note}\n` : ""}${result?.answered ? result.text : "(no final answer in transcript)"}`;
       },
       degraded: async (r) => {
         log.push(`degraded ${r.runId}`);
@@ -193,6 +203,16 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
       if (extractThrows.has(r.runId)) throw new Error("unreadable");
       return results.get(r.runId) ?? NO_ANSWER;
     },
+    // The five inputs to the foreign stale-running `done` verdict, keyed
+    // on run id by the sets below. Default: none of them hold.
+    hasExitSidecar: (r) => sidecars.has(r.runId),
+    hasPendingSpawns: (r) => pendingSpawns.has(r.runId),
+    isEnforcementPaused: (r) => pausedRuns.has(r.runId),
+    isHeld: (r) => heldRuns.has(r.runId),
+    inferredFromClause: (from) =>
+      from === "sidecar"
+        ? "the .exit sidecar is on disk, not settled by this pane"
+        : "final answer in transcript, not settled by this pane",
   };
 
   const ledger = createReleaseLedger(deps);
@@ -206,6 +226,10 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     finishes,
     revives,
     doneThrows,
+    sidecars,
+    pendingSpawns,
+    pausedRuns,
+    heldRuns,
     extractThrows,
     sweeps,
     get now() {
@@ -667,6 +691,37 @@ describe("release ledger: compose-failure fallback", () => {
     expect(w.ledger.briefedRunIds.has("hc-1013")).toBe(false);
     expect(w.ledger.briefedRunIds.has("sub-1013")).toBe(false);
   });
+
+  test("compose-failure fallback does not release a foreign target of an owned health check", async () => {
+    // The owned check passes the first ownership gate, so only the target
+    // gate can stop this: the target is terminal but foreign-owned.
+    const w = world([
+      rec({ runId: "sub-1014", agent: "advisor", ownerPane: FOREIGN, status: "failed", finishedAt: NOW }),
+      rec({ runId: "hc-1014", agent: "healthcheck", healthCheckOf: "sub-1014", status: "failed", finishedAt: NOW }),
+    ]);
+    w.doneThrows.add("hc-1014");
+    const text = await w.deliver(done("hc-1014", "healthcheck"));
+    expect(text).toBe("FALLBACK fresh=[hc-1014] swept=[] released=[]");
+    expect(w.ledger.briefedRunIds.has("hc-1014")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("sub-1014")).toBe(false);
+  });
+
+  test("compose-failure fallback does not name an unregistered target of a foreign health check", async () => {
+    // The unregistered path is reachable only past the owned-check gate:
+    // a foreign check's unregistered target must not leak into `released`,
+    // because there is no record whose ownership could be checked.
+    const w = world([
+      rec({ runId: "sub-1015", status: "running" }),
+      rec({ runId: "hc-1015", agent: "healthcheck", healthCheckOf: "sub-1015", status: "failed", finishedAt: NOW }),
+      rec({ runId: "hc-1016", agent: "healthcheck", ownerPane: FOREIGN, healthCheckOf: "sub-0000", status: "failed", finishedAt: NOW }),
+    ]);
+    w.doneThrows.add("hc-1015");
+    const text = await w.deliver(done("hc-1015", "healthcheck"), done("hc-1016", "healthcheck"));
+    expect(text).toBe("FALLBACK fresh=[hc-1015,hc-1016] swept=[] released=[]");
+    expect(w.ledger.briefedRunIds.has("hc-1015")).toBe(true);
+    expect(w.ledger.briefedRunIds.has("hc-1016")).toBe(false);
+    expect(w.ledger.briefedRunIds.has("sub-1015")).toBe(false);
+  });
 });
 
 describe("release ledger: liveness tick", () => {
@@ -880,18 +935,105 @@ describe("release ledger: ownership", () => {
     expect(w.count("spawn")).toBe(0);
     expect(w.count("save")).toBe(0);
     expect(w.count("close")).toBe(0);
+    // A clean answer is completion evidence, so it is briefed — and the
+    // block carries the inferred/completed label under its (still
+    // `running`) header, exactly as the `subagent_tasks` display arms do.
+    expect(text).toContain("completed (final answer in transcript, not settled by this pane)");
+    expect(text).not.toContain("completed (the .exit sidecar is on disk, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9333")).toBe(true);
     // Display-only: the cached status is not settled by this pane.
     expect(w.find("sub-9333").status).toBe("running");
+  });
+
+  test("a foreign stale-running done with a sidecar briefs even a salvaged answer, labelled from the sidecar", async () => {
+    const w = world([rec({ runId: "sub-9338", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9338", {
+      found: true,
+      answered: true,
+      text: "salvaged final answer",
+      salvagedFrom: "earlier-message",
+      sessionFile: "s.jsonl",
+    });
+    w.sidecars.add("sub-9338");
+    const text = await w.deliver(done("sub-9338", "advisor"));
+    expect(text).toContain("salvaged final answer");
+    expect(text).toContain("completed (the .exit sidecar is on disk, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9338")).toBe(true);
+    expect(w.find("sub-9338").status).toBe("running");
+  });
+
+  test("a foreign stale-running salvaged answer is not briefed, so a clean correction arrives", async () => {
+    const w = world([rec({ runId: "sub-9339", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9339", {
+      found: true,
+      answered: true,
+      text: "salvaged foreign answer",
+      salvagedFrom: "earlier-message",
+      sessionFile: "s.jsonl",
+    });
+    const first = await w.deliver(done("sub-9339", "advisor"));
+    expect(first).toContain("salvaged foreign answer");
+    expect(first).not.toContain("completed (");
+    expect(w.ledger.briefedRunIds.has("sub-9339")).toBe(false);
+    w.results.set("sub-9339", answer("clean foreign answer"));
+    const second = await w.deliver(done("sub-9339", "advisor"));
+    expect(second).toContain("clean foreign answer");
+    expect(second).toContain("completed (final answer in transcript, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9339")).toBe(true);
+  });
+
+  test("a foreign stale-running held answer is not briefed until the hold releases", async () => {
+    const w = world([rec({ runId: "sub-9340", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9340", answer("held foreign answer"));
+    w.heldRuns.add("sub-9340");
+    const first = await w.deliver(done("sub-9340", "advisor"));
+    expect(first).toContain("held foreign answer");
+    expect(first).not.toContain("completed (");
+    expect(w.ledger.briefedRunIds.has("sub-9340")).toBe(false);
+    w.heldRuns.delete("sub-9340");
+    const second = await w.deliver(done("sub-9340", "advisor"));
+    expect(second).toContain("completed (final answer in transcript, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9340")).toBe(true);
+  });
+
+  test("a foreign stale-running answer with pending spawns is not briefed until they finish", async () => {
+    const w = world([rec({ runId: "sub-9341", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9341", answer("pending foreign answer"));
+    w.pendingSpawns.add("sub-9341");
+    const first = await w.deliver(done("sub-9341", "advisor"));
+    expect(first).toContain("pending foreign answer");
+    expect(first).not.toContain("completed (");
+    expect(w.ledger.briefedRunIds.has("sub-9341")).toBe(false);
+    w.pendingSpawns.delete("sub-9341");
+    const second = await w.deliver(done("sub-9341", "advisor"));
+    expect(second).toContain("completed (final answer in transcript, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9341")).toBe(true);
+  });
+
+  test("a foreign stale-running paused answer is not briefed until the pause lifts", async () => {
+    const w = world([rec({ runId: "sub-9342", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    w.results.set("sub-9342", answer("paused foreign answer"));
+    w.pausedRuns.add("sub-9342");
+    const first = await w.deliver(done("sub-9342", "advisor"));
+    expect(first).toContain("paused foreign answer");
+    expect(first).not.toContain("completed (");
+    expect(w.ledger.briefedRunIds.has("sub-9342")).toBe(false);
+    w.pausedRuns.delete("sub-9342");
+    const second = await w.deliver(done("sub-9342", "advisor"));
+    expect(second).toContain("completed (final answer in transcript, not settled by this pane)");
+    expect(w.ledger.briefedRunIds.has("sub-9342")).toBe(true);
   });
 
   test("a foreign stale-running no-answer done is not briefed, so a correction arrives", async () => {
     const w = world([rec({ runId: "sub-9334", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
     const first = await w.deliver(done("sub-9334", "advisor"));
     expect(first).toContain("(no final answer in transcript)");
+    expect(first).not.toContain("completed (");
     expect(w.ledger.briefedRunIds.has("sub-9334")).toBe(false);
     w.results.set("sub-9334", answer("late foreign answer"));
     const second = await w.deliver(done("sub-9334", "advisor"));
     expect(second).toContain("late foreign answer");
+    expect(second).toContain("completed (final answer in transcript, not settled by this pane)");
     expect(w.ledger.briefedRunIds.has("sub-9334")).toBe(true);
   });
 
@@ -953,6 +1095,17 @@ describe("release ledger: ownership", () => {
     expect(w.count("spawn")).toBe(0);
     expect(w.find("sub-9338").status).toBe("done");
     expect(w.find("sub-9339").status).toBe("running");
+  });
+
+  test("the recording lifecycle saves a failed transition but does not close its pane", async () => {
+    const w = world([rec({ runId: "sub-9343", status: "running" })]);
+    w.finishes.set("sub-9343", "failed");
+    w.results.set("sub-9343", answer("failed but answered"));
+    const text = await w.deliver(done("sub-9343"));
+    expect(text).toContain("failed but answered");
+    expect(w.find("sub-9343").status).toBe("failed");
+    expect(w.count("save")).toBe(1);
+    expect(w.count("close")).toBe(0);
   });
 
   test("the stranded-release scan re-drives an owned pair, not foreign or legacy pairs", async () => {

@@ -3317,8 +3317,10 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
         expect(text).toContain("sent a mid-run report");
         // The done notice is handled read-only from its result (the grandchild
         // has no transcript here), not from the cached "running" status.
-        expect(text).toContain("=== sub-9331 (reviewer)");
-        expect(text).toContain("(no final answer in transcript)");
+        // No completion evidence, so the header stays `— running` and no
+        // `completed (...)` inference note rides under it.
+        expect(text).toContain("=== sub-9331 (reviewer) — running");
+        expect(text).not.toContain("completed (");
         expect(closed).toEqual([]);
         getShutdownHandler()();
       } finally {
@@ -3716,8 +3718,10 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
         // note (spliced before the block of the notice that verified it —
         // the done), then the done block.
         expect(stub.sent[0].text).toContain("sent a mid-run report");
-        expect(stub.sent[0].text).toContain("=== sub-9331 (reviewer)");
-        expect(stub.sent[0].text).toContain("(no final answer in transcript)");
+        // No transcript, so no completion evidence: the header keeps the
+        // on-disk `running` status and no `completed (...)` note is added.
+        expect(stub.sent[0].text).toContain("=== sub-9331 (reviewer) — running");
+        expect(stub.sent[0].text).not.toContain("completed (");
         // ...and the proof wrote nothing: the parent's meta is byte-identical,
         // the registry holds neither parent nor child, and no pane closed.
         expect(readFileSync(parentMeta, "utf-8")).toBe(metaBefore);
@@ -4048,6 +4052,75 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
       expect(sent[0].text).toContain("predate a restart");
       expect(sent[0].text).toContain("not in my registry");
       expect(sent[0].text).toContain("sub-9332 (reviewer) report");
+      getShutdownHandler()();
+    },
+  );
+
+  test(
+    "a foreign stale-running done notice with a clean answer briefs with a completed note under a running header",
+    async () => {
+      const { factory, dir } = await freshExtensionWithDir([
+        {
+          runId: "sub-f001",
+          agent: "reviewer",
+          answer: "<result>\n## Completed\nforeign clean answer\n</result>",
+          hasSession: true,
+          hasSidecar: false,
+          status: "running",
+          paneId: "w9:pF",
+          ownerPane: "w9:pForeign",
+          systemPrompt: "You review a run. Only what is inside `<result>` reaches the orchestrator.",
+        },
+      ]);
+      const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+      factory(pi);
+
+      getInputHandler()({ text: formatNotice("sub-f001", "reviewer", "done") });
+      await flushWindow();
+
+      expect(sent.length).toBe(1);
+      // The header keeps the on-disk `running` status — this pane never
+      // settled the run — and the inferred completion rides as a note
+      // under it, not as a rewritten header.
+      expect(sent[0].text).toContain(
+        "=== sub-f001 (reviewer) — running […] ===\ncompleted (final answer in transcript, not settled by this pane)",
+      );
+      expect(sent[0].text).toContain("foreign clean answer");
+      expect(sent[0].text).not.toContain("completed (the .exit sidecar is on disk");
+      const meta = JSON.parse(readFileSync(join(dir, "subagent-runs", "sub-f001", "meta.json"), "utf-8")) as Record<string, unknown>;
+      expect(meta.status).toBe("running");
+      getShutdownHandler()();
+    },
+  );
+
+  test(
+    "a foreign stale-running done notice with a sidecar briefs with the sidecar inference note",
+    async () => {
+      const { factory, dir } = await freshExtensionWithDir([
+        {
+          runId: "sub-f002",
+          agent: "reviewer",
+          answer: "foreign sidecar answer",
+          hasSession: true,
+          hasSidecar: true,
+          status: "running",
+          paneId: "w9:pF",
+          ownerPane: "w9:pForeign",
+        },
+      ]);
+      const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+      factory(pi);
+
+      getInputHandler()({ text: formatNotice("sub-f002", "reviewer", "done") });
+      await flushWindow();
+
+      expect(sent.length).toBe(1);
+      expect(sent[0].text).toContain(
+        "=== sub-f002 (reviewer) — running […] ===\ncompleted (the .exit sidecar is on disk, not settled by this pane)",
+      );
+      expect(sent[0].text).toContain("foreign sidecar answer");
+      const meta = JSON.parse(readFileSync(join(dir, "subagent-runs", "sub-f002", "meta.json"), "utf-8")) as Record<string, unknown>;
+      expect(meta.status).toBe("running");
       getShutdownHandler()();
     },
   );
