@@ -65,6 +65,7 @@ import {
 	currentEnv,
 	currentEnvHost,
 	envLabel,
+	envFromConfig,
 	initEnv,
 	publishEnvVar,
 	resolveEnvName,
@@ -913,6 +914,16 @@ export default function (pi: ExtensionAPI): void {
 		return; // inert: zero registrations, zero handlers
 	}
 
+	// Seed the environment at factory load, before any resource reload can
+	// run: when PI_REMOTE_ENV names a known host it must already be in force
+	// when the resource loader bootstraps, so remote mode never starts from a
+	// local-first view. An unset/invalid var leaves the current slot alone
+	// (session_start re-seeds from the var and republishes the same values).
+	if (envFromConfig(cfg, Object.keys(cfg.hosts)) !== LOCAL_ENV) {
+		initEnv(cfg);
+		publishEnvVar();
+	}
+
 	setFooterCwdOverrideProvider(footerCwdOverrideValue);
 	registerBash(pi, cfg);
 	registerWrite(pi, cfg);
@@ -958,11 +969,12 @@ export default function (pi: ExtensionAPI): void {
 		// The active-set rule per environment (step 5c): local restores the saved
 		// search tools, remote prunes them (grep/find are ours and stay).
 		applyActiveSet(pi);
-		void startAll(onState);
+		// preserveReady: a tunnel an early ensureReady already started stays up.
+		void startAll(onState, { preserveReady: true });
 		runSelfCheck(pi, ctx, () => {
 			// A refusal at an earlier check blocked the install; a passing re-check
 			// lifts it, so the tunnels start now.
-			void startAll(onState);
+			void startAll(onState, { preserveReady: true });
 		});
 	});
 
