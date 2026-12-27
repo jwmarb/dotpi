@@ -109,6 +109,15 @@ import {
   runDirBasesOf,
   runsDir,
   systemPromptPath,
+  makeRunHold,
+  parseReplyDirective,
+  readRunHold,
+  removeRunHold,
+  type RunHold,
+  type RunHoldKind,
+  type RunHoldTarget,
+  type ReplyDirective,
+  upsertRunHold,
   visibleTextOf,
 } from "./rundir.js";
 import { agentDir } from "../lib/layout.js";
@@ -209,6 +218,13 @@ export interface ChildDoneEffects {
    * about enforcement rules behave exactly as before.
    */
   pausedRules?: () => readonly EnforcementPausedEntry[];
+
+  /** Read this run's active holds. Absent means "no holds". */
+  readHolds?(runDir: string): readonly RunHold[];
+  /** Upsert a hold in the run's `run-hold.json` marker. `false` on a failed write. */
+  writeHold?(runDir: string, hold: RunHold): boolean;
+  /** Clear only holds of `kind` (and `target` when given), preserving other kinds. */
+  clearHold?(runDir: string, kind: RunHoldKind, target: RunHoldTarget): boolean;
 }
 
 /** Outcome of the `complete` operation. */
@@ -217,15 +233,17 @@ export type ChildDoneOutcome =
   | { kind: "write-failed"; sessionFile: string }
   /** Refused: no visible answer precedes this call. Carries what to tell the model. */
   | { kind: "no-answer"; guidance: string; attemptsLeft?: number }
-  | { kind: "completed"; sessionFile: string };
+  | { kind: "completed"; sessionFile: string }
+  | { kind: "held"; guidance: string; hold: RunHoldKind };
 
 export { visibleTextOf };
 
 /** Outcome of the `report` operation. */
 export type ChildReportOutcome =
   | { kind: "no-run-dir" }
-  | { kind: "recorded-no-parent" }
-  | { kind: "delivered" };
+  | { kind: "recorded-no-parent"; held?: boolean }
+  | { kind: "delivered"; held?: boolean }
+  | { kind: "hold-write-failed"; guidance: string };
 
 // ---------------------------------------------------------------------------
 // The delivery route: the parent first, then the surviving ancestors
@@ -538,6 +556,12 @@ export function askExecute(
         isError: false,
         asksAfter: asks + 1,
       };
+    case "hold-write-failed":
+      return {
+        text: `Error: the ask could not be recorded as a hold: ${outcome.guidance}`,
+        isError: true,
+        asksAfter: asks,
+      };
     default: {
       // Exhaustive by construction: a fourth outcome variant must fail tsc
       // here, not silently ride the "recorded" text and spend budget.
@@ -721,6 +745,104 @@ export function continuationMessage(requiresResult: boolean): string {
   ].join("\n");
 }
 
+/**
+ * The newest complete visible `<result>…</result>` body in `messages`,
+ * or `undefined` when the agent is not the planner or no complete block
+ * exists. Only visible assistant text counts: a plan in reasoning never
+ * reaches the orchestrator. The last complete block in the newest message
+ * carrying one wins, so a revised plan supersedes an earlier draft.
+ */
+function planReviewBody(
+  env: NodeJS.ProcessEnv,
+  messages: readonly MessageLike[],
+): string | undefined {
+  if (env.PI_SUBAGENT_AGENT !== "planner") return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== "assistant") continue;
+    const text = visibleTextOf(m);
+    const matches = [...text.matchAll(/<result>([\s\S]*?)<\/result>/g)];
+    const last = matches[matches.length - 1];
+    if (last) {
+      const body = last[1]?.trim();
+      if (body) return body;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The verified ancestry head, only when it agrees with
+ * `PI_SUBAGENT_PARENT_PANE`. A chain whose head disagrees is ignored, so it
+ * cannot redirect a hold or authorise a reply.
+ */
+function verifiedParentHead(env: NodeJS.ProcessEnv) {
+  const parentPane = env.PI_SUBAGENT_PARENT_PANE;
+  if (!parentPane) return undefined;
+  const head = parseAncestry(env[ANCESTRY_ENV])[0];
+  return head && head.pane === parentPane ? head : undefined;
+}
+
+/** The root's run id (`""`) when the verified chain carries a root entry. */
+function rootTargetRunId(env: NodeJS.ProcessEnv): string | undefined {
+  const head = verifiedParentHead(env);
+  if (!head) return undefined;
+  if (head.runId === "") return ""; // the head itself is the root orchestrator
+  const root = parseAncestry(env[ANCESTRY_ENV]).slice(1).find((e) => e.runId === "" && e.agent === "");
+  return root ? "" : undefined;
+}
+
+/** Build a bounded hold for this child, or `undefined` without an owner pane. */
+function buildHold(
+  env: NodeJS.ProcessEnv,
+  kind: RunHoldKind,
+  target: RunHoldTarget,
+  targetPane: string,
+  targetRunId?: string,
+): RunHold | undefined {
+  const ownerPane = env.HERDR_PANE_ID;
+  if (!ownerPane) return undefined;
+  const input: Omit<RunHold, "timeoutAt"> = { kind, createdAt: Date.now(), ownerPane, target, targetPane };
+  const runId = env.PI_SUBAGENT_RUN_ID;
+  if (runId && RUN_ID_PATTERN.test(runId)) input.ownerRunId = runId;
+  if (targetRunId !== undefined) input.targetRunId = targetRunId;
+  return makeRunHold(input);
+}
+
+/**
+ * Whether `directive` was sent by the identity `target` waits on, judged
+ * from this child's stamped ancestry (the only sender evidence the child
+ * has). A pane alone is not enough when the chain names a run id: a parent
+ * cannot release a root-target wait, and the root cannot release a
+ * parent-target wait.
+ */
+function replySenderAuthorized(
+  env: NodeJS.ProcessEnv,
+  directive: ReplyDirective,
+  target: RunHoldTarget,
+): boolean {
+  const parentPane = env.PI_SUBAGENT_PARENT_PANE;
+  if (!parentPane) return false;
+  const head = verifiedParentHead(env);
+  if (target === "parent") {
+    if (directive.fromPane !== parentPane) return false;
+    return head ? directive.fromRunId === head.runId : true;
+  }
+  // orchestrator: a verified chain must actually name the root.
+  if (head && head.runId === "") {
+    return directive.fromPane === parentPane && directive.fromRunId === "";
+  }
+  if (head) {
+    const root = parseAncestry(env[ANCESTRY_ENV]).slice(1).find((e) => e.runId === "" && e.agent === "");
+    return root !== undefined && directive.fromPane === root.pane && directive.fromRunId === "";
+  }
+  // No verified ancestry: only the root-notice route pane, as a run-less
+  // root, may release an orchestrator-target wait.
+  const route = rootNoticeRoute(env, "report", "");
+  return route !== undefined && directive.fromPane === route.pane && directive.fromRunId === "";
+}
+
+
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
@@ -769,7 +891,7 @@ export function createChildDoneHandshake(
   report(
     message: string,
     runDir: string | undefined,
-    opts?: { directToRoot?: boolean },
+    opts?: { directToRoot?: boolean; to?: RunHoldTarget; wait?: boolean },
   ): ChildReportOutcome;
   onAgentEnd(
     messages: readonly MessageLike[],
@@ -778,6 +900,7 @@ export function createChildDoneHandshake(
     systemPrompt?: string,
     cardTodos?: TodoState,
   ): void;
+  onInput(text: string): { handled: false } | { handled: true; text: string };
 } {
   /** Written at most once: a second sidecar would tell the parent nothing new. */
   let signalled = false;
@@ -791,6 +914,76 @@ export function createChildDoneHandshake(
    * while the bound lasts and no qualifying answer exists yet.
    */
   let continuations = 0;
+  /** The last plan body submitted for review, to suppress duplicate notices. */
+  let lastPlanText: string | undefined;
+
+  function heldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
+    return {
+      kind: "held",
+      hold: "plan-review",
+      guidance:
+        "Your plan has been submitted for orchestrator review and your run is held. Do not call subagent_done again with the same plan and do not close this session: the orchestrator will approve it, request a revision, or time the hold out. Write a revised plan as a new visible <result> block when asked, and end your turn.",
+    };
+  }
+
+  /**
+   * Submit a planner's plan for review, or `undefined` when this run has
+   * no plan to hold. A held plan writes the marker before appending and
+   * notifying, never writes the `.exit` sidecar, and never closes the pane.
+   * Effects without `writeHold` keep the pre-hold behaviour.
+   */
+  function holdPlan(messages: readonly MessageLike[]): ChildDoneOutcome | undefined {
+    const plan = planReviewBody(env, messages);
+    if (plan === undefined) return undefined;
+    if (plan === lastPlanText) return heldOutcome();
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    if (!runDir || !effects.writeHold) return undefined;
+    const route = rootNoticeRoute(env, "report", plan);
+    if (!route) return undefined;
+    const hold = buildHold(env, "plan-review", "orchestrator", route.pane, rootTargetRunId(env));
+    if (!hold) return undefined;
+    let written = false;
+    try {
+      written = effects.writeHold(runDir, hold);
+    } catch {
+      written = false;
+    }
+    if (!written) {
+      return {
+        kind: "held",
+        hold: "plan-review",
+        guidance:
+          "Your plan was found, but the plan-review hold could not be written, so it was not sent for review and your run is not finished. End your turn and resubmit the same plan on the next turn; do not call subagent_done.",
+      };
+    }
+    lastPlanText = plan;
+    try {
+      effects.appendReport(reportsPath(runDir), formatReportLine(plan));
+    } catch {
+      // fall through: delivery still happens
+    }
+    effects.sendNotice(route);
+    return heldOutcome();
+  }
+
+  function onInput(text: string): { handled: false } | { handled: true; text: string } {
+    const directive = parseReplyDirective(text);
+    if (!directive) return { handled: false };
+    const runId = env.PI_SUBAGENT_RUN_ID;
+    if (!runId || directive.targetRunId !== runId) return { handled: false };
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    if (!runDir) return { handled: false };
+    const hold = (effects.readHolds?.(runDir) ?? []).find((h) => h.kind === "reply-wait");
+    if (!hold) return { handled: false };
+    if (!replySenderAuthorized(env, directive, hold.target)) return { handled: false };
+    let cleared = false;
+    try {
+      cleared = effects.clearHold?.(runDir, "reply-wait", hold.target) ?? false;
+    } catch {
+      cleared = false;
+    }
+    return cleared ? { handled: true, text } : { handled: false };
+  }
 
   function complete(
     sessionFile: string | undefined,
@@ -829,6 +1022,10 @@ export function createChildDoneHandshake(
         // `no-answer` is the outcome the tool renders as guidance plus an error
         // flag. This child did answer; it is the guidance text that says so.
         return { kind: "no-answer", guidance: pendingSpawnsGuidance(pending) };
+      }
+      if (answer) {
+        const held = holdPlan(answer.messages);
+        if (held) return held;
       }
     }
 
@@ -887,22 +1084,44 @@ export function createChildDoneHandshake(
   function report(
     message: string,
     runDir: string | undefined,
-    opts?: { directToRoot?: boolean },
+    opts?: { directToRoot?: boolean; to?: RunHoldTarget; wait?: boolean },
   ): ChildReportOutcome {
     if (!runDir) return { kind: "no-run-dir" };
-
+    const target: RunHoldTarget = opts?.to ?? (opts?.directToRoot ? "orchestrator" : "parent");
+    const route = target === "orchestrator"
+      ? rootNoticeRoute(env, "report", message)
+      : noticeRoute(env, "report", message);
+    if (opts?.wait) {
+      // The marker is written before anything is appended or sent, so a
+      // failed write reports loudly and nothing is sent as if held.
+      const head = verifiedParentHead(env);
+      const targetRunId = target === "orchestrator"
+        ? rootTargetRunId(env)
+        : head ? head.runId : undefined;
+      const hold = route && buildHold(env, "reply-wait", target, route.pane, targetRunId);
+      let written = false;
+      if (hold) {
+        try {
+          written = effects.writeHold?.(runDir, hold) ?? false;
+        } catch {
+          written = false;
+        }
+      }
+      if (!written) {
+        return {
+          kind: "hold-write-failed",
+          guidance: "Your reply-wait hold could not be written, so the report was not sent as a waiting report. Resend it without `wait` or retry; do not assume a reply is coming.",
+        };
+      }
+    }
     try {
       effects.appendReport(reportsPath(runDir), formatReportLine(message));
     } catch {
       // fall through: delivery still happens
     }
-
-    const route = opts?.directToRoot
-      ? rootNoticeRoute(env, "report", message)
-      : noticeRoute(env, "report", message);
-    if (!route) return { kind: "recorded-no-parent" };
+    if (!route) return { kind: "recorded-no-parent", ...(opts?.wait ? { held: true } : {}) };
     effects.sendNotice(route);
-    return { kind: "delivered" };
+    return { kind: "delivered", ...(opts?.wait ? { held: true } : {}) };
   }
 
   function onAgentEnd(
@@ -938,6 +1157,9 @@ export function createChildDoneHandshake(
     // is already coming, because a nudge stacked on top of it is noise and the
     // continuation slot is worth more on the run's last turn.
     if (effects.pendingSpawns().length > 0) return;
+    // A planner ending a turn with a complete <result> plan submits it for
+    // review instead of finishing: same hold path as subagent_done, no nudge.
+    if (holdPlan(messages)) return;
 
     // A card child owes the board a settled list: an empty list (never built
     // from the card) and open items are a first-class reason to continue the
@@ -1045,7 +1267,7 @@ export function createChildDoneHandshake(
     effects.closePane(paneId);
   }
 
-  return { complete, report, onAgentEnd };
+  return { complete, report, onAgentEnd, onInput };
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,6 +1666,24 @@ function createNodeEffects(
       const runDir = env.PI_SUBAGENT_RUN_DIR;
       return runDir ? readEnforcementPaused(runDir).paused : [];
     },
+    readHolds(runDir) {
+      return readRunHold(runDir).holds;
+    },
+    writeHold(runDir, hold) {
+      try {
+        upsertRunHold(runDir, hold);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    clearHold(runDir, kind, target) {
+      try {
+        return removeRunHold(runDir, kind, target);
+      } catch {
+        return false;
+      }
+    },
   };
 }
 
@@ -1577,6 +1817,7 @@ export default function (pi: ExtensionAPI) {
       "If your prompt says only what is inside `<result>` reaches the orchestrator, then your visible answer must contain one complete `<result>…</result>` element.",
       "Calling subagent_done without a visible answer is refused and tells you what to fix; it is only refused a bounded number of times, after which the run finishes with nothing to report.",
       "If you cannot complete the task, still say why in a visible message and then call subagent_done: a run that never reports is left to time out, which tells the orchestrator far less than an explanation.",
+      "If you are the planner, a complete visible `<result>` plan is submitted for orchestrator review and held instead of finishing: do not call subagent_done again with the same plan, and end your turn so the approval or revision can arrive."
     ],
     parameters: Type.Object({}),
 
@@ -1620,6 +1861,11 @@ export default function (pi: ExtensionAPI) {
             content: [{ type: "text", text: outcome.guidance }],
             details: outcome.attemptsLeft !== undefined ? { attemptsLeft: outcome.attemptsLeft } : {},
           };
+        case "held":
+          return {
+            content: [{ type: "text", text: outcome.guidance }],
+            details: { hold: outcome.hold },
+          };
         case "completed":
           return {
             content: [{ type: "text", text: "Reported completion; closing this session." }],
@@ -1640,14 +1886,17 @@ export default function (pi: ExtensionAPI) {
       "Use subagent_report for mid-run communication only: a status checkpoint, a blocker you cannot resolve, a decision you need the orchestrator to make, or a finding it should know about before your run ends.",
       "A report does not block your run — keep working after sending one; the orchestrator may reply, and the reply arrives here as a normal message in this session.",
       "Your final answer is your final message, not a report. Never restate your answer in a report.",
+      "By default a report goes to your parent and does not wait. Set `to: \"orchestrator\"` to address the root orchestrator directly, and set `wait: true` only when you need a reply before proceeding: a waiting report records a bounded reply-wait hold, and only an authorised reply from that target releases it.",
     ],
     parameters: Type.Object({
       message: Type.String({ description: "The message to send to the orchestrator" }),
+      to: Type.Optional(Type.Union([Type.Literal("parent"), Type.Literal("orchestrator")], { description: "Who the report is addressed to; defaults to \"parent\"" })),
+      wait: Type.Optional(Type.Boolean({ description: "When true, record a bounded reply-wait hold until an authorised reply from `to` arrives" })),
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const runDir = process.env.PI_SUBAGENT_RUN_DIR;
-      const outcome = handshake.report(params.message, runDir);
+      const outcome = handshake.report(params.message, runDir, { to: params.to, wait: params.wait });
 
       switch (outcome.kind) {
         case "no-run-dir":
@@ -1658,13 +1907,19 @@ export default function (pi: ExtensionAPI) {
         case "recorded-no-parent":
           return {
             content: [
-              { type: "text", text: "Report recorded; no parent pane is known, so the orchestrator will pick it up on its next task check." },
+              { type: "text", text: outcome.held ? "Report recorded as a waiting reply; no parent pane is known, so the orchestrator will pick it up on its next task check." : "Report recorded; no parent pane is known, so the orchestrator will pick it up on its next task check." },
             ],
             details: {},
           };
         case "delivered":
           return {
-            content: [{ type: "text", text: "Report sent to the orchestrator." }],
+            content: [{ type: "text", text: outcome.held ? "Report sent; waiting for an authorised reply before proceeding." : "Report sent to the orchestrator." }],
+            details: {},
+          };
+        case "hold-write-failed":
+          return {
+            isError: true,
+            content: [{ type: "text", text: outcome.guidance }],
             details: {},
           };
       }
@@ -1704,6 +1959,23 @@ export default function (pi: ExtensionAPI) {
       },
     });
   }
+
+  // A reply directive for a reply-wait this run placed: only an
+  // authorised directive is handled here (its hold is cleared and the
+  // original text is steered in so the model sees the reply). Everything
+  // else — plain input, malformed directives, wrong senders — is left
+  // untouched for pi to deliver as ordinary input.
+  pi.on("input", (event) => {
+    const input = handshake.onInput(event.text);
+    if (!input.handled) return { action: "continue" as const };
+    try {
+      pi.sendUserMessage(input.text, { deliverAs: "steer" });
+    } catch {
+      // The hold is already cleared; a lost steer is recoverable on the
+      // next wake, a throw here would take the child down.
+    }
+    return { action: "handled" as const };
+  });
 
   pi.on("agent_end", (event, ctx) => {
     // Same rule as the tool: the branch replay is for card children only.

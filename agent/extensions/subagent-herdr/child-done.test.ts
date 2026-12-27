@@ -42,7 +42,16 @@ import childDone, {
   TOOL_STALL_MS,
   WATCHDOG_TICK_MS,
 } from "./child-done.js";
-import { type EnforcementPausedEntry, formatNotice, runsDir } from "./rundir.js";
+import {
+  type EnforcementPausedEntry,
+  formatNotice,
+  formatReplyDirective,
+  makeRunHold,
+  type RunHold,
+  readRunHold,
+  runsDir,
+  upsertRunHold,
+} from "./rundir.js";
 import { invokeEnforcementReport } from "../lib/enforcements.js";
 import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -127,6 +136,17 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
     // child existed.
     pendingSpawns: () => overrides.pendingSpawns?.() ?? [],
     pausedRules: () => overrides.pausedRules?.() ?? [],
+    // Deliberately unrecorded: like pendingSpawns, reading holds is a
+    // question, not a side effect.
+    readHolds: () => overrides.readHolds?.() ?? [],
+    writeHold(runDir, hold) {
+      calls.push({ name: "writeHold", args: [runDir, hold] });
+      return overrides.writeHold?.(runDir, hold) ?? true;
+    },
+    clearHold(runDir, kind, target) {
+      calls.push({ name: "clearHold", args: [runDir, kind, target] });
+      return overrides.clearHold?.(runDir, kind, target) ?? true;
+    },
   };
 
   return { effects, calls };
@@ -2678,6 +2698,319 @@ describe("default-export wiring: enforcement report hook", () => {
       else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
       if (savedAgent === undefined) delete process.env.PI_SUBAGENT_AGENT;
       else process.env.PI_SUBAGENT_AGENT = savedAgent;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 5: child-side plan review, reply-wait, and reply release
+// ---------------------------------------------------------------------------
+
+const PLANNER_ENV: NodeJS.ProcessEnv = {
+  ...BASE_ENV,
+  PI_SUBAGENT_AGENT: "planner",
+  PI_SUBAGENT_RUN_DIR: "/tmp/run",
+};
+
+function replyWaitHold(target: "orchestrator" | "parent", targetPane: string): RunHold {
+  return makeRunHold({
+    kind: "reply-wait",
+    createdAt: 1_700_000_000_000,
+    ownerPane: "pane-123",
+    target,
+    targetPane,
+  });
+}
+
+describe("child-side plan review", () => {
+  test("planner plan submission holds the run and sends the plan without sidecar or close", () => {
+    const written: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => [],
+      writeHold: (_dir, h) => { written.push(h); return true; },
+      clearHold: () => true,
+    });
+    const env = { ...BASE_ENV, PI_SUBAGENT_AGENT: "planner", PI_SUBAGENT_RUN_DIR: "/tmp/run" };
+    const handshake = createChildDoneHandshake(effects, env);
+    let shutdownCalled = false;
+    const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; }, {
+      messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") {
+      expect(outcome.hold).toBe("plan-review");
+      expect(outcome.guidance.length).toBeGreaterThan(0);
+    }
+    expect(written[0]).toMatchObject({ kind: "plan-review", target: "orchestrator" });
+    expect(written[0]?.targetPane).toBe("parent-pane-456");
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(true);
+    const notice = calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
+    expect(notice.notice).toContain("# Plan");
+    expect(notice.notice).toContain("step one");
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    expect(calls.some((c) => c.name === "closePane")).toBe(false);
+    expect(calls.some((c) => c.name === "appendReport")).toBe(true);
+    expect(calls.findIndex((c) => c.name === "writeHold")).toBeLessThan(calls.findIndex((c) => c.name === "appendReport"));
+    expect(calls.findIndex((c) => c.name === "writeHold")).toBeLessThan(calls.findIndex((c) => c.name === "sendNotice"));
+    expect(shutdownCalled).toBe(false);
+  });
+
+  test("a changed revised plan refreshes the same marker and sends a new notice while an unchanged plan does not duplicate", () => {
+    const written: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    const planA = { messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+    const planB = { messages: [withText("<result>\n# Plan revised\nstep one, then step two\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, planA).kind).toBe("held");
+    expect(written).toHaveLength(1);
+    expect(calls.filter((c) => c.name === "sendNotice")).toHaveLength(1);
+    // Unchanged plan: no duplicate marker write or notice.
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, planA).kind).toBe("held");
+    expect(written).toHaveLength(1);
+    expect(calls.filter((c) => c.name === "sendNotice")).toHaveLength(1);
+    // Revised plan: refreshes the (single, kind-keyed) marker and notifies again.
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, planB).kind).toBe("held");
+    expect(written).toHaveLength(2);
+    expect(written[1]).toMatchObject({ kind: "plan-review", target: "orchestrator" });
+    expect(calls.filter((c) => c.name === "sendNotice")).toHaveLength(2);
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+  });
+
+  test("onAgentEnd with a plan performs the same hold path with no nudge or sidecar", () => {
+    const written: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    let shutdownCalled = false;
+    handshake.onAgentEnd(
+      [withText("<result>\n# Plan\nstep one\n</result>")],
+      "/tmp/s.jsonl",
+      () => { shutdownCalled = true; },
+      RESULT_PROMPT,
+    );
+    expect(written[0]).toMatchObject({ kind: "plan-review", target: "orchestrator" });
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(true);
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    expect(calls.some((c) => c.name === "sendAnswerNudge")).toBe(false);
+    expect(calls.some((c) => c.name === "closePane")).toBe(false);
+    expect(shutdownCalled).toBe(false);
+  });
+
+  test("complete/onAgentEnd while held perform no side effect for the same plan", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    const ctx = { messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, ctx).kind).toBe("held");
+    const afterFirst = calls.length;
+    handshake.onAgentEnd(ctx.messages, "/tmp/s.jsonl", () => {}, RESULT_PROMPT);
+    expect(calls.length).toBe(afterFirst);
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, ctx).kind).toBe("held");
+    expect(calls.length).toBe(afterFirst);
+  });
+
+  test("a non-planner with a result block completes normally", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, {
+      messages: [withText("<result>\nthe report\n</result>", "stop")],
+      systemPrompt: RESULT_PROMPT,
+    }).kind).toBe("completed");
+    expect(calls.some((c) => c.name === "writeHold")).toBe(false);
+  });
+
+  test("a planner without a complete result block does not hold", () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, {
+      messages: [withText("<result>\n# Plan\nstep one", "stop")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("no-answer");
+    expect(calls.some((c) => c.name === "writeHold")).toBe(false);
+  });
+});
+
+describe("child-side reply-wait reports", () => {
+  test('report(..., {to:"orchestrator", wait:true}) upserts a reply-wait targeting the root pane and appends/sends', () => {
+    const written: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const outcome = handshake.report("clarify the scope?", "/tmp/run", { to: "orchestrator", wait: true });
+    expect(outcome.kind).toBe("delivered");
+    if (outcome.kind === "delivered") expect(outcome.held).toBe(true);
+    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "orchestrator", targetPane: "w1:p1" });
+    expect(calls.map((c) => c.name)).toEqual(["writeHold", "appendReport", "sendNotice"]);
+    const route = calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
+    expect(route.pane).toBe("w1:p1");
+  });
+
+  test('report(..., {to:"parent", wait:true}) upserts a reply-wait targeting the parent pane', () => {
+    const written: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const outcome = handshake.report("need a decision", "/tmp/run", { to: "parent", wait: true });
+    expect(outcome.kind).toBe("delivered");
+    if (outcome.kind === "delivered") expect(outcome.held).toBe(true);
+    expect(written[0]).toMatchObject({ kind: "reply-wait", target: "parent", targetPane: "w5:p3", targetRunId: "sub-96ba" });
+    expect(calls.map((c) => c.name)).toEqual(["writeHold", "appendReport", "sendNotice"]);
+  });
+
+  test('to:"orchestrator" without wait creates no marker', () => {
+    const { effects, calls } = makeRecordingEffects();
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    expect(handshake.report("unsolicited note", "/tmp/run", { to: "orchestrator" }).kind).toBe("delivered");
+    expect(calls.some((c) => c.name === "writeHold")).toBe(false);
+    const route = calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
+    expect(route.pane).toBe("w1:p1");
+  });
+
+  test("a hold write failure returns hold-write-failed and sends nothing", () => {
+    const { effects, calls } = makeRecordingEffects({ writeHold: () => false });
+    const handshake = createChildDoneHandshake(effects, { ...ANCESTOR_ENV });
+    const outcome = handshake.report("clarify?", "/tmp/run", { to: "orchestrator", wait: true });
+    expect(outcome.kind).toBe("hold-write-failed");
+    if (outcome.kind === "hold-write-failed") expect(outcome.guidance.length).toBeGreaterThan(0);
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
+    expect(calls.some((c) => c.name === "appendReport")).toBe(false);
+  });
+});
+
+describe("child-side reply release (onInput)", () => {
+  const CHILD_ENV: NodeJS.ProcessEnv = { ...ANCESTOR_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" };
+
+  test("a root-signed directive releases an orchestrator-target hold and returns the original text", () => {
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    const text = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "approved" });
+    expect(handshake.onInput(text)).toEqual({ handled: true, text });
+    expect(calls.filter((c) => c.name === "clearHold")).toEqual([
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator"] },
+    ]);
+  });
+
+  test("a parent-signed directive does not release a root-target hold", () => {
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    const text = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "sub-96ba", fromPane: "w5:p3", text: "from the parent" });
+    expect(handshake.onInput(text)).toEqual({ handled: false });
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+  });
+
+  test("a parent-target hold is released only by the parent-signed directive", () => {
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [replyWaitHold("parent", "w5:p3")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    const rootText = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "root answer" });
+    expect(handshake.onInput(rootText)).toEqual({ handled: false });
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+    const parentText = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "sub-96ba", fromPane: "w5:p3", text: "parent answer" });
+    expect(handshake.onInput(parentText)).toEqual({ handled: true, text: parentText });
+    expect(calls.filter((c) => c.name === "clearHold")).toEqual([
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "parent"] },
+    ]);
+  });
+
+  test("plain and malformed text returns handled:false and clears nothing", () => {
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    for (const text of ["hello", "", "[subagent-reply] {not-json", "[subagent-reply] ordinary", "[subagent-reply]" ]) {
+      expect(handshake.onInput(text)).toEqual({ handled: false });
+    }
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+  });
+
+  test("a directive for another run does not release this run's hold", () => {
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    const text = formatReplyDirective({ targetRunId: "sub-1111", fromRunId: "", fromPane: "w1:p1", text: "for someone else" });
+    expect(handshake.onInput(text)).toEqual({ handled: false });
+    expect(calls.some((c) => c.name === "clearHold")).toBe(false);
+  });
+
+  test("clearing a reply-wait clears only that kind, preserving plan-review", () => {
+    const plan = makeRunHold({ kind: "plan-review", createdAt: 1_700_000_000_000, ownerPane: "pane-123", target: "orchestrator", targetPane: "w1:p1" });
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [plan, replyWaitHold("orchestrator", "w1:p1")] });
+    const handshake = createChildDoneHandshake(effects, { ...CHILD_ENV });
+    const text = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "go ahead" });
+    expect(handshake.onInput(text)).toEqual({ handled: true, text });
+    expect(calls.filter((c) => c.name === "clearHold")).toEqual([
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator"] },
+    ]);
+  });
+});
+
+describe("default-export wiring: reply input and report schema", () => {
+  test("an authorized directive steers the original text and clears the on-disk reply-wait", () => {
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    const tools = new Map<string, any>();
+    const steered: Array<[string, unknown]> = [];
+    const pi = {
+      registerTool(tool: any) { tools.set(tool.name, tool); },
+      on(event: string, handler: (...args: any[]) => any) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      sendUserMessage(text: string, opts: unknown) { steered.push([text, opts]); },
+    } as unknown as ExtensionAPI;
+    const saved = {
+      runDir: process.env.PI_SUBAGENT_RUN_DIR,
+      runId: process.env.PI_SUBAGENT_RUN_ID,
+      agent: process.env.PI_SUBAGENT_AGENT,
+      parentPane: process.env.PI_SUBAGENT_PARENT_PANE,
+      ancestry: process.env.PI_SUBAGENT_ANCESTRY,
+      herdrPane: process.env.HERDR_PANE_ID,
+      herdrEnv: process.env.HERDR_ENV,
+      card: process.env.PI_KANBAN_CARD,
+    };
+    const runDir = mkdtempSync(join(tmpdir(), "child-done-input-"));
+    upsertRunHold(runDir, makeRunHold({
+      kind: "reply-wait", createdAt: Date.now(), ownerPane: "pane-123", ownerRunId: "sub-9331",
+      target: "orchestrator", targetPane: "w1:p1", targetRunId: "",
+    }));
+    process.env.PI_SUBAGENT_RUN_DIR = runDir;
+    process.env.PI_SUBAGENT_RUN_ID = "sub-9331";
+    process.env.PI_SUBAGENT_AGENT = "advisor";
+    process.env.PI_SUBAGENT_PARENT_PANE = "w5:p3";
+    process.env.PI_SUBAGENT_ANCESTRY = "w5:p3|sub-96ba|worker;w1:p1||";
+    process.env.HERDR_PANE_ID = "pane-123";
+    process.env.HERDR_ENV = "1";
+    delete process.env.PI_KANBAN_CARD;
+    try {
+      childDone(pi);
+      const reportSchema = tools.get("subagent_report")?.parameters?.properties ?? {};
+      expect(Object.keys(reportSchema)).toContain("to");
+      expect(Object.keys(reportSchema)).toContain("wait");
+      const inputHandler = handlers.get("input")?.[0];
+      expect(typeof inputHandler).toBe("function");
+      // Unauthorized (parent-signed) input is left to pi as ordinary input.
+      const parentText = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "sub-96ba", fromPane: "w5:p3", text: "wrong sender" });
+      expect(inputHandler({ text: parentText })).toEqual({ action: "continue" });
+      expect(steered).toHaveLength(0);
+      expect(readRunHold(runDir).holds).toHaveLength(1);
+      // Authorized (root-signed) input steers the original text and clears the hold.
+      const rootText = formatReplyDirective({ targetRunId: "sub-9331", fromRunId: "", fromPane: "w1:p1", text: "root answer" });
+      expect(inputHandler({ text: rootText })).toEqual({ action: "handled" });
+      expect(steered).toEqual([[rootText, { deliverAs: "steer" }]]);
+      expect(readRunHold(runDir).holds).toEqual([]);
+    } finally {
+      for (const h of handlers.get("session_shutdown") ?? []) h();
+      const restore = (key: string, value: string | undefined) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };
+      restore("PI_SUBAGENT_RUN_DIR", saved.runDir);
+      restore("PI_SUBAGENT_RUN_ID", saved.runId);
+      restore("PI_SUBAGENT_AGENT", saved.agent);
+      restore("PI_SUBAGENT_PARENT_PANE", saved.parentPane);
+      restore("PI_SUBAGENT_ANCESTRY", saved.ancestry);
+      restore("HERDR_PANE_ID", saved.herdrPane);
+      restore("HERDR_ENV", saved.herdrEnv);
+      restore("PI_KANBAN_CARD", saved.card);
     }
   });
 });
