@@ -222,7 +222,11 @@ export interface RunLifecycle {
   /**
    * Reconcile running records and examine revival candidates, in input order,
    * {@link SWEEP_CONCURRENCY} at a time; one bad record never aborts the sweep.
-   * `exclude` suppresses both.
+   * `exclude` suppresses both. With `sidecarOnly`, a `running` record is a
+   * candidate only when its `.exit` sidecar is proven present: a missing
+   * sidecar — or a `hasSidecar`/`runDirOf` throw, which proves no sidecar —
+   * skips only that record, never the sweep. Revival candidates are examined
+   * either way.
    */
   sweep(recs: readonly RunRecord[], opts?: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }): Promise<SweepResult>;
   /** Record a launch that never started; throws on a non-running record. */
@@ -501,7 +505,18 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     const candidates = recs.filter((rec) => {
       if (exclude.has(rec.runId)) return false;
       if (rec.status === "running") {
-        if (opts?.sidecarOnly && !effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId)) return false;
+        if (opts?.sidecarOnly) {
+          let proven: boolean;
+          try {
+            proven = effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId);
+          } catch {
+            // This check runs before the per-record try/catch below, so a
+            // throwing effect must be contained here: a throw proves no
+            // sidecar, and only this candidate is skipped.
+            return false;
+          }
+          if (!proven) return false;
+        }
         return true;
       }
       return revivable(rec, now);
