@@ -1895,6 +1895,175 @@ describe("run ownership (cross-process sweep)", () => {
     },
   );
 });
+describe("root session ownership (public spawn path)", () => {
+  const ROOT_SESSION_ENV = "PI_SUBAGENT_ROOT_SESSION_ID";
+  const captureOwnershipEnv = () => ({
+    root: process.env[ROOT_SESSION_ENV],
+    runId: process.env.PI_SUBAGENT_RUN_ID,
+  });
+  const restoreOwnershipEnv = (saved: { root: string | undefined; runId: string | undefined }) => {
+    if (saved.root === undefined) delete process.env[ROOT_SESSION_ENV];
+    else process.env[ROOT_SESSION_ENV] = saved.root;
+    if (saved.runId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+    else process.env.PI_SUBAGENT_RUN_ID = saved.runId;
+  };
+  const readMeta = (runId: string) =>
+    JSON.parse(readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "subagent-runs", runId, "meta.json"), "utf-8")) as Record<string, unknown>;
+
+  test("herdr stamps direct, nested, and health-check records and child env without replacing nested root", async () => {
+    // Direct: a root process stamps its current session id on the record
+    // and forwards it to the child pane.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "root-direct-1";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBe("root-direct-1");
+        expect(readMeta(out.details.task).rootSessionId).toBe("root-direct-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Nested: a child process keeps the inherited root; its own run id
+    // must not replace it on the record or in the grandchild's env.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        process.env.PI_SUBAGENT_RUN_ID = "sub-child1";
+        process.env[ROOT_SESSION_ENV] = "root-nested-1";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBe("root-nested-1");
+        expect(readMeta(out.details.task).rootSessionId).toBe("root-nested-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Health check: a system-spawned check stamps the same root.
+    {
+      const saved = captureOwnershipEnv();
+      const seenEnvs: Array<Record<string, string> | undefined> = [];
+      const realCreate = herdrState.createChildPane;
+      const realProbe = herdrState.probeAgent;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnvs.push(env);
+        return realCreate(cwd, label, env);
+      };
+      herdrState.probeAgent = async () => live("working");
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "root-health-1";
+        const createExtension = await freshExtension([
+          { runId: "sub-eeee", agent: "explorer", hasSession: false, hasSidecar: false, paneId: "w9:pT" },
+        ]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        stub.getInputHandler()({
+          text: formatNotice("sub-eeee", "explorer", "stalled", "phase=tool elapsedMs=600000 tool=bash"),
+        });
+        await flushWindow();
+        expect(seenEnvs.length).toBeGreaterThan(0);
+        expect(seenEnvs[0]?.[ROOT_SESSION_ENV]).toBe("root-health-1");
+        const tasks = await listTasks(stub as any);
+        const hcs = tasks.filter((t) => t.agent === "healthcheck" && t.status === "running");
+        expect(hcs.length).toBe(1);
+        expect(readMeta(hcs[0].task).rootSessionId).toBe("root-health-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        herdrState.probeAgent = realProbe;
+        restoreOwnershipEnv(saved);
+      }
+    }
+  });
+
+  test("legacy records and malformed inherited ids remain absent", async () => {
+    // Legacy: no root id in the process env, so no stamp anywhere.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        delete process.env[ROOT_SESSION_ENV];
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBeUndefined();
+        expect("rootSessionId" in readMeta(out.details.task)).toBe(false);
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Malformed inherited id: a value pi would never mint stamps nothing,
+    // for a root process and for a nested one alike.
+    for (const nested of [false, true]) {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        if (nested) process.env.PI_SUBAGENT_RUN_ID = "sub-child1";
+        else delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "bad id!";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBeUndefined();
+        expect("rootSessionId" in readMeta(out.details.task)).toBe(false);
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+  });
+});
 describe("foreign running records answered from completion evidence (display-only)", () => {
   // The bug, reproduced on live tool output (2026-10-30): `subagent_tasks`
   // `status`/`result` answered "still running [not probed: …]" for a run that

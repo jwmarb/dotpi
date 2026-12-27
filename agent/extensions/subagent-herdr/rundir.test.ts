@@ -558,6 +558,46 @@ describe("RunRecord.projectDir round-trip", () => {
   });
 });
 
+describe("RunRecord.rootSessionId round-trip", () => {
+  /** A runs dir holding one run dir whose meta.json is `meta` verbatim. */
+  const runsDirWith = (runId: string, meta: unknown): string => {
+    const runsDir = mkdtempSync(join(tmpdir(), "rundir-rootsession-"));
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, "meta.json"), typeof meta === "string" ? meta : JSON.stringify(meta, null, 2));
+    return runsDir;
+  };
+
+  test("rootSessionId round-trips through meta.json", () => {
+    const runsDir = runsDirWith("sub-ea11", record({ runId: "sub-ea11", rootSessionId: "root-aaa" }));
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea11");
+    expect(loaded).toBeDefined();
+    expect(loaded?.rootSessionId).toBe("root-aaa");
+  });
+
+  test("legacy records load without rootSessionId", () => {
+    // The field is simply absent from the JSON — the pre-change shape.
+    const meta = { ...record({ runId: "sub-ea12" }) };
+    expect("rootSessionId" in meta).toBe(false);
+    const runsDir = runsDirWith("sub-ea12", meta);
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea12");
+    expect(loaded).toBeDefined();
+    expect(loaded?.rootSessionId).toBeUndefined();
+  });
+
+  test("a non-string rootSessionId is not record-fatal", () => {
+    // A planted value widens through the reader like any other field; the
+    // guarded read sites (buildChildEnv) treat a non-string as absent.
+    const runsDir = runsDirWith(
+      "sub-ea13",
+      record({ runId: "sub-ea13", rootSessionId: 42 } as unknown as Partial<RunRecord> & { runId: string }),
+    );
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea13");
+    expect(loaded).toBeDefined();
+    expect(loaded?.runId).toBe("sub-ea13");
+  });
+});
+
 describe("runDirBasesOf", () => {
   // One base is the production shape now that a persona switch is gone; the
   // second is kept for a future caller that adopts another process's runs dir.

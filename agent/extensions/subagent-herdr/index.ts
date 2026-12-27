@@ -174,6 +174,7 @@ import {
 } from "../lib/enforcements.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { rootSessionIdForProcess, syncRootSessionForSessionStart } from "../lib/session-identity.js";
 import {
   ancestorLabel,
   hasExitSidecar,
@@ -641,6 +642,7 @@ export async function launchAttempt(
   launcher: Launcher = realLauncher,
   fallbackChain: readonly string[],
   signal?: AbortSignal,
+  rootSessionId?: string,
 ): Promise<AttemptOutcome> {
   // The child's pane env: its run identity, and — the key to child →
   // orchestrator messaging — this orchestrator's own pane id, which herdr
@@ -657,6 +659,7 @@ export async function launchAttempt(
     fallbackChain,
     rec.card,
     childAncestry(process.env),
+    rootSessionId,
   );
   const label = `${agent.name} ${rec.runId}`;
   const pane = await launcher.createChildPane(rec.cwd, label, env);
@@ -824,7 +827,7 @@ export async function launchAttempt(
  * transcript and burned tokens; re-running it is a decision for the caller,
  * not a reflex here.
  */
-async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoots): Promise<SpawnOutcome> {
+async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoots, fallbackSessionId?: string): Promise<SpawnOutcome> {
   // This process's ancestry, written by whoever spawned us. Drives both the
   // cycle check and `callable_by`, and is the one input here a model cannot
   // influence.
@@ -862,6 +865,7 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
     lineage,
   );
   if (!admission.ok) return { ok: false, error: admission.error };
+  const rootSessionId = rootSessionIdForProcess(process.env, fallbackSessionId);
   const { agent, chain } = admission;
 
   const runId = makeRunId();
@@ -913,6 +917,11 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
       : {}),
     // The card this run does, when the parent passed one (see SpawnParams).
     ...(params.card !== undefined ? { card: params.card } : {}),
+    // The root session that owns this run's async work: process-stamped
+    // identity, never a model-supplied parameter. `fallbackSessionId` is
+    // the caller's current session id when it has one (the tool path);
+    // nested processes ignore it and keep the inherited root.
+    ...(rootSessionId !== undefined ? { rootSessionId } : {}),
   };
   const dir = dirFor(runId);
   mkdirSync(dir, { recursive: true });
@@ -927,7 +936,7 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   launchingAbortControllers.set(rec.runId, launchAbort);
   runs.set(rec.runId, rec);
   try {
-    return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal);
+    return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal, rootSessionId);
   } finally {
     launchingRunIds.delete(rec.runId);
     launchingAbortControllers.delete(rec.runId);
@@ -952,6 +961,7 @@ async function launchRegisteredRun(
   task: string,
   chain: readonly string[],
   signal?: AbortSignal,
+  rootSessionId?: string,
 ): Promise<SpawnOutcome> {
   // A closure, not an inline comparison: TypeScript keeps `rec.status`
   // narrowed across awaits, and the cancel that changes it happens elsewhere.
@@ -1032,7 +1042,7 @@ async function launchRegisteredRun(
   // so an unservable chain fails at the first request, after the prompt is in.
   let attempt: AttemptOutcome;
   try {
-    attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal);
+    attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal, rootSessionId);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const paneId =
@@ -1241,6 +1251,21 @@ export default function (pi: ExtensionAPI): void {
   // here, once per fresh parent session. A fleet child skips it: its cwd is the
   // parent's admission cwd and the parent already saw the notice.
   pi.on("session_start", async (event, ctx) => {
+    // Root session identity first, before the child early return: nested
+    // processes sync too (retaining or re-stamping the inherited root).
+    // Guarded so a legacy test context without a session manager cannot
+    // break session start; an unusable session id leaves the env alone.
+    try {
+      syncRootSessionForSessionStart({
+        env: process.env,
+        reason: event.reason,
+        sessionId: typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : undefined,
+        sessionFile: typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : undefined,
+        previousSessionFile: event.previousSessionFile,
+      });
+    } catch {
+      // Session identity never breaks a session start.
+    }
     // pi re-decides project trust on EVERY reason, so the frozen snapshot of
     // the trust gate's second half re-probes with it (factory scope above).
     trustSnapshot.reset();
@@ -1325,6 +1350,13 @@ export default function (pi: ExtensionAPI): void {
           details: { ok: false },
         };
       }
+      let fallbackSessionId: string | undefined;
+      try {
+        fallbackSessionId = ctx.sessionManager?.getSessionId();
+      } catch {
+        // A legacy test context without a session manager: env identity only.
+        fallbackSessionId = undefined;
+      }
       const out = await spawnRun(
         { agent, task, cwd, model, card, origin: { kind: "tool-delegation" } },
         ctx.cwd,
@@ -1334,6 +1366,7 @@ export default function (pi: ExtensionAPI): void {
           isProjectTrusted: ctx.isProjectTrusted(),
           hasTrustRequiringResources: trustSnapshot.get(ctx.cwd),
         }),
+        fallbackSessionId,
       );
       if (!out.ok || !out.rec) {
         return {

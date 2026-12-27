@@ -12,6 +12,7 @@ import { ProjectTrustStore } from "@earendil-works/pi-coding-agent";
 
 import { discoverAgents, discoverSkillAgents, parseAgentFile, type AgentInfo } from "../lib/agents.js";
 import { ENV_AGENT_DIR, agentsDir, skillsDir } from "../lib/layout.js";
+import { ROOT_SESSION_ENV } from "../lib/session-identity.js";
 import { resourceRoots } from "../lib/project-layer.js";
 import { FALLBACK_MODEL_REF } from "../model-fallback/lib.js";
 import {
@@ -1381,7 +1382,78 @@ describe("buildChildEnv", () => {
     }
   });
 
+  test("herdr stamps direct, nested, and health-check records and child env without replacing nested root", () => {
+    // Direct: the computed root id crosses as the explicit trailing argument.
+    const direct = buildChildEnv(
+      { runId: "sub-0030", agent: "worker" },
+      "w5:p1",
+      "/runs/sub-0030",
+      ["worker"],
+      undefined,
+      undefined,
+      [],
+      "root-direct",
+    );
+    expect(direct[ROOT_SESSION_ENV]).toBe("root-direct");
 
+    // Nested: the record already carries the root it inherited; with no
+    // explicit argument the stamped value crosses, not the child's own id.
+    const nested = buildChildEnv(
+      { runId: "sub-0031", agent: "worker", rootSessionId: "root-nested" },
+      "w5:p1",
+      "/runs/sub-0031",
+    );
+    expect(nested[ROOT_SESSION_ENV]).toBe("root-nested");
+    // An explicit argument wins over a (stale) record stamp.
+    const reStamped = buildChildEnv(
+      { runId: "sub-0031", agent: "worker", rootSessionId: "stale-root" },
+      "w5:p1",
+      "/runs/sub-0031",
+      ["worker"],
+      undefined,
+      undefined,
+      [],
+      "root-nested",
+    );
+    expect(reStamped[ROOT_SESSION_ENV]).toBe("root-nested");
+
+    // Health check: a record carrying healthCheckOf stamps like any other.
+    const healthCheck = buildChildEnv(
+      {
+        runId: "sub-0032",
+        agent: "healthcheck",
+        rootSessionId: "root-health",
+      },
+      "w5:p1",
+      "/runs/sub-0032",
+    );
+    expect(healthCheck[ROOT_SESSION_ENV]).toBe("root-health");
+  });
+
+  test("legacy records and malformed inherited ids remain absent", () => {
+    // Legacy: no stamp on the record and no explicit argument.
+    const legacy = buildChildEnv({ runId: "sub-0033", agent: "worker" }, "w5:p1", "/runs/sub-0033");
+    expect(ROOT_SESSION_ENV in legacy).toBe(false);
+    // A non-string stamp on a planted record is not a valid id.
+    const planted = buildChildEnv(
+      { runId: "sub-0034", agent: "worker", rootSessionId: 42 } as unknown as { runId: string; agent: string },
+      "w5:p1",
+      "/runs/sub-0034",
+    );
+    expect(ROOT_SESSION_ENV in planted).toBe(false);
+    // A malformed explicit argument crosses nothing.
+    const malformed = buildChildEnv(
+      { runId: "sub-0035", agent: "worker" },
+      "w5:p1",
+      "/runs/sub-0035",
+      ["worker"],
+      undefined,
+      undefined,
+      [],
+      "bad id!",
+    );
+    expect(ROOT_SESSION_ENV in malformed).toBe(false);
+  });
 });
 
 describe("childFallbackChain", () => {
@@ -2518,6 +2590,38 @@ describe("launchAttempt fallback chain handoff", () => {
 // ---------------------------------------------------------------------------
 // launchAttempt — prompt readiness lifecycle
 // ---------------------------------------------------------------------------
+
+describe("launchAttempt root session handoff", () => {
+  test("launchAttempt forwards an explicit rootSessionId to the child env", async () => {
+    const r = recordingLauncher();
+    const out = await launchAttempt(
+      stubAgent,
+      stubRec,
+      "/tmp",
+      "/tmp/p.md",
+      r.launcher,
+      stubChain,
+      undefined,
+      "root-explicit",
+    );
+    expect(out.ok).toBe(true);
+    expect(r.env()?.[ROOT_SESSION_ENV]).toBe("root-explicit");
+  });
+
+  test("launchAttempt falls back to the record's rootSessionId", async () => {
+    const r = recordingLauncher();
+    const out = await launchAttempt(
+      stubAgent,
+      { ...stubRec, rootSessionId: "root-nested" },
+      "/tmp",
+      "/tmp/p.md",
+      r.launcher,
+      stubChain,
+    );
+    expect(out.ok).toBe(true);
+    expect(r.env()?.[ROOT_SESSION_ENV]).toBe("root-nested");
+  });
+});
 
 describe("launchAttempt prompt readiness", () => {
   function makeFakeReadiness(
