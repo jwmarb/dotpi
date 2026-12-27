@@ -47,6 +47,7 @@ import {
   formatNotice,
   formatReplyDirective,
   findActiveReplyWait,
+  DEFER_MAX_MS,
   formatReplyKeys,
   generateReplyKeyPair,
   makeReplyNonce,
@@ -2415,7 +2416,7 @@ describe("pendingSpawnsOfEnv: what a child believes about its own spawns", () =>
           { runId: "sub-1111", parentRunId: "sub-1111" },
           { runId: "sub-2222", parentRunId: "sub-1111", sidecar: true },
           { runId: "sub-3333", parentRunId: "sub-9999" },
-          { runId: "sub-4444", parentRunId: "sub-1111", startedAt: NOW - 76 * 60_000 },
+          { runId: "sub-4444", parentRunId: "sub-1111", startedAt: NOW - DEFER_MAX_MS - 1 },
           { runId: "sub-5555", parentRunId: "sub-1111", agent: "verifier" },
         ],
         NOW,
@@ -3018,7 +3019,7 @@ describe("child-side reply release (onInput)", () => {
 
   test("expired holds, foreign ownership and wrong target run ids release nothing", () => {
     const now = Date.now();
-    const expired = replyWaitHold("orchestrator", "w1:p1", { createdAt: now - 76 * 60_000 });
+    const expired = replyWaitHold("orchestrator", "w1:p1", { createdAt: now - DEFER_MAX_MS - 1 });
     const foreign = replyWaitHold("orchestrator", "w1:p1", { ownerPane: "pane-999" });
     const wrongTarget = replyWaitHold("parent", "w5:p3", { targetRunId: "sub-1111" });
     for (const hold of [expired, foreign, wrongTarget]) {
@@ -3031,7 +3032,7 @@ describe("child-side reply release (onInput)", () => {
       expect(calls.some((x) => x.name === "clearHold")).toBe(false);
     }
     // Boundary: one millisecond before timeoutAt is still releasable.
-    const fresh = replyWaitHold("orchestrator", "w1:p1", { createdAt: now - 75 * 60_000 + 1 });
+    const fresh = replyWaitHold("orchestrator", "w1:p1", { createdAt: now - DEFER_MAX_MS + 1 });
     const { effects } = makeRecordingEffects({ readHolds: () => [fresh] });
     expect(createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => now }).onInput(
       signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "just in time", nonce: fresh.nonce! }),
@@ -3071,18 +3072,63 @@ describe("child-side reply release (onInput)", () => {
     expect(createChildDoneHandshake(rec.effects, { ...SIGNED_CHILD_ENV }).onInput(text)).toEqual({ handled: false });
   });
 
+  test("a delivered reply whose clearHold keeps failing does not wedge complete or onAgentEnd", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
+    const answer = { messages: [withText("<result>\nthe report\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+    // `readHolds` keeps returning the hold: the on-disk clear never landed.
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [hold], clearHold: () => false });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV });
+    expect(handshake.onInput(text, () => true)).toEqual({ handled: true, text });
+    let shutdownCalled = false;
+    expect(handshake.complete("/tmp/s.jsonl", () => { shutdownCalled = true; }, answer).kind).toBe("completed");
+    expect(shutdownCalled).toBe(true);
+    expect(calls.map((c) => c.name)).toContain("writeExitSidecar");
+
+    const endRec = makeRecordingEffects({ readHolds: () => [hold], clearHold: () => false });
+    const endHandshake = createChildDoneHandshake(endRec.effects, { ...SIGNED_CHILD_ENV });
+    expect(endHandshake.onInput(text, () => true)).toEqual({ handled: true, text });
+    let endShutdown = false;
+    endHandshake.onAgentEnd(answer.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
+    expect(endShutdown).toBe(true);
+    // The leading `clearHold` is the failed clear from `onInput`; the
+    // completion path must not be held by the marker still on disk.
+    expect(endRec.calls.map((c) => c.name)).toEqual(["clearHold", "writeExitSidecar", "sendNotice", "closePane"]);
+  });
+
+  test("memorizing a delivered hold does not mask a different still-active reply-wait", () => {
+    const deliveredHold = replyWaitHold("orchestrator", "w1:p1");
+    // Same nonce, different target: only the target distinguishes it, and it
+    // was never delivered to, so it must still hold the run.
+    const otherHold = replyWaitHold("parent", "w5:p3", { nonce: deliveredHold.nonce! });
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: deliveredHold.nonce! });
+    const { effects, calls } = makeRecordingEffects({ readHolds: () => [deliveredHold, otherHold], clearHold: () => false });
+    const handshake = createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }, { now: () => Date.now() });
+    expect(handshake.onInput(text, () => true)).toEqual({ handled: true, text });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, {
+      messages: [withText("<result>\nthe report\n</result>", "stop")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") expect(outcome.hold).toBe("reply-wait");
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+  });
+
   test("a valid directive releases a later reply-wait entry, not only the first", () => {
     const now = Date.now();
+    // Both entries in a list share one nonce: the first entry must be passed
+    // over on TTL or target/ancestry grounds, not because its nonce differs.
+    const sharedNonce = makeReplyNonce();
     const lists: RunHold[][] = [
-      // Expired first entry, fresh second entry with a different nonce.
+      // Expired first entry, fresh second entry, same nonce.
       [
-        replyWaitHold("orchestrator", "w1:p1", { createdAt: now - 76 * 60_000 }),
-        replyWaitHold("orchestrator", "w1:p1"),
+        replyWaitHold("orchestrator", "w1:p1", { createdAt: now - DEFER_MAX_MS - 1, nonce: sharedNonce }),
+        replyWaitHold("orchestrator", "w1:p1", { nonce: sharedNonce }),
       ],
-      // Parent-target first entry shadowing an orchestrator-target second.
+      // Parent-target first entry shadowing an orchestrator-target second, same nonce.
       [
-        replyWaitHold("parent", "w5:p3"),
-        replyWaitHold("orchestrator", "w1:p1"),
+        replyWaitHold("parent", "w5:p3", { nonce: sharedNonce }),
+        replyWaitHold("orchestrator", "w1:p1", { nonce: sharedNonce }),
       ],
     ];
     for (const holds of lists) {
@@ -3187,8 +3233,8 @@ describe("child-side reply release (onInput)", () => {
 describe("child-side reply-wait completion hold (complete/onAgentEnd)", () => {
   const NOW = 1_700_000_000_000;
   const FRESH = { createdAt: NOW };
-  const EXPIRED = { createdAt: NOW - 76 * 60_000 };
-  const BOUNDARY = { createdAt: NOW - 75 * 60_000 }; // timeoutAt === NOW
+  const EXPIRED = { createdAt: NOW - DEFER_MAX_MS - 1 };
+  const BOUNDARY = { createdAt: NOW - DEFER_MAX_MS }; // timeoutAt === NOW
   const ANSWER = { messages: [withText("<result>\nthe report\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
 
   test("complete with an active orchestrator reply-wait returns held and performs no side effect", () => {
@@ -3272,6 +3318,51 @@ describe("child-side reply-wait completion hold (complete/onAgentEnd)", () => {
     handshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { shutdownCalled = true; }, RESULT_PROMPT);
     expect(shutdownCalled).toBe(true);
     expect(calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  });
+
+  test("fail-open: a throwing readHolds, a missing readHolds, or a missing run dir proves no hold", () => {
+    // `hasActiveReplyWait` documents these arms as proving no hold, so both
+    // completion paths must finish normally rather than wedge.
+    const cases: Array<{
+      label: string;
+      make: () => { effects: ChildDoneEffects; calls: ReturnType<typeof makeRecordingEffects>["calls"] };
+      env: NodeJS.ProcessEnv;
+    }> = [
+      {
+        label: "throwing readHolds",
+        make: () => makeRecordingEffects({ readHolds: () => { throw new Error("hold read failed"); } }),
+        env: { ...SIGNED_CHILD_ENV },
+      },
+      {
+        label: "missing readHolds",
+        make: () => {
+          const rec = makeRecordingEffects();
+          delete rec.effects.readHolds;
+          return rec;
+        },
+        env: { ...SIGNED_CHILD_ENV },
+      },
+      {
+        label: "missing PI_SUBAGENT_RUN_DIR",
+        make: () => makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1", FRESH)] }),
+        env: { ...SIGNED_CHILD_ENV, PI_SUBAGENT_RUN_DIR: undefined },
+      },
+    ];
+    for (const { label, make, env } of cases) {
+      const completeRec = make();
+      const completeHandshake = createChildDoneHandshake(completeRec.effects, env, { now: () => NOW });
+      let completeShutdown = false;
+      expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }, ANSWER).kind, label).toBe("completed");
+      expect(completeShutdown, label).toBe(true);
+      expect(completeRec.calls.map((c) => c.name), label).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+
+      const endRec = make();
+      const endHandshake = createChildDoneHandshake(endRec.effects, env, { now: () => NOW });
+      let endShutdown = false;
+      endHandshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
+      expect(endShutdown, label).toBe(true);
+      expect(endRec.calls.map((c) => c.name), label).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    }
   });
 });
 

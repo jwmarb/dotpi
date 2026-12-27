@@ -947,6 +947,15 @@ export function createChildDoneHandshake(
   /** The last plan body submitted for review, to suppress duplicate notices. */
   let lastPlanText: string | undefined;
   let planHoldFailedNudged = false;
+  /**
+   * Reply-wait holds whose authorized reply has already been delivered to
+   * the model, keyed by the full hold identity (see `replyWaitKey`). A
+   * delivery that lands but whose on-disk clear fails must not re-hold the
+   * run until the hold's TTL expires: the reply has arrived, so waiting on
+   * it again is waiting on nothing. The marker stays TTL-bounded on disk;
+   * this memo only stops it from wedging this handshake.
+   */
+  const deliveredReplyWaits = new Set<string>();
   const nowFn = options?.now ?? Date.now;
 
   function heldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
@@ -959,13 +968,24 @@ export function createChildDoneHandshake(
   }
 
   /**
+   * Identity of a reply-wait hold for the delivered memo: nonce plus target
+   * and ownership, so two holds that share a nonce but wait on different
+   * senders (or owners) never mask each other.
+   */
+  function replyWaitKey(hold: RunHold): string {
+    return [hold.kind, hold.nonce ?? "", hold.target, hold.targetPane, hold.targetRunId ?? "", hold.ownerPane, hold.ownerRunId ?? ""].join("\u0000");
+  }
+
+  /**
    * Whether this run is waiting on a reply. Re-checked against the injected
    * clock rather than trusted as "active": a marker carrying a stale
    * `timeoutAt` must not hold the run past its bound. A `NaN` clock makes
    * every `now < timeoutAt` comparison false, so no hold is provable — the
    * same fail-closed reading `activeRunHolds` gives a broken clock. A read
    * that throws, or a missing run dir / effect, likewise proves no hold
-   * and must not wedge the run, as a failed spawn scan must not.
+   * and must not wedge the run, as a failed spawn scan must not. A hold
+   * whose reply was already delivered (`onInput`) is skipped even if its
+   * on-disk clear failed, for the reason in `deliveredReplyWaits`.
    */
   function hasActiveReplyWait(): boolean {
     const runDir = env.PI_SUBAGENT_RUN_DIR;
@@ -978,7 +998,7 @@ export function createChildDoneHandshake(
       return false;
     }
     const now = nowFn();
-    return holds.some((h) => h.kind === "reply-wait" && now < h.timeoutAt);
+    return holds.some((h) => h.kind === "reply-wait" && now < h.timeoutAt && !deliveredReplyWaits.has(replyWaitKey(h)));
   }
 
   function replyWaitHeldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
@@ -1077,6 +1097,11 @@ export function createChildDoneHandshake(
         return { handled: false };
       }
       delivered = true;
+      // Memoize before clearing: if the clear below fails or throws, the
+      // hold stays on disk but must no longer hold the run (see
+      // `hasActiveReplyWait`). A failed delivery returns above and memoizes
+      // nothing, so the hold stays in place for the ordinary-input retry.
+      deliveredReplyWaits.add(replyWaitKey(hold));
     }
     const owner: RunHoldOwner = { ownerPane: env.HERDR_PANE_ID!, ownerRunId: runId };
     let cleared = false;
