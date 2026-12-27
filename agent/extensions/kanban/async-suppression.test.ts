@@ -9,7 +9,9 @@
  * Run from the repo root: `bun test agent/extensions/kanban/async-suppression.test.ts`
  */
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { releaseWatch, resetWatchesForTesting, trackWatch } from "../lib/on-halt-watches.js";
@@ -60,10 +62,20 @@ function stubApi(): { api: ExtensionAPI; seen: Registered } {
 
 const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
 const savedRootSessionId = process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+let isolatedAgentDir: string | undefined;
 
 beforeEach(() => {
 	delete process.env.PI_SUBAGENT_RUN_ID;
 	delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+	// Hermetic probe: `index.ts` calls `probeSessionAsync(rootSessionId)` with
+	// no options, which resolves the runs dir from `PI_CODING_AGENT_DIR` at
+	// call time. Point it at a fresh, empty temp agent dir so no real
+	// `subagent-runs` record (e.g. one tagged with SESSION_ID) can suppress
+	// or mask a control; `resetSessionAsyncForTesting` below drops any
+	// cached classification left from a previous dir.
+	isolatedAgentDir = mkdtempSync(join(tmpdir(), "kanban-async-suppression-"));
+	process.env.PI_CODING_AGENT_DIR = isolatedAgentDir;
 	nudgeCalls = 0;
 	resetWatchesForTesting();
 	resetSessionAsyncForTesting();
@@ -74,6 +86,12 @@ afterEach(() => {
 	else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
 	if (savedRootSessionId === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
 	else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRootSessionId;
+	if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+	if (isolatedAgentDir !== undefined) {
+		rmSync(isolatedAgentDir, { recursive: true, force: true });
+		isolatedAgentDir = undefined;
+	}
 	resetWatchesForTesting();
 	resetSessionAsyncForTesting();
 });
@@ -100,6 +118,35 @@ function settle(seen: Registered, ctx?: unknown): Promise<SettleResult> {
 }
 
 const sessionCtx = { sessionManager: { getSessionId: () => SESSION_ID } };
+const throwingSessionCtx = {
+	sessionManager: {
+		getSessionId: () => {
+			throw new Error("session manager unavailable");
+		},
+	},
+};
+const invalidSessionCtx = { sessionManager: { getSessionId: () => "not a session id!" } };
+
+/** Seed a running on-disk record owned by SESSION_ID in the isolated agent dir. */
+function seedRunningDiskRecord(runId = "sub-abcd"): void {
+	if (isolatedAgentDir === undefined) {
+		throw new Error("beforeEach did not isolate PI_CODING_AGENT_DIR");
+	}
+	const dir = join(isolatedAgentDir, "subagent-runs", runId);
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "meta.json"),
+		JSON.stringify({
+			runId,
+			agent: "worker",
+			task: "t",
+			cwd: "/w",
+			status: "running",
+			startedAt: Date.now(),
+			rootSessionId: SESSION_ID,
+		}),
+	);
+}
 
 describe("kanban async suppression", () => {
 	test("pending async work suppresses the reminder without consuming the nudged signature", async () => {
@@ -130,6 +177,15 @@ describe("kanban async suppression", () => {
 		expect(nudgeCalls).toBe(1);
 	});
 
+	test("a running disk record in the isolated runs dir suppresses the reminder", async () => {
+		const seen = await bootWithCard();
+
+		seedRunningDiskRecord();
+		const suppressed = await settle(seen, sessionCtx);
+		expect(suppressed).toBeUndefined();
+		expect(nudgeCalls).toBe(0);
+	});
+
 	test("a watch owned by another session does not suppress the reminder", async () => {
 		const seen = await bootWithCard();
 
@@ -145,6 +201,26 @@ describe("kanban async suppression", () => {
 		const seen = await bootWithCard();
 
 		const result = await settle(seen);
+		expect(result?.continue).toBe(true);
+		expect(result?.entries).toHaveLength(1);
+		expect(result?.entries?.[0]).toMatchObject({ type: "custom_message", customType: "kanban-reminder" });
+		expect(nudgeCalls).toBe(1);
+	});
+
+	test("a throwing getSessionId fails open to the ordinary reminder", async () => {
+		const seen = await bootWithCard();
+
+		const result = await settle(seen, throwingSessionCtx);
+		expect(result?.continue).toBe(true);
+		expect(result?.entries).toHaveLength(1);
+		expect(result?.entries?.[0]).toMatchObject({ type: "custom_message", customType: "kanban-reminder" });
+		expect(nudgeCalls).toBe(1);
+	});
+
+	test("an invalid getSessionId fails open to the ordinary reminder", async () => {
+		const seen = await bootWithCard();
+
+		const result = await settle(seen, invalidSessionCtx);
 		expect(result?.continue).toBe(true);
 		expect(result?.entries).toHaveLength(1);
 		expect(result?.entries?.[0]).toMatchObject({ type: "custom_message", customType: "kanban-reminder" });
