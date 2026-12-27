@@ -850,6 +850,33 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
         ]);
         continue;
       }
+      // Foreign settlement guard: a record this pane does not own is never
+      // settled here. `lifecycle.read` can transition it, save its meta, close
+      // its pane, or (through `renderFinished`) spawn a health check — all the
+      // owner's work. Render display-only from the notice text / a direct
+      // result extraction, and leave the record untouched.
+      if (!isOwned(rec)) {
+        if (rec.status === "running") {
+          // A foreign stall renders nothing: the owner spawns its own health
+          // check. This pane only surfaces reports / notices from a run that
+          // is still working, worded as the owned running branch words them.
+          if (notice.kind === "stalled") continue;
+          pushNoticed(notice, [
+            `--- ${rec.runId} (${notice.agent}) ${notice.kind === "report" ? "sent a mid-run report" : "sent a notice"} ---\n${notice.text || "(no message)"}\n` +
+              `It is still working. Reply with subagent_tasks (action "message", ids ["${rec.runId}"]) if it needs an answer or a correction.`,
+          ]);
+          continue;
+        }
+        // Terminal foreign record: render its result directly, without a
+        // lifecycle read, a health check, or a target release. (Running
+        // foreign records above re-render per notice, as the owned running
+        // branch does; a terminal one is briefed once per flush.)
+        if (alreadyBriefed(rec.runId)) continue;
+        const result = await deps.extractRunResult(rec);
+        pushNoticed(notice, [await deps.renderer.done(rec, result)]);
+        composedBriefed.add(rec.runId);
+        continue;
+      }
       // Read before deciding: a report notice may have arrived while the child
       // was still working, but by flush time the child may have finished.
       const observation = await deps.lifecycle.read(rec);

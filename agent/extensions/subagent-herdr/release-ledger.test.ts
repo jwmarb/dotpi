@@ -800,6 +800,15 @@ describe("release ledger: ownership", () => {
     expect(w.find("sub-1203").status).toBe("running");
   });
 
+  test("a foreign advisor report is display-only and never calls lifecycle.read", async () => {
+    const w = world([rec({ runId: "sub-9331", agent: "advisor", ownerPane: FOREIGN, status: "running" })]);
+    const text = await w.deliver({ runId: "sub-9331", agent: "advisor", kind: "report", text: "need a decision" });
+    expect(text).toContain("need a decision");
+    expect(w.log.some((line) => line === "read sub-9331")).toBe(false);
+    expect(w.find("sub-9331").status).toBe("running");
+    expect(w.count("close")).toBe(0);
+  });
+
   test("the stranded-release scan re-drives an owned pair, not foreign or legacy pairs", async () => {
     const legacyT = rec({ runId: "sub-1213", status: "done", finishedAt: NOW });
     const legacyC = rec({ runId: "hc-1213", agent: "healthcheck", healthCheckOf: "sub-1213", status: "done", finishedAt: NOW });

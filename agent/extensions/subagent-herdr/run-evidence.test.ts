@@ -47,11 +47,13 @@ function child(over: Partial<RunRecord> & { runId: string }): RunRecord {
  * spawns. Each knob is a field on `state`; `counts` is what these tests assert.
  */
 function world() {
-  const counts = { sidecar: 0, stamp: 0, extract: 0, candidates: 0, now: 0, paused: 0 };
+  const counts = { sidecar: 0, stamp: 0, extract: 0, candidates: 0, now: 0, paused: 0, held: 0 };
   const state = {
     sidecar: false,
     /** The run's `enforcement-paused.json` marker is active. */
     paused: false,
+    /** The run's `run-hold.json` marker is active. */
+    held: false,
     /** Per-dir stamp; unset dirs answer the base `STAMP`. */
     stamps: new Map<string, string | undefined>(),
     /** What the transcript extraction returns for ANY dir. */
@@ -70,6 +72,10 @@ function world() {
     isEnforcementPaused: (_dir, _runId) => {
       counts.paused++;
       return state.paused;
+    },
+    isHeld: (_dir, _runId) => {
+      counts.held++;
+      return state.held;
     },
     evidenceStamp: (dir, _runId) => {
       counts.stamp++;
@@ -247,6 +253,26 @@ describe("completionEvidence", () => {
     expect(await reader.completionEvidence(DIR_A, RUN, "pane-1")).toBe(released);
     expect(counts.extract).toBe(2);
   });
+
+  test("an active hold holds a clean answer and releasing it re-proves", async () => {
+    const { counts, state, reader } = world();
+    state.answer = answer();
+    state.held = true;
+    expect(await reader.completionEvidence(DIR_A, RUN, "pane-1")).toEqual({ finished: false });
+    state.held = false;
+    const released = await reader.completionEvidence(DIR_A, RUN, "pane-1");
+    expect(released).toEqual({ finished: true, from: "answer", result: state.answer });
+    expect(counts.extract).toBe(2);
+  });
+
+  test("the sidecar short-circuits before the hold read", async () => {
+    const { counts, state, reader } = world();
+    state.sidecar = true;
+    state.held = true;
+    expect(await reader.completionEvidence(DIR_A, RUN)).toEqual({ finished: true, from: "sidecar" });
+    expect(counts.held).toBe(0);
+  });
+
 });
 
 describe("inferredFromClause", () => {
