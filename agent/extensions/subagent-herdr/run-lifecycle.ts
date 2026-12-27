@@ -288,13 +288,13 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   };
 
   /** THE completion predicate: {@link completionSignal} through this lifecycle's effects. */
-  const completed = (rec: RunRecord, result: RunResult): boolean =>
+  const completed = (rec: RunRecord, result: RunResult, held?: boolean): boolean =>
     completionSignal(
       effects.hasSidecar(effects.runDirOf(rec.runId), rec.runId),
       result,
       effects.hasPendingSpawns?.(rec) ?? false,
       effects.isEnforcementPaused?.(rec) ?? false,
-      effects.isHeld?.(rec) ?? false,
+      held ?? (effects.isHeld?.(rec) ?? false),
     );
 
   /**
@@ -460,15 +460,18 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     const changed = !examined.has(rec.runId) || examinedStamps.get(rec.runId) !== key;
     if (!changed) return undefined;
     const result = await extract(rec);
-    if (!completed(rec, result)) {
-      // Record the examination only now, on the final hold state: a hold
-      // that appeared during extraction and is released before the next
-      // sweep must not leave the pre-extraction (unheld) key behind, or
-      // that sweep would skip the clean run. The re-read is in the same
-      // synchronous segment as the `completed` decision, so nothing can
-      // interleave between the decision and the memo.
+    // One post-extraction hold snapshot, shared by the decision and the
+    // memo: re-reading `isHeld` for the memo could see a hold released
+    // between the two reads and store an unheld key, which the next
+    // sweep would match and skip a clean run.
+    const held = effects.isHeld?.(rec) ?? false;
+    if (!completed(rec, result, held)) {
+      // Record the examination only now, on that snapshot: a hold that
+      // appeared during extraction and is released before the next sweep
+      // leaves the held key behind, so that sweep re-extracts instead
+      // of skipping the clean run on the pre-extraction (unheld) key.
       examined.add(rec.runId);
-      examinedStamps.set(rec.runId, JSON.stringify([stamp ?? null, effects.isHeld?.(rec) ?? false]));
+      examinedStamps.set(rec.runId, JSON.stringify([stamp ?? null, held]));
       return undefined;
     }
     const t = await finishDone(rec, "late-completion");

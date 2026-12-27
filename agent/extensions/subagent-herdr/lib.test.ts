@@ -1115,7 +1115,9 @@ describe("extractRunResult", () => {
     // change does not break the pin.
     const lifecycle = readFileSync(new URL("./run-lifecycle.ts", import.meta.url), "utf-8");
     const reader = readFileSync(new URL("./run-evidence.ts", import.meta.url), "utf-8");
-    expect(/const completed = \(rec: RunRecord, result: RunResult\): boolean =>\s*completionSignal\(/.test(lifecycle)).toBe(true);
+    // `held` is optional: reviveNow passes one post-extraction snapshot;
+    // other callers fall back to the effect read.
+    expect(/const completed = \(rec: RunRecord, result: RunResult(?:, held\?: boolean)?\): boolean =>\s*completionSignal\(/.test(lifecycle)).toBe(true);
     expect(/completionSignal\(sidecar,/.test(reader)).toBe(true);
     // The wake path's evidence read is bounded: the reader passes the shared
     // cap as the tail argument. Without it `extractRunResult` reverts to a

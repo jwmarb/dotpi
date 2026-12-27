@@ -910,6 +910,33 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.count("extract")).toBe(2);
   });
 
+  test("a hold released between the decision and the old memo read does not leave an unheld memo key", async () => {
+    const w = world();
+    w.stamps.set("sub-0001", "s1");
+    w.results.set("sub-0001", [CLEAN]);
+    // Sequence of isHeld reads: unheld for the pre-extraction key, held
+    // for the post-extraction decision, then unheld for the old second
+    // memo read. The single-snapshot fix consumes only the first two;
+    // the third value exists solely to poison the old memo. The fourth
+    // unheld read serves the next sweep's pre-extraction key.
+    const sequence: boolean[] = [false, true, false, false];
+    w.effects.isHeld = () => sequence.shift() ?? false;
+    const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
+
+    expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
+    expect(r.status).toBe("failed");
+    expect(w.count("extract")).toBe(1);
+
+    // Stamp unchanged and hold now unheld: the memo must hold the
+    // decision-time (held) key, so this sweep re-extracts and revives
+    // instead of matching a stale unheld key and skipping.
+    const revived = await w.lifecycle.sweep([r]);
+    expect(revived.transitions).toHaveLength(1);
+    expect(revived.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion" });
+    expect(r.status).toBe("done");
+    expect(w.count("extract")).toBe(2);
+  });
+
   test("approve mutates, saves, closes, and never extracts or probes", async () => {
     const w = world();
     const r = rec();
