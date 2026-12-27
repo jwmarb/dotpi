@@ -78,7 +78,7 @@ afterAll(() => {
 import * as realHerdr from "./herdr.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, makeReplyNonce, makeRunHold, parseReplyDirective, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, writeEnforcementPaused, writeRunHold, type RunHold, type RunRecord } from "./rundir.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
@@ -185,9 +185,9 @@ mock.module("./run-lifecycle.js", () => ({
     const lifecycle = realRunLifecycleExports.createRunLifecycle(effects);
     return {
       ...lifecycle,
-      cancel: (rec: RunRecord) => {
+      cancel: (rec: RunRecord, opts?: Parameters<RunLifecycle["cancel"]>[1]) => {
         lifecycleState.order.push(`lifecycle.cancel:${rec.runId}`);
-        return lifecycle.cancel(rec);
+        return lifecycle.cancel(rec, opts);
       },
     };
   },
@@ -5300,5 +5300,246 @@ describe("launchRegisteredRun enforcement section injection", () => {
     expect(prompt.toLowerCase()).not.toContain("<result>");
     expect(requiresResultBlock(prompt)).toBe(false);
     stub.getShutdownHandler()();
+  });
+});
+
+describe("run-hold parent orchestration (Task 4)", () => {
+  const runDirOf = (dir: string, runId: string) => join(dir, "subagent-runs", runId);
+  const readMeta = (dir: string, runId: string) =>
+    JSON.parse(readFileSync(join(runDirOf(dir, runId), "meta.json"), "utf-8")) as Record<string, unknown>;
+  const planReviewHold = (runId: string, paneId: string, createdAt: number = Date.now()): RunHold =>
+    makeRunHold({ kind: "plan-review", createdAt, ownerPane: paneId, ownerRunId: runId, target: "orchestrator", targetPane: TEST_OWN_PANE, targetRunId: "" });
+  const replyWaitHold = (runId: string, paneId: string, target: RunHold["target"], targetPane: string, targetRunId: string): RunHold =>
+    makeRunHold({ kind: "reply-wait", createdAt: Date.now(), ownerPane: paneId, ownerRunId: runId, target, targetPane, targetRunId, nonce: makeReplyNonce() });
+  const expired = (hold: RunHold): RunHold => ({ ...hold, createdAt: Date.now() - 1000, timeoutAt: Date.now() });
+
+  test("plan-review hold blocks clean settlement and expires as cancelled with a diagnostic", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", answer: "the plan", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => live("done");
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [expired(planReviewHold("sub-1111", "w9:pPlanner"))] });
+      await livenessInterval();
+      await flushWindow();
+      const meta = readMeta(dir, "sub-1111");
+      expect(meta.status).toBe("cancelled");
+      expect(String(meta.diagnostic)).toContain("plan review timed out");
+      expect(closed).toEqual(["w9:pPlanner"]);
+      expect(existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json"))).toBe(false);
+      expect((await listTasks(stub)).find((t) => t.task === "sub-1111")?.status).toBe("cancelled");
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.closePane = savedClose;
+    }
+  });
+
+  test("reply-wait hold expires as cancelled with its reply diagnostic", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-2222", agent: "advisor", answer: "waiting", hasSession: true, hasSidecar: false, paneId: "w9:pAdv" },
+    ]);
+    herdrState.probeAgent = async () => live("done");
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-2222"), { holds: [expired(replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, ""))] });
+    await livenessInterval();
+    await flushWindow();
+    const meta = readMeta(dir, "sub-2222");
+    expect(meta.status).toBe("cancelled");
+    expect(String(meta.diagnostic)).toContain("reply wait timed out");
+    stub.getShutdownHandler()();
+  });
+
+  test("owner shutdown cleans owned holds and leaves foreign holds untouched", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: false, hasSidecar: false, paneId: "w9:pPlanner" },
+      { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+    writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "")] });
+    await stub.getShutdownHandler()();
+    const planner = readMeta(dir, "sub-1111");
+    expect(planner.status).toBe("cancelled");
+    expect(String(planner.diagnostic)).toContain("owner session shut down while held");
+    expect(closed).toEqual(["w9:pPlanner"]);
+    expect(existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json"))).toBe(false);
+    const advisor = readMeta(dir, "sub-2222");
+    expect(advisor.status).toBe("running");
+    expect(existsSync(join(runDirOf(dir, "sub-2222"), "run-hold.json"))).toBe(true);
+    expect(closed).not.toContain("w9:pAdv");
+  });
+
+  test("approve directly closes an idle held planner without a planner turn", async () => {
+    const runApprove = async (opts: { probe: realHerdr.AgentState; holds?: RunHold[]; ownerPane?: RunFixture["ownerPane"]; extra?: RunFixture[] }) => {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner", ...(opts.ownerPane ? { ownerPane: opts.ownerPane } : {}) },
+        ...(opts.extra ?? []),
+      ]);
+      const closed: string[] = [];
+      const prompts: string[] = [];
+      const savedClose = herdrState.closePane;
+      const savedPrompt = herdrState.sendPrompt;
+      const savedProbe = herdrState.probeAgent;
+      herdrState.probeAgent = async () => live(opts.probe);
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      herdrState.sendPrompt = async (_paneId: string, text: string) => { prompts.push(text); return { ok: true, error: null }; };
+      try {
+        const stub = stubPi();
+        factory(stub.pi);
+        if (opts.holds) writeRunHold(runDirOf(dir, "sub-1111"), { holds: opts.holds });
+        const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+        return { out, closed, prompts, meta: readMeta(dir, "sub-1111"), holdExists: existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json")) };
+      } finally {
+        herdrState.closePane = savedClose;
+        herdrState.sendPrompt = savedPrompt;
+        herdrState.probeAgent = savedProbe;
+      }
+    };
+    const ok = await runApprove({ probe: "idle", holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+    expect(ok.out.content[0]!.text).toContain("approved");
+    expect(ok.meta.status).toBe("done");
+    expect(ok.closed).toEqual(["w9:pPlanner"]);
+    expect(ok.prompts).toEqual([]);
+    expect(ok.holdExists).toBe(false);
+    expect(ok.out.details["sub-1111"]).toMatchObject({ status: "done" });
+    const doneProbe = await runApprove({ probe: "done", holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+    expect(doneProbe.meta.status).toBe("done");
+    const working = await runApprove({ probe: "working", holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+    expect(working.out.content[0]!.text).toContain("working");
+    expect(working.meta.status).toBe("running");
+    expect(working.closed).toEqual([]);
+    expect(working.holdExists).toBe(true);
+    const noHold = await runApprove({ probe: "idle" });
+    expect(noHold.out.content[0]!.text).toContain("plan-review");
+    expect(noHold.meta.status).toBe("running");
+    expect(noHold.closed).toEqual([]);
+    const pending = await runApprove({ probe: "idle", holds: [planReviewHold("sub-1111", "w9:pPlanner")], extra: [{ runId: "sub-4444", agent: "worker", hasSession: false, hasSidecar: false, paneId: "w9:pKid", rawMeta: { parentRunId: "sub-1111" } }] });
+    expect(pending.out.content[0]!.text).toContain("pending");
+    expect(pending.meta.status).toBe("running");
+    expect(pending.closed).toEqual([]);
+    const withReplyWait = await runApprove({ probe: "idle", holds: [planReviewHold("sub-1111", "w9:pPlanner"), replyWaitHold("sub-1111", "w9:pPlanner", "orchestrator", TEST_OWN_PANE, "")] });
+    expect(withReplyWait.out.content[0]!.text).toContain("reply-wait");
+    expect(withReplyWait.meta.status).toBe("running");
+    const foreign = await runApprove({ probe: "idle", holds: [planReviewHold("sub-1111", "w9:pPlanner")], ownerPane: "w9:pForeign" });
+    expect(foreign.out.content[0]!.text).toContain("not owned");
+    expect(foreign.meta.status).toBe("running");
+    expect(foreign.closed).toEqual([]);
+  });
+
+  test("plan-review feedback reaches the same held run without releasing it", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const prompts: Array<{ paneId: string; text: string }> = [];
+    herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.push({ paneId, text }); return { ok: true, error: null }; };
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+    const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-1111"], text: "revise §2" }, undefined, () => {}, {})) as { content: { text: string }[] };
+    expect(out.content[0]!.text).toContain("message delivered");
+    expect(prompts).toEqual([{ paneId: "w9:pPlanner", text: "revise §2" }]);
+    const tasks = await listTasks(stub);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]?.status).toBe("running");
+    expect(existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json"))).toBe(true);
+    stub.getShutdownHandler()();
+  });
+
+  test("root can message a foreign advisor but cannot settle, cancel, or interrupt it", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+    ]);
+    const prompts: Array<{ paneId: string; text: string }> = [];
+    const keys: string[] = [];
+    const closed: string[] = [];
+    herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.push({ paneId, text }); return { ok: true, error: null }; };
+    herdrState.sendKeys = async (_paneId: string, ...ks: string[]) => { keys.push(...ks); return true; };
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "orchestrator", TEST_OWN_PANE, "")] });
+    const msg = (await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-2222"], text: "root answer" }, undefined, () => {}, {})) as { content: { text: string }[] };
+    expect(msg.content[0]!.text).toContain("message delivered");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]!.text.startsWith("[subagent-reply] ")).toBe(true);
+    expect(parseReplyDirective(prompts[0]!.text)?.targetRunId).toBe("sub-2222");
+    const metaBefore = readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8");
+    const cancel = (await stub.getTool("subagent_tasks").execute("t1", { action: "cancel", ids: ["sub-2222"] }, undefined, () => {}, {})) as { content: { text: string }[] };
+    expect(cancel.content[0]!.text).toContain("not owned");
+    const interrupt = (await stub.getTool("subagent_tasks").execute("t1", { action: "interrupt", ids: ["sub-2222"], text: "redo" }, undefined, () => {}, {})) as { content: { text: string }[] };
+    expect(interrupt.content[0]!.text).toContain("not owned");
+    expect(keys).toEqual([]);
+    expect(closed).toEqual([]);
+    expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+    stub.getInputHandler()({ text: formatNotice("sub-2222", "advisor", "report", "advisor found X") });
+    await flushWindow();
+    expect(stub.sent.some((s) => s.text.includes("advisor found X"))).toBe(true);
+    expect(readFileSync(join(runDirOf(dir, "sub-2222"), "meta.json"), "utf-8")).toBe(metaBefore);
+    expect(closed).toEqual([]);
+    stub.getShutdownHandler()();
+  });
+
+  test("message to a reply-wait target is wrapped and plain messages are unchanged", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-5555", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pWait" },
+      { runId: "sub-6666", agent: "worker", hasSession: false, hasSidecar: false, paneId: "w9:pPlain" },
+    ]);
+    const prompts = new Map<string, string>();
+    herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.set(paneId, text); return { ok: true, error: null }; };
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-5555"), { holds: [replyWaitHold("sub-5555", "w9:pWait", "orchestrator", TEST_OWN_PANE, "")] });
+    await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-5555", "sub-6666"], text: "here is the answer" }, undefined, () => {}, {});
+    const wrapped = prompts.get("w9:pWait")!;
+    expect(wrapped.startsWith("[subagent-reply] ")).toBe(true);
+    const parsed = parseReplyDirective(wrapped);
+    expect(parsed).toMatchObject({ targetRunId: "sub-5555", fromRunId: "", fromPane: TEST_OWN_PANE, text: "here is the answer" });
+    expect(parsed?.nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(parsed?.signature).toMatch(/^[0-9a-f]{128}$/);
+    expect(prompts.get("w9:pPlain")).toBe("here is the answer");
+    // A planner (non-empty run id) must not release a root-directed wait.
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.PI_SUBAGENT_RUN_ID = "sub-9999";
+    try {
+      prompts.clear();
+      await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-5555"], text: "planner reply" }, undefined, () => {}, {});
+      expect(prompts.get("w9:pWait")).toBe("planner reply");
+    } finally {
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID; else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+    }
+    stub.getShutdownHandler()();
+  });
+
+  test("a planner process releases a parent-directed reply-wait with its own signed directive", async () => {
+    const savedPane = process.env.HERDR_PANE_ID;
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.HERDR_PANE_ID = "w9:pPlanner";
+    process.env.PI_SUBAGENT_RUN_ID = "sub-1111";
+    try {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-2222", agent: "advisor", hasSession: false, hasSidecar: false, paneId: "w9:pAdv", ownerPane: "w9:pPlanner" },
+      ]);
+      const prompts = new Map<string, string>();
+      herdrState.sendPrompt = async (paneId: string, text: string) => { prompts.set(paneId, text); return { ok: true, error: null }; };
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-2222"), { holds: [replyWaitHold("sub-2222", "w9:pAdv", "parent", "w9:pPlanner", "sub-1111")] });
+      await stub.getTool("subagent_tasks").execute("t1", { action: "message", ids: ["sub-2222"], text: "parent answer" }, undefined, () => {}, {});
+      const parsed = parseReplyDirective(prompts.get("w9:pAdv")!);
+      expect(parsed).toMatchObject({ targetRunId: "sub-2222", fromRunId: "sub-1111", fromPane: "w9:pPlanner", text: "parent answer" });
+      stub.getShutdownHandler()();
+    } finally {
+      if (savedPane === undefined) delete process.env.HERDR_PANE_ID; else process.env.HERDR_PANE_ID = savedPane;
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID; else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+    }
   });
 });
