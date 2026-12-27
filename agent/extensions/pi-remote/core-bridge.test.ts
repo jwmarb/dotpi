@@ -532,9 +532,14 @@ describe("snapshot hardening (reviewer warnings)", () => {
 				42,
 				{},
 				{ ...valid, key: 123 },
+				{ ...valid, cwd: 123 },
 				{ ...valid, skills: {} },
 				{ ...valid, contextFiles: "nope" },
 				{ ...valid, skillContents: {} },
+				{ ...valid, diagnostics: "nope" },
+				{ ...valid, remoteAllowedRoots: "nope" },
+				{ ...valid, remoteAllowedFiles: {} },
+				{ ...valid, projectResourcesPresent: "yes" },
 			];
 			for (const invalid of invalidResults) {
 				withEnv("devhost");
@@ -542,11 +547,30 @@ describe("snapshot hardening (reviewer warnings)", () => {
 				const provider = makeFakeProvider({ prepare: async () => invalid });
 				bridge.registerRemoteResourceProvider(provider);
 				const snapshot = await bridge.refreshRemoteResourceSnapshot({ reason: "reload", ...dummyCallbacks });
-				expect(snapshot?.error, JSON.stringify(invalid)).toBeTruthy();
+				expect(snapshot?.error, JSON.stringify(invalid)).toBe("invalid remote resource snapshot");
 				expect(snapshot?.skills, JSON.stringify(invalid)).toEqual([]);
 				expect(snapshot?.skillContents, JSON.stringify(invalid)).toBeInstanceOf(Map);
+				expect(provider.calls.invalidate, JSON.stringify(invalid)).toEqual(["invalid remote resource snapshot"]);
 			}
 		});
+
+		test(`${name}: throwing provider.currentCwd returns an error snapshot instead of rejecting`, async () => {
+			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
+			withEnv("devhost");
+			clearAllRegistries();
+			const provider = makeFakeProvider({
+				currentCwd: () => {
+					throw new Error("cwd boom");
+				},
+			});
+			bridge.registerRemoteResourceProvider(provider);
+			const snapshot = await bridge.refreshRemoteResourceSnapshot({ reason: "reload", ...dummyCallbacks });
+			expect(snapshot?.error).toBe("cwd boom");
+			expect(snapshot?.skills).toEqual([]);
+			expect(provider.calls.prepare).toEqual([]);
+			expect(provider.calls.invalidate).toEqual(["cwd boom"]);
+		});
+
 
 		test(`${name}: throwing invalidate does not escape refresh error handling`, async () => {
 			const bridge = name === "K" ? kBridge : name === "S" ? sBridge : libBridge;
@@ -799,6 +823,94 @@ describe("PackageManager provider gating (reviewer warnings)", () => {
 			}
 		});
 
+		test(`${name}: split-allow npm: managed candidate allowed but legacy global install denied is not collected`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			savedEnv.offline = process.env.PI_OFFLINE;
+			setOffline(undefined);
+			const { root, cwd, agentDir } = fixture();
+			try {
+				const legacyRoot = join(root, "global", "node_modules");
+				const legacyDir = join(legacyRoot, "split-pkg");
+				mkdirSync(legacyDir, { recursive: true });
+				writeFileSync(join(legacyDir, "ext.ts"), "export {};\n");
+				writeJson(join(legacyDir, "package.json"), { name: "split-pkg", version: "1.0.0", pi: { extensions: ["./ext.ts"] } });
+				writeGlobalPackages(agentDir, ["npm:split-pkg@1.0.0"]);
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				// Stub global-root discovery to a known legacy root (package
+				// manager "npm" short-circuits the pnpm subprocess), so the
+				// test exercises the gate on the legacy candidate, not a real
+				// `npm root -g` run.
+				(pm as any).getPackageManagerName = () => "npm";
+				(pm as any).getGlobalNpmRoot = () => legacyRoot;
+				const allowCalls: string[] = [];
+				const provider = makeFakeProvider({
+					allowLocalResource: (path: string) => {
+						allowCalls.push(path);
+						return path === agentDir || path.startsWith(`${agentDir}/`);
+					},
+				});
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(provider);
+				const onMissingCalls: string[] = [];
+				const resolved = await pm.resolve(async (source: string) => {
+					onMissingCalls.push(source);
+					return "skip" as const;
+				});
+				// The denied legacy install is never collected; the allowed
+				// managed candidate is missing, so installMissing is consulted
+				// for the managed path (not the legacy one).
+				expect(onMissingCalls).toEqual(["npm:split-pkg@1.0.0"]);
+				expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("split-pkg"))).toBe(false);
+				expect(allowCalls).toContain(join(agentDir, "npm", "node_modules", "split-pkg"));
+				expect(allowCalls).toContain(legacyDir);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+		test(`${name}: split-allow npm: allowed legacy global install is still collected`, async () => {
+			const settingsMod = name === "K" ? kSettings : sSettings;
+			const packageMod = name === "K" ? kPackage : sPackage;
+			const { root, cwd, agentDir } = fixture();
+			try {
+				const legacyRoot = join(root, "global", "node_modules");
+				const legacyDir = join(legacyRoot, "split-pkg");
+				mkdirSync(legacyDir, { recursive: true });
+				writeFileSync(join(legacyDir, "ext.ts"), "export {};\n");
+				writeJson(join(legacyDir, "package.json"), { name: "split-pkg", version: "1.0.0", pi: { extensions: ["./ext.ts"] } });
+				writeGlobalPackages(agentDir, ["npm:split-pkg@1.0.0"]);
+				const pm = makePackageManager(packageMod, settingsMod, cwd, agentDir);
+				(pm as any).getPackageManagerName = () => "npm";
+				(pm as any).getGlobalNpmRoot = () => legacyRoot;
+				const allowCalls: string[] = [];
+				const provider = makeFakeProvider({
+					allowLocalResource: (path: string) => {
+						allowCalls.push(path);
+						return (
+							path === agentDir ||
+							path.startsWith(`${agentDir}/`) ||
+							path === legacyRoot ||
+							path.startsWith(`${legacyRoot}/`)
+						);
+					},
+				});
+				withEnv("devhost");
+				kBridge.registerRemoteResourceProvider(provider);
+				const onMissingCalls: string[] = [];
+				const resolved = await pm.resolve(async (source: string) => {
+					onMissingCalls.push(source);
+					return "skip" as const;
+				});
+				expect(onMissingCalls).toEqual([]);
+				expect(resolved.extensions.map((r: { path: string }) => r.path)).toContain(join(legacyDir, "ext.ts"));
+				expect(allowCalls).toContain(legacyDir);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+
+
 		test(`${name}: denied npm package registers no global resource root`, async () => {
 			const settingsMod = name === "K" ? kSettings : sSettings;
 			const packageMod = name === "K" ? kPackage : sPackage;
@@ -883,6 +995,84 @@ describe("PackageManager provider gating (reviewer warnings)", () => {
 			}
 		});
 	}
+
+	// K-only: S getGitInstallPath is pure (no earlier-port probing), so only
+	// K can return an earlier-port checkout. The primary candidate is
+	// agentDir/git/github.com+8443/...; the earlier checkout is
+	// agentDir/git/github.com/... with a port-bearing origin URL.
+	function makeEarlierGitCheckout(agentDir: string, name = "earlier-repo"): string {
+		const earlierDir = join(agentDir, "git", "github.com", "example", name);
+		mkdirSync(join(earlierDir, ".git"), { recursive: true });
+		mkdirSync(join(earlierDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(earlierDir, ".git", "config"),
+			'[remote "origin"]\n\turl = https://github.com:8443/example/earlier-repo\n',
+		);
+		writeFileSync(join(earlierDir, "extensions", "ext.ts"), "export {};\n");
+		writeJson(join(earlierDir, "package.json"), { name, version: "1.0.0", pi: { extensions: ["./extensions/ext.ts"] } });
+		return earlierDir;
+	}
+
+	test("K: split-allow git: primary candidate allowed but earlier-port checkout denied is not collected", async () => {
+		savedEnv.offline = process.env.PI_OFFLINE;
+		setOffline(undefined);
+		const { root, cwd, agentDir } = fixture();
+		try {
+			const earlierDir = makeEarlierGitCheckout(agentDir);
+			writeGlobalPackages(agentDir, ["git:https://github.com:8443/example/earlier-repo"]);
+			const pm = makePackageManager(kPackage, kSettings, cwd, agentDir);
+			const allowCalls: string[] = [];
+			const provider = makeFakeProvider({
+				allowLocalResource: (path: string) => {
+					allowCalls.push(path);
+					return (path === agentDir || path.startsWith(`${agentDir}/`)) && !path.startsWith(`${earlierDir}/`) && path !== earlierDir;
+				},
+			});
+			withEnv("devhost");
+			kBridge.registerRemoteResourceProvider(provider);
+			const onMissingCalls: string[] = [];
+			const resolved = await pm.resolve(async (source: string) => {
+				onMissingCalls.push(source);
+				return "skip" as const;
+			});
+			expect(onMissingCalls).toEqual(["git:https://github.com:8443/example/earlier-repo"]);
+			expect(resolved.extensions.map((r: { path: string }) => r.path).some((p) => p.includes("earlier-repo"))).toBe(false);
+			expect(allowCalls).toContain(join(agentDir, "git", "github.com+8443", "example", "earlier-repo"));
+			expect(allowCalls).toContain(earlierDir);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("K: split-allow git: allowed earlier-port checkout is still collected", async () => {
+		const { root, cwd, agentDir } = fixture();
+		try {
+			const earlierDir = makeEarlierGitCheckout(agentDir);
+			writeGlobalPackages(agentDir, ["git:https://github.com:8443/example/earlier-repo"]);
+			const pm = makePackageManager(kPackage, kSettings, cwd, agentDir);
+			const allowCalls: string[] = [];
+			const provider = makeFakeProvider({
+				allowLocalResource: (path: string) => {
+					allowCalls.push(path);
+					return allowsAgentDir(agentDir)(path);
+				},
+			});
+			withEnv("devhost");
+			kBridge.registerRemoteResourceProvider(provider);
+			const onMissingCalls: string[] = [];
+			const resolved = await pm.resolve(async (source: string) => {
+				onMissingCalls.push(source);
+				return "skip" as const;
+			});
+			expect(onMissingCalls).toEqual([]);
+			expect(resolved.extensions.map((r: { path: string }) => r.path)).toContain(join(earlierDir, "extensions", "ext.ts"));
+			expect(allowCalls).toContain(earlierDir);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+
 });
 
 describe("bridge API exported from package roots", () => {

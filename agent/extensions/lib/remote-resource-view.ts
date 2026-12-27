@@ -227,9 +227,10 @@ export async function refreshRemoteResourceSnapshot(
 	const provider = getRemoteResourceProvider();
 	if (!provider) throw new Error("remote resource view not bootstrapped");
 	const expectedHost = input.target?.host ?? process.env.PI_REMOTE_ENV ?? "";
-	const expectedCwd = input.target?.cwd ?? provider.currentCwd();
+	let expectedCwd: string | undefined;
 	let snapshot: RemoteResourceSnapshot;
 	try {
+		expectedCwd = input.target?.cwd ?? provider.currentCwd();
 		snapshot = await provider.prepare(input);
 		if (!isValidRemoteResourceSnapshot(snapshot)) {
 			throw new Error("invalid remote resource snapshot");
