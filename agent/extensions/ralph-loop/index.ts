@@ -416,13 +416,12 @@ export default function activate(pi: ExtensionAPI): void {
 		// throw — pi's accessor asserts the run is still active.
 		if (state.stopping || state.awaitingDecision || state.verifying) return;
 		const activity = probeActivity(ctx);
-		// Queued messages and aborted/error settles outrank the async
-		// pause, exactly as in `settlePlan`: a queued message owns the
-		// next turn, and an aborted/error turn must stop the loop
-		// instead of being forgotten while the reconciler polls for
-		// pending work to clear. Check both before pausing or feeding
-		// the reconciler. A throw from `hasPendingMessages` means the
-		// runtime is gone, so ignore the settle rather than pausing.
+		// Keep these early guards in sync with settlePlan in lib.ts: a queued
+		// message owns the next turn, and an aborted/error turn must stop the loop
+		// instead of being forgotten while the reconciler polls for pending work to
+		// clear. They outrank the async pause, exactly as in settlePlan; check both
+		// before pausing or feeding the reconciler. A throw from hasPendingMessages
+		// means the runtime is gone, so ignore the settle rather than pausing.
 		let hasPending: boolean;
 		try {
 			hasPending = ctx.hasPendingMessages();

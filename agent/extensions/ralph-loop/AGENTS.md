@@ -18,8 +18,8 @@ the internals. Line refs were checked on 2026-12-27.
 
 ## THE SETTLE HANDLER (`evaluateSettle`, `index.ts:411-507`), in order
 
-The handler delegates the decision to the pure `settlePlan` in `lib.ts` — the order below is its contract,
-and it is unit-tested; `index.ts` keeps only the side effects of the plan.
+The handler mirrors the queued-message, aborted/error, and pending-pause guards inline before delegating the remaining decision to the pure `settlePlan` in `lib.ts` — the remaining order below is its contract,
+and it is unit-tested; `index.ts` keeps only the side effects of the remaining plan.
 
 1. Bail while `stopping`/`awaitingDecision`/`verifying`. Yield if `ctx.hasPendingMessages()`.
 2. If `lastStop` is `aborted`, stop as cancelled. If it is `error`, stop as error.
