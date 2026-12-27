@@ -767,8 +767,14 @@ export interface RunResult {
  * requiring a complete element here would discard 7-17 KB reports in favour of
  * "(no final answer in transcript)". Short filler still never qualifies.
  *
- * Text *after* the done call is still excluded: the model frequently emits one
+ * Text *after* a successful done call is still excluded: the model frequently emits one
  * short closing remark ("Done.") that would otherwise shadow the real answer.
+ * The one exception is an explicit answer refusal: when the matching
+ * `subagent_done` tool result is a failure carrying a finite numeric
+ * `details.attemptsLeft`, the last assistant message after that refusal becomes
+ * the boundary, because the child was told to write its answer and end its
+ * turn instead of calling the tool again. A pending-spawn or paused refusal
+ * carries no `attemptsLeft`, so it never widens the boundary.
  * When the child finished by ending its turn cleanly there is no tool call, and
  * the search simply starts at the final message.
  *
@@ -795,12 +801,21 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
   interface ContentPart {
     type?: string;
     text?: string;
+    id?: string;
     name?: string;
     arguments?: unknown;
   }
   interface Entry {
     type?: string;
-    message?: { role?: string; content?: unknown; stopReason?: string };
+    message?: {
+      role?: string;
+      content?: unknown;
+      stopReason?: string;
+      toolName?: string;
+      toolCallId?: string;
+      isError?: boolean;
+      details?: { attemptsLeft?: unknown };
+    };
   }
   const parsed: Entry[] = [];
   for (const line of entries) {
@@ -862,13 +877,44 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
     }
   }
 
+  // The answer boundary for every backward search below. Normally `doneIdx`,
+  // but an explicit answer refusal — the matching failed `subagent_done`
+  // tool result, keyed by `doneCall.id`, with a finite numeric
+  // `details.attemptsLeft` — moves it to the last assistant entry after that
+  // refusal, so an answer written on the refused turn is still recoverable.
+  // `doneMessage` and the done-argument salvage stay keyed to the original
+  // `doneCall` at `doneIdx`; only the search boundary moves.
+  let answerBoundaryIdx = doneIdx;
+  if (doneIdx >= 0 && doneCall?.id) {
+    for (let i = doneIdx + 1; i < parsed.length; i++) {
+      const m = parsed[i].message;
+      if (
+        m?.role !== "toolResult" ||
+        m.toolName !== DONE_TOOL_NAME ||
+        m.toolCallId !== doneCall.id ||
+        m.isError !== true ||
+        typeof m.details?.attemptsLeft !== "number" ||
+        !Number.isFinite(m.details.attemptsLeft)
+      ) {
+        continue;
+      }
+      for (let j = parsed.length - 1; j > i; j--) {
+        if (parsed[j].message?.role === "assistant") {
+          answerBoundaryIdx = j;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
   // 1. The contract: a qualifying visible answer at or before the completion
   //    boundary, newest first. A strictly-qualifying answer wins over anything
   //    salvageable, wherever each sits, so an interim note cannot shadow the
   //    real report that came after it (sub-7864: a 565-char note at entry 97
   //    and the genuine 15,430-char answer at 101).
   const doneMessage = doneIdx >= 0 ? parsed[doneIdx].message : undefined;
-  for (let i = doneIdx; i >= 0; i--) {
+  for (let i = answerBoundaryIdx; i >= 0; i--) {
     const m = parsed[i].message;
     if (m?.role !== "assistant") continue;
     const text = visibleTextOf(m);
@@ -882,7 +928,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
         ...(todos ? { todos } : {}),
         // Only the boundary message is "where the answer belongs"; anything
         // earlier is the model having answered and then carried on.
-        ...(i === doneIdx ? {} : { salvagedFrom: "earlier-message" as const }),
+        ...(i === answerBoundaryIdx ? {} : { salvagedFrom: "earlier-message" as const }),
       };
     }
   }
@@ -913,13 +959,13 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
 
   // 3. Salvage: a substantial report the strict rule turned down, newest first.
   //
-  // Starts **at** `doneIdx`, not below it. The done-calling message's own
+  // Starts **at** `answerBoundaryIdx`, not below it. The done-calling message's own
   // visible text gets a second, looser look here — a 15 KB `<result>` truncated
   // by the output budget is still the report, and excluding it is what made an
   // earlier draft of this function lose 47 KB across seven recorded runs while
   // every test passed. A `<result>` contract agent that merely ran out of room
   // is the single most common real shape, and it has no done call at all.
-  for (let i = doneIdx; i >= 0; i--) {
+  for (let i = answerBoundaryIdx; i >= 0; i--) {
     const m = parsed[i].message;
     if (m?.role !== "assistant") continue;
     const text = visibleTextOf(m);
@@ -931,7 +977,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
         stopReason: m.stopReason,
         sessionFile,
         ...(todos ? { todos } : {}),
-        salvagedFrom: i === doneIdx ? "truncated-answer" : "earlier-message",
+        salvagedFrom: i === answerBoundaryIdx ? "truncated-answer" : "earlier-message",
       };
     }
   }
@@ -945,7 +991,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
   // Measured over the 164 recorded runs, this is the difference between losing
   // 13 short texts (three of which carry real partial findings) and losing
   // none.
-  for (let i = doneIdx; i >= 0; i--) {
+  for (let i = answerBoundaryIdx; i >= 0; i--) {
     const m = parsed[i].message;
     if (m?.role !== "assistant") continue;
     const text = visibleTextOf(m);

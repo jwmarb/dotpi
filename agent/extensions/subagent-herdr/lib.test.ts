@@ -575,6 +575,116 @@ describe("extractRunResult", () => {
     expect(r.text).toBe("Here is my answer");
   });
 
+  test("recovers a visible answer written after a refused subagent_done", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0131" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call_refused", name: "subagent_done", arguments: {} }],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_refused",
+          toolName: "subagent_done",
+          isError: true,
+          content: [{ type: "text", text: "completion refused" }],
+          details: { attemptsLeft: 1 },
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "the recovered answer after refusal" }], stopReason: "stop" },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0131.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0131");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(true);
+    expect(r.text).toBe("the recovered answer after refusal");
+    expect(r.stopReason).toBe("stop");
+    expect(r.salvagedFrom).toBeUndefined();
+  });
+
+  test("leaves a refused subagent_done unanswered when no visible answer follows", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0132" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call_refused", name: "subagent_done", arguments: {} }],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_refused",
+          toolName: "subagent_done",
+          isError: true,
+          content: [{ type: "text", text: "completion refused" }],
+          details: { attemptsLeft: 1 },
+        },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0132.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0132");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(false);
+    expect(r.text).toBe("");
+  });
+
+  test("keeps the answer before a successful subagent_done even when a later qualifying message exists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0133" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "the answer before done" },
+            { type: "toolCall", id: "call_ok", name: "subagent_done", arguments: {} },
+          ],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_ok",
+          toolName: "subagent_done",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          details: {},
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "later qualifying message" }], stopReason: "stop" },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0133.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0133");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(true);
+    expect(r.text).toBe("the answer before done");
+    expect(r.stopReason).toBe("toolUse");
+  });
+
   // -------------------------------------------------------------------------
   // Salvage: the three ways a real run has stranded its answer.
   // Fixtures are modelled on recorded transcripts in agent/subagent-runs/.

@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import childDone, {
+  answerGuidance,
   askExecute,
   type ChildDoneEffects,
   type ChildWatchdogEffects,
@@ -2476,6 +2477,22 @@ describe("rootNoticeRoute", () => {
     ).toBeUndefined();
   });
 });
+
+describe("answerGuidance", () => {
+  test("a <result> refusal tells the child to write a visible answer and end its turn, not call subagent_done again", () => {
+    const text = answerGuidance(true, 1);
+    expect(text).toContain("<result>");
+    expect(text).toContain("END YOUR TURN");
+    expect(text).not.toContain("Then call `subagent_done` again");
+  });
+
+  test("a plain-answer refusal with no attempts left still tells the child to end its turn", () => {
+    const text = answerGuidance(false, 0);
+    expect(text).toContain("END YOUR TURN");
+    expect(text).not.toContain("Then call `subagent_done` again");
+  });
+});
+
 
 describe("pausedRulesGuidance", () => {
   const paused: EnforcementPausedEntry[] = [

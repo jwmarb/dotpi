@@ -611,6 +611,10 @@ export const MAX_REFUSED_COMPLETIONS = 2;
  * Names the three places an answer has actually been stranded, because a
  * generic "write your answer" does not correct a model that believes it just
  * did — it wrote one, into its reasoning or into a tool argument.
+ *
+ * The remedy is a visible answer and a clean turn end, not another
+ * `subagent_done` call: ending the turn with the answer visible completes
+ * the run, and the parent recovers that answer after the refusal.
  */
 export function answerGuidance(requiresResult: boolean, attemptsLeft: number): string {
   const shape = requiresResult
@@ -623,7 +627,7 @@ export function answerGuidance(requiresResult: boolean, attemptsLeft: number): s
     `It must NOT be in your reasoning (the orchestrator never sees that) and NOT in a tool argument`,
     `(\`subagent_done\` takes no arguments and discards anything passed to it).`,
     ``,
-    `Then call \`subagent_done\` again.`,
+    `Then write that visible answer and END YOUR TURN. A clean turn end with a visible answer completes your run — no second \`subagent_done\` call is needed.`,
     attemptsLeft > 0
       ? `If you call it without an answer again, it will be refused ${attemptsLeft} more time(s) and then allowed through — at which point the orchestrator receives nothing.`
       : `This is your last refusal: the next call will be allowed through even without an answer, and the orchestrator will receive nothing.`,
