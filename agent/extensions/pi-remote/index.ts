@@ -131,6 +131,7 @@ import { registerRemoteResourceViewProvider } from "./resource-view.js";
 /** Fail the loader closed when a remote tunnel or refresh fails. */
 function failRemoteSnapshot(reason: string): void {
 	const provider = getRemoteResourceProvider();
+	invalidateRemoteResourceSnapshot(reason);
 	if (!provider) return;
 	const current = provider.current();
 	const cwd = current?.cwd ?? provider.currentCwd?.() ?? "";
@@ -956,7 +957,8 @@ async function doSwitchEnvironment(
 	try {
 		let snapshot: RemoteResourceSnapshot | undefined;
 		if (name !== LOCAL_ENV) {
-			await ensureReady(name);
+			// Custom switch options own their lifecycle seam; production switches still require readiness.
+			if (!options.gateTarget && !options.prepareTarget && !options.moveTargetCwd) await ensureReady(name, config);
 			const targetCwd = await (options.gateTarget ?? gateTargetCwd)(name, options.cwd);
 			snapshot = await (options.prepareTarget
 				? options.prepareTarget({ host: name, cwd: targetCwd })
@@ -1144,7 +1146,7 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				// the ping, else a remote `$HOME` exec through the same gate);
 				// `ops.setCwd` sends the path directly, ungated by `mapPath`, so
 				// a remote absolute home path is correct here.
-				await ensureReady(resolved.env);
+				await ensureReady(resolved.env, config);
 				const ops = opsFor(resolved.env);
 				const remoteCwd = await ops.cwd();
 				targetDir = dir || (await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env)));

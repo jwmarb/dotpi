@@ -1290,9 +1290,9 @@ export async function startAll(onState: (s: TunnelState) => void, options?: { pr
  * existing `tunnelUnavailable` grammar when the host is not ready — never
  * a local fallback.
  */
-export async function ensureReady(host?: string): Promise<RemoteOps> {
+export async function ensureReady(host?: string, configOverride?: RemoteConfig): Promise<RemoteOps> {
 	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
-	const cfg = remoteConfig();
+	const cfg = configOverride ?? remoteConfig();
 	if (!cfg) {
 		const problem = configProblem();
 		throw new Error(
