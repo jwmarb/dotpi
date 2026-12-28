@@ -87,6 +87,7 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
   /** Run ids with an active `run-hold.json` entry (foreign `done` verdict input). */
   const heldRuns = new Set<string>();
   const sweeps: string[][] = [];
+  const sweepOpts: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }[] = [];
   let now = NOW;
   let spawnSeq = 0;
   let spawnImpl: ((target: RunRecord, trigger: HealthCheckTrigger) => Promise<HealthCheckSpawnOutcome>) | undefined;
@@ -164,14 +165,21 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
         return observe(r, advance(r));
       },
       sweep: async (recs, opts): Promise<SweepResult> => {
+        sweepOpts.push(opts ?? {});
+        // Under `sidecarOnly`, a running record with no `.exit` sidecar is
+        // skipped, as `run-lifecycle.sweep` does: only sidecar-proven
+        // siblings are folded on a notice-driven flush.
+        const candidates = opts?.sidecarOnly
+          ? recs.filter((r) => r.status !== "running" || sidecars.has(r.runId))
+          : recs;
         const exclude = opts?.exclude ?? new Set<string>();
-        const seen = recs.filter((r) => !exclude.has(r.runId)).map((r) => r.runId);
+        const seen = candidates.filter((r) => !exclude.has(r.runId)).map((r) => r.runId);
         sweeps.push(seen);
         log.push(`sweep ${seen.join(",")}`);
         if (sweepGate) await sweepGate;
         const transitions: LifecycleTransition[] = [];
         const finished: RunObservation[] = [];
-        for (const r of recs) {
+        for (const r of candidates) {
           if (exclude.has(r.runId)) continue;
           const t = advance(r);
           if (!t) continue;
@@ -232,6 +240,7 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     heldRuns,
     extractThrows,
     sweeps,
+    sweepOpts,
     get now() {
       return now;
     },
@@ -265,26 +274,102 @@ const occurrences = (text: string | undefined, needle: string): number => (text 
 // ---------------------------------------------------------------------------
 
 describe("release ledger: coalescing", () => {
-  test("sliding coalescing: every enqueue re-arms the deadline to now + 1200, and one flush carries both", async () => {
-    const w = world([rec({ runId: "sub-0a01", status: "done" }), rec({ runId: "sub-0a02", status: "done" })]);
+  test("sliding coalescing: every enqueue re-arms the deadline to now + 300, and one flush carries both", async () => {
+    const w = world([
+      rec({ runId: "sub-0a01", status: "done" }),
+      rec({ runId: "sub-0a02", status: "done" }),
+      // A running owned sibling blocks the sole-done immediate flush, so
+      // both done notices take the sliding fan-out window.
+      rec({ runId: "sub-0a03" }),
+    ]);
     w.results.set("sub-0a01", answer("A"));
     w.results.set("sub-0a02", answer("B"));
-    expect(NOTICE_COALESCE_MS).toBe(1_200);
+    expect(NOTICE_COALESCE_MS).toBe(300);
 
     const d1 = w.ledger.enqueue(done("sub-0a01"), NOW);
-    expect(d1).toBe(NOW + 1_200);
+    expect(d1).toBe(NOW + 300);
     // Not due yet: nothing is consumed.
-    expect(await w.ledger.flush(NOW + 1_199)).toBeUndefined();
-    const d2 = w.ledger.enqueue(done("sub-0a02"), NOW + 1_199);
-    expect(d2).toBe(NOW + 1_199 + 1_200);
+    expect(await w.ledger.flush(NOW + 299)).toBeUndefined();
+    const d2 = w.ledger.enqueue(done("sub-0a02"), NOW + 299);
+    expect(d2).toBe(NOW + 299 + 300);
     // The first deadline no longer flushes: the window slid.
     expect(await w.ledger.flush(d1!)).toBeUndefined();
     const text = await w.ledger.flush(d2!);
     expect(text).toContain("=== sub-0a01 A");
     expect(text).toContain("=== sub-0a02 B");
-    expect(text).toContain("No subagent tasks are still running.");
+    expect(text).toContain("Still running: sub-0a03 (worker).");
     // The batch was consumed: a second flush says nothing.
     expect(await w.ledger.flush(d2! + 10_000)).toBeUndefined();
+  });
+
+  test("a sole done notice flushes immediately when no other owned run is running", async () => {
+    const w = world([rec({ runId: "sub-0a01" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    const d = w.ledger.enqueue(done("sub-0a01"), NOW);
+    expect(d).toBe(NOW);
+    const text = await w.ledger.flush(NOW);
+    expect(text).toContain("=== sub-0a01 A");
+  });
+
+  test("a fan-out done notice coalesces for 300 ms behind a running sibling", async () => {
+    const w = world([rec({ runId: "sub-0a01" }), rec({ runId: "sub-0a02" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(NOTICE_COALESCE_MS).toBe(300);
+    const d = w.ledger.enqueue(done("sub-0a01"), NOW);
+    expect(d).toBe(NOW + 300);
+  });
+
+  test("a foreign or terminal record does not block the immediate sole done", async () => {
+    const foreign = rec({ runId: "sub-0a03", ownerPane: "other-pane" });
+    const w = world([rec({ runId: "sub-0a01" }), foreign]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(w.ledger.enqueue(done("sub-0a01"), NOW)).toBe(NOW);
+  });
+
+  test("a later notice in the same tick does not push a due-now deadline back", async () => {
+    const w = world([rec({ runId: "sub-0a01" })]);
+    w.results.set("sub-0a01", answer("A"));
+    w.finishes.set("sub-0a01", "done");
+    expect(w.ledger.enqueue(done("sub-0a01"), NOW)).toBe(NOW);
+    expect(w.ledger.enqueue({ runId: "sub-0a01", agent: "worker", kind: "report", text: "mid" }, NOW)).toBe(NOW);
+  });
+
+  test("a sole done at a stale now does not pull a fresher deadline back", async () => {
+    const w = world([rec({ runId: "sub-0a04" }), rec({ runId: "sub-0a05" })]);
+    w.results.set("sub-0a04", answer("A"));
+    // While the sibling is still running this is a fan-out notice, armed by
+    // a caller with a later `now` than the sole-done call below.
+    const fresher = w.ledger.enqueue(done("sub-0a04"), NOW + 5_000);
+    expect(fresher).toBe(NOW + 5_000 + NOTICE_COALESCE_MS);
+    // The sibling finishes between the calls, so the stale call is now a
+    // sole `done` — but it must preserve the fresher deadline, not re-arm
+    // it to its own stale `now`.
+    w.find("sub-0a05").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a04"), NOW)).toBe(fresher);
+  });
+
+  test("a sole done accelerates a pre-armed fan-out deadline within one window to now", async () => {
+    const w = world([rec({ runId: "sub-0a06" }), rec({ runId: "sub-0a07" })]);
+    w.results.set("sub-0a06", answer("A"));
+    // Fan-out: the sibling is still running, so the window is armed.
+    expect(w.ledger.enqueue(done("sub-0a06"), NOW)).toBe(NOW + NOTICE_COALESCE_MS);
+    // The sibling finishes; the pre-armed deadline is still in the future
+    // and within one window of the sole-done call, so it accelerates to now.
+    w.find("sub-0a07").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a06"), NOW + 100)).toBe(NOW + 100);
+  });
+
+  test("a sole done preserves an already-due deadline instead of pushing it forward to now", async () => {
+    const w = world([rec({ runId: "sub-0a08" }), rec({ runId: "sub-0a09" })]);
+    w.results.set("sub-0a08", answer("A"));
+    expect(w.ledger.enqueue(done("sub-0a08"), NOW)).toBe(NOW + NOTICE_COALESCE_MS);
+    // The sibling finishes, but by the sole-done call the armed deadline is
+    // already in the past: it must stay past, not move forward to now.
+    w.find("sub-0a09").status = "done";
+    expect(w.ledger.enqueue(done("sub-0a08"), NOW + 500)).toBe(NOW + NOTICE_COALESCE_MS);
   });
 });
 
@@ -327,6 +412,7 @@ describe("release ledger: sweep fold", () => {
     w.results.set("sub-0c01", answer("result A"));
     w.results.set("sub-0c02", answer("result B"));
     w.finishes.set("sub-0c02", "done");
+    w.sidecars.add("sub-0c02");
     const text = await w.deliver(done("sub-0c01"));
     expect(text).toContain("result A");
     expect(text).toContain("result B");
@@ -334,6 +420,27 @@ describe("release ledger: sweep fold", () => {
     expect(w.sweeps[0]).toEqual(["sub-0c02"]);
     expect(w.ledger.briefedRunIds.has("sub-0c02")).toBe(true);
     expect(await w.deliver(done("sub-0c02"))).toBeUndefined();
+  });
+
+  test("a notice-driven flush folds only sidecar-proven siblings, not a running sibling without one", async () => {
+    const w = world([rec({ runId: "sub-0c01" }), rec({ runId: "sub-0c02" })]);
+    w.results.set("sub-0c01", answer("result A"));
+    w.results.set("sub-0c02", answer("result B"));
+    // Both would settle if swept unconditionally; only the sidecar-proven
+    // one may be folded on a notice-driven flush.
+    w.finishes.set("sub-0c01", "done");
+    w.finishes.set("sub-0c02", "done");
+    w.sidecars.add("sub-0c01");
+    const text = await w.deliver(done("sub-0c01"));
+    expect(text).toContain("result A");
+    expect(text).not.toContain("result B");
+    expect(w.ledger.briefedRunIds.has("sub-0c02")).toBe(false);
+    expect(w.sweepOpts[0]).toEqual({ exclude: expect.any(Set), sidecarOnly: true });
+    // The non-sidecar sibling was not a sweep candidate at all: it is
+    // still running and its pane was not closed.
+    expect(w.sweeps[0]).toEqual([]);
+    expect(w.find("sub-0c02").status).toBe("running");
+    expect(w.log).not.toContain("close pane-sub-0c02");
   });
 });
 
@@ -627,6 +734,7 @@ describe("release ledger: compose-failure fallback", () => {
     ]);
     w.results.set("sub-9999", answer("unrelated answer"));
     w.finishes.set("hc-1004", "failed");
+    w.sidecars.add("hc-1004");
     w.doneThrows.add("hc-1004");
     const text = await w.deliver(done("sub-9999"));
     expect(text).toBe("FALLBACK fresh=[sub-9999] swept=[hc-1004] released=[sub-1004:failed]");
@@ -729,20 +837,22 @@ describe("release ledger: liveness tick", () => {
     const w = world([rec({ runId: "sub-1199" })]);
     w.results.set("sub-1199", answer("ZZZ answered"));
     w.finishes.set("sub-1199", "done");
-    // The finished loop enqueues sub-1199's notice; the stranded-release scan
-    // after it reads the registry a second time — make that read throw.
+    // The finished loop enqueues sub-1199's notice (the sole-done check
+    // reads the registry once more); the stranded-release scan after it
+    // reads it again — make that read throw.
     let reads = 0;
     let breakSecondRead = true;
     const ledger = createReleaseLedger({
       ...w.depsForTest,
       records: () => {
-        if (++reads === 2 && breakSecondRead) throw new Error("registry read failed mid-tick");
+        if (++reads === 3 && breakSecondRead) throw new Error("registry read failed mid-tick");
         return w.records;
       },
     });
     const deadline = await ledger.tick(NOW);
-    expect(reads).toBe(2);
-    expect(deadline).toBe(NOW + NOTICE_COALESCE_MS);
+    expect(reads).toBe(3);
+    // A sole done is due immediately, even when the tick throws after it.
+    expect(deadline).toBe(NOW);
     // The batch the throwing tick enqueued is still deliverable.
     breakSecondRead = false;
     expect(await ledger.flush(deadline!)).toContain("=== sub-1199 ZZZ answered");
@@ -878,6 +988,9 @@ describe("release ledger: ownership", () => {
     ]);
     w.results.set("sub-1204", answer("foreign but addressed to me"));
     for (const id of ["sub-1201", "sub-1202", "sub-1203"]) w.finishes.set(id, "done");
+    // The owned running records the flush sweep visits are sidecar-proven;
+    // sub-1205 has no finish scripted, so it stays running either way.
+    for (const id of ["sub-1201", "sub-1205"]) w.sidecars.add(id);
     for (const id of ["sub-1201", "sub-1202", "sub-1203"]) w.results.set(id, answer(`answer ${id}`));
 
     // Flush sweep: owned only.
@@ -1387,6 +1500,7 @@ describe("release ledger: shutdown and serialization", () => {
     w.results.set("sub-1311", answer("one"));
     w.results.set("sub-1312", answer("two"));
     w.finishes.set("sub-1312", "done");
+    w.sidecars.add("sub-1312");
     const gate = deferred<void>();
     w.setSweepGate(gate.promise);
     const d1 = w.ledger.enqueue(done("sub-1311"), NOW)!;

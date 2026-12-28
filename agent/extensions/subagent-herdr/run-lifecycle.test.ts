@@ -16,6 +16,8 @@ import {
 } from "./run-lifecycle.js";
 
 const NOW = 1_000_000_000;
+/** Default readable-sidecar timestamp: distinct from `effects.now()`, so a test can tell a sidecar stamp from the clock. */
+const SIDECAR_AT = NOW - 1_000;
 
 const NO_SESSION: RunResult = { found: false, answered: false, text: "" };
 const NO_ANSWER: RunResult = { found: true, answered: false, text: "", sessionFile: "s.jsonl" };
@@ -43,6 +45,8 @@ function world() {
   const probes = new Map<string, AgentProbe[]>();
   const results = new Map<string, RunResult[]>();
   const sidecars = new Set<string>();
+  /** Readable-sidecar timestamps by run id; an explicit entry wins over the `sidecars` default (including `undefined` for a torn/malformed sidecar). */
+  const sidecarAts = new Map<string, number | undefined>();
   const stamps = new Map<string, string | undefined>();
   const saved: { runId: string; status: string; finishedAt?: number; failedAttempts?: unknown; diagnostic?: string }[] = [];
   let now = NOW;
@@ -79,6 +83,8 @@ function world() {
       return extractImpl ? extractImpl(runId) : next(results, runId, NO_SESSION);
     },
     hasSidecar: (_dir, runId) => sidecars.has(runId),
+    sidecarAt: (_dir, runId) =>
+      sidecarAts.has(runId) ? sidecarAts.get(runId) : sidecars.has(runId) ? SIDECAR_AT : undefined,
     evidenceStamp: (_dir, runId) => {
       log.push(`stamp ${runId}`);
       return stamps.get(runId);
@@ -112,6 +118,7 @@ function world() {
     paused,
     held,
     sidecars,
+    sidecarAts,
     stamps,
     saved,
     setNow: (n: number) => {
@@ -295,7 +302,7 @@ describe("run lifecycle: a delegating run holds itself open", () => {
     w.sidecars.add("sub-0001");
     w.pending.add("sub-0001");
     const o = await w.lifecycle.read(rec());
-    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
   });
 
   test("a gone pane is settled by the evidence alone: a dead process cannot be deferred", async () => {
@@ -361,12 +368,252 @@ describe("run lifecycle: reading a running record", () => {
     expect(w.count("extract")).toBe(0);
   });
 
+  test("a sidecar settles done before probing a working pane", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: SIDECAR_AT });
+    expect(o.pane).toEqual({ kind: "none" });
+    expect(r.status).toBe("done");
+    expect(r.finishedAt).toBe(SIDECAR_AT);
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecar settles done when herdr is unreachable", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [{ kind: "unreachable", error: "herdr exited 1" }]);
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(w.count("probe")).toBe(0);
+  });
+
+  test("a sidecar settles done with no close even when the pane would be gone", async () => {
+    const w = world();
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a readable sidecar stamps finishedAt with its own at, not effects.now()", async () => {
+    const w = world();
+    w.setNow(NOW + 123_456);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", NOW - 42_000);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: NOW - 42_000 });
+    expect(r.finishedAt).toBe(NOW - 42_000);
+    expect(w.saved).toEqual([{ runId: "sub-0001", status: "done", finishedAt: NOW - 42_000, failedAttempts: undefined, diagnostic: undefined }]);
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a directory-entry sidecar that does not read as a timestamp leaves a working run running", async () => {
+    // `hasSidecar` is true (the `.exit` entry exists) but `sidecarAt` is
+    // undefined: a torn/partial/failed write proves nothing. The read must
+    // fall through to the pane probe instead of settling `done`.
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(o.pane).toEqual(live("working"));
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("extract")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("an unreadable sidecar falls through to a live done pane's clean answer, at the clock", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal", at: NOW });
+    expect(r.finishedAt).toBe(NOW);
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a non-finite sidecar timestamp is not proof", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", Number.NaN);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a throwing sidecarAt leaves the record running and falls through to the probe", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(o.pane).toEqual(live("working"));
+    expect(r.status).toBe("running");
+    expect(w.count("probe")).toBe(1);
+  });
+
+  test("a malformed sidecar does not settle a gone pane as done", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "failed", cause: "pane-gone", at: NOW });
+    expect(r.status).toBe("failed");
+    expect(r.finishedAt).toBe(NOW);
+    expect(w.saved).toEqual([{ runId: "sub-0001", status: "failed", finishedAt: NOW, failedAttempts: undefined, diagnostic: undefined }]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+    // The gone settle re-reads the evidence twice; a directory-entry sidecar
+    // that never reads as a timestamp must not prove completion on any read.
+    expect(w.count("delay")).toBe(2);
+    expect(w.count("extract")).toBe(3);
+  });
+
+  test("a throwing sidecarAt does not settle a gone pane as done", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [GONE]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "failed", cause: "pane-gone" });
+    expect(r.status).toBe("failed");
+    expect(w.saved.map((s) => s.status)).toEqual(["failed"]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a malformed sidecar does not settle a paneless record as done", async () => {
+    const w = world();
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec({ paneId: undefined });
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ from: "running", to: "failed", cause: "no-pane", at: NOW });
+    expect(r.status).toBe("failed");
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a malformed sidecar does not settle a live done pane without an answer", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("extract")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a throwing sidecarAt does not settle a live done pane without an answer", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.sidecars.add("sub-0001");
+    w.effects.sidecarAt = () => {
+      throw new Error("sidecar read exploded");
+    };
+    w.results.set("sub-0001", [NO_ANSWER]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.saved).toEqual([]);
+    expect(w.count("probe")).toBe(1);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecarOnly sweep does not settle a record whose sidecar does not read as a timestamp, and probes nothing", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("working")]);
+    w.sidecars.add("sub-0001");
+    w.sidecarAts.set("sub-0001", undefined);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const res = await w.lifecycle.sweep([r], { sidecarOnly: true });
+    expect(res.transitions).toEqual([]);
+    expect(r.status).toBe("running");
+    expect(r.finishedAt).toBeUndefined();
+    expect(w.count("probe")).toBe(0);
+    expect(w.count("extract")).toBe(0);
+    expect(w.saved).toEqual([]);
+  });
+
+  test("a gone pane with a signal closes nothing", async () => {
+    const w = world();
+    w.results.set("sub-0001", [CLEAN]); // no sidecar: gone arm runs, signal is the clean answer
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("a sidecar still wins over a hold", async () => {
+    const w = world();
+    w.held.add("sub-0001");
+    w.sidecars.add("sub-0001");
+    w.results.set("sub-0001", [CLEAN]);
+    const o = await w.lifecycle.read(rec());
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
+  });
+
+  test("a held run with no sidecar and a clean answer stays running", async () => {
+    const w = world();
+    w.held.add("sub-0001");
+    w.probes.set("w1:p1", [live("done")]);
+    w.results.set("sub-0001", [CLEAN]);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toBeUndefined();
+    expect(r.status).toBe("running");
+  });
+
   test("unreachable stays running, writes nothing, closes nothing, and keeps its error", async () => {
     const w = world();
     const probe: AgentProbe = { kind: "unreachable", error: "herdr exited 1" };
     w.probes.set("w1:p1", [probe]);
     w.results.set("sub-0001", [CLEAN]);
-    w.sidecars.add("sub-0001");
     const r = rec();
     const o = await w.lifecycle.read(r);
     expect(r.status).toBe("running");
@@ -429,6 +676,7 @@ describe("run lifecycle: write ordering", () => {
   test("done: mutation → saveMeta → close", async () => {
     const w = world();
     w.results.set("sub-0001", [CLEAN]);
+    w.probes.set("w1:p1", [live("done")]); // a live pane is observed, so it may be closed
     const r = rec();
     w.setClose(async () => {
       // Mutation and save both happened before the close.
@@ -702,6 +950,60 @@ describe("run lifecycle: sweep", () => {
     expect(w.log.filter((l) => l.includes("sub-000a"))).toEqual([]);
     expect(w.saved.map((x) => x.runId)).toEqual(["sub-000b"]);
   });
+  test("a sidecarOnly sweep skips running records without a sidecar and probes nothing", async () => {
+    const w = world();
+    const a = rec({ runId: "sub-0d01" }); // running, no sidecar
+    const b = rec({ runId: "sub-0d02" }); // running, sidecar on disk
+    w.sidecars.add("sub-0d02");
+    w.results.set("sub-0d02", [CLEAN]);
+    const res = await w.lifecycle.sweep([a, b], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d02"]);
+    expect(res.finished[0].transition).toMatchObject({ to: "done", cause: "sidecar-settle", at: SIDECAR_AT });
+    expect(a.status).toBe("running");
+    expect(w.count("probe")).toBe(0);
+  });
+
+  test("a sidecarOnly sweep still examines revivable failed records", async () => {
+    const w = world();
+    const f = rec({ runId: "sub-0d03", status: "failed", finishedAt: NOW - 1_000 });
+    w.results.set("sub-0d03", [CLEAN]);
+    const res = await w.lifecycle.sweep([f], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d03"]);
+  });
+
+  test("a throwing sidecarAt in a sidecarOnly sweep skips only that candidate and still settles the others", async () => {
+    const w = world();
+    const bad = rec({ runId: "sub-0d10", paneId: "w1:p10" }); // running; sidecarAt throws for it
+    const good = rec({ runId: "sub-0d11", paneId: "w1:p11" }); // running, sidecar on disk
+    const failed = rec({ runId: "sub-0d12", paneId: "w1:p12", status: "failed", finishedAt: NOW - 1_000 });
+    w.sidecars.add("sub-0d11");
+    w.results.set("sub-0d11", [CLEAN]);
+    w.results.set("sub-0d12", [CLEAN]);
+    // The bad record comes first, so an unguarded filter check would abort
+    // the whole sweep before either sibling is even considered.
+    w.effects.sidecarAt = (_dir, runId) => {
+      if (runId === "sub-0d10") throw new Error("sidecar probe exploded");
+      return w.sidecarAts.has(runId) ? w.sidecarAts.get(runId) : w.sidecars.has(runId) ? SIDECAR_AT : undefined;
+    };
+    const res = await w.lifecycle.sweep([bad, good, failed], { sidecarOnly: true });
+    expect(res.finished.map((o) => o.run.runId)).toEqual(["sub-0d11", "sub-0d12"]);
+    expect(res.transitions).toMatchObject([
+      { run: { runId: "sub-0d11" }, to: "done", cause: "sidecar-settle" },
+      { run: { runId: "sub-0d12" }, to: "done", cause: "late-completion" },
+    ]);
+    expect(bad.status).toBe("running");
+    expect(bad.finishedAt).toBeUndefined();
+    expect(good.status).toBe("done");
+    expect(failed.status).toBe("done");
+    // The throwing candidate was never read at all: no probe, extract, stamp,
+    // save, close or hold-clear mentions it.
+    expect(w.log.filter((l) => l.includes("sub-0d10"))).toEqual([]);
+    // Sidecar settlement probes and closes nothing; only the revival closes.
+    expect(w.count("probe")).toBe(0);
+    expect(w.log.filter((l) => l.startsWith("close"))).toEqual(["close w1:p12"]);
+    expect(w.saved.map((s) => `${s.runId}:${s.status}`)).toEqual(["sub-0d11:done", "sub-0d12:done"]);
+  });
+
 });
 
 describe("run lifecycle: no polling", () => {
@@ -776,7 +1078,7 @@ describe("run lifecycle: an enforcement-paused run holds itself open", () => {
     w.sidecars.add("sub-0001");
     w.paused.add("sub-0001");
     const o = await w.lifecycle.read(rec());
-    expect(o.transition).toMatchObject({ to: "done", cause: "completion-signal" });
+    expect(o.transition).toMatchObject({ to: "done", cause: "sidecar-settle" });
   });
 
   test("a gone pane is settled by the evidence alone: a paused process is not deferred", async () => {

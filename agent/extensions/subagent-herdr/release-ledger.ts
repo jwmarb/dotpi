@@ -21,9 +21,10 @@
  *
  * The invariants it owns, each pinned by `release-ledger.test.ts`:
  *
- * - **Coalescing.** A sliding window of {@link NOTICE_COALESCE_MS}: every
- *   notice re-arms the deadline, so a fan-out that finishes together wakes the
- *   orchestrator once.
+ * - **Coalescing.** A sliding window of {@link NOTICE_COALESCE_MS} for fan-out
+ *   notices: every notice re-arms the deadline, so children that finish
+ *   together wake the orchestrator once. A sole `done` notice — no other owned
+ *   run still running — is due immediately instead of waiting out the window.
  * - **Dedup.** A run delivered in a completed briefing is never rendered
  *   again; a delayed duplicate notice is swallowed. A late completion (a false
  *   failure corrected by a late `<result>`) is the one exception.
@@ -149,8 +150,11 @@ export function withRerouteNote(
  * collapses that into a single briefing; it is deliberately far shorter than a
  * human would notice and far longer than the spread between two `herdr agent
  * prompt` deliveries.
+ *
+ * This is the active fan-out cap: a sole `done` notice (no other owned run
+ * still running) flushes immediately instead of waiting out the window.
  */
-export const NOTICE_COALESCE_MS = 1_200;
+export const NOTICE_COALESCE_MS = 300;
 
 /**
  * Cadence of the parent's liveness backstop: one bounded reconciliation tick
@@ -543,9 +547,16 @@ export interface ReleaseLedgerDeps {
 
 export interface ReleaseLedger {
   /**
-   * Buffer one notice into the coalesce window. Returns the new absolute
-   * deadline (`now + NOTICE_COALESCE_MS`) to arm a flush for, or `undefined`
-   * after shutdown.
+   * Buffer one notice into the coalesce window. Returns the absolute
+   * deadline to arm a flush for — `now` (due immediately) for a sole `done`
+   * notice with no other owned running record, unless an existing deadline
+   * is already due (`< now`) or was armed by a fresher caller beyond
+   * `now + NOTICE_COALESCE_MS`, in which case that deadline is preserved
+   * (a past deadline stays past, and a fresher deadline is not pulled
+   * backwards); a future deadline within one window is accelerated to
+   * `now`. Otherwise `now + NOTICE_COALESCE_MS` (the sliding fan-out
+   * window, never moved backwards, and never pushed back once already
+   * due) — or `undefined` after shutdown.
    */
   enqueue(notice: Notice, now: number): number | undefined;
   /**
@@ -1071,12 +1082,21 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
     });
     if (fresh.length === 0) return undefined;
 
-    // Fold in other owned runs that finished since the last wake: the
-    // registry is global, and a foreign run's finished state is its owner's.
+    // Fold in only sidecar-proven owned runs that finished since the last
+    // wake: the registry is global, and a foreign run's finished state is
+    // its owner's. `sidecarOnly` narrows only this sweep's running
+    // candidates: a running sibling with no `.exit` sidecar is not a
+    // candidate and is left for the liveness tick's full sweep. Revivable
+    // failed records are still examined by this sweep, and the fresh
+    // notices are still read in compose — this does not make the flush
+    // probe-free.
     const swept: RunObservation[] = [];
     try {
       const exclude = new Set([...fresh.map((n) => n.runId), ...briefed]);
-      const sweep = await deps.lifecycle.sweep(deps.records().filter(isOwned), { exclude });
+      const sweep = await deps.lifecycle.sweep(deps.records().filter(isOwned), {
+        exclude,
+        sidecarOnly: true,
+      });
       swept.push(...sweep.finished);
     } catch {
       // Best effort: the notice-driven briefing still goes out.
@@ -1105,12 +1125,33 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
     return composed.text;
   };
 
+  const soleDone = (notice: Notice): boolean =>
+    notice.kind === "done" &&
+    !deps.records().some(
+      (r) => r.status === "running" && isOwned(r) && r.runId !== notice.runId,
+    );
+
   const enqueue = (notice: Notice, now: number): number | undefined => {
     if (shutDown) return undefined;
     pending.push(notice);
-    // Sliding, and never backwards: a tick that started before a direct
-    // notice arrived must not pull the window in under it.
-    deadline = Math.max(deadline ?? Number.NEGATIVE_INFINITY, now + NOTICE_COALESCE_MS);
+    const dueNow = deadline !== undefined && deadline <= now;
+    if (soleDone(notice)) {
+      // Immediate wake for a single/last finished child — unless the
+      // deadline is already due (`< now`), in which case it is preserved
+      // as-is rather than pushed forward to `now`, or the deadline was
+      // armed by a fresher caller: a deadline beyond `now +
+      // NOTICE_COALESCE_MS` was set with a `now` later than this one (a
+      // tick that started before a direct notice arrived), and pulling it
+      // back to this stale `now` would move it backwards. A future
+      // deadline within one window is accelerated to `now`.
+      if (deadline === undefined || (deadline >= now && deadline <= now + NOTICE_COALESCE_MS)) {
+        deadline = now;
+      }
+    } else if (!dueNow) {
+      // Sliding, and never backwards: a tick that started before a direct
+      // notice arrived must not pull the window in under it.
+      deadline = Math.max(deadline ?? Number.NEGATIVE_INFINITY, now + NOTICE_COALESCE_MS);
+    }
     return deadline;
   };
 
@@ -1157,8 +1198,8 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
         // Let the late answer correct an already-delivered false failure.
         if (t.cause === "late-completion") briefed.delete(t.run.runId);
       }
-      // Releases the finished loop enqueued this tick: the flush is still
-      // ~1200 ms away, so without this set the scan below would enqueue the
+      // Releases the finished loop enqueued this tick: the flush has not
+      // run yet, so without this set the scan below would enqueue the
       // same release twice (and a degraded pair, marking neither id, would
       // render twice).
       const enqueuedThisTick = new Set<string>();
