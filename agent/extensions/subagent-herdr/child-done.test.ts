@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import childDone, {
+  answerGuidance,
   askExecute,
   type ChildDoneEffects,
   type ChildWatchdogEffects,
@@ -414,6 +415,9 @@ describe("completion gate", () => {
     // remains non-qualifying, so the parent will not treat this run as finished.
     // (The parent may still finish it on its own if a qualifying transcript
     // result exists; that is the parent's completion predicate, not this gate's.)
+    if (outcome.kind !== "no-answer") throw new Error("unreachable");
+    expect(outcome.refusalKind).toBe("answer-refusal");
+    expect(outcome.attemptsLeft).toBe(1);
     expect(calls.length).toBe(0);
   });
 
@@ -1870,6 +1874,7 @@ describe("cardDoneRefusal", () => {
     expect(refusal).toContain("k42");
     expect(refusal).toContain("todo");
     expect(refusal).toContain("budget");
+    expect(refusal).toContain("Settle the list first, then call `subagent_done` again.");
   });
 
   test("the refusal counts against the shared refusal budget", () => {
@@ -1905,6 +1910,12 @@ describe("completion gate: card children", () => {
     expect(outcome.guidance).not.toContain("Your run has no answer the orchestrator can read");
     expect(outcome.guidance).not.toContain("receives nothing");
     expect(outcome.guidance).not.toContain("as a normal assistant message");
+    if (outcome.kind !== "no-answer") throw new Error("unreachable");
+    // Card-only shape: keyed as a card refusal and carrying no attemptsLeft,
+    // so the parent's widening can never fire on it.
+    expect(outcome.refusalKind).toBe("card-refusal");
+    expect(outcome.attemptsLeft).toBeUndefined();
+    expect(outcome.guidance).toContain("Settle the list first, then call `subagent_done` again.");
   });
 
   test("a qualifying answer with open items is refused", () => {
@@ -2012,6 +2023,17 @@ describe("completion gate: card children", () => {
     expect(outcome.guidance).toContain("Card k42:");
     expect(outcome.guidance).toContain("t1 (step 1)");
     expect(outcome.attemptsLeft).toBe(1);
+    if (outcome.kind !== "no-answer") throw new Error("unreachable");
+    expect(outcome.refusalKind).toBe("answer-refusal");
+    // The card branch overrides the unqualified clean-end claim, scoped to
+    // the one-shot nudge: a first clean turn end is nudged back while the
+    // list is unsettled (a later one finishes). The settle remedy is
+    // carried once, by that branch — the appended card clause does not
+    // repeat it.
+    expect(outcome.guidance).toContain("a first clean turn end while kanban card k42 is unsettled does not complete this run");
+    expect(outcome.guidance).toContain("settle the list and call `subagent_done` again");
+    expect(outcome.guidance.match(/call `subagent_done` again/g)).toHaveLength(1);
+    expect(outcome.guidance).not.toContain("no second `subagent_done` call is needed");
   });
 });
 
@@ -2504,6 +2526,38 @@ describe("rootNoticeRoute", () => {
     ).toBeUndefined();
   });
 });
+
+describe("answerGuidance", () => {
+  test("a <result> refusal tells the child to write a visible answer and end its turn, not call subagent_done again", () => {
+    const text = answerGuidance(true, 1);
+    expect(text).toContain("<result>");
+    expect(text).toContain("END YOUR TURN");
+    expect(text).not.toContain("Then call `subagent_done` again");
+  });
+
+  test("a plain-answer refusal with no attempts left still tells the child to end its turn", () => {
+    const text = answerGuidance(false, 0);
+    expect(text).toContain("END YOUR TURN");
+    expect(text).not.toContain("Then call `subagent_done` again");
+  });
+  test("a card-child refusal qualifies the clean-end claim to the first clean turn end: an unsettled list is nudged back", () => {
+    const text = answerGuidance(true, 1, "k42");
+    expect(text).toContain("kanban card k42");
+    expect(text).toContain("a first clean turn end while kanban card k42 is unsettled does not complete this run");
+    expect(text).toContain("you are nudged back");
+    expect(text).toContain("settle the list and call `subagent_done` again");
+    expect(text).not.toContain("no second `subagent_done` call is needed");
+    expect(text).not.toContain("Then write that visible answer");
+  });
+
+  test("the non-card guidance states the clean-end claim once, without repeating the write instruction", () => {
+    const text = answerGuidance(true, 1);
+    expect(text.match(/END YOUR TURN/g)).toHaveLength(1);
+    expect(text).not.toContain("Then write that visible answer");
+    expect(text).toContain("A clean turn end with a visible answer completes your run");
+  });
+});
+
 
 describe("pausedRulesGuidance", () => {
   const paused: EnforcementPausedEntry[] = [
@@ -3508,6 +3562,87 @@ describe("default-export wiring: reply input and report schema", () => {
       restore("HERDR_ENV", saved.herdrEnv);
       restore("PI_KANBAN_CARD", saved.card);
       restore(REPLY_KEYS_ENV, saved.replyKeys);
+    }
+  });
+});
+
+describe("subagent_done execute: refusal result shape", () => {
+  test("an answer refusal carries {kind: 'answer-refusal', attemptsLeft}; a card-only refusal carries {kind: 'card-refusal'} alone", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "child-done-execute-"));
+    writeFileSync(join(runDir, "system-prompt.md"), RESULT_PROMPT);
+    const savedCard = process.env.PI_KANBAN_CARD;
+    const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.PI_SUBAGENT_RUN_DIR = runDir;
+    delete process.env.PI_SUBAGENT_RUN_ID;
+    const tools = new Map<string, any>();
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const pi = {
+      registerTool: (def: any) => tools.set(def.name, def),
+      on(event: string, handler: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      sendUserMessage: () => {},
+    } as unknown as ExtensionAPI;
+    const ctxFor = (branch: unknown[]) => ({
+      sessionManager: {
+        getSessionFile: () => "/tmp/s.jsonl",
+        getBranch: () => branch,
+      },
+    });
+    try {
+      delete process.env.PI_KANBAN_CARD;
+      childDone(pi);
+      const filler = ctxFor([
+        { message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Compiling." }] } },
+      ]);
+      const answerRefusal = await tools.get("subagent_done").execute("call_1", {}, undefined, undefined, filler);
+      expect(answerRefusal.isError).toBe(true);
+      expect(answerRefusal.content[0].text).toContain("END YOUR TURN");
+      expect(answerRefusal.details).toEqual({ kind: "answer-refusal", attemptsLeft: 1 });
+
+      // A second factory instance under a card env: the answer exists, only
+      // the list blocks, so the result is keyed card-only with no count.
+      process.env.PI_KANBAN_CARD = "k42";
+      const cardPiTools = new Map<string, any>();
+      const cardHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+      const cardPi = {
+        registerTool: (def: any) => cardPiTools.set(def.name, def),
+        on(event: string, handler: (...args: unknown[]) => void) {
+          const list = cardHandlers.get(event) ?? [];
+          list.push(handler);
+          cardHandlers.set(event, list);
+        },
+        sendUserMessage: () => {},
+      } as unknown as ExtensionAPI;
+      childDone(cardPi);
+      const cardBranch = ctxFor([
+        { message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "<result>\n## Done\n</result>" }] } },
+        {
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolName: "todo",
+            details: { state: { items: [{ id: "t1", text: "step 1", status: "pending" }], nextId: 2 } },
+          },
+        },
+      ]);
+      const cardRefusal = await cardPiTools.get("subagent_done").execute("call_2", {}, undefined, undefined, cardBranch);
+      expect(cardRefusal.isError).toBe(true);
+      expect(cardRefusal.content[0].text).toContain("k42");
+      expect(cardRefusal.details).toEqual({ kind: "card-refusal" });
+
+      for (const h of handlers.get("session_shutdown") ?? []) h();
+      for (const h of cardHandlers.get("session_shutdown") ?? []) h();
+    } finally {
+      if (savedCard === undefined) delete process.env.PI_KANBAN_CARD;
+      else process.env.PI_KANBAN_CARD = savedCard;
+      if (savedRunDir === undefined) delete process.env.PI_SUBAGENT_RUN_DIR;
+      else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
     }
   });
 });

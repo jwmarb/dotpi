@@ -578,6 +578,276 @@ describe("extractRunResult", () => {
     expect(r.text).toBe("Here is my answer");
   });
 
+  test("recovers a visible answer written after a refused subagent_done", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0131" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call_refused", name: "subagent_done", arguments: {} }],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_refused",
+          toolName: "subagent_done",
+          isError: true,
+          content: [{ type: "text", text: "completion refused" }],
+          details: { kind: "answer-refusal", attemptsLeft: 1 },
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "the recovered answer after refusal" }], stopReason: "stop" },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0131.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0131");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(true);
+    expect(r.text).toBe("the recovered answer after refusal");
+    expect(r.stopReason).toBe("stop");
+    expect(r.salvagedFrom).toBeUndefined();
+  });
+
+  test("leaves a refused subagent_done unanswered when no visible answer follows", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0132" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call_refused", name: "subagent_done", arguments: {} }],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_refused",
+          toolName: "subagent_done",
+          isError: true,
+          content: [{ type: "text", text: "completion refused" }],
+          details: { kind: "answer-refusal", attemptsLeft: 1 },
+        },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0132.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0132");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(false);
+    expect(r.text).toBe("");
+  });
+
+  test("keeps the answer before a successful subagent_done even when a later qualifying message exists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: "sub-0133" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "task" }] } }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "the answer before done" },
+            { type: "toolCall", id: "call_ok", name: "subagent_done", arguments: {} },
+          ],
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "call_ok",
+          toolName: "subagent_done",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          details: {},
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "later qualifying message" }], stopReason: "stop" },
+      }),
+    ];
+    writeFileSync(join(dir, "x_sub-0133.jsonl"), lines.join("\n"));
+    const r = await extractRunResult(dir, "sub-0133");
+    expect(r.found).toBe(true);
+    expect(r.answered).toBe(true);
+    expect(r.text).toBe("the answer before done");
+    expect(r.stopReason).toBe("toolUse");
+  });
+
+  // Widening guards: only a `details.kind: "answer-refusal"` failure with a
+  // finite numeric `attemptsLeft`, keyed to the done call, may move the
+  // boundary past `doneIdx` — and only when no qualifying answer already
+  // sits at or before `doneIdx`. Card-only, pending and paused refusals
+  // must never widen, or a short closing remark shadows a real answer.
+  describe("refused-done widening guards", () => {
+    const textEntry = (text: string, stopReason = "stop") =>
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text }], stopReason },
+      });
+    const doneCallEntry = (id = "call_refused", text?: string) =>
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            ...(text !== undefined ? [{ type: "text", text }] : []),
+            { type: "toolCall", id, name: "subagent_done", arguments: {} },
+          ],
+          stopReason: "toolUse",
+        },
+      });
+    const refusalEntry = (opts: {
+      id?: string;
+      toolName?: string;
+      isError?: boolean;
+      details?: unknown;
+    }) =>
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: opts.id ?? "call_refused",
+          toolName: opts.toolName ?? "subagent_done",
+          isError: opts.isError ?? true,
+          content: [{ type: "text", text: "completion refused" }],
+          details: opts.details,
+        },
+      });
+    const runWith = async (runId: string, lines: string[], resultPrompt = false) => {
+      const dir = mkdtempSync(join(tmpdir(), "sub-herdr-test-"));
+      if (resultPrompt) {
+        writeFileSync(systemPromptPath(dir), "You map codebases.\n\nOnly what is inside `<result>` reaches the orchestrator.");
+      }
+      writeFileSync(
+        join(dir, `x_${runId}.jsonl`),
+        [JSON.stringify({ type: "session", version: 3, id: runId }), ...lines].join("\n"),
+      );
+      return extractRunResult(dir, runId);
+    };
+
+    test("no attemptsLeft: an answer-refusal kind alone does not widen", async () => {
+      const r = await runWith("sub-0134", [
+        doneCallEntry(),
+        refusalEntry({ details: { kind: "answer-refusal" } }),
+        textEntry("<result>the post-refusal answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
+
+    test("mismatched toolCallId does not widen", async () => {
+      const r = await runWith("sub-0135", [
+        doneCallEntry(),
+        refusalEntry({ id: "call_other", details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("<result>the post-refusal answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
+
+    test("mismatched toolName does not widen", async () => {
+      const r = await runWith("sub-0136", [
+        doneCallEntry(),
+        refusalEntry({ toolName: "other_tool", details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("<result>the post-refusal answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
+
+    test("attemptsLeft without the answer-refusal kind does not widen", async () => {
+      const r = await runWith("sub-0137", [
+        doneCallEntry(),
+        refusalEntry({ details: { attemptsLeft: 1 } }),
+        textEntry("<result>the post-refusal answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
+
+    test("a non-error result does not widen", async () => {
+      const r = await runWith("sub-0138", [
+        doneCallEntry(),
+        refusalEntry({ isError: false, details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("<result>the post-refusal answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
+
+    test("a card-only refusal with attemptsLeft keeps the pre-refusal answer", async () => {
+      const r = await runWith("sub-0139", [
+        doneCallEntry("call_refused", "the real answer before done"),
+        refusalEntry({ details: { kind: "card-refusal", attemptsLeft: 1 } }),
+        textEntry("Done."),
+      ]);
+      expect(r.found).toBe(true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("the real answer before done");
+      expect(r.stopReason).toBe("toolUse");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
+    test("a card-only refusal with multiple post-refusal entries keeps the pre-refusal answer", async () => {
+      const r = await runWith("sub-0140", [
+        doneCallEntry("call_refused", "the real answer before done"),
+        refusalEntry({ details: { kind: "card-refusal", attemptsLeft: 1 } }),
+        textEntry("a later qualifying message"),
+        textEntry("Done."),
+      ]);
+      expect(r.text).toBe("the real answer before done");
+      expect(r.stopReason).toBe("toolUse");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
+    test("an answer-refusal does not widen past a qualifying answer already on the done call", async () => {
+      // The kind/finite-attemptsLeft checks all pass here, so only
+      // `hasQualifyingAtOrBeforeDone` keeps the boundary at `doneIdx`:
+      // deleting that guard would widen to the trailing "Done." (which
+      // qualifies as salvage under this non-result prompt) and shadow the
+      // pre-done answer. The card-only tests above cannot catch that, as
+      // their kind is rejected before the guard is ever consulted.
+      const r = await runWith("sub-0142", [
+        doneCallEntry("call_refused", "the real answer before done"),
+        refusalEntry({ details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("Done."),
+      ]);
+      expect(r.found).toBe(true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("the real answer before done");
+      expect(r.stopReason).toBe("toolUse");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
+    test("an answer-refusal recovers the post-refusal answer over a trailing short remark", async () => {
+      const r = await runWith("sub-0141", [
+        doneCallEntry(),
+        refusalEntry({ details: { kind: "answer-refusal", attemptsLeft: 1 } }),
+        textEntry("<result>the recovered answer after refusal</result>"),
+        textEntry("Done."),
+      ], true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("<result>the recovered answer after refusal</result>");
+      expect(r.stopReason).toBe("stop");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+  });
+
   // -------------------------------------------------------------------------
   // Salvage: the three ways a real run has stranded its answer.
   // Fixtures are modelled on recorded transcripts in agent/subagent-runs/.
