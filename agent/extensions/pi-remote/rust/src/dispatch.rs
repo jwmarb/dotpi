@@ -4,8 +4,8 @@
 //! business and are ignored here.
 
 use crate::codec::{
-    ErrorCode, Frame, Request, Response, ResultBody, ResultFrame, Stream, AGENT_VERSION,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    encode_line, ErrorCode, Frame, Request, Response, ResultBody, ResultFrame, Stream,
+    AGENT_VERSION, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::cwd::AgentCwd;
 use crate::exec::{self, error_frame, ActiveExecs, CancelRegistry, ExecReq, FrameSink};
@@ -224,6 +224,9 @@ async fn request(
                 },
             );
         }
+        Request::Readdir { id, path } => {
+            respond_bounded(sink, id, blocking(move || fs::readdir(&path)).await)
+        }
     }
 }
 
@@ -239,6 +242,27 @@ fn respond(sink: &mut dyn FrameSink, id: u64, result: fs::OpResult) {
     match result {
         Ok(body) => sink.send(Frame::Response(Response::Result(ResultFrame { id, body }))),
         Err((code, message)) => sink.send(error_frame(id, code, message)),
+    }
+}
+/// `readdir`-only bounded responder: the actual result or error frame is
+/// serialized with [`crate::codec::encode_line`] and sent only when the
+/// complete encoded buffer, including the newline, fits
+/// [`MAX_FRAME_BYTES`]. An over-cap serialization yields one fixed-size
+/// `bad_request` frame instead — never a partial or oversized result.
+/// Other ops keep [`respond`]'s unbounded behavior.
+fn respond_bounded(sink: &mut dyn FrameSink, id: u64, result: fs::OpResult) {
+    let frame = match result {
+        Ok(body) => Frame::Response(Response::Result(ResultFrame { id, body })),
+        Err((code, message)) => error_frame(id, code, message),
+    };
+    if encode_line(&frame).len() <= MAX_FRAME_BYTES {
+        sink.send(frame);
+    } else {
+        sink.send(error_frame(
+            id,
+            ErrorCode::BadRequest,
+            "readdir response exceeds the 1048576-byte frame cap",
+        ));
     }
 }
 
@@ -628,5 +652,256 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn readdir_respond_bounded_sends_result_at_exact_frame_cap_and_replaces_one_byte_over_with_bad_request(
+    ) {
+        use crate::codec::ReaddirEntry;
+        let frame_for = |name_len: usize| {
+            Frame::Response(Response::Result(ResultFrame {
+                id: 41,
+                body: ResultBody::Readdir {
+                    entries: vec![ReaddirEntry {
+                        name: "a".repeat(name_len),
+                        is_dir: false,
+                    }],
+                },
+            }))
+        };
+        let exact_name_len = 16 + (MAX_FRAME_BYTES - encode_line(&frame_for(16)).len());
+        assert_eq!(
+            encode_line(&frame_for(exact_name_len)).len(),
+            MAX_FRAME_BYTES,
+            "synthetic fixture must land exactly on the cap"
+        );
+
+        let mut sink = Sink(vec![]);
+        respond_bounded(
+            &mut sink,
+            41,
+            Ok(ResultBody::Readdir {
+                entries: vec![ReaddirEntry {
+                    name: "a".repeat(exact_name_len),
+                    is_dir: false,
+                }],
+            }),
+        );
+        assert_eq!(sink.0.len(), 1, "exact-cap result is sent, not replaced");
+        assert!(matches!(
+            &sink.0[0],
+            Frame::Response(Response::Result(r)) if matches!(&r.body, ResultBody::Readdir { .. })
+        ));
+        assert_eq!(encode_line(&sink.0[0]).len(), MAX_FRAME_BYTES);
+
+        let mut sink = Sink(vec![]);
+        respond_bounded(
+            &mut sink,
+            42,
+            Ok(ResultBody::Readdir {
+                entries: vec![ReaddirEntry {
+                    name: "a".repeat(exact_name_len + 1),
+                    is_dir: false,
+                }],
+            }),
+        );
+        assert_eq!(
+            sink.0.len(),
+            1,
+            "one byte over the cap yields one fallback frame"
+        );
+        match &sink.0[0] {
+            Frame::Response(Response::Error {
+                id, code, message, ..
+            }) => {
+                assert_eq!(*id, 42);
+                assert_eq!(*code, ErrorCode::BadRequest);
+                assert_eq!(
+                    message,
+                    "readdir response exceeds the 1048576-byte frame cap"
+                );
+            }
+            other => panic!("expected the fallback bad_request error, got {other:?}"),
+        }
+        assert!(encode_line(&sink.0[0]).len() <= MAX_FRAME_BYTES);
+
+        // An oversized error frame is replaced by the same fixed-size fallback.
+        let mut sink = Sink(vec![]);
+        respond_bounded(
+            &mut sink,
+            43,
+            Err((ErrorCode::Internal, "x".repeat(MAX_FRAME_BYTES))),
+        );
+        assert_eq!(sink.0.len(), 1);
+        match &sink.0[0] {
+            Frame::Response(Response::Error { code, message, .. }) => {
+                assert_eq!(*code, ErrorCode::BadRequest);
+                assert_eq!(
+                    message,
+                    "readdir response exceeds the 1048576-byte frame cap"
+                );
+            }
+            other => panic!("expected the fallback bad_request error, got {other:?}"),
+        }
+
+        // An under-cap error passes through unchanged.
+        let mut sink = Sink(vec![]);
+        respond_bounded(
+            &mut sink,
+            44,
+            Err((
+                ErrorCode::NotFound,
+                "gone: no such file or directory".to_string(),
+            )),
+        );
+        assert_eq!(sink.0.len(), 1);
+        assert!(matches!(
+            &sink.0[0],
+            Frame::Response(Response::Error { code, .. }) if *code == ErrorCode::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn readdir_routes_through_handle_and_answers_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-remote-dispatch-readdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a-file.txt"), b"hi").unwrap();
+        fs::create_dir(dir.join("a-dir")).unwrap();
+
+        let mut sink = Sink(vec![]);
+        let (cancels, active) = registries();
+        let cwd = Arc::new(AgentCwd::seeded());
+        handle(
+            Frame::Request(Request::Readdir {
+                id: 61,
+                path: dir.to_string_lossy().into_owned(),
+            }),
+            &mut sink,
+            &cancels,
+            &active,
+            cwd,
+        )
+        .await;
+        assert_eq!(sink.0.len(), 1, "exactly one terminal frame");
+        for frame in &sink.0 {
+            assert!(encode_line(frame).len() <= MAX_FRAME_BYTES);
+        }
+        match &sink.0[0] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::Readdir { entries } => {
+                    let mut got: Vec<(String, bool)> =
+                        entries.iter().map(|e| (e.name.clone(), e.is_dir)).collect();
+                    got.sort();
+                    assert_eq!(
+                        got,
+                        vec![
+                            ("a-dir".to_string(), true),
+                            ("a-file.txt".to_string(), false),
+                        ]
+                    );
+                }
+                other => panic!("expected a Readdir body, got {other:?}"),
+            },
+            other => panic!("expected a result frame, got {other:?}"),
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn readdir_oversized_directory_answers_one_small_bad_request_and_ping_survives() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-remote-dispatch-readdir-big-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // 6000 entries with ~197-byte names serialize to well over 1 MiB.
+        for i in 0..6000 {
+            let name = format!("{i:06}-{}", "x".repeat(190));
+            fs::write(dir.join(name), b"").unwrap();
+        }
+
+        let mut sink = Sink(vec![]);
+        let (cancels, active) = registries();
+        let cwd = Arc::new(AgentCwd::seeded());
+        handle(
+            Frame::Request(Request::Readdir {
+                id: 71,
+                path: dir.to_string_lossy().into_owned(),
+            }),
+            &mut sink,
+            &cancels,
+            &active,
+            cwd.clone(),
+        )
+        .await;
+        assert_eq!(
+            sink.0.len(),
+            1,
+            "oversized readdir yields exactly one frame"
+        );
+        match &sink.0[0] {
+            Frame::Response(Response::Error {
+                id, code, message, ..
+            }) => {
+                assert_eq!(*id, 71);
+                assert_eq!(*code, ErrorCode::BadRequest);
+                assert_eq!(
+                    message,
+                    "readdir response exceeds the 1048576-byte frame cap"
+                );
+            }
+            other => panic!("expected the cap bad_request error, got {other:?}"),
+        }
+        assert!(
+            !sink.0.iter().any(|f| matches!(
+                f,
+                Frame::Response(Response::Result(r)) if matches!(&r.body, ResultBody::Readdir { .. })
+            )),
+            "no oversized readdir result may be emitted"
+        );
+        for frame in &sink.0 {
+            assert!(encode_line(frame).len() <= MAX_FRAME_BYTES);
+        }
+
+        // A subsequent ping succeeds on the same dispatcher registries/cwd.
+        handle(
+            Frame::Request(Request::Ping { id: 72 }),
+            &mut sink,
+            &cancels,
+            &active,
+            cwd,
+        )
+        .await;
+        assert_eq!(
+            sink.0.len(),
+            2,
+            "ping adds exactly one frame after the cap error"
+        );
+        for frame in &sink.0 {
+            assert!(encode_line(frame).len() <= MAX_FRAME_BYTES);
+        }
+        match &sink.0[1] {
+            Frame::Response(Response::Result(r)) => match &r.body {
+                ResultBody::Ping {
+                    protocol, version, ..
+                } => {
+                    assert_eq!(*protocol, PROTOCOL_VERSION);
+                    assert_eq!(version, &AGENT_VERSION.to_string());
+                }
+                other => panic!("expected a ping body, got {other:?}"),
+            },
+            other => panic!("expected a ping result, got {other:?}"),
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 }

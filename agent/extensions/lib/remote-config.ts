@@ -40,13 +40,16 @@
  */
 
 import path from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { agentDir } from "./layout.js";
 import { readSettingsKey } from "./settings.js";
-import { SENTINEL, type ToolInfoLike } from "./remote-protocol.js";
+import { SENTINEL, type LsPath, type ToolInfoLike } from "./remote-protocol.js";
 import { commandWord, tokenize } from "./shell-tokens.js";
 import { envHeadline, statusEnvToken } from "./remote-env.js";
-
+import { getRemoteResourceProvider, getRemoteResourceSnapshot, isRemoteResourceMode, isRemoteResourceSnapshotFor, type RemoteResourceSnapshot } from "./remote-resource-view.js";
 export { SENTINEL };
 export type { ToolInfoLike };
 
@@ -68,6 +71,14 @@ export interface RemoteConfig {
 	localCwd: string;
 	agentDir: string;
 	projectPiDir: string;
+	/**
+	 * Registered global-local resource roots (host paths), populated only by
+	 * `registerGlobalResourceRoot`. The virtual path policy treats these — and
+	 * only these, beyond `agentDir` and the exact `~/.agents` installation —
+	 * as local. Never a project path: registration refuses roots inside
+	 * `localCwd`.
+	 */
+	globalResourceRoots?: string[];
 }
 
 /** `{ config }` when usable; `{ problem }` naming what is wrong; `{}` when inert. */
@@ -276,8 +287,157 @@ function isWithin(root: string, p: string): boolean {
 	if (relative === "") return true;
 	if (path.isAbsolute(relative)) return false;
 	// Only a `..` *segment* is an escape — `..data` is a valid in-root name.
-	return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !relative.startsWith("../") && !relative.startsWith("..\\");
+	// The host separator is the only separator: on POSIX `..\name` is an
+	// ordinary filename, while on win32 both separator forms count.
+	if (relative !== ".." && !relative.startsWith(`..${path.sep}`)) {
+		if (path.sep === "\\" && relative.startsWith("../")) return false;
+		return true;
+	}
+	return false;
 }
+
+/**
+ * The pending remote target (Task 2): a `{ host, cwd }` preparation is in
+ * flight for a target the environment has not moved to yet. While set,
+ * `mapPath`/`classifyAbsolute` use the virtual resource policy against the
+ * pending target instead of the legacy local-first policy. The target
+ * lives in an AsyncLocalStorage slot, so nested and concurrent
+ * preparations each see their own target and exit cleanly.
+ */
+const pendingRemoteTargetSlot = new AsyncLocalStorage<{ host: string; cwd: string } | undefined>();
+
+export async function withPendingRemoteTarget<T>(
+	target: { host: string; cwd: string },
+	fn: () => Promise<T>,
+): Promise<T> {
+	// An AsyncLocalStorage slot, not a module global: concurrent and nested
+	// preparations each carry their own target through every await, so one
+	// call's exit never restores over another call's target.
+	return pendingRemoteTargetSlot.run(target, () => fn());
+}
+
+/** The pending target's cwd for one host, or undefined when no matching preparation is in flight. */
+export function pendingRemoteTargetCwd(host: string): string | undefined {
+	const pending = pendingRemoteTargetSlot.getStore();
+	return pending && pending.host === host ? pending.cwd : undefined;
+}
+
+/**
+ * Virtual mode: a pending-target preparation, or a remote session with the
+ * resource-view provider installed. `PI_REMOTE_ENV` alone does NOT switch
+ * the policy — without a provider there is no committed snapshot, and the
+ * legacy exception table (project `.pi` stays local) must keep serving
+ * `ls` in a plain remote session.
+ */
+function isVirtualResourceModeActive(): boolean {
+	return pendingRemoteTargetSlot.getStore() !== undefined || (isRemoteResourceMode() && getRemoteResourceProvider() !== undefined);
+}
+
+/** Register a global-local resource root on `cfg`; refuses non-absolute paths, `localCwd`/`agentDir` roots, and ancestor roots containing either. */
+export function registerGlobalResourceRoot(cfg: RemoteConfig, root: string): void {
+	const normalized = path.normalize(root).replace(/[\\/]+$/, "") || "/";
+	if (!path.isAbsolute(normalized)) return;
+	if (isWithin(cfg.localCwd, normalized) || isWithin(cfg.agentDir, normalized) || isWithin(normalized, cfg.localCwd) || isWithin(normalized, cfg.agentDir)) return;
+	cfg.globalResourceRoots ??= [];
+	if (!cfg.globalResourceRoots.includes(normalized)) cfg.globalResourceRoots.push(normalized);
+}
+
+/** The exact local user `~/.agents` installation — a local exception, never a prefix guess. */
+function localAgentsRoot(): string {
+	return path.join(homedir(), ".agents");
+}
+
+/** Which local root `hostPath` falls under (agent dir, registered global root, or `~/.agents`), if any. */
+function localExceptionRoot(cfg: RemoteConfig, hostPath: string): string | undefined {
+	if (isWithin(cfg.agentDir, hostPath)) return cfg.agentDir;
+	for (const root of cfg.globalResourceRoots ?? []) if (isWithin(root, hostPath)) return root;
+	const agents = localAgentsRoot();
+	if (isWithin(agents, hostPath)) return agents;
+	return undefined;
+}
+
+/**
+ * The committed snapshot for exactly `host` at the caller's live cwd,
+ * fetched once per decision and fail-closed: no provider, a throwing
+ * `current()`, an error snapshot, or a snapshot whose host/cwd/key does
+ * not match the caller commits nothing. The discovery allowance
+ * (remote-tunnel) is deliberately not consulted here — it is a transient
+ * discovery set, never part of the committed roots.
+ */
+function committedSnapshotFor(host: RemoteHostConfig, liveCwd: string): RemoteResourceSnapshot | undefined {
+	if (liveCwd === "" || !path.posix.isAbsolute(liveCwd)) return undefined;
+	const live = path.posix.normalize(liveCwd);
+	try {
+		const snapshot = getRemoteResourceSnapshot();
+		if (!snapshot || snapshot.error) return undefined;
+		if (!isRemoteResourceSnapshotFor(snapshot, host.name, live)) return undefined;
+		return snapshot;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Normalized POSIX committed roots from `snapshot`, for containment checks on remote paths. */
+function committedRootPaths(snapshot: RemoteResourceSnapshot | undefined): string[] {
+	if (!snapshot || !Array.isArray(snapshot.remoteAllowedRoots)) return [];
+	return snapshot.remoteAllowedRoots.map((root) => path.posix.normalize(toPosixPath(root))).filter((root) => path.posix.isAbsolute(root));
+}
+
+/** Normalized POSIX committed roots for `host` at `liveCwd` (one fetch, validated). */
+function committedRemoteRootPaths(host: RemoteHostConfig, liveCwd: string): string[] {
+	return committedRootPaths(committedSnapshotFor(host, liveCwd));
+}
+
+/**
+ * The virtual resource path policy (Task 2), fail-closed. Local exceptions
+ * are exactly the agent dir, registered global-local roots, and the exact
+ * `~/.agents` installation. Remote paths are allowed only under the live
+ * cwd, a committed snapshot skill baseDir, or as an exact committed context
+ * file. `localCwd`-relative paths map into the live cwd and are re-checked;
+ * `projectPiDir` is not a general exception — a project `.pi` path maps
+ * remote like any other `localCwd` path. `..` segments and sibling-prefix
+ * overlaps fail containment (separator boundaries, never string prefixes).
+ */
+export function mapVirtualResourcePath(
+	cfg: RemoteConfig,
+	host: RemoteHostConfig,
+	absPath: string,
+	liveCwd: string,
+): PathDecision {
+	const resolved = path.resolve(cfg.localCwd, absPath);
+	const localRoot = localExceptionRoot(cfg, resolved);
+	if (localRoot !== undefined) return { kind: "local" };
+	const live = liveCwd !== "" && path.posix.isAbsolute(liveCwd) ? path.posix.normalize(liveCwd) : "";
+	const posixPath = path.posix.isAbsolute(absPath) || path.isAbsolute(absPath) ? path.posix.normalize(toPosixPath(absPath)) : undefined;
+	if (posixPath !== undefined) {
+		if (live !== "" && isWithinPosix(live, posixPath)) return { kind: "remote", path: posixPath };
+		// One validated fetch for both committed checks in this decision.
+		const committed = committedSnapshotFor(host, live);
+		if (committedRootPaths(committed).some((root) => isWithinPosix(root, posixPath))) return { kind: "remote", path: posixPath };
+		if (Array.isArray(committed?.remoteAllowedFiles) && committed.remoteAllowedFiles.some((file) => path.posix.normalize(toPosixPath(file)) === posixPath)) return { kind: "remote", path: posixPath };
+	}
+	if (isWithin(cfg.localCwd, resolved)) {
+		if (live === "") return cwdNotEstablished(host);
+		const relative = path.relative(cfg.localCwd, resolved);
+		const mapped = relative === "" ? live : path.posix.join(live, relative.split(path.sep).join("/"));
+		// Re-check the mapped path: a `..` that escaped `localCwd` never reaches
+		// here (it resolved outside), and the mapping must stay under `live`.
+		if (!isWithinPosix(live, mapped)) return cwdNotEstablished(host);
+		return { kind: "remote", path: mapped };
+	}
+	return {
+		kind: "error",
+		message:
+			`remote host "${host.name}": path ${JSON.stringify(posixPath ?? resolved)} is outside the virtual remote-resource roots. ` +
+			`The target's live cwd is ${JSON.stringify(live === "" ? "(unset)" : live)}. ` +
+			`localCwd ${JSON.stringify(cfg.localCwd)} maps into the target's cwd; remote paths are allowed only under the live cwd, a committed snapshot skill baseDir, or an exact committed context file. ` +
+			`local roots (served from this machine): agent dir ${JSON.stringify(cfg.agentDir)}${cfg.globalResourceRoots?.length ? `, global resource roots ${JSON.stringify(cfg.globalResourceRoots)}` : ""}, and the exact ${JSON.stringify(localAgentsRoot())} installation. ` +
+			`The project .pi dir ${JSON.stringify(cfg.projectPiDir)} is not a general exception. ` +
+			`To work on this file: cd on the target to a directory that covers the path, or work under localCwd ${JSON.stringify(cfg.localCwd)} (relative paths resolve there). ` +
+			`Nothing was resolved on any host.`,
+	};
+}
+
 
 /**
  * The ordered path policy (Review Focus 1 + 2, Task 4): resolve against
@@ -295,6 +455,15 @@ export function mapPath(
 	base: string,
 	home?: string,
 ): PathDecision {
+	// Remote / pending-target mode: the virtual policy (Task 2) replaces the
+	// legacy local-first exception table. The pending target's cwd is the
+	// fallback live cwd when the caller supplies neither base nor home.
+	if (isVirtualResourceModeActive()) {
+		// The pending target's cwd is the fallback live cwd only for its own host.
+		const pending = pendingRemoteTargetSlot.getStore();
+		const pendingCwd = pending && pending.host === host.name ? pending.cwd : "";
+		return mapVirtualResourcePath(cfg, host, absPath, base !== "" ? base : (home ?? "") || pendingCwd || "");
+	}
 	const resolved = path.resolve(cfg.localCwd, absPath);
 	// Local-config exception first: a project `.pi` under the local cwd must
 	// not be mapped into the project's remote cwd — pi reads it here.
@@ -325,6 +494,180 @@ export function mapPath(
 			`To work on this file: cd on the target to a directory that covers the path, or work under localCwd ${JSON.stringify(cfg.localCwd)} (relative paths resolve there). ` +
 			`Nothing was resolved on any host.`,
 	};
+}
+
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/** POSIX analogue of `isWithin` — remote paths are POSIX, never host paths. */
+function isWithinPosix(root: string, p: string): boolean {
+	const relative = path.posix.relative(root, p);
+	if (relative === "") return true;
+	if (path.posix.isAbsolute(relative)) return false;
+	return relative !== ".." && !relative.startsWith("../");
+}
+
+/**
+ * A host path as POSIX text: on win32 only, backslashes become `/` so a
+ * win32-flavored path (e.g. `fileURLToPath`'s `\\srv\\a`) can enter POSIX
+ * containment and POSIX joins. On POSIX a backslash is an ordinary filename
+ * character, so the path is returned untouched.
+ */
+function toPosixPath(p: string): string {
+	return process.platform === "win32" || path.sep === "\\" ? p.replace(/\\/g, "/") : p;
+}
+
+function cwdNotEstablished(host: RemoteHostConfig): { kind: "error"; message: string } {
+	return {
+		kind: "error",
+		message:
+			`remote host "${host.name}": the target's cwd is not established (the agent died, the reconnect has not replayed it). ` +
+			`Run a command (its first cd moves the agent), or wait for the reconnect.`,
+	};
+}
+
+function lsEscapeError(host: RemoteHostConfig, rawPath: string | undefined, joined: string, root: string, base: string): { kind: "error"; message: string } {
+	return {
+		kind: "error",
+		message:
+			`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} escapes ${JSON.stringify(root)} ` +
+			`(base ${JSON.stringify(base)}): the joined path ${JSON.stringify(joined)} is outside the selected base. ` +
+			`Nothing was resolved on any host.`,
+	};
+}
+/** A valid remote home: a single-line absolute POSIX path. */
+export function isValidRemoteHome(value: string | undefined): value is string {
+	return value !== undefined && value !== "" && value.startsWith("/") && !/[\r\n\0]/.test(value);
+}
+
+type AbsoluteClassification =
+	| { kind: "local"; path: string; root: string }
+	| { kind: "remote"; path: string }
+	| { kind: "error"; message: string };
+
+/**
+ * The absolute-path decision table for `resolveLsPath`: explicit local
+ * config roots first (they may resolve with no remote cwd), then
+ * containment in the live remote cwd (sent unchanged, no mapping), then
+ * the localCwd display mapping through `mapPath` (remote result required,
+ * its error propagated). `absPath` is lexically normalized by the caller;
+ * `mapPath` is only ever called from here, never on a joined relative path.
+ */
+function classifyAbsolute(cfg: RemoteConfig, host: RemoteHostConfig, absPath: string, remoteCwd: string): AbsoluteClassification {
+	// Remote / pending-target mode: the virtual policy decides (Task 2).
+	// `projectPiDir` is not a local exception here; local results carry the
+	// exception root `resolveLsPath`'s local-base join needs.
+	if (isVirtualResourceModeActive()) {
+		const decision = mapVirtualResourcePath(cfg, host, absPath, remoteCwd);
+		if (decision.kind === "remote") return { kind: "remote", path: decision.path };
+		if (decision.kind === "error") return decision;
+		return { kind: "local", path: path.normalize(absPath), root: localExceptionRoot(cfg, path.normalize(absPath)) ?? cfg.agentDir };
+	}
+	// Dual normalization: the host flavor for local roots / `mapPath`,
+	// the POSIX flavor for remote containment — win32 backslashes must
+	// never enter POSIX containment. On win32 the POSIX flavor converts
+	// them first (a win32 `fileURLToPath` result is `\\srv\\a`, which
+	// `path.posix.normalize` alone leaves as one backslash segment);
+	// on POSIX a backslash stays an ordinary filename character.
+	const hostNormalized = path.normalize(absPath);
+	const posixPath = path.posix.normalize(toPosixPath(absPath));
+	if (isWithin(cfg.agentDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.agentDir };
+	if (isWithin(cfg.projectPiDir, hostNormalized)) return { kind: "local", path: hostNormalized, root: cfg.projectPiDir };
+	const validRemoteCwd = remoteCwd !== "" && path.posix.isAbsolute(remoteCwd);
+	if (validRemoteCwd) {
+		const liveCwd = path.posix.normalize(remoteCwd);
+		if (isWithinPosix(liveCwd, posixPath)) return { kind: "remote", path: posixPath };
+	}
+	const decision = mapPath(cfg, host, hostNormalized, validRemoteCwd ? remoteCwd : "");
+	if (decision.kind === "remote") return { kind: "remote", path: decision.path };
+	if (decision.kind === "error") return decision;
+	// Defensive: the local exception was checked above, so `mapPath` should
+	// not reach its local arm here; if it does, the host-normalized path is local.
+	return { kind: "local", path: hostNormalized, root: isWithin(cfg.agentDir, hostNormalized) ? cfg.agentDir : cfg.projectPiDir };
+}
+
+/**
+ * Classify one `ls` path (planner step 4). Pure: no I/O, no `realpath`, no
+ * trim. Only the raw `path` is normalized, like pi's `resolveToCwd`:
+ * strip one leading `@`, replace Unicode spaces, expand `~`/`~/` against
+ * the supplied remote home (never the local homedir), then lexically
+ * resolve `.`/`..`. Absolute paths follow the overlap decision table
+ * (local config roots → live remote cwd → `mapPath` display → loud error).
+ * Relative paths join in the namespace selected by `ctx.cwd` (absent ⇒
+ * live remote cwd; relative ⇒ localCwd-relative display, classified as an
+ * absolute path; absolute ⇒ classified as an absolute path), and a `..`
+ * that leaves the live remote cwd or the applicable local exception root
+ * is a loud escape error. A joined remote path is never rerun through
+ * `mapPath` or the local-config check.
+ */
+export function resolveLsPath(
+	cfg: RemoteConfig,
+	host: RemoteHostConfig,
+	rawPath: string | undefined,
+	ctxCwd: string | undefined,
+	remoteCwd: string,
+	remoteHome: string | undefined,
+): LsPath | { kind: "error"; message: string } {
+	let raw = rawPath ?? ".";
+	if (raw.startsWith("@")) raw = raw.slice(1);
+	raw = raw.replace(UNICODE_SPACES, " ");
+	if (raw.startsWith("file://")) {
+		try {
+			raw = fileURLToPath(raw);
+		} catch {
+			return {
+				kind: "error",
+				message:
+					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} is a malformed file URL. ` +
+					`Nothing was resolved on any host.`,
+			};
+		}
+	}
+	const isWin32 = process.platform === "win32" || path.sep === "\\";
+	const isWin32Tilde = isWin32 && raw.startsWith("~\\");
+	if (raw === "~" || raw.startsWith("~/") || isWin32Tilde) {
+		if (!isValidRemoteHome(remoteHome)) {
+			return {
+				kind: "error",
+				message:
+					`remote host "${host.name}": path ${JSON.stringify(rawPath ?? ".")} expands "~" but the target's home is invalid home ${JSON.stringify(remoteHome ?? "")} (not a single-line absolute POSIX path). ` +
+					`Nothing was resolved on any host.`,
+			};
+		}
+		const home = path.posix.normalize(remoteHome);
+		const remainder = isWin32 ? raw.slice(2).replace(/\\/g, "/") : raw.slice(2);
+		raw = raw === "~" ? home : path.posix.normalize(path.posix.join(home, remainder));
+	}
+	if (path.posix.isAbsolute(raw) || path.isAbsolute(raw)) {
+		const classified = classifyAbsolute(cfg, host, raw, remoteCwd);
+		if (classified.kind === "error") return classified;
+		return { kind: classified.kind, path: classified.path };
+	}
+	type Base = { kind: "local"; path: string; root: string } | { kind: "remote"; path: string };
+	let base: Base;
+	if (ctxCwd === undefined) {
+		if (remoteCwd === "" || !path.posix.isAbsolute(remoteCwd)) return cwdNotEstablished(host);
+		base = { kind: "remote", path: path.posix.normalize(remoteCwd) };
+	} else if (path.posix.isAbsolute(ctxCwd) || path.isAbsolute(ctxCwd)) {
+		const classified = classifyAbsolute(cfg, host, ctxCwd, remoteCwd);
+		if (classified.kind === "error") return classified;
+		base = classified.kind === "local" ? { kind: "local", path: classified.path, root: classified.root } : { kind: "remote", path: classified.path };
+	} else {
+		const classified = classifyAbsolute(cfg, host, path.resolve(cfg.localCwd, ctxCwd), remoteCwd);
+		if (classified.kind === "error") return classified;
+		base = classified.kind === "local" ? { kind: "local", path: classified.path, root: classified.root } : { kind: "remote", path: classified.path };
+	}
+	if (base.kind === "local") {
+		const joined = path.normalize(path.join(base.path, raw));
+		if (!isWithin(base.root, joined)) return lsEscapeError(host, rawPath, joined, base.root, base.path);
+		return { kind: "local", path: joined };
+	}
+	if (remoteCwd === "" || !path.posix.isAbsolute(remoteCwd)) return cwdNotEstablished(host);
+	const liveCwd = path.posix.normalize(remoteCwd);
+	const joined = path.posix.normalize(path.posix.join(base.path, toPosixPath(raw)));
+	// Virtual mode: a committed snapshot skill baseDir outside the live cwd is
+	// a valid remote base too (the committed-root containment, Task 2).
+	if (!isWithinPosix(liveCwd, joined) && !(isVirtualResourceModeActive() && committedRemoteRootPaths(host, liveCwd).some((root) => isWithinPosix(root, joined)))) return lsEscapeError(host, rawPath, joined, liveCwd, base.path);
+	return { kind: "remote", path: joined };
 }
 
 /**
@@ -489,15 +832,14 @@ export interface OwnershipReport {
  * The ownership self-check over the `getAllTools()` winner rows (probe:
  * sentinel channel): every owned name's winner must carry SENTINEL. A loser
  * is reported with the incumbent's `sourceInfo.path` so the refusal message
- * can name it; a name no one registered reports `(not registered)`.
+ * can name it; a name absent from `tools` is ignored (a filtered
+ * `getAllTools()` result may not include it).
  */
 export function checkOwnership(tools: ToolInfoLike[], ownedNames: string[]): OwnershipReport {
 	const missing: { name: string; winner: string }[] = [];
 	for (const name of ownedNames) {
 		const winner = tools.find((t) => t.name === name);
-		if (!winner) {
-			missing.push({ name, winner: "(not registered)" });
-		} else if (!winner.description.includes(SENTINEL)) {
+		if (winner && !winner.description.includes(SENTINEL)) {
 			missing.push({ name, winner: winner.sourceInfo.path });
 		}
 	}

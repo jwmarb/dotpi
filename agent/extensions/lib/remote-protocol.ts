@@ -22,7 +22,7 @@
  */
 
 /** Protocol version this side speaks — mirrors `PROTOCOL_VERSION` in `rust/src/codec.rs`. */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /** Inbound line cap, bytes — mirrors `MAX_FRAME_BYTES` in `rust/src/codec.rs`. */
 export const MAX_FRAME_BYTES = 1 << 20;
@@ -44,7 +44,7 @@ export const MAX_SINGLE_FRAME_BYTES = Math.floor(((MAX_FRAME_BYTES - 128) * 3) /
 export const MAX_INFLIGHT = 32;
 
 /** Agent binary version — mirrors `AGENT_VERSION` in `rust/src/codec.rs`. */
-export const AGENT_VERSION = "0.3.0";
+export const AGENT_VERSION = "0.4.0";
 
 /** The `--version` line `rust/src/main.rs` prints — what a probe must return. */
 export const EXPECTED_VERSION_LINE = `pi-remote-agent ${AGENT_VERSION} (protocol ${PROTOCOL_VERSION})`;
@@ -94,7 +94,8 @@ export type RequestOp =
 	| "mime"
 	| "stat"
 	| "grep"
-	| "find";
+	| "find"
+	| "readdir";
 
 export type StreamName = "stdout" | "stderr" | "file";
 
@@ -179,6 +180,16 @@ export interface FindRequest {
 	/** Abort ⇒ the wire's `cancel` frame for this request (W11). */
 	signal?: AbortSignal;
 }
+export interface ReaddirRequest {
+	id: number;
+	op: "readdir";
+	path: string;
+}
+export interface ReaddirEntry {
+	name: string;
+	isDir: boolean;
+}
+export type LsPath = { kind: "local"; path: string } | { kind: "remote"; path: string };
 
 export type RequestFrame =
 	| PingRequest
@@ -191,7 +202,8 @@ export type RequestFrame =
 	| MimeRequest
 	| StatRequest
 	| GrepRequest
-	| FindRequest;
+	| FindRequest
+	| ReaddirRequest;
 
 export interface CancelFrame {
 	id: number;
@@ -226,7 +238,7 @@ export interface FindResult {
  * mirror Task 2's result table (`ping` adds protocol/version/user/home/cwd/
  * pid; `read_file` data,size; `write_file` bytes; `access` ok; `mime` mime;
  * `grep` matches/context/truncated/limitReached/engine; `find`
- * paths/truncated/engine).
+ * paths/truncated/engine; `readdir` entries; `cwd` cwd).
  */
 export interface ResultFrame {
 	id: number;
@@ -252,6 +264,7 @@ export interface ResultFrame {
 	limitReached?: boolean;
 	engine?: string;
 	paths?: string[];
+	entries?: ReaddirEntry[];
 	[key: string]: unknown;
 }
 /** Terminal for `exec`; `exitCode` is `128 + signum` for signal deaths (Task 2 table). */
@@ -332,10 +345,19 @@ export interface RemoteOps {
 		signal?: AbortSignal;
 	}): Promise<GrepResult>;
 	find(req: { pattern: string; path: string; limit: number; signal?: AbortSignal }): Promise<FindResult>;
+	/**
+	 * List one directory through an already-classified path. This method
+	 * consumes an `LsPath` and does not call `mapPath`: callers classify
+	 * the path first, so a direct remote path is sent unchanged and a
+	 * local exception reads locally.
+	 */
+	readdir(p: LsPath): Promise<ReaddirEntry[]>;
 	/** The agent's current cwd (get). */
 	cwd(): Promise<string>;
 	/** Move the agent's cwd and answer the new one (set). */
 	setCwd(p: string): Promise<string>;
+	/** Fresh readiness/survival check: one wire `ping` frame, validated against PROTOCOL_VERSION and AGENT_VERSION. */
+	ping(): Promise<void>;
 }
 
 /** Codec failure kinds. `LineTooLong`/`BadJson` mirror Rust's `CodecError`; `DataTooLarge` is the send-side cap. */

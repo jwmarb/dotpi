@@ -1,11 +1,11 @@
 //! Filesystem ops (Task 4): `read_file`, `write_file`, `mkdir`, `access`,
-//! `mime`. Paths are used **as given** — the extension owns the path policy
+//! `mime`, `readdir`. Paths are used **as given** — the extension owns the path policy
 //! (Global Constraints). Error codes follow the wire table; `write_file` is
 //! atomic (temp in the same directory, then rename).
 
 use crate::codec::{
-    decode_b64, encode_b64, ErrorCode, Frame, MkdirBody, Response, ResultBody, Stream,
-    MAX_DATA_BYTES, MAX_FRAME_BYTES,
+    decode_b64, encode_b64, ErrorCode, Frame, MkdirBody, ReaddirEntry, Response, ResultBody,
+    Stream, MAX_DATA_BYTES, MAX_FRAME_BYTES,
 };
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -246,6 +246,24 @@ pub fn stat(path: &str) -> OpResult {
         ctime_ms: meta.ctime() as f64 * 1000.0,
         is_dir: meta.is_dir(),
     })
+}
+/// `readdir`: one entry per `read_dir` item, in the directory's own order —
+/// no sorting or limiting. Each entry's `isDir` comes from
+/// `fs::metadata(entry.path())`, so symlinks are followed like `stat`; a
+/// metadata failure (e.g. a dangling symlink) is an error, never a silently
+/// skipped entry.
+pub fn readdir(path: &str) -> OpResult {
+    let read_dir = fs::read_dir(path).map_err(|e| io_error(path, &e))?;
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| io_error(path, &e))?;
+        let metadata = fs::metadata(entry.path()).map_err(|e| io_error(path, &e))?;
+        entries.push(ReaddirEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: metadata.is_dir(),
+        });
+    }
+    Ok(ResultBody::Readdir { entries })
 }
 
 /// The image types pi accepts (mime.js `IMAGE_MIME_TYPES`) — anything else
@@ -568,5 +586,63 @@ mod tests {
             mime_with(png.to_str().unwrap(), "").unwrap(),
             ResultBody::Mime { mime: None }
         );
+    }
+    #[test]
+    fn readdir_reports_file_directory_and_symlink_metadata() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("readdir");
+        fs::write(dir.join("a-file.txt"), b"hi").unwrap();
+        fs::create_dir(dir.join("a-dir")).unwrap();
+        symlink(dir.join("a-file.txt"), dir.join("link-to-file")).unwrap();
+        symlink(dir.join("a-dir"), dir.join("link-to-dir")).unwrap();
+
+        let mut entries: Vec<(String, bool)> = match readdir(dir.to_str().unwrap()).unwrap() {
+            ResultBody::Readdir { entries } => {
+                entries.into_iter().map(|e| (e.name, e.is_dir)).collect()
+            }
+            other => panic!("expected a Readdir body, got {other:?}"),
+        };
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("a-dir".to_string(), true),
+                ("a-file.txt".to_string(), false),
+                ("link-to-dir".to_string(), true),
+                ("link-to-file".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn readdir_empty_directory_is_empty_entries() {
+        let dir = temp_dir("readdir-empty");
+        assert_eq!(
+            readdir(dir.to_str().unwrap()).unwrap(),
+            ResultBody::Readdir { entries: vec![] }
+        );
+    }
+
+    #[test]
+    fn readdir_missing_path_is_not_found_and_file_is_not_a_directory() {
+        let dir = temp_dir("readdir-errors");
+        let err = readdir(dir.join("missing").to_str().unwrap()).unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+
+        let file = dir.join("a-file.txt");
+        fs::write(&file, b"hi").unwrap();
+        let err = readdir(file.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotADirectory);
+    }
+
+    #[test]
+    fn readdir_broken_symlink_is_a_metadata_error_not_a_dropped_entry() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("readdir-broken");
+        fs::write(dir.join("real.txt"), b"hi").unwrap();
+        symlink(dir.join("gone.txt"), dir.join("dangling")).unwrap();
+
+        let err = readdir(dir.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
     }
 }

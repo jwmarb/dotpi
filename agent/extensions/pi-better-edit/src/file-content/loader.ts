@@ -12,6 +12,7 @@ import { visibleLineTotal, walkLines } from "./line-walker.js";
 import { loadHashStore, type HashStore } from "../hash-store.js";
 import type { AnchorWalk } from "../hashline/hash-identity.js";
 import { snapshotIOFor } from "../snapshot-store";
+import { remoteEnabled, remoteOps } from "../remote-ops.js";
 import type { NormFile, NormText } from "./types.js";
 
 export type { NormFile, NormText } from "./types.js";
@@ -69,6 +70,22 @@ export async function fileSnap(
   preloadedStats?: FileStats,
 ): Promise<SnapInfo> {
   const canonicalPath = await resolveTarget(absolutePath);
+  // Task 6: in remote mode the snapshot identity stats through the tunnel —
+  // the local `stat` on a remote path was the silent local fallback. A
+  // preloaded stat (already remote, from detection) is reused as-is.
+  if (remoteEnabled()) {
+    const ops = remoteOps(); // throws loudly when the tunnel is down
+    if (ops === undefined) throw new Error("fileSnap requires remote operations in remote mode");
+    const stats: FileStats = preloadedStats ?? (await ops.stat(canonicalPath));
+    const effectiveChecksum = checksum ?? undefined;
+    return {
+      snapshotId: fmtSnapId(canonicalPath, stats, effectiveChecksum),
+      ino: stats.ino,
+      mtimeMs: stats.mtimeMs,
+      ctimeMs: stats.ctimeMs,
+      size: stats.size,
+    };
+  }
   const stats: FileStats = preloadedStats ?? (await stat(canonicalPath));
   // Ref: docs/.archive_adrs/0013-pos-free-roundtrip-optimization.md
   const effectiveChecksum = checksum ?? undefined;

@@ -183,13 +183,13 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | `auto-update/`     | `/update` + `pi_update` tool — version check on session start, at most every 4 hours                       |
 | `ralph-loop/`      | `/ralph-loop`, `/ulw-loop`, `/loop-stop` — completion loop with `--verify` gates                           |
 | `subagent-herdr/`  | `subagent` / `subagent_tasks` tools — event-driven delegation into herdr tabs                              |
-| `pi-remote/`      | `bash`/`write`/`grep`/`find` with an optional `host` parameter, routed over per-host SSH tunnels with no local fallback; remote `on_halt` watches; inert without `remoteAgent` — [its AGENTS.md](agent/extensions/pi-remote/AGENTS.md) carries the rulings |
+| `pi-remote/`      | `bash`/`write`/`grep`/`find`/`ls` with an optional `host` parameter, routed over per-host SSH tunnels with no local fallback; remote `on_halt` watches; inert without `remoteAgent` — [its AGENTS.md](agent/extensions/pi-remote/AGENTS.md) carries the rulings |
 | `pi-better-edit/` | `read`/`edit`/`undo_last_edit` — vendored upstream with a remote-I/O seam and `(host, path)` store keying; inert without `remoteAgent` |
 | `lib/`             | Shared pi-free helpers: the `.env` parser, the layout resolver, the agent parser, widget measuring         |
 
 ### Remote hosts (`remoteAgent`) 🌐
 
-[agent/extensions/pi-remote/](agent/extensions/pi-remote/) routes `bash`, `write`, `grep`, `find` (plus the vendored `read`/`edit`/`undo_last_edit` and remote `on_halt` watches) over persistent SSH tunnels: a static Rust agent on each host, one tunnel per host, an optional `host` parameter per call, and no silent local fallback. It is inert until `remoteAgent` is configured — **per project** (`.pi/settings.json`), since a global key would drag every local-only session into remote mode.
+[agent/extensions/pi-remote/](agent/extensions/pi-remote/) routes `bash`, `write`, `grep`, `find`, `ls` (plus the vendored `read`/`edit`/`undo_last_edit` and remote `on_halt` watches) over persistent SSH tunnels: a static Rust agent on each host, one tunnel per host, an optional `host` parameter per call, and no silent local fallback. It is inert until `remoteAgent` is configured — **per project** (`.pi/settings.json`), since a global key would drag every local-only session into remote mode.
 
 ```json
 "remoteAgent": {
@@ -204,7 +204,7 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 - **One authentication per host per machine.** Each host gets a machine-scoped ControlMaster (`ControlPath=/tmp/pi-remote-<uid>-<fnv1a8(host)>.sock`, `ControlPersist=1800`): shared across pi processes, so subagent children join the existing master instead of re-handshaking (FIDO2/MFA hosts included). No process ever exits a shared master; idle masters expire on their own.
 - **The agent binary builds once, for the remote's arch.** `x86_64-unknown-linux-musl`, statically linked; the extension builds it at `session_start` when the crate sources are newer than the artifact. This host's rustup is `--no-modify-path`, so builds need `PATH="$HOME/.cargo/bin:$PATH"` (measured ruling in [pi-remote/AGENTS.md](agent/extensions/pi-remote/AGENTS.md)).
 - **The fff search family deactivates automatically.** In remote mode `pi.setActiveTools` prunes `ffgrep`/`fffind` every run — no settings toggle; `grep`/`find` are re-registered remotely.
-- **E2E:** `bash agent/extensions/pi-remote/e2e/run.sh` — four Docker sshd hosts on ports 2222–2225 ([the harness README](agent/extensions/pi-remote/e2e/README.md) and the [design doc](docs/superpowers/specs/2026-12-12-remote-agent-design.md) own the details). The suites self-skip under `./scripts/check.sh` without Docker.
+- **E2E:** `bash agent/extensions/pi-remote/e2e/run.sh` — five Docker sshd hosts on ports 2222–2226 ([the harness README](agent/extensions/pi-remote/e2e/README.md) and the [design doc](docs/superpowers/specs/2026-12-12-remote-agent-design.md) own the details). The suites self-skip under `./scripts/check.sh` without Docker.
 - **Manual verification (the user's real session):** write the project's `remoteAgent` block (two hosts, one a throwaway), start pi interactively, and confirm the status line (`remote: dev … · prod …`), the `<remote_agents>` prompt section, `bash({ command: "pwd" })` on each host, a `!pwd`, an `on_halt` watch on a host, and `git status` proving the local tree was untouched (the plan's Task 15 Step 4).
 
 

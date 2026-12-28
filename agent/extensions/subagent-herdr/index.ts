@@ -176,6 +176,7 @@ import {
   type EnforcementResumeRequest,
 } from "../lib/enforcements.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
+import { isRemoteResourceMode } from "../lib/remote-resource-view.js";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { rootSessionIdForProcess, syncRootSessionForSessionStart } from "../lib/session-identity.js";
 import {
@@ -1398,18 +1399,26 @@ export default function (pi: ExtensionAPI): void {
     if (event.reason !== "startup" && event.reason !== "new") return;
     try {
       const trusted = ctx.isProjectTrusted();
-      const trustRequired = trustSnapshot.get(ctx.cwd);
+      // Task 6: in remote mode the local project's `.pi/agents` is host A,
+      // never the virtual view — do not read it, and do not probe its
+      // trust-requiring resources either (`trustSnapshot.get` walks host
+      // A's disk). The notice stays silent; trust is judged locally only.
+      const remote = isRemoteResourceMode();
+      const trustRequired = remote ? false : trustSnapshot.get(ctx.cwd);
       let hasProjectAgentFiles = false;
-      try {
-        hasProjectAgentFiles = readdirSync(join(ctx.cwd, ".pi", "agents")).some((n) => n.endsWith(".md"));
-      } catch {
-        // No project agents dir: nothing to notice.
+      if (!remote) {
+        try {
+          hasProjectAgentFiles = readdirSync(join(ctx.cwd, ".pi", "agents")).some((n) => n.endsWith(".md"));
+        } catch {
+          // No project agents dir: nothing to notice.
+        }
       }
       const roots = projectRoots({
         profileDir: agentDir(),
         cwd: ctx.cwd,
         isProjectTrusted: trusted,
         hasTrustRequiringResources: trustRequired,
+        remote,
       });
       const { shadowed } = await delegationRoster({
         roots,

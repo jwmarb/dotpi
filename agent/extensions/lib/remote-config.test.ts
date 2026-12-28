@@ -34,6 +34,7 @@ import {
 	fileKey,
 	hostsPromptSection,
 	isLocalBinaryStale,
+	isValidRemoteHome,
 	mapPath,
 	parseRemoteAgent,
 	parseTarget,
@@ -41,6 +42,7 @@ import {
 	pushCommandFor,
 	readRemoteConfig,
 	resolveHost,
+	resolveLsPath,
 	restoreLocalSearchTools,
 	sshArgs,
 	statusLineText,
@@ -253,6 +255,159 @@ describe("path policy over the live cwd (Review Focus 1 + 2)", () => {
 	});
 });
 
+describe("resolveLsPath (ls path classification)", () => {
+	const resolve = (raw: string | undefined, ctxCwd: string | undefined, remoteCwd = "/srv/a", remoteHome: string | undefined = "/home/u") =>
+		resolveLsPath(cfg(), DEVBOX, raw, ctxCwd, remoteCwd, remoteHome);
+
+	test("absolute paths inside the live remote cwd stay unchanged, including .pi/agent", () => {
+		expect(resolve("/srv/a", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("/srv/a/sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("/srv/a/.pi", undefined)).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+		expect(resolve("/srv/a/agent", undefined)).toEqual({ kind: "remote", path: "/srv/a/agent" });
+		expect(resolve("/srv/a/./sub/../sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+	});
+
+	test("absolute localCwd display paths map through mapPath into the live remote cwd", () => {
+		expect(resolve("/home/joe/pi/sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("/home/joe/pi", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("/home/joe/pi/./sub/../sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+	});
+
+	test("explicit local config roots win first, even with no remote cwd", () => {
+		expect(resolve("/home/joe/pi/.pi", undefined)).toEqual({ kind: "local", path: "/home/joe/pi/.pi" });
+		expect(resolve("/home/joe/pi/.pi/settings.json", undefined)).toEqual({ kind: "local", path: "/home/joe/pi/.pi/settings.json" });
+		expect(resolve("/home/joe/.pi/agent", undefined)).toEqual({ kind: "local", path: "/home/joe/.pi/agent" });
+		expect(resolve("/home/joe/.pi/agent/skills/x", "", "")).toEqual({ kind: "local", path: "/home/joe/.pi/agent/skills/x" });
+		expect(resolve("/home/joe/pi/.pi", undefined, "")).toEqual({ kind: "local", path: "/home/joe/pi/.pi" });
+	});
+
+	test("other absolute paths return the loud outside-roots error", () => {
+		const d = resolve("/etc/hosts", undefined);
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("devbox");
+		expect((d as { message: string }).message).toContain("/etc/hosts");
+		expect((d as { message: string }).message).toContain("outside the roots");
+		expect(resolve("/srv/other", undefined).kind).toBe("error");
+	});
+
+	test("relative paths against a remote ctx.cwd stay remote, including .pi/agent", () => {
+		expect(resolve(".pi", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/.pi" });
+		expect(resolve("agent", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/agent" });
+		expect(resolve(".", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("sub2/../.pi", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/.pi" });
+		expect(resolve("..", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a" });
+	});
+
+	test("relative paths against a local-display ctx.cwd join in the remote namespace, never rerunning the local exception", () => {
+		expect(resolve(".pi", "/home/joe/pi/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/.pi" });
+		expect(resolve("agent", "/home/joe/pi/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/agent" });
+		expect(resolve(".pi", "/home/joe/pi")).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+		expect(resolve(".pi", "sub")).toEqual({ kind: "remote", path: "/srv/a/sub/.pi" });
+		expect(resolve("agent", "sub")).toEqual({ kind: "remote", path: "/srv/a/sub/agent" });
+		expect(resolve("../.pi", "sub")).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+	});
+
+	test("absent ctx.cwd resolves relative paths against the live remote cwd", () => {
+		expect(resolve(".pi", undefined)).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+		expect(resolve("agent", undefined)).toEqual({ kind: "remote", path: "/srv/a/agent" });
+		expect(resolve(undefined, undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+	});
+
+	test("absolute and relative ctx.cwd inside a local exception stay local", () => {
+		expect(resolve("settings.json", "/home/joe/pi/.pi")).toEqual({ kind: "local", path: "/home/joe/pi/.pi/settings.json" });
+		expect(resolve(".", "/home/joe/pi/.pi")).toEqual({ kind: "local", path: "/home/joe/pi/.pi" });
+		expect(resolve("settings.json", ".pi")).toEqual({ kind: "local", path: "/home/joe/pi/.pi/settings.json" });
+		expect(resolve("skills", "/home/joe/.pi/agent")).toEqual({ kind: "local", path: "/home/joe/.pi/agent/skills" });
+	});
+
+	test("unrelated ctx.cwd values error instead of guessing a namespace", () => {
+		expect(resolve(".pi", "/srv/other").kind).toBe("error");
+		expect(resolve(".pi", "/home/joe/other").kind).toBe("error");
+		expect(resolve("x", "/etc/hosts").kind).toBe("error");
+	});
+
+	test(".. escapes the selected base loudly", () => {
+		expect(resolve("..", "/srv/a").kind).toBe("error");
+		expect(resolve("../..", "/srv/a/sub").kind).toBe("error");
+		expect(resolve("..", undefined).kind).toBe("error");
+		expect(resolve("..", "/home/joe/pi/.pi").kind).toBe("error");
+		expect(resolve("../..", "/home/joe/.pi/agent").kind).toBe("error");
+		expect(resolve("..", ".pi").kind).toBe("error");
+		expect((resolve("..", "/srv/a") as { message: string }).message).toMatch(/escapes/);
+	});
+
+	test("@, Unicode spaces, and no trimming of the raw path", () => {
+		expect(resolve("@sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("@.pi", "/srv/a/sub")).toEqual({ kind: "remote", path: "/srv/a/sub/.pi" });
+		expect(resolve("@/srv/a", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("sub\u00a0dir", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub dir" });
+		expect(resolve("/srv/a/sub\u3000dir", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub dir" });
+		expect(resolve("sub ", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub " });
+	});
+
+	test("tilde expands against the remote home, then follows the root table", () => {
+		expect(resolve("~", undefined, "/srv/a", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("~/sub", undefined, "/srv/a", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("~/sub", undefined, "/srv/a", "/home/joe/pi")).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(resolve("~/settings.json", undefined, "/srv/a", "/home/joe/pi/.pi")).toEqual({ kind: "local", path: "/home/joe/pi/.pi/settings.json" });
+		expect(resolve("~", undefined, "/srv/a", "/home/u").kind).toBe("error");
+		expect(resolve("~/x", undefined, "/srv/a", "/home/u").kind).toBe("error");
+		expect(resolve("~", undefined, "/srv/a", undefined).kind).toBe("error");
+		expect((resolve("~", undefined, "/srv/a", undefined) as { message: string }).message).toContain("devbox");
+	});
+
+	test("unset remote cwd errors for remote bases but not local exceptions", () => {
+		expect((resolve("/home/joe/pi/sub", undefined, "") as { message: string }).message).toContain("not established");
+		expect((resolve(".pi", undefined, "") as { message: string }).message).toContain("not established");
+		expect(resolve("/srv/a", undefined, "").kind).toBe("error");
+		expect(resolve("x", "/home/joe/pi/.pi", "")).toEqual({ kind: "local", path: "/home/joe/pi/.pi/x" });
+	});
+
+	test("overlap: remote-cwd containment wins over localCwd mapping; /srv/other still maps", () => {
+		const overlap: RemoteConfig = {
+			default: "devbox",
+			hosts: { devbox: DEVBOX },
+			localCwd: "/srv",
+			agentDir: "/home/u/.pi/agent",
+			projectPiDir: "/srv/.pi",
+		};
+		const o = (raw: string | undefined, ctxCwd: string | undefined) => resolveLsPath(overlap, DEVBOX, raw, ctxCwd, "/srv/a", "/home/u");
+		expect(o("/srv/a/sub", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub" });
+		expect(o("/srv/a", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(o("/srv/a/.pi", undefined)).toEqual({ kind: "remote", path: "/srv/a/.pi" });
+		expect(o("/srv/other", undefined)).toEqual({ kind: "remote", path: "/srv/a/other" });
+		expect(o("/srv/.pi", undefined)).toEqual({ kind: "local", path: "/srv/.pi" });
+		expect(o("sub", "/srv/a")).toEqual({ kind: "remote", path: "/srv/a/sub" });
+	});
+	test("file URLs decode before ls classification", () => {
+		expect(resolve("file:///srv/a", undefined)).toEqual({ kind: "remote", path: "/srv/a" });
+		expect(resolve("file:///srv/a/sub%20dir", undefined)).toEqual({ kind: "remote", path: "/srv/a/sub dir" });
+		expect(resolve("file:///home/joe/pi/.pi", undefined)).toEqual({ kind: "local", path: "/home/joe/pi/.pi" });
+		const malformed = resolve("file://host/srv", undefined);
+		expect(malformed.kind).toBe("error");
+		expect((malformed as { message: string }).message).toContain("file URL");
+	});
+
+	test("POSIX backslash is a filename character, not an escape separator", () => {
+		expect(resolve("/home/joe/.pi/agent/..\\literal", undefined)).toEqual({ kind: "local", path: "/home/joe/.pi/agent/..\\literal" });
+		expect(resolve("..\\literal", "/home/joe/.pi/agent")).toEqual({ kind: "local", path: "/home/joe/.pi/agent/..\\literal" });
+	});
+
+	test("multiline cached home is rejected instead of mapped", () => {
+		const d = resolve("~/settings.json", undefined, "/srv/a", "/home/joe/pi/.pi\n");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("invalid home");
+	});
+
+	test("a NUL-bearing cached home is invalid and rejected instead of mapped", () => {
+		expect(isValidRemoteHome("/home/joe/pi/.pi\0")).toBe(false);
+		expect(isValidRemoteHome("/srv/a")).toBe(true);
+		const d = resolve("~/settings.json", undefined, "/srv/a", "/home/joe/pi/.pi\0");
+		expect(d.kind).toBe("error");
+		expect((d as { message: string }).message).toContain("invalid home");
+	});
+});
+
 describe("ssh argv, askpass, staleness, ownership", () => {
 	test("sshArgs key is byte-identical to the original: ControlMaster, ControlPath, ControlPersist, BatchMode, ServerAlive", () => {
 		const controlPath = "/tmp/pi-remote-1000-abcd1234.sock";
@@ -387,8 +542,26 @@ describe("ssh argv, askpass, staleness, ownership", () => {
 		expect(report.missing).toEqual([
 			{ name: "write", winner: "/npm/pi-better-edit/dist/index.js" },
 			{ name: "grep", winner: "/npm/opensec-pi-fff/dist/index.js" },
-			{ name: "ls", winner: "(not registered)" },
 		]);
+	});
+
+	test("checkOwnership ignores names absent from the tools result — no (not registered) entries", () => {
+		const tools: ToolInfoLike[] = [
+			{ name: "bash", description: `ok ${SENTINEL}`, sourceInfo: { path: "/ext/pi-remote/index.ts" } },
+		];
+		expect(checkOwnership(tools, ["bash", "write", "grep", "find", "ls", "read"])).toEqual({ ok: true, missing: [] });
+		expect(checkOwnership([], ["bash", "ls"])).toEqual({ ok: true, missing: [] });
+	});
+
+	test("checkOwnership reports a present foreign ls with exactly its sourceInfo.path", () => {
+		const tools: ToolInfoLike[] = [
+			{ name: "bash", description: `ok ${SENTINEL}`, sourceInfo: { path: "/ext/pi-remote/index.ts" } },
+			{ name: "ls", description: "the local ls", sourceInfo: { path: "/npm/local-ls/dist/index.js" } },
+		];
+		expect(checkOwnership(tools, ["bash", "write", "ls"])).toEqual({
+			ok: false,
+			missing: [{ name: "ls", winner: "/npm/local-ls/dist/index.js" }],
+		});
 	});
 
 	test("pruneLocalSearchTools keeps grep/find when owned, drops ffgrep/fffind/fff-multi-grep/multi_grep", () => {

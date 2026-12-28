@@ -32,7 +32,7 @@ import * as nodeModule from "node:module";
 import path from "node:path";
 import { agentDir } from "./layout.js";
 import { ASSIGNMENT, HEREDOC, commandWord, separatorRunEnd, tokenize, type Token } from "./shell-tokens.js";
-
+import { isRemoteResourceMode } from "./remote-resource-view.js";
 /** Tools guarded by runtime enforcement rules. */
 export const ENFORCEMENT_TOOLS = ["bash", "powershell", "on_halt"] as const;
 
@@ -1042,10 +1042,14 @@ export function enforcementRoots(opts: {
 	profileDir: string;
 	cwd: string;
 	projectTrusted: boolean;
+	/** Remote mode: global roots only regardless of trust (Task 6). Defaults to `PI_REMOTE_ENV` naming a host. */
+	remote?: boolean;
 }): EnforcementRoot[] {
 	const globalDir = globalEnforcementsDir(opts.profileDir);
 	const roots: EnforcementRoot[] = [{ scope: "global", dir: globalDir }];
-	if (!opts.projectTrusted) return roots;
+	// Task 6: in remote mode the local project's `.pi` is host A, never the
+	// virtual view — global (profile) roots only, whatever the trust gate says.
+	if (opts.remote === true || isRemoteResourceMode() || !opts.projectTrusted) return roots;
 	const projectDir = projectEnforcementsDir(opts.cwd);
 	if (canonicalRulePath(projectDir) === canonicalRulePath(globalDir)) return roots;
 	roots.push({ scope: "project", dir: projectDir });
@@ -1054,6 +1058,10 @@ export function enforcementRoots(opts: {
 
 /** True when `<cwd>/.pi/agent/enforcements` contains at least one `*.ts` rule file. */
 export function hasProjectEnforcementFiles(cwd: string): boolean {
+	// Remote mode: `<cwd>` is host A's cwd, never the virtual view — probing
+	// it would report host A's enforcement files as if they were the
+	// target's. Fail closed (no project files) without touching local disk.
+	if (isRemoteResourceMode()) return false;
 	const dir = projectEnforcementsDir(cwd);
 	try {
 		return readdirSync(dir, { withFileTypes: true }).some(

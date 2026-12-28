@@ -56,6 +56,8 @@
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import { isRemoteResourceMode } from "./remote-resource-view.js";
+
 /**
  * The ordered roots for the fleet and the skills library, highest precedence
  * first.
@@ -102,11 +104,15 @@ export function resourceRoots(o: {
   profileDir: string;
   cwd: string;
   projectTrusted: boolean;
+  /** Remote mode: profile-only roots regardless of trust (Task 6). Defaults to `PI_REMOTE_ENV` naming a host. */
+  remote?: boolean;
 }): ResourceRoots {
   const profileAgents = resolve(join(o.profileDir, "agents"));
   const profileSkills = resolve(join(o.profileDir, "skills"));
 
-  if (!o.projectTrusted) {
+  // Task 6: in remote mode the local project's `.pi` is host A, never the
+  // virtual view — profile/global roots only, whatever the trust gate says.
+  if (o.remote === true || isRemoteResourceMode() || !o.projectTrusted) {
     return { agentsDirs: [profileAgents], skillsDirs: [profileSkills] };
   }
   const projectDir = resolve(projectConfigDir(o.cwd));
@@ -161,11 +167,14 @@ export function projectRoots(opts: {
   cwd: string;
   isProjectTrusted: boolean;
   hasTrustRequiringResources: boolean;
+  /** Remote mode (Task 6): profile-only roots. Defaults to `PI_REMOTE_ENV` naming a host. */
+  remote?: boolean;
 }): ResourceRoots {
   return resourceRoots({
     profileDir: opts.profileDir,
     cwd: opts.cwd,
     projectTrusted: opts.isProjectTrusted && opts.hasTrustRequiringResources,
+    remote: opts.remote,
   });
 }
 

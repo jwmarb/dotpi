@@ -4,7 +4,7 @@ import type { TruncationResult } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { SENTINEL } from "../../lib/remote-protocol.js";
-import { hostParamSchema, remoteEnabled, stampEnvLine, withHost } from "./remote-ops.js";
+import { hostParamSchema, remoteEnabled, remoteOps, resolveRemoteReadPath, stampEnvLine, withHost } from "./remote-ops.js";
 import { MAX_READ_WINDOWS, SERVED_MAX_LINES } from "./constants.js";
 import { HASH_LEN } from "./hashline/alphabet.js";
 import type { ServedRow } from "./served-session/serve-render.js";
@@ -394,7 +394,10 @@ async function fullHashesFor(
 export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvider }): void {
   const spanProvider = options?.spanProvider;
   pi.on?.("session_start", (_event, ctx) => {
-    if (ctx.cwd === undefined || resolveSelectionRangeMode(ctx.cwd) === "off") return;
+    // Remote mode: ctx.cwd is host A's cwd — do not let a provider warm
+    // grammars (or any other local probe) from it. The AST provider's
+    // on-demand load covers host-only files.
+    if (ctx.cwd === undefined || remoteEnabled() || resolveSelectionRangeMode(ctx.cwd) === "off") return;
     void spanProvider?.prefetch?.(ctx.cwd);
   });
   const readCallBases = new WeakMap<Component, Component>();
@@ -482,6 +485,16 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
         try {
           const request = admitReadRequest(params as RawReadParams);
           const cwd = ctx.cwd as string;
+          // Task 6: in remote mode resolve the target against the target's
+          // live cwd / discovered skill baseDirs BEFORE any toCwd/prepareFile,
+          // so a relative B reference never resolves against local A. Local
+          // mode keeps the caller's spelling untouched.
+          let targetFile = request.file;
+          if (remoteEnabled()) {
+            const ops = remoteOps(); // throws loudly when the tunnel is down
+            if (ops === undefined) throw new Error("remote read path resolution requires remote operations");
+            targetFile = await resolveRemoteReadPath(request.file, await ops.cwd(), (params as { host?: string }).host, signal);
+          }
           const sessionCtx = ctx as { sessionManager?: { getSessionId(): string } };
           abortIf(signal);
           // Ref: docs/spec/search-and-read-evolution.md
@@ -491,8 +504,13 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
           const store = needsStore ? await loadHashStore() : undefined;
           const ordered: OrderedOutcome[] = [];
           let builtinImageRead: ReturnType<typeof createReadTool> | undefined;
+          const imageOps = remoteEnabled() ? remoteOps() : undefined; // throws loudly when the tunnel is down
           const readImageViaBuiltin = async (absolutePath: string) => {
-            builtinImageRead ??= createReadTool(cwd);
+            // Task 6: in remote mode the builtin image read routes through the
+            // tunnel (`operations`); local mode stays the plain builtin.
+            builtinImageRead ??= imageOps
+              ? createReadTool(cwd, { operations: imageOps })
+              : createReadTool(cwd);
             return builtinImageRead.execute(_toolCallId, { path: absolutePath }, signal);
           };
           let remainingServedLines = SERVED_MAX_LINES;
@@ -511,7 +529,7 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
                   | { outline?: (file: string) => Promise<readonly OutlineSymbol[]> }
                   | undefined
               )?.outline;
-              const symbols = (await outlineOf?.(toCwd(target.file, cwd))) ?? [];
+              const symbols = (await outlineOf?.(toCwd(targetFile, cwd))) ?? [];
               const lines = [
                 ...new Set(
                   symbols
@@ -531,14 +549,14 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
               outlineOffsets === undefined &&
               target.windows?.some((window) => window.kind === "anchor") === true;
             let preloaded: LFile | undefined = wantsAnchor
-              ? await loadFileKindAndText(toCwd(target.file, cwd), {
+              ? await loadFileKindAndText(toCwd(targetFile, cwd), {
                   ...cap,
                   displayPath: target.file,
                 })
               : undefined;
             let resolvedText: NormText | undefined;
             if (preloaded !== undefined && preloaded.kind === "text") {
-              resolvedText = await decodeNormText(target.file, cwd, {
+              resolvedText = await decodeNormText(targetFile, cwd, {
                 ...(signal !== undefined ? { signal } : {}),
                 ...cap,
                 preloadedFile: preloaded,
@@ -576,18 +594,25 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
               requested?.length === 1 && requested[0]?.kind === "offset"
                 ? { offset: requested[0].offset, limit: requested[0].limit }
                 : undefined;
+            // Remote mode: skip the selection-range note. The composed span
+            // provider dispatches to markdown/bash/paragraph sub-providers
+            // whose default reader is local node:fs when the provider was
+            // built in a local session, so handing them a remote absolute
+            // path could silently serve host A's bytes. The note is chrome;
+            // outline (AST) is remote-aware in ast-provider.ts instead.
             const noteWanted =
+              !remoteEnabled() &&
               noteMode?.value === "on" &&
               spanProvider !== undefined &&
               plan.windows !== undefined &&
               plan.windows.length > 0;
             if (noteWanted) {
-              preloaded ??= await loadFileKindAndText(toCwd(target.file, cwd), {
+              preloaded ??= await loadFileKindAndText(toCwd(targetFile, cwd), {
                 ...cap,
                 displayPath: target.file,
               });
               if (preloaded.kind === "text") {
-                resolvedText ??= await decodeNormText(target.file, cwd, {
+                resolvedText ??= await decodeNormText(targetFile, cwd, {
                   ...(signal !== undefined ? { signal } : {}),
                   ...cap,
                   preloadedFile: preloaded,
@@ -597,7 +622,7 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
             const note =
               noteWanted && resolvedText !== undefined
                 ? await selectionRangeNote({
-                    file: toCwd(target.file, cwd),
+                    file: toCwd(targetFile, cwd),
                     windows: plan.windows,
                     totalLines: visibleLineTotal(
                       resolvedText.normalized,
@@ -627,7 +652,7 @@ export function regRead(pi: ExtensionAPI, options?: { spanProvider?: SpanProvide
                 noteMode.source,
               );
             }
-            const prepared = await prepareFile(target.file, cwd, {
+            const prepared = await prepareFile(targetFile, cwd, {
               ...(signal !== undefined ? { signal } : {}),
               ...(singlePage !== undefined
                 ? { offset: singlePage.offset, limit: singlePage.limit }

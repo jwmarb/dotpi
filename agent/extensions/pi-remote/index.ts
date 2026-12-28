@@ -43,6 +43,7 @@ import {
 	createBashToolDefinition,
 	createFindToolDefinition,
 	createGrepToolDefinition,
+	createLsToolDefinition,
 	createWriteToolDefinition,
 	DEFAULT_MAX_BYTES,
 	formatSize,
@@ -64,6 +65,7 @@ import {
 	currentEnv,
 	currentEnvHost,
 	envLabel,
+	envFromConfig,
 	initEnv,
 	publishEnvVar,
 	resolveEnvName,
@@ -76,8 +78,11 @@ import {
 	pruneLocalSearchTools,
 	restoreLocalSearchTools,
 	resolveHost,
+	resolveLsPath,
+	isValidRemoteHome,
 	statusLineText,
 	trackCwd,
+	withPendingRemoteTarget,
 	type RemoteConfig,
 	type RemoteHostConfig,
 } from "../lib/remote-config.js";
@@ -92,6 +97,7 @@ import {
 	selfCheck,
 	setRefusal,
 	startAll,
+	ensureReady,
 	stopAll,
 	tunnelStates,
 	remoteCwdOf,
@@ -101,12 +107,57 @@ import {
 	type TunnelState,
 } from "../lib/remote-tunnel.js";
 import { execRemoteHome } from "./remote-exec.js";
+import { formatLsEntries } from "./ls.js";
 import { hasAtPrefix, wrapRemoteAutocompleteProvider } from "./autocomplete.js";
 import {
 	formatRemoteCwdForFooter,
 	notifyFooterCwdOverrideChanged,
 	setFooterCwdOverrideProvider,
 } from "../lib/footer-cwd.js";
+import {
+	clearRemoteResourceProvider,
+	createRemoteResourceErrorSnapshot,
+	commitRemoteResourceSnapshot,
+	bumpRemoteResourceSwitchGeneration,
+	currentRemoteResourceSnapshotIsValid,
+	getRemoteResourceProvider,
+	getRemoteResourceRuntimeHooks,
+	invalidateRemoteResourceSnapshot,
+	prepareRemoteResourceSnapshot,
+	type RemoteResourceSnapshot,
+} from "../lib/remote-resource-view.js";
+import { registerRemoteResourceViewProvider } from "./resource-view.js";
+
+/** Fail the loader closed when a remote tunnel or refresh fails. */
+function failRemoteSnapshot(reason: string): void {
+	const provider = getRemoteResourceProvider();
+	invalidateRemoteResourceSnapshot(reason);
+	if (!provider) return;
+	const current = provider.current();
+	const cwd = current?.cwd ?? provider.currentCwd?.() ?? "";
+	const host = current?.key.split("\u0000")[1] ?? process.env.PI_REMOTE_ENV;
+	const snapshot = createRemoteResourceErrorSnapshot(cwd, reason, host);
+	commitRemoteResourceSnapshot(snapshot);
+	getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
+}
+
+/** Recover the remote snapshot after a tunnel that failed and is ready again. */
+async function recoverRemoteSnapshot(host: string): Promise<void> {
+	const provider = getRemoteResourceProvider();
+	const hooks = getRemoteResourceRuntimeHooks();
+	if (!provider || !hooks) return;
+	const current = provider.current();
+	if (!current?.error) return;
+	const cwd = provider.currentCwd?.() ?? current.cwd;
+	try {
+		const snapshot = await prepareRemoteResourceSnapshot({ reason: "switch", target: { host, cwd } });
+		if (!snapshot || snapshot.error) return;
+		commitRemoteResourceSnapshot(snapshot);
+		hooks.applyRemoteSnapshot?.(snapshot);
+	} catch {
+		// Recovery is best-effort; the tunnel state remains visible.
+	}
+}
 /** The config read once at import: the whole extension is gated on it. */
 const cfg = remoteConfig();
 
@@ -119,9 +170,31 @@ const STATUS_KEY = "pi-remote";
  * a remoteCwds() diff in onState, after each setCwd the funnel drives, and after
  * the before_agent_start refresh. A JSON map of host → cwd.
  */
-function publishRemoteCwdEnv(): void {
+/** Host/cwd pair last published by `publishRemoteCwdEnv` (change detection for invalidation). */
+let lastPublishedCwdPair: string | undefined;
+/** True while a `switchEnvironment` commit is in flight: cwd publications then belong to the switch. */
+let switchingEnvironment = false;
+
+export function publishRemoteCwdEnv(): void {
 	process.env.PI_REMOTE_CWD = JSON.stringify(remoteCwds());
 	notifyFooterCwdOverrideChanged();
+	// Outside a switch, a host/cwd change with no valid matching snapshot
+	// invalidates the snapshot (fail closed) instead of leaving it stale.
+	const host = currentEnvHost();
+	if (host === undefined || switchingEnvironment) return;
+	const provider = getRemoteResourceProvider();
+	const liveCwd = remoteCwdOf(host);
+	if (liveCwd !== undefined) provider?.observeLiveCwd?.(host, liveCwd);
+	const cwd = liveCwd ?? provider?.currentCwd();
+	const pair = `${host}\u0000${cwd ?? ""}`;
+	if (lastPublishedCwdPair === undefined) {
+		lastPublishedCwdPair = pair;
+		return;
+	}
+	if (pair !== lastPublishedCwdPair) {
+		lastPublishedCwdPair = pair;
+		if (provider && !currentRemoteResourceSnapshotIsValid()) invalidateRemoteResourceSnapshot("cwd changed");
+	}
 }
 
 /**
@@ -668,6 +741,83 @@ function registerFind(pi: ExtensionAPI, config: RemoteConfig): void {
 	});
 }
 
+/** Race `work` against an abort signal, rejecting with exactly `Error("Operation aborted")`. The listener is removed in `finally`; the underlying promise may still settle late (its rejection is absorbed by the race), but its result is never used after an abort. No wire cancel is added for `readdir` — the protocol has none. A no-op catch is attached to the returned promise so a caller that attaches a rejection handler after a tick does not trip unhandled-rejection detection; the promise's state is unchanged for later handlers. */
+function withAbort<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+	if (!signal) return work();
+	if (signal.aborted) {
+		const rejected = Promise.reject<T>(new Error("Operation aborted"));
+		rejected.catch(() => {});
+		return rejected;
+	}
+	const raced = (async (): Promise<T> => {
+		let onAbort: (() => void) | undefined;
+		const abortPromise = new Promise<never>((_resolve, reject) => {
+			onAbort = () => reject(new Error("Operation aborted"));
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			return await Promise.race([work(), abortPromise]);
+		} finally {
+			if (onAbort) signal.removeEventListener("abort", onAbort);
+		}
+	})();
+	raced.catch(() => {});
+	return raced;
+}
+
+function registerLs(pi: ExtensionAPI, config: RemoteConfig): void {
+	const src = createLsToolDefinition(config.localCwd);
+	const parameters = Type.Object({ ...src.parameters.properties, host: hostParameter() });
+	pi.registerTool({
+		...src,
+		description: remoteDescription(src.description, config),
+		parameters,
+		execute(toolCallId, params, signal, onUpdate, ctx) {
+			const { host, ...rest } = params;
+			const target = host ?? currentEnvHost();
+			if (target === undefined) {
+				// LOCAL branch: the built-in ls over pi's local ops (step 5a).
+				return createLsToolDefinition(config.localCwd).execute(toolCallId, rest, signal, onUpdate, ctx).then((toolResult) =>
+					appendResultText(toolResult, [envLine(config, undefined, ctx?.cwd)]),
+				);
+			}
+			return withAbort(signal, async () => {
+				// Inside the callback (not the synchronous prefix): an
+				// unknown host / down tunnel must reject the returned
+				// promise, never throw out of `execute` before one exists.
+				const { ops, host: hostCfg } = opsForHost(config, target);
+				if (signal?.aborted) throw new Error("Operation aborted");
+				// The live cwd/home mirrors. A tilde input needs a home; only then
+				// is the remote $HOME lookup run, and only against a live remote cwd.
+				let remoteCwd = remoteCwdOf(hostCfg.name);
+				let remoteHome = remoteHomeOf(hostCfg.name);
+				const rawPath = typeof rest.path === "string" ? rest.path : undefined;
+				const tildeInput = (rawPath?.startsWith("@") ? rawPath.slice(1) : rawPath);
+				const isWin32 = process.platform === "win32" || path.sep === "\\";
+				const needsHome = tildeInput === "~" || tildeInput?.startsWith("~/") === true || (isWin32 && tildeInput?.startsWith("~\\") === true);
+				if (needsHome && !isValidRemoteHome(remoteHome) && remoteCwd !== undefined && remoteCwd !== "" && path.posix.isAbsolute(remoteCwd)) {
+					remoteHome = await execRemoteHome(config, hostCfg.name, ops, remoteCwd, remoteHome, signal);
+				}
+				if (signal?.aborted) throw new Error("Operation aborted");
+				const decision = resolveLsPath(config, hostCfg, rawPath, ctx?.cwd, remoteCwd ?? "", remoteHome);
+				if (decision.kind === "error") throw new Error(decision.message);
+				if (signal?.aborted) throw new Error("Operation aborted");
+				let entries;
+				try {
+					entries = await ops.readdir(decision);
+				} catch (err) {
+					const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+					if (code === "not_found" || code === "ENOENT") throw new Error(`Path not found: ${decision.path}`);
+					if (code === "not_a_directory" || code === "ENOTDIR") throw new Error(`Not a directory: ${decision.path}`);
+					throw err;
+				}
+				if (signal?.aborted) throw new Error("Operation aborted");
+				return appendResultText(formatLsEntries(entries, rest.limit), [envLine(config, target)]);
+			});
+		},
+	});
+}
+
 /**
  * The environment report (the `set_environment` no-argument form and
  * `/remote-env` with no argument): the current environment, its cwd, and the
@@ -689,25 +839,214 @@ function environmentReport(config: RemoteConfig): string {
 }
 
 /**
- * The switch both movers perform (steps 5e/5f): the slot move, the two env
- * publications (PI_REMOTE_ENV for the descendants, PI_REMOTE_CWD refreshed),
- * the active-set change, and the status line. The caller has already gated a
- * remote target behind its tunnel's readiness.
+ * Readiness gate + cwd move for a remote switch: `opsFor(name).cwd()` throws
+ * the tunnelUnavailable grammar before anything moves, and a requested cwd
+ * is set as part of the switch. Returns the effective target cwd.
  */
-function switchEnvironment(config: RemoteConfig, name: string, pi: ExtensionAPI, setStatus: (text: string) => void): void {
-	setEnv(name);
-	publishEnvVar();
-	// The states republish (W2): the readiness gate's cwd refresh published
-	// BEFORE the slot moved, so without this the file's `env` — the board's
-	// (here) mark's source — would stay one switch stale until the next cwd.
-	republishStates();
-	// The announce (plan task 3): every mover funnels through this one point,
-	// so the sessions extension stamps the live session with the new environment
-	// (last touch wins) whichever mover drove the switch.
-	pi.events?.emit(SESSION_ENV_EVENT, { env: currentEnv(), host: currentEnvHost(), at: new Date().toISOString() });
-	publishRemoteCwdEnv();
-	applyActiveSet(pi);
-	setStatus(statusLineText(config, currentEnv(), tunnelStates()));
+async function gateTargetCwd(name: string, requestedCwd: string | undefined): Promise<string> {
+	// Readiness only: the tunnel cwd moves in moveTargetCwd AFTER preparation.
+	const current = await opsFor(name).cwd();
+	if (requestedCwd !== undefined && requestedCwd !== "") return requestedCwd;
+	return current;
+}
+
+/** Move the target tunnel cwd, called only after the target snapshot prepared. */
+async function moveTargetCwd(name: string, requestedCwd: string | undefined): Promise<void> {
+	if (requestedCwd === undefined || requestedCwd === "") return;
+	await opsFor(name).setCwd(requestedCwd);
+}
+
+/**
+ * Prepare the target snapshot before the environment moves, under a pending
+ * target override. No provider/hooks means no snapshot preparation is
+ * available (the loader has not registered yet) and the switch proceeds on
+ * the legacy env move alone. A failed preparation restores the previous
+ * snapshot and rejects, leaving the old environment untouched.
+ */
+async function prepareTargetSnapshot(name: string, cwd: string): Promise<RemoteResourceSnapshot | undefined> {
+	const provider = getRemoteResourceProvider();
+	const hooks = getRemoteResourceRuntimeHooks();
+	if (!provider || !hooks) return undefined;
+	const previous = provider.current();
+	const previousLastTarget = provider.getLastTarget?.();
+	const previousLiveTarget = provider.getLiveTarget?.();
+	const restorePrevious = (): void => {
+		try {
+			if (previous) provider.commit(previous);
+			if (typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
+			if (typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
+		} catch {
+			// Restoration is best-effort; the original failure still propagates.
+		}
+	};
+	try {
+		const snapshot = await withPendingRemoteTarget({ host: name, cwd }, () =>
+			prepareRemoteResourceSnapshot({ reason: "switch", target: { host: name, cwd } }),
+		);
+		if (!snapshot) return undefined;
+		if (snapshot.error) {
+			restorePrevious();
+			throw new Error(snapshot.error);
+		}
+		return snapshot;
+	} catch (error) {
+		restorePrevious();
+		throw error;
+	}
+}
+
+/** Local switches reload through the loader hooks, never `AgentSession.reload`. */
+async function reloadLocalResourcesForSwitch(): Promise<void> {
+	const hooks = getRemoteResourceRuntimeHooks();
+	if (!hooks) return;
+	await hooks.reloadLocalResources();
+	hooks.rebuildSystemPrompt();
+}
+
+export interface SwitchEnvironmentOptions {
+	/** Requested remote cwd for the switch; ignored for local. */
+cwd?: string;
+	/** Test seam: readiness gate returning the effective target cwd. */
+gateTarget?: (name: string, cwd: string | undefined) => Promise<string>;
+	/** Test seam: target snapshot preparation. */
+	prepareTarget?: (target: { host: string; cwd: string }) => Promise<RemoteResourceSnapshot | undefined>;
+	/** Test seam: tunnel cwd move, run only after preparation succeeds. */
+	moveTargetCwd?: (name: string, cwd: string | undefined) => Promise<void>;
+}
+
+/** Serializes `switchEnvironment` commits so concurrent movers never interleave. */
+let switchChain: Promise<void> = Promise.resolve();
+
+/**
+ * The switch both movers perform: prepare the target snapshot (remote)
+ * before moving, then invalidate, move the slot, publish env/state/cwd,
+ * commit the prepared snapshot, and refresh the active set. Tool switches
+ * never trigger a session reload; local switches reload via the bridge hooks.
+ * Serialized: a second switch waits for the first to commit.
+ */
+export async function switchEnvironment(
+	config: RemoteConfig,
+	name: string,
+	pi: ExtensionAPI,
+	setStatus: (text: string) => void,
+	ui?: { refreshAutocomplete?: () => void },
+	options: SwitchEnvironmentOptions = {},
+): Promise<void> {
+	const run = switchChain.then(
+		() => doSwitchEnvironment(config, name, pi, setStatus, ui, options),
+		() => doSwitchEnvironment(config, name, pi, setStatus, ui, options),
+	);
+	switchChain = run.catch(() => {});
+	return run;
+}
+
+async function doSwitchEnvironment(
+	config: RemoteConfig,
+	name: string,
+	pi: ExtensionAPI,
+	setStatus: (text: string) => void,
+	ui: { refreshAutocomplete?: () => void } | undefined,
+	options: SwitchEnvironmentOptions,
+): Promise<void> {
+	switchingEnvironment = true;
+	const previousEnv = currentEnv();
+	const previousSnapshot = getRemoteResourceProvider()?.current();
+	const previousLastTarget = getRemoteResourceProvider()?.getLastTarget?.();
+	const previousLiveTarget = getRemoteResourceProvider()?.getLiveTarget?.();
+	let moved = false;
+	try {
+		let snapshot: RemoteResourceSnapshot | undefined;
+		if (name !== LOCAL_ENV) {
+			// Custom switch options own their lifecycle seam; production switches still require readiness.
+			if (!options.gateTarget && !options.prepareTarget && !options.moveTargetCwd) await ensureReady(name, config);
+			const targetCwd = await (options.gateTarget ?? gateTargetCwd)(name, options.cwd);
+			snapshot = await (options.prepareTarget
+				? options.prepareTarget({ host: name, cwd: targetCwd })
+				: prepareTargetSnapshot(name, targetCwd));
+			if (snapshot?.error) throw new Error(snapshot.error);
+			// Tunnel cwd moves only after preparation succeeds.
+			await (options.moveTargetCwd ?? moveTargetCwd)(name, options.cwd);
+			bumpRemoteResourceSwitchGeneration();
+			invalidateRemoteResourceSnapshot("switch");
+		} else {
+			bumpRemoteResourceSwitchGeneration();
+			invalidateRemoteResourceSnapshot("switch:local");
+		}
+		setEnv(name);
+		moved = true;
+		publishEnvVar();
+		republishStates();
+		pi.events?.emit(SESSION_ENV_EVENT, { env: currentEnv(), host: currentEnvHost(), at: new Date().toISOString() });
+		publishRemoteCwdEnv();
+		if (snapshot) {
+			commitRemoteResourceSnapshot(snapshot);
+			getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
+			getRemoteResourceRuntimeHooks()?.rebuildSystemPrompt?.();
+			bumpRemoteResourceSwitchGeneration();
+		}
+		if (name === LOCAL_ENV) await reloadLocalResourcesForSwitch();
+		applyActiveSet(pi);
+		setStatus(statusLineText(config, currentEnv(), tunnelStates()));
+		ui?.refreshAutocomplete?.();
+	} catch (error) {
+		if (moved) {
+			try {
+				setEnv(previousEnv);
+				publishEnvVar();
+				republishStates();
+				const provider = getRemoteResourceProvider();
+				if (provider && previousSnapshot) provider.commit(previousSnapshot);
+				if (provider && typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
+				if (provider && typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
+				if (previousEnv === LOCAL_ENV) {
+					// Restore the local loader and prompt state after a failed remote switch.
+					try {
+						await reloadLocalResourcesForSwitch();
+					} catch {
+						// Rollback is best-effort; the original failure still propagates.
+					}
+				} else if (previousSnapshot) {
+					try {
+						getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(previousSnapshot);
+						getRemoteResourceRuntimeHooks()?.rebuildSystemPrompt?.();
+					} catch {
+						// Loader restoration is best-effort; the original failure still propagates.
+					}
+				}
+				applyActiveSet(pi);
+				publishRemoteCwdEnv();
+				setStatus(statusLineText(config, previousEnv, tunnelStates()));
+				ui?.refreshAutocomplete?.();
+			} catch {
+				// Rollback is best-effort; the original failure still propagates.
+			}
+			// Invalidate any refresh captured before this rollback so it cannot
+			// reclaim the new snapshot over the restored previous one.
+			bumpRemoteResourceSwitchGeneration();
+		}
+		throw error;
+	} finally {
+		switchingEnvironment = false;
+	}
+}
+
+/**
+ * `/remote-env` only: reload the session after an idle wait. A reload
+ * failure invalidates the snapshot into an error state instead of
+ * throwing into the command handler.
+ */
+export async function reloadAfterRemoteEnvCommand(ctx: {
+	waitForIdle?: () => Promise<void>;
+	reload?: () => Promise<void>;
+}): Promise<void> {
+	if (typeof ctx.waitForIdle === "function") await ctx.waitForIdle();
+	const reloadFn = ctx.reload;
+	if (typeof reloadFn !== "function") return;
+	try {
+		await reloadFn();
+	} catch (error) {
+		failRemoteSnapshot(`reload failed: ${error instanceof Error ? error.message : String(error)}`);
+	}
 }
 
 /**
@@ -722,7 +1061,7 @@ function registerSetEnvironment(pi: ExtensionAPI, config: RemoteConfig): void {
 		name: "set_environment",
 		label: "Set Environment",
 		description:
-			"Show or move the session's environment — the axis every routed tool (bash, write, grep, find, read, edit, undo_last_edit, on_halt) follows. " +
+			"Show or move the session's environment — the axis every routed tool (bash, write, grep, find, ls, read, edit, undo_last_edit, on_halt) follows. " +
 			"With `environment`: move it to \"local\" (this machine) or a configured host; an optional `cwd` sets a remote target's cwd as part of the switch. " +
 			"Without it: report the current environment, its cwd and the host list. The per-call `host` parameter never moves the environment.",
 		promptSnippet: "Show or move the session's environment (local or a named host) that every routed tool follows",
@@ -741,13 +1080,17 @@ function registerSetEnvironment(pi: ExtensionAPI, config: RemoteConfig): void {
 			const resolved = resolveEnvName(raw, [LOCAL_ENV, ...hostNames()]);
 			if ("error" in resolved) throw new Error(resolved.error);
 			const name = resolved.env;
-			if (name !== LOCAL_ENV) {
-				// The readiness gate BEFORE the move: an unready tunnel throws the
-				// existing tunnelUnavailable grammar and the environment stays put.
-				await opsFor(name).cwd();
-				if (typeof params.cwd === "string" && params.cwd !== "") await opsFor(name).setCwd(params.cwd);
-			}
-			switchEnvironment(config, name, pi, (text) => ctx.ui.setStatus(STATUS_KEY, text));
+			// The switch gates a remote target behind tunnel readiness and
+			// moves its cwd as part of the switch, preparing the target
+			// snapshot before the environment moves. Tool switches never reload.
+			await switchEnvironment(
+				config,
+				name,
+				pi,
+				(text) => ctx.ui.setStatus(STATUS_KEY, text),
+				ctx.ui,
+				{ cwd: typeof params.cwd === "string" ? params.cwd : undefined },
+			);
 			const where = name === LOCAL_ENV ? config.localCwd : remoteCwdOf(name) ?? "(not established)";
 			// A `cwd` applies to a REMOTE target only: local rides this machine's own
 			// cwd (pi's session cwd), so a cwd given with `local` would be silently
@@ -780,8 +1123,9 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				return;
 			}
 			if (raw === LOCAL_ENV) {
-				switchEnvironment(config, LOCAL_ENV, pi, setStatus);
+				await switchEnvironment(config, LOCAL_ENV, pi, setStatus, ctx.ui);
 				ctx.ui.notify(`pi-remote: environment → local (${config.localCwd})`, "info");
+				await reloadAfterRemoteEnvCommand(ctx);
 				return;
 			}
 			const [targetPart, dir] = raw.split(/\s+/);
@@ -795,26 +1139,51 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				ctx.ui.notify(`pi-remote: ${resolved.error}`, "error");
 				return;
 			}
+			let targetDir: string | undefined;
 			try {
 				// The same gates the tool performs: readiness first, then the cwd.
 				// An omitted path defaults to the remote user's home (cached from
 				// the ping, else a remote `$HOME` exec through the same gate);
 				// `ops.setCwd` sends the path directly, ungated by `mapPath`, so
 				// a remote absolute home path is correct here.
+				await ensureReady(resolved.env, config);
 				const ops = opsFor(resolved.env);
 				const remoteCwd = await ops.cwd();
-				const targetDir = dir || await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env));
-				await ops.setCwd(targetDir);
+				targetDir = dir || (await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env)));
+				// Do NOT setCwd here: the switch prepares the target snapshot first
+				// and only then moves the tunnel cwd (deferred setCwd).
 			} catch (err) {
 				ctx.ui.notify(`pi-remote: ${err instanceof Error ? err.message : String(err)}`, "error");
 				return;
 			}
-			switchEnvironment(config, resolved.env, pi, setStatus);
+			// Hand the switch the resolved target; it prepares that cwd, then moves
+			// the tunnel cwd, then reloads after idle.
+			await switchEnvironment(config, resolved.env, pi, setStatus, ctx.ui, {
+				cwd: targetDir,
+				gateTarget: async () => targetDir as string,
+			});
 			ctx.ui.notify(`pi-remote: environment → ${resolved.env} (${remoteCwdOf(resolved.env) ?? dir})`, "info");
+			await reloadAfterRemoteEnvCommand(ctx);
 		},
 	});
 }
 
+
+/**
+ * Whether factory load should seed the environment before tool registration /
+ * any resource reload. Pure (takes the raw var value, defaults to the
+ * process env): true only when `PI_REMOTE_ENV` names a known host — the same
+ * validation `envFromConfig` applies. Unset, `"local"`, and unknown names
+ * return false: the factory then calls neither `initEnv` nor `publishEnvVar`
+ * and leaves the current slot untouched. (That is NOT what `session_start`
+ * does — it calls `initEnv(cfg)` unconditionally, so an unknown var becomes
+ * local there; the factory's restraint is only until then.)
+ */
+export function shouldSeedFactoryEnv(cfg: RemoteConfig | undefined, rawEnv: string | undefined = process.env.PI_REMOTE_ENV): boolean {
+	if (!cfg) return false;
+	if (rawEnv === undefined || rawEnv === "" || rawEnv === LOCAL_ENV) return false;
+	return Object.keys(cfg.hosts).includes(rawEnv);
+}
 
 export default function (pi: ExtensionAPI): void {
 	// Clear a previous load's footer-cwd provider first: an inert reload must
@@ -832,11 +1201,28 @@ export default function (pi: ExtensionAPI): void {
 		return; // inert: zero registrations, zero handlers
 	}
 
+	// Seed the environment at factory load, before any resource reload can
+	// run: when PI_REMOTE_ENV names a known host it must already be in force
+	// when the resource loader bootstraps, so remote mode never starts from a
+	// local-first view. An unset/invalid var leaves the current slot alone
+	// until session_start re-seeds unconditionally (initEnv -> local for an
+	// unknown/unset var, the host for a known one).
+	if (shouldSeedFactoryEnv(cfg)) {
+		initEnv(cfg);
+		publishEnvVar();
+	}
+
+	// Register the remote-resource provider before any tool registration, so
+	// the resource loader can bootstrap remote mode at first reload.
+	registerRemoteResourceViewProvider(cfg);
+
 	setFooterCwdOverrideProvider(footerCwdOverrideValue);
+
 	registerBash(pi, cfg);
 	registerWrite(pi, cfg);
 	registerGrep(pi, cfg);
 	registerFind(pi, cfg);
+	registerLs(pi, cfg);
 	registerSetEnvironment(pi, cfg);
 	registerRemoteEnvCommand(pi, cfg);
 
@@ -859,6 +1245,15 @@ export default function (pi: ExtensionAPI): void {
 			if (refusalReason() === undefined) setStatus();
 			appendLog(`host ${s.name} → ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
 			publishRemoteCwdEnv();
+
+			if (currentEnvHost() === s.name && s.state !== "ready") {
+				const current = getRemoteResourceProvider()?.current();
+				if (current && !current.error) failRemoteSnapshot(`tunnel ${s.name} ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
+			}
+			if (currentEnvHost() === s.name && s.state === "ready") {
+				const current = getRemoteResourceProvider()?.current();
+				if (current?.error) void recoverRemoteSnapshot(s.name);
+			}
 			// `pi.events` is a per-process EventEmitter, so this event reaches the
 			// kanban handler in THIS process only — and it fires after `publishStates`
 			// wrote, so that handler reads this transition's snapshot. Another process's
@@ -876,11 +1271,12 @@ export default function (pi: ExtensionAPI): void {
 		// The active-set rule per environment (step 5c): local restores the saved
 		// search tools, remote prunes them (grep/find are ours and stay).
 		applyActiveSet(pi);
-		void startAll(onState);
+		// preserveReady: a tunnel an early ensureReady already started stays up.
+		void startAll(onState, { preserveReady: true });
 		runSelfCheck(pi, ctx, () => {
 			// A refusal at an earlier check blocked the install; a passing re-check
 			// lifts it, so the tunnels start now.
-			void startAll(onState);
+			void startAll(onState, { preserveReady: true });
 		});
 	});
 
@@ -894,8 +1290,12 @@ export default function (pi: ExtensionAPI): void {
 		// (step 5c).
 		const envHost = currentEnvHost();
 		if (envHost !== undefined) {
-			event.systemPromptOptions.cwd = remoteCwdOf(envHost) ?? cfg.localCwd;
+			// The bridge's current cwd wins; fall back to the tunnel mirror.
+			// No cfg.localCwd fallback: a remote run never shows local-A.
+			const bridgeCwd = getRemoteResourceProvider()?.currentCwd() ?? remoteCwdOf(envHost);
+			if (bridgeCwd !== undefined) event.systemPromptOptions.cwd = bridgeCwd;
 		}
+		ctx.ui.refreshAutocomplete?.();
 		// W3: a ready tunnel can carry a detail — the cwd replay's refusal — and the
 		// model must see it where its routing decision reads (the status line and the
 		// board show it too).
@@ -927,9 +1327,16 @@ export default function (pi: ExtensionAPI): void {
 		return { operations: bashOperations(cfg, target) };
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", (event, ctx) => {
 		autocompleteRegisteredFor.delete(ctx);
 		setFooterCwdOverrideProvider(undefined);
+		if (event?.reason === "reload") {
+			// Invalidate the snapshot but keep the provider and tunnels, so
+			// the reloaded session re-bootstraps on the same install.
+			invalidateRemoteResourceSnapshot("reload");
+			return;
+		}
+		clearRemoteResourceProvider();
 		void stopAll();
 	});
 }

@@ -6,7 +6,9 @@
  * through {@link opsFor}, which is the single policy gate: refusal and
  * down-tunnel checks first, then `mapPath` on every path argument — remote
  * paths ride the tunnel, agent-dir/project-`.pi` paths run on local
- * `node:fs`, anything else throws the loud mapPath error. There is no code
+ * `node:fs`, anything else throws the loud mapPath error. The one carve-out
+ * is `readdir`, which takes an already-classified `LsPath` (see
+ * `resolveLsPath`) and matches on its kind directly, never through `mapPath`.
  * path that falls back to local when the remote is unreachable (Global
  * Constraint: no silent local fallback, ever).
  *
@@ -36,9 +38,10 @@
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
-import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
+import { access as fsAccess, mkdir as fsMkdir, readFile as fsReadFile, readdir as fsReaddir, stat as fsStat, writeFile as fsWriteFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath } from "node:url";
 
 import { agentDir } from "./layout.js";
@@ -58,6 +61,7 @@ import {
 	type ErrorFrame,
 	type FindResult,
 	type Frame,
+	type ReaddirEntry,
 	type GrepResult,
 	type RemoteExecResult,
 	type RemoteOps,
@@ -80,6 +84,7 @@ import {
 	controlPathFor,
 	isLocalBinaryStale,
 	mapPath,
+	pendingRemoteTargetCwd,
 	pushCommandFor,
 	readRemoteConfig,
 	resolveHost,
@@ -97,6 +102,7 @@ export const OWNED_NAMES: readonly string[] = [
 	"write",
 	"grep",
 	"find",
+	"ls",
 	"read",
 	"edit",
 	"undo_last_edit",
@@ -152,6 +158,40 @@ let stateListener: ((s: TunnelState) => void) | undefined;
 
 /** The mux-unsupported flag: once a probe proves the ssh binary cannot do ControlMaster (measured Windows OpenSSH 9.5p2 — exit 127 "getsockname failed: Not a socket"), every ssh call of this process runs DIRECT. Reset by `setTunnelDepsForTesting`. */
 let muxDisabled = false;
+
+/**
+ * The discovery-only allowance (Task 2): a per-host active set of normalized
+ * exact paths, plus exact ancestor `.agents/skills` roots for directory
+ * enumeration only. Transient by construction — `withRemoteDiscoveryAllowance`
+ * installs one entry (in an AsyncLocalStorage slot) and an allowance never
+ * becomes part of the committed `remoteAllowedRoots`; `buildOps.gate`
+ * consults it only before falling through to `mapPath`, and only for
+ * read/probe ops — never for mutating ops.
+ */
+interface DiscoveryAllowance {
+	exact: Set<string>;
+	skillRoots: Set<string>;
+}
+const discoveryAllowanceSlot = new AsyncLocalStorage<Map<string, DiscoveryAllowance>>();
+
+export async function withRemoteDiscoveryAllowance<T>(
+	host: string,
+	input: { exact: readonly string[]; skillRoots?: readonly string[] },
+	fn: (allowExact: (path: string) => void) => Promise<T>,
+): Promise<T> {
+	const allowance: DiscoveryAllowance = { exact: new Set(), skillRoots: new Set() };
+	for (const p of input.exact) allowance.exact.add(path.posix.normalize(p));
+	for (const root of input.skillRoots ?? []) allowance.skillRoots.add(path.posix.normalize(root));
+	const allowExact = (p: string): void => {
+		allowance.exact.add(path.posix.normalize(p));
+	};
+	// An AsyncLocalStorage slot (per-host map, copied on entry): concurrent
+	// and nested allowances each carry their own set through every await,
+	// so one call's exit never restores over another call's allowance.
+	const next = new Map(discoveryAllowanceSlot.getStore());
+	next.set(host, allowance);
+	return discoveryAllowanceSlot.run(next, () => fn(allowExact));
+}
 /** A request without its id — the shape `request()` stamps and writes. */
 type RequestSpec =
 	| { op: "ping" }
@@ -164,6 +204,7 @@ type RequestSpec =
 	| { op: "stat"; path: string }
 	| { op: "grep"; pattern: string; path: string; glob?: string | null; ignoreCase: boolean; literal: boolean; context: number; limit: number }
 	| { op: "find"; pattern: string; path: string; limit: number }
+	| { op: "readdir"; path: string }
 	| { op: "cwd"; set?: string };
 
 interface Pending {
@@ -1221,7 +1262,7 @@ async function installHost(h: RemoteHostConfig): Promise<void> {
  * marked down with the reason in its state, and calls aimed at it error
  * naming it (Review Focus 3).
  */
-export async function startAll(onState: (s: TunnelState) => void): Promise<void> {
+export async function startAll(onState: (s: TunnelState) => void, options?: { preserveReady?: boolean }): Promise<void> {
 	stateListener = onState;
 	const cfg = remoteConfig();
 	if (!cfg || refusal !== undefined) return;
@@ -1229,7 +1270,57 @@ export async function startAll(onState: (s: TunnelState) => void): Promise<void>
 	// re-resolve (and re-fail) on every transition, and a process with no
 	// configuration never gets here at all.
 	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
-	await Promise.all(Object.values(cfg.hosts).map((h) => installHost(h).catch(() => {})));
+	await Promise.all(Object.values(cfg.hosts).map((h) => {
+		// `preserveReady` (Task 2): a host already `ready` with a live child
+		// keeps its channel — the early `ensureReady` install is not restarted.
+		if (options?.preserveReady) {
+			const t = tunnels.get(h.name);
+			if (t && t.current.state === "ready" && t.child) return Promise.resolve();
+		}
+		return installHost(h).catch(() => {});
+	}));
+}
+
+/**
+ * Ready ops for one host (default: the primary), installing it first if
+ * needed. Initializes `deps.statesDir` exactly like `startAll` (so an early
+ * caller does not depend on `session_start`), awaits an in-flight
+ * `installHost` (or starts one), then loops rechecking readiness — awaiting
+ * any install that started while the first was settling — and throws the
+ * existing `tunnelUnavailable` grammar when the host is not ready — never
+ * a local fallback.
+ */
+export async function ensureReady(host?: string, configOverride?: RemoteConfig): Promise<RemoteOps> {
+	if (deps.statesDir === undefined) deps = { ...deps, statesDir: tunnelStatesDir() };
+	const cfg = configOverride ?? remoteConfig();
+	if (!cfg) {
+		const problem = configProblem();
+		throw new Error(
+			problem
+				? `remote mode is not configured — settings problem: ${problem}`
+				: "remote mode is not configured (settings.json has no remoteAgent.hosts)",
+		);
+	}
+	if (refusal !== undefined) throw new Error(`remote mode refused: ${refusal}`);
+	const resolved = resolveHost(cfg, host ?? cfg.default);
+	if ("error" in resolved) throw new Error(resolved.error);
+	const h = resolved.host;
+	const existing = tunnels.get(h.name);
+	if (existing && existing.current.state === "ready" && existing.child) return opsFor(h.name);
+	await installHost(h);
+	// Loop on the recheck: a new install may have started between the
+	// `installHost` await above and this check. Await any such install and
+	// recheck; only when no install is in flight and the host is not ready
+	// is this a real failure. This never starts a second install.
+	for (;;) {
+		const t = tunnels.get(h.name);
+		if (t && t.current.state === "ready" && t.child) return opsFor(h.name);
+		if (t?.installing) {
+			await t.installing;
+			continue;
+		}
+		throw new Error(tunnelUnavailable(h.name, t?.current.detail ?? "not started — pi-remote installs tunnels at session_start"));
+	}
 }
 
 /**
@@ -1330,7 +1421,8 @@ export function selfCheck(
  * any path is touched, and no branch falls back to local. The returned
  * `RemoteOps` maps every path argument through `mapPath` at call time
  * (remote → the mapped path over the tunnel; local exception → node:fs;
- * out-of-root → the loud error).
+ * out-of-root → the loud error), except `readdir`, which consumes an
+ * already-classified `LsPath` and matches on its kind directly.
  */
 export function opsFor(host?: string): RemoteOps {
 	const cfg = remoteConfig();
@@ -1660,24 +1752,52 @@ function localGlob(pattern: string, cwd: string, opts: { ignore: string[]; limit
 	return out.slice(0, opts.limit);
 }
 
+/**
+ * Local-exception readdir: local `fs.readdir` plus a local `fs.stat` per
+ * entry (following symlinks). Errors propagate — never a partial list.
+ * Local I/O only; a remote `readdir` makes no per-entry stat wire calls.
+ */
+async function localReaddir(dir: string): Promise<ReaddirEntry[]> {
+	const names = await fsReaddir(dir);
+	const entries: ReaddirEntry[] = [];
+	for (const name of names) {
+		const meta = await fsStat(path.join(dir, name));
+		entries.push({ name, isDir: meta.isDirectory() });
+	}
+	return entries;
+}
+
 /** Assemble the gated ops for one ready tunnel. */
 function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): RemoteOps {
 	const child = t.child!;
 	const generation = t.generation;
-	const gate = (p: string): { remote: string } | { local: true } => {
-		const d = mapPath(cfg, h, p, t.cwd ?? "");
+	// Op-kind gate: only read/probe ops may bypass `mapPath` through the
+	// discovery allowance. "read" allows exact paths (readFile, search);
+	// "probe" also allows skill roots (stat/isDirectory/access); "mutating"
+	// (exec/writeFile/mkdir/…) never bypasses — it falls through to `mapPath`.
+	// Directory traversal itself goes through classified `readdir`, which
+	// never passes here.
+	type GateKind = "read" | "probe" | "mutating";
+	const gate = (p: string, kind: GateKind = "mutating"): { remote: string } | { local: true } => {
+		const allowance = discoveryAllowanceSlot.getStore()?.get(h.name);
+		if (allowance && kind !== "mutating") {
+			const candidate = path.posix.normalize(p);
+			if (allowance.exact.has(candidate)) return { remote: candidate };
+			if (kind === "probe" && allowance.skillRoots.has(candidate)) return { remote: candidate };
+		}
+		const d = mapPath(cfg, h, p, pendingRemoteTargetCwd(h.name) ?? (t.cwd ?? ""));
 		if (d.kind === "error") throw new Error(d.message);
 		return d.kind === "remote" ? { remote: d.path } : { local: true };
 	};
 	return {
 		host: h.name,
 		exec: async (req) => {
-			const g = gate(req.cwd);
+			const g = gate(req.cwd, "mutating");
 			if ("local" in g) return localExec(req);
 			return tunnelExec(t, child, generation, { ...req, cwd: g.remote });
 		},
 		readFile: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "read");
 			if ("local" in g) return await fsReadFile(p);
 			// A streamed payload accumulates in `onData`; the result's own
 			// `data` (the small-file path) is appended after (C1).
@@ -1687,7 +1807,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return Buffer.concat(chunks);
 		},
 		access: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "probe");
 			if ("local" in g) {
 				await fsAccess(p);
 				return;
@@ -1702,7 +1822,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			}
 		},
 		writeFile: async (p, content) => {
-			const g = gate(p);
+			const g = gate(p, "mutating");
 			if ("local" in g) {
 				await fsWriteFile(p, content);
 				return;
@@ -1733,7 +1853,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			verifyWriteBytes(r, raw.length);
 		},
 		mkdir: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "mutating");
 			if ("local" in g) {
 				await fsMkdir(p, { recursive: true });
 				return;
@@ -1741,7 +1861,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			await opFrame(t, { op: "mkdir", path: g.remote });
 		},
 		detectImageMimeType: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "read");
 			if ("local" in g) {
 				const head = (await fsReadFile(p)).subarray(0, 16);
 				return detectImageMagic(head);
@@ -1750,7 +1870,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			return r.mime ?? null;
 		},
 		stat: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "probe");
 			if ("local" in g) {
 				const meta = await fsStat(p);
 				return {
@@ -1771,20 +1891,20 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			};
 		},
 		isDirectory: async (p) => {
-			const g = gate(p);
+			const g = gate(p, "probe");
 			if ("local" in g) return isDirectoryLocal(p);
 			// The stat op answers the directory question with one round trip.
 			return (await opFrame(t, { op: "stat", path: g.remote })).isDir ?? false;
 		},
 		glob: async (pattern, cwd, opts) => {
-			const g = gate(cwd);
+			const g = gate(cwd, "read");
 			if ("local" in g) return localGlob(pattern, cwd, opts);
 			const r = await opFrame(t, { op: "find", pattern, path: g.remote, limit: Math.max(opts.limit, 1) * 4 });
 			const filtered = (r.paths ?? []).filter((p) => !opts.ignore.some((seg) => p.includes(`/${seg}/`)));
 			return filtered.slice(0, opts.limit);
 		},
 		grep: async (req) => {
-			const g = gate(req.path);
+			const g = gate(req.path, "read");
 			if ("local" in g) return localGrep(req);
 			const r = await opFrameCancellable(
 				t,
@@ -1800,11 +1920,44 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			};
 		},
 	find: async (req) => {
-		const g = gate(req.path);
+		const g = gate(req.path, "read");
 		if ("local" in g) return localFind(req);
 		const r = await opFrameCancellable(t, { op: "find", pattern: req.pattern, path: g.remote, limit: req.limit }, req.signal);
 		return { paths: r.paths ?? [], truncated: r.truncated ?? false, engine: r.engine === "find" ? "find" : "rg" };
 	},
+
+		// Classified readdir: match the `LsPath` kind directly — never `gate`,
+		// never `mapPath`. A remote path rides one `readdir` frame unchanged;
+		// a local exception reads locally. Malformed results are loud.
+		readdir: async (p) => {
+			// Fail closed before any I/O: a non-null object with kind exactly
+			// "local" or "remote" and a string absolute path — remote paths
+			// must be absolute POSIX and reject NUL/CR/LF; local paths must
+			// be host-absolute. Never call gate/mapPath here.
+			if (
+				typeof p !== "object" || p === null ||
+				(p.kind !== "local" && p.kind !== "remote") ||
+				typeof p.path !== "string"
+			) {
+				throw new Error("unexpected readdir path");
+			}
+			if (p.kind === "remote") {
+				if (!path.posix.isAbsolute(p.path) || /[\0\r\n]/.test(p.path)) {
+					throw new Error("unexpected readdir path");
+				}
+				const r = await opFrame(t, { op: "readdir", path: p.path });
+				const entries = r.entries;
+				if (
+					!Array.isArray(entries) ||
+					entries.some((entry) => typeof entry !== "object" || entry === null || typeof entry.name !== "string" || typeof entry.isDir !== "boolean")
+				) {
+					throw new Error("unexpected readdir result");
+				}
+				return entries;
+			}
+			if (!path.isAbsolute(p.path)) throw new Error("unexpected readdir path");
+			return localReaddir(p.path);
+		},
 	// The cwd client (T5): the mirror IS the agent's copy (get/set through the
 	// tunnel); the extension refreshes it, so every reader sees the same cwd.
 	cwd: async () => {
@@ -1816,6 +1969,13 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 		const r = await opFrame(t, { op: "cwd", set: p });
 		if (r.type !== "result" || typeof r.cwd !== "string") throw new Error(`unexpected cwd result: ${r.type}`);
 		return mirrorCwd(t, r.cwd);
+		},
+	ping: async () => {
+		const r = await opFrame(t, { op: "ping" });
+		if (r.protocol !== PROTOCOL_VERSION || r.version !== AGENT_VERSION) {
+			throw new Error(`unexpected ping result: protocol ${String(r.protocol)}, version ${String(r.version)}`);
+		}
+		return undefined;
 	},
 };
 }

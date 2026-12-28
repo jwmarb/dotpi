@@ -66,7 +66,7 @@ PASS_PASSWORD="e2e-pass"
 # not a container — its socket is still cleaned here.
 HOST_NAMES=("rg" "norg" "dev" "prod" "pass" "ghost")
 
-TMP="$(mktemp -d /tmp/pi-remote-e2e.XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/pi-remote-e2e.XXXXXX")"
 # Initialized before the trap so cleanup never iterates an unset array (an
 # empty-pattern pkill must not match a real pi-remote ControlPath master).
 SOCKS=()
@@ -320,7 +320,11 @@ chmod 700 "$TMP/runtime"
 export XDG_RUNTIME_DIR="$TMP/runtime"
 cd "$REPO"
 echo "==> bun test agent/extensions/pi-remote/e2e/"
-PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/
+if [ $# -gt 0 ]; then
+  PI_REMOTE_E2E=1 bun test "$@"
+else
+  PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/
+fi
 
 # Every child's states file is swept by the read that finds its pid dead. The
 # last read in the suite may predate the last child's exit, so sweep once more

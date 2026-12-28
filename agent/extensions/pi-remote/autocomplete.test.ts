@@ -131,8 +131,14 @@ function setup(opts: SetupOpts = {}): Harness {
 			if (opts.cwdThrows) throw new Error("tunnel unavailable: devhost");
 			return cwdValue;
 		},
+		readdir: async () => {
+			throw new Error("fakeOps: readdir unused");
+		},
 		setCwd: async () => {
 			throw new Error("fakeOps: setCwd unused");
+		},
+		ping: async () => {
+			throw new Error("fakeOps: ping unused");
 		},
 	};
 	const opsForCalls: string[] = [];

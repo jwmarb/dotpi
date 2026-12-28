@@ -15,7 +15,7 @@
  */
 import { describe, expect, test, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions } from "node:child_process";
@@ -26,6 +26,7 @@ import {
 	EXPECTED_VERSION_LINE,
 	MAX_DATA_BYTES,
 	MAX_SINGLE_FRAME_BYTES,
+	PROTOCOL_VERSION,
 	REMOTE_ERROR_CODES,
 	decodeB64,
 	encodeB64,
@@ -338,8 +339,8 @@ function makeEnv(opts: { withConfig?: "design" | "none" | "broken" | "list" | "p
 						(env.pingResult ?? {
 							id: frame.id,
 						type: "result",
-						protocol: 3,
-							version: "0.3.0",
+							protocol: PROTOCOL_VERSION,
+							version: AGENT_VERSION,
 							user: "u",
 							home: "/home/u",
 							cwd: "/srv/a",
@@ -475,7 +476,7 @@ describe("install flow", () => {
 			["dev", "ready"],
 			["prod", "ready"],
 		]);
-		expect(states[0]!.version).toBe("0.3.0");
+		expect(states[0]!.version).toBe(AGENT_VERSION);
 		expect(isRemoteActive()).toBe(true);
 		expect(hostNames()).toEqual(["dev", "prod"]);
 		expect(primaryHostName()).toBe("dev");
@@ -626,12 +627,14 @@ describe("install flow", () => {
 	});
 	test("a protocol mismatch in the ping result is a loud down naming both versions", async () => {
 		env = makeEnv();
-		env.pingResult = { id: 1, type: "result", protocol: 2, version: "9.9.9" };
+		// Protocol 3 / "0.3.0" is the previous (stale) protocol, deliberately
+		// hard-coded here — distinct from the current PROTOCOL_VERSION.
+		env.pingResult = { id: 1, type: "result", protocol: 3, version: "0.3.0" };
 		await startReady(env);
 		const states = tunnelStates();
 		expect(states.every((s) => s.state === "down")).toBe(true);
-		expect(states[0]!.detail).toContain("protocol 2");
 		expect(states[0]!.detail).toContain("protocol 3");
+		expect(states[0]!.detail).toContain(`protocol ${PROTOCOL_VERSION}`);
 	});
 
 	test("stopAll ends every serve channel; the master is the serve children's ControlMaster=auto, never an `ssh -N` (W4)", async () => {
@@ -940,6 +943,128 @@ describe("request pump", () => {
 	});
 });
 
+describe("classified readdir", () => {
+	test("a classified remote path sends exactly one readdir frame unchanged and returns metadata", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		expect(writtenFrames(serve).some((f) => f.op === "readdir")).toBe(false);
+		const p = ops.readdir({ kind: "remote", path: "/srv/a/.pi" });
+		await tick();
+		const frames = writtenFrames(serve).filter((f) => f.op === "readdir") as { id: number; op: "readdir"; path: string }[];
+		expect(frames).toHaveLength(1);
+		expect(frames[0]!.path).toBe("/srv/a/.pi");
+		reply(serve, { id: frames[0]!.id, type: "result", entries: [{ name: "dir", isDir: true }, { name: "file", isDir: false }] });
+		await expect(p).resolves.toEqual([{ name: "dir", isDir: true }, { name: "file", isDir: false }]);
+	});
+
+	test("a classified local exception lists locally, following symlinks, with no wire frame", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const fixture = join(env.agentDir, "ls-fixture");
+		mkdirSync(join(fixture, "realDir"), { recursive: true });
+		writeFileSync(join(fixture, "file.txt"), "x");
+		symlinkSync(join(fixture, "realDir"), join(fixture, "linkDir"), "dir");
+		const before = writtenFrames(serve).length;
+		const entries = await ops.readdir({ kind: "local", path: fixture });
+		expect(writtenFrames(serve).length).toBe(before);
+		expect([...entries].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+			{ name: "file.txt", isDir: false },
+			{ name: "linkDir", isDir: true },
+			{ name: "realDir", isDir: true },
+		]);
+	});
+
+	test("a classified local readdir propagates a missing directory", async () => {
+		env = makeEnv();
+		await startReady(env);
+		await expect(opsFor("dev").readdir({ kind: "local", path: join(env.agentDir, "missing-ls-dir") })).rejects.toThrow();
+	});
+
+	test("malformed remote readdir results reject with unexpected readdir result, never []", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const malformed: Array<Record<string, unknown>> = [
+			{},
+			{ entries: "nope" },
+			{ entries: [{ name: 1, isDir: true }] },
+			{ entries: [{ name: "x" }] },
+			{ entries: [{ name: "x", isDir: "yes" }] },
+			{ entries: [null] },
+			{ entries: [{ name: "x", isDir: true }, { bad: true }] },
+		];
+		for (const bad of malformed) {
+			const p = ops.readdir({ kind: "remote", path: "/srv/a" });
+			await tick();
+			const frame = writtenFrames(serve).filter((f) => f.op === "readdir").at(-1)! as { id: number };
+			reply(serve, { id: frame.id, type: "result", ...bad } as Frame);
+			await expect(p).rejects.toThrow("unexpected readdir result");
+		}
+	});
+
+	test("a clean bad_request readdir error rejects without downing the tunnel; cwd() then succeeds", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const p = ops.readdir({ kind: "remote", path: "/srv/a" });
+		await tick();
+		const frame = writtenFrames(serve).filter((f) => f.op === "readdir").at(-1)! as { id: number };
+		reply(serve, { id: frame.id, type: "error", code: "bad_request", message: "readdir response exceeds the 1048576-byte frame cap" } as Frame);
+		const err = await p.catch((e: Error) => e);
+		expect(err).toBeInstanceOf(Error);
+		expect((err as Error).message).toContain("readdir response exceeds");
+		expect((err as { code?: unknown }).code).toBe("bad_request");
+		expect(tunnelStates().find((s) => s.name === "dev")?.state).toBe("ready");
+		expect(await ops.cwd()).toBe("/srv/a");
+		// A fresh ping succeeds after the clean cap error (not inferred
+		// from state/cwd): exactly one additional ping frame resolves.
+		const pingBefore = writtenFrames(serve).filter((f) => f.op === "ping").length;
+		await expect(ops.ping()).resolves.toBeUndefined();
+		expect(writtenFrames(serve).filter((f) => f.op === "ping")).toHaveLength(pingBefore + 1);
+
+		const again = ops.readdir({ kind: "remote", path: "/srv/a" });
+
+		await tick();
+		const frame2 = writtenFrames(serve).filter((f) => f.op === "readdir").at(-1)! as { id: number };
+		reply(serve, { id: frame2.id, type: "result", entries: [] });
+		await expect(again).resolves.toEqual([]);
+	});
+
+	test("malformed classified readdir paths fail closed before I/O", async () => {
+		env = makeEnv();
+		await startReady(env);
+		const serve = serveOf(env, "user@devhost");
+		const ops = opsFor("dev");
+		const fixture = join(env.agentDir, "ls-fixture-malformed");
+		mkdirSync(fixture, { recursive: true });
+		writeFileSync(join(fixture, "must-not-be-read.txt"), "x");
+		const framesBefore = writtenFrames(serve).length;
+		const malformed: unknown[] = [
+			undefined,
+			null,
+			{ kind: "bogus", path: fixture },
+			{ kind: "local" },
+			{ kind: "remote", path: 123 },
+			{ kind: "local", path: "relative/dir" },
+			{ kind: "remote", path: "srv/a" },
+			{ kind: "remote", path: "/srv/a\r\n" },
+			{ kind: "remote", path: "/srv/a\n" },
+		];
+		for (const input of malformed) {
+			await expect(ops.readdir(input as never)).rejects.toThrow("unexpected readdir path");
+		}
+		// No malformed input emitted a wire frame (and the bogus kind did
+		// not fall through to a local read of the fixture).
+		expect(writtenFrames(serve)).toHaveLength(framesBefore);
+	});
+});
+
 describe("failure isolation and the policy gate", () => {
 	test("a serve child exit rejects only that host, with the exact grammar; the other host keeps working", async () => {
 		env = makeEnv();
@@ -1020,9 +1145,9 @@ describe("failure isolation and the policy gate", () => {
 });
 
 describe("self-check", () => {
-	test("OWNED_NAMES covers the routed seven; selfCheck passes only when every winner carries SENTINEL", () => {
+	test("OWNED_NAMES covers the routed eight; selfCheck passes only when every winner carries SENTINEL", () => {
 		env = makeEnv();
-		expect(OWNED_NAMES).toEqual(["bash", "write", "grep", "find", "read", "edit", "undo_last_edit"]);
+		expect(OWNED_NAMES).toEqual(["bash", "write", "grep", "find", "ls", "read", "edit", "undo_last_edit"]);
 		const tools: ToolInfoLike[] = OWNED_NAMES.map((n) => ({
 			name: n,
 			description: `x ${SENTINEL}`,
@@ -1038,21 +1163,22 @@ describe("self-check", () => {
 		env = makeEnv();
 		const tools: ToolInfoLike[] = [
 			{ name: "bash", description: `x ${SENTINEL}`, sourceInfo: { path: "/ext/pi-remote/index.ts" } },
+			{ name: "ls", description: "the local ls", sourceInfo: { path: "/pkg/local-ls/dist/index.js" } },
 			{ name: "read", description: "npm read", sourceInfo: { path: "/pkg/pi-better-edit/dist/index.js" } },
 		];
-		// Task 9's subset: the edit trio belongs to the vendored copy (Task 11),
-		// so their absence is not a refusal for this extension.
+		// A subset checks only the given names: foreign winners outside it do not refuse.
 		expect(selfCheck(tools, ["bash"]).ok).toBe(true);
-		// The default still covers the whole family, losers included.
+		expect(selfCheck(tools, ["ls"])).toEqual({
+			ok: false,
+			missing: [{ name: "ls", winner: "/pkg/local-ls/dist/index.js" }],
+		});
+		// The default covers the whole family, but only present foreign winners
+		// are reported: absent names produce no entries at all.
 		const all = selfCheck(tools);
 		expect(all.ok).toBe(false);
 		expect(all.missing).toEqual([
-			{ name: "write", winner: "(not registered)" },
-			{ name: "grep", winner: "(not registered)" },
-			{ name: "find", winner: "(not registered)" },
+			{ name: "ls", winner: "/pkg/local-ls/dist/index.js" },
 			{ name: "read", winner: "/pkg/pi-better-edit/dist/index.js" },
-			{ name: "edit", winner: "(not registered)" },
-			{ name: "undo_last_edit", winner: "(not registered)" },
 		]);
 	});
 });
