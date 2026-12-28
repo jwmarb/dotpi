@@ -343,7 +343,7 @@ export interface RunRecord {
 	healthCheckOf?: string;
 	/**
 	 * The root pi session that owns this run's async work, stamped at spawn
-	 * from process-stamped identity (`lib/session-identity.ts`): the
+	 * from process-stamped identity (`lib/session-identity.js`): the
 	 * spawning process's current session id for a root, the inherited
 	 * `PI_SUBAGENT_ROOT_SESSION_ID` for a nested child. Absent on legacy
 	 * records written before this field existed, which stay loadable; a
@@ -351,6 +351,15 @@ export interface RunRecord {
 	 * absent at guarded read sites — it is not record-fatal.
 	 */
 	rootSessionId?: string;
+	/**
+	 * The child's resolved remote environment (`local` or a configured host
+	 * name), as admitted by `admitSpawn`. Absent on legacy records written
+	 * before this field existed, which stay loadable; a present non-string
+	 * value (a planted `meta.json`) is treated as absent at guarded read
+	 * sites, like `healthCheckOf` above — it is not record-fatal, and no
+	 * run-id/record validation grammar is changed for it.
+	 */
+	environment?: string;
 	/**
 	 * The herdr pane id of the spawning parent process (from its
 	 * `HERDR_PANE_ID`), stamped at spawn. The run dir is global across all pi

@@ -76,6 +76,7 @@ afterAll(() => {
 });
 
 import * as realHerdr from "./herdr.js";
+import * as realRemoteTunnel from "../lib/remote-tunnel.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
 import { formatExitSidecar, formatNotice, formatReportLine, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeRunHold, readRunRecordFromDisk, runsDir, type RunHold, type RunRecord } from "./rundir.js";
@@ -235,6 +236,22 @@ mock.module("../lib/session-async.js", () => ({
   },
 }));
 // ---------------------------------------------------------------------------
+
+// The configured host set for per-launch environment admission: `spawnRun`
+// calls `hostNames()` from this module, and the real one reads a cached
+// settings config. The mock exposes a mutable set so the environment tests
+// can name `dev`/`prod` without touching the user's settings. Bun's
+// `mock.module` is process-wide and retroactive, so outside the environment
+// describe below we delegate to the real export: sibling suites such as
+// pi-remote/env.test.ts must keep their own configured hosts.
+const hostNamesState = { names: ["dev", "prod"] as string[], enabled: false };
+const realRemoteTunnelExports = { ...realRemoteTunnel };
+mock.module("../lib/remote-tunnel.js", () => ({
+  ...realRemoteTunnelExports,
+  hostNames: () => hostNamesState.enabled
+    ? [...hostNamesState.names]
+    : realRemoteTunnelExports.hostNames(),
+}));
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -256,6 +273,8 @@ interface RunFixture {
   systemPrompt?: string;
   /** Set on a health-check record: the target run it diagnoses. */
   healthCheckOf?: string;
+  /** Resolved remote environment stamped in the fixture's meta.json. */
+  environment?: string;
   /** Recorded pane id; records without one are classified from disk. */
   paneId?: string;
   /** Raw overrides merged into the written meta.json (e.g. a non-string `healthCheckOf`). */
@@ -330,6 +349,7 @@ async function freshExtensionWithDir(runs: RunFixture[]) {
       ...(r.ownerPane === "legacy" ? {} : { ownerPane: r.ownerPane ?? TEST_OWN_PANE }),
       ...(r.paneId ? { paneId: r.paneId } : {}),
       ...(r.healthCheckOf ? { healthCheckOf: r.healthCheckOf } : {}),
+      ...(r.environment ? { environment: r.environment } : {}),
       ...(r.rawMeta ?? {}),
     };
     writeFileSync(join(runDir, "meta.json"), JSON.stringify(meta, null, 2));
@@ -2310,6 +2330,195 @@ describe("root session ownership (public spawn path)", () => {
     }
   });
 });
+// ---------------------------------------------------------------------------
+// Per-launch environment (public spawn path)
+// ---------------------------------------------------------------------------
+
+describe("per-launch environment (public spawn path)", () => {
+  beforeEach(() => {
+    hostNamesState.names = ["dev", "prod"];
+    hostNamesState.enabled = true;
+  });
+  afterEach(() => {
+    hostNamesState.enabled = false;
+  });
+  const captureParentEnv = () => ({
+    remoteEnv: process.env.PI_REMOTE_ENV,
+    remoteCwd: process.env.PI_REMOTE_CWD,
+  });
+  const restoreParentEnv = (saved: { remoteEnv: string | undefined; remoteCwd: string | undefined }) => {
+    if (saved.remoteEnv === undefined) delete process.env.PI_REMOTE_ENV;
+    else process.env.PI_REMOTE_ENV = saved.remoteEnv;
+    if (saved.remoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+    else process.env.PI_REMOTE_CWD = saved.remoteCwd;
+  };
+  const readMeta = (runId: string) =>
+    JSON.parse(readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "subagent-runs", runId, "meta.json"), "utf-8")) as Record<string, unknown>;
+
+  test("an omitted environment inherits the parent's published environment and cwd map", async () => {
+    const saved = captureParentEnv();
+    const cwdMap = '{"dev":"/srv/dev","prod":"/srv/prod"}';
+    let seenEnv: Record<string, string> | undefined;
+    const realCreate = herdrState.createChildPane;
+    herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+      seenEnv = env;
+      return realCreate(cwd, label, env);
+    };
+    try {
+      process.env.PI_REMOTE_ENV = "dev";
+      process.env.PI_REMOTE_CWD = cwdMap;
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+        content: Array<{ text: string }>;
+        details: { ok: boolean; task: string };
+      };
+      expect(out.details.ok).toBe(true);
+      expect(seenEnv?.PI_REMOTE_ENV).toBe("dev");
+      expect(seenEnv?.PI_REMOTE_CWD).toBe(cwdMap);
+      expect(readMeta(out.details.task).environment).toBe("dev");
+      expect(out.content[0].text).toContain("Child environment: dev.");
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.createChildPane = realCreate;
+      restoreParentEnv(saved);
+    }
+  });
+
+  test("an explicit environment overrides the parent's for the child only", async () => {
+    const saved = captureParentEnv();
+    const cwdMap = '{"dev":"/srv/dev","prod":"/srv/prod"}';
+    let seenEnv: Record<string, string> | undefined;
+    const realCreate = herdrState.createChildPane;
+    herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+      seenEnv = env;
+      return realCreate(cwd, label, env);
+    };
+    try {
+      process.env.PI_REMOTE_ENV = "dev";
+      process.env.PI_REMOTE_CWD = cwdMap;
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const out = (await spawnThroughTool(stub, "t1", {
+        agent: "healthcheck",
+        task: "a self-contained task",
+        environment: "prod",
+      })) as { content: Array<{ text: string }>; details: { ok: boolean; task: string } };
+      expect(out.details.ok).toBe(true);
+      expect(seenEnv?.PI_REMOTE_ENV).toBe("prod");
+      expect(seenEnv?.PI_REMOTE_CWD).toBe(cwdMap);
+      expect(readMeta(out.details.task).environment).toBe("prod");
+      expect(out.content[0].text).toContain("Child environment: prod.");
+      // Per-launch only: the parent's published environment does not move.
+      expect(process.env.PI_REMOTE_ENV).toBe("dev");
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.createChildPane = realCreate;
+      restoreParentEnv(saved);
+    }
+  });
+
+  test("an explicit local environment stamps local on the child", async () => {
+    const saved = captureParentEnv();
+    let seenEnv: Record<string, string> | undefined;
+    const realCreate = herdrState.createChildPane;
+    herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+      seenEnv = env;
+      return realCreate(cwd, label, env);
+    };
+    try {
+      process.env.PI_REMOTE_ENV = "dev";
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const out = (await spawnThroughTool(stub, "t1", {
+        agent: "healthcheck",
+        task: "a self-contained task",
+        environment: "local",
+      })) as { content: Array<{ text: string }>; details: { ok: boolean; task: string } };
+      expect(out.details.ok).toBe(true);
+      expect(seenEnv?.PI_REMOTE_ENV).toBe("local");
+      expect(readMeta(out.details.task).environment).toBe("local");
+      expect(out.content[0].text).not.toContain("Child environment");
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.createChildPane = realCreate;
+      restoreParentEnv(saved);
+    }
+  });
+
+  test("an unknown environment is refused before any pane or run dir, naming the valid values", async () => {
+    const saved = captureParentEnv();
+    let paneCreates = 0;
+    const realCreate = herdrState.createChildPane;
+    herdrState.createChildPane = async (...args: Parameters<typeof realCreate>) => {
+      paneCreates++;
+      return realCreate(...args);
+    };
+    try {
+      process.env.PI_REMOTE_ENV = "dev";
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const out = (await spawnThroughTool(stub, "t1", {
+        agent: "healthcheck",
+        task: "a self-contained task",
+        environment: "ghost",
+      })) as { content: Array<{ text: string }>; details: { ok: boolean } };
+      expect(out.details.ok).toBe(false);
+      expect(out.content[0].text).toContain('unknown environment "ghost"');
+      expect(out.content[0].text).toContain("local, dev, prod");
+      expect(paneCreates).toBe(0);
+      const runsDir = join(process.env.PI_CODING_AGENT_DIR!, "subagent-runs");
+      expect(existsSync(runsDir) ? readdirSync(runsDir) : []).toEqual([]);
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.createChildPane = realCreate;
+      restoreParentEnv(saved);
+    }
+  });
+
+  test("a health check inherits the target run's environment, not the parent default", async () => {
+    const saved = captureParentEnv();
+    const cwdMap = '{"dev":"/srv/dev","prod":"/srv/prod"}';
+    const seenEnvs: Array<Record<string, string> | undefined> = [];
+    const realCreate = herdrState.createChildPane;
+    herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+      seenEnvs.push(env);
+      return realCreate(cwd, label, env);
+    };
+    herdrState.probeAgent = async () => live("working");
+    try {
+      process.env.PI_REMOTE_ENV = "dev";
+      process.env.PI_REMOTE_CWD = cwdMap;
+      const createExtension = await freshExtension([
+        { runId: "sub-eeee", agent: "explorer", hasSession: false, hasSidecar: false, paneId: "w9:pT", environment: "prod" },
+      ]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      stub.getInputHandler()({
+        text: formatNotice("sub-eeee", "explorer", "stalled", "phase=tool elapsedMs=600000 tool=bash"),
+      });
+      await flushWindow();
+      expect(seenEnvs.length).toBeGreaterThan(0);
+      expect(seenEnvs[0]?.PI_REMOTE_ENV).toBe("prod");
+      expect(seenEnvs[0]?.PI_REMOTE_CWD).toBe(cwdMap);
+      const tasks = await listTasks(stub as any);
+      const hcs = tasks.filter((t) => t.agent === "healthcheck" && t.status === "running");
+      expect(hcs.length).toBe(1);
+      expect(hcs[0].healthCheckOf).toBe("sub-eeee");
+      expect(readMeta(hcs[0].task).environment).toBe("prod");
+      expect(process.env.PI_REMOTE_ENV).toBe("dev");
+      stub.getShutdownHandler()();
+    } finally {
+      herdrState.createChildPane = realCreate;
+      restoreParentEnv(saved);
+    }
+  });
+});
+
 describe("foreign running records answered from completion evidence (display-only)", () => {
   // The bug, reproduced on live tool output (2026-10-30): `subagent_tasks`
   // `status`/`result` answered "still running [not probed: …]" for a run that

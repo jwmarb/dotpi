@@ -106,6 +106,7 @@ interface FakeToolInfo {
 	sourceInfo: { path: string };
 }
 
+
 interface CapturedCommand {
 	description: string;
 	handler: (args: string, ctx: unknown) => Promise<void>;

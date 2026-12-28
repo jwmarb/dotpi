@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type AgentInfo, type AgentShadow, frontmatterOf } from "../lib/agents.js";
 import { ENV_AGENT_DIR } from "../lib/layout.js";
 import { isSessionId, ROOT_SESSION_ENV } from "../lib/session-identity.js";
+import { ENV_VAR, LOCAL_ENV, resolveEnvName } from "../lib/remote-env.js";
 import { resourceRoots, type ResourceRoots } from "../lib/project-layer.js";
 import { findSkills, findSkillsIn } from "../lib/skill-tree.js";
 // The chain env var's name is owned by the extension that reads it, so the two
@@ -161,6 +162,16 @@ export interface ChildLaunchOptions {
  * (`child-done.ts`'s `noticeRoute`). An empty chain crosses nothing: a
  * child with no ancestry above its parent gets today's exact one-hop
  * delivery.
+ *
+ * `PI_REMOTE_ENV` (`ENV_VAR`) is the child's environment: an explicit
+ * `environment` argument (from {@link admitSpawn}'s admission, which
+ * validates it through {@link resolveChildEnvironment}) is stamped verbatim,
+ * including `local`; when omitted, the parent's published `PI_REMOTE_ENV`
+ * crosses when non-empty, so a child inherits the parent's current remote
+ * environment by default. `PI_REMOTE_CWD` always crosses verbatim when
+ * non-empty, explicit environment or not: the map names a cwd per host, and
+ * a child on a different configured host selects its own entry. Empty
+ * published values cross nothing.
  */
 export function buildChildEnv(
   rec: { runId: string; agent: string; rootSessionId?: unknown },
@@ -172,6 +183,7 @@ export function buildChildEnv(
   ancestry: readonly AncestorEntry[] = [],
   rootSessionId?: string,
   replyKeys: readonly ReplyKeyEntry[] = [],
+  environment?: string,
 ): Record<string, string> {
   const env: Record<string, string> = {
     PI_SUBAGENT_RUN_ID: rec.runId,
@@ -207,6 +219,14 @@ export function buildChildEnv(
   } else if (isSessionId(rec.rootSessionId)) {
     env[ROOT_SESSION_ENV] = rec.rootSessionId;
   }
+  if (environment !== undefined) {
+    env[ENV_VAR] = environment;
+  } else {
+    const inheritedEnv = process.env[ENV_VAR];
+    if (inheritedEnv) env[ENV_VAR] = inheritedEnv;
+  }
+  const remoteCwd = process.env.PI_REMOTE_CWD;
+  if (remoteCwd) env.PI_REMOTE_CWD = remoteCwd;
   return env;
 }
 
@@ -1308,6 +1328,26 @@ export function normalizeChildCwd(cwd: string, baseCwd: string, home: string): s
   const expanded = cwd === "~" || cwd.startsWith("~/") ? join(home, cwd.slice(2)) : cwd;
   return isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd, expanded);
 }
+/**
+ * The child's environment, resolved from an explicit request and the
+ * parent's inherited environment.
+ *
+ * An explicit `requested` value is validated through
+ * {@link resolveEnvName} (`local` or a configured host), and its error is
+ * returned for unknown values. When `requested` is omitted, `inherited`
+ * is kept only when it is `local` or a configured host name; an empty or
+ * unknown inherited value falls back to `local`, so a phantom environment
+ * never reaches a child.
+ */
+export function resolveChildEnvironment(
+  requested: string | undefined,
+  inherited: string,
+  hostNames: readonly string[],
+): { env: string } | { error: string } {
+  if (requested !== undefined) return resolveEnvName(requested, hostNames);
+  if (inherited === LOCAL_ENV || hostNames.includes(inherited)) return { env: inherited };
+  return { env: LOCAL_ENV };
+}
 
 /** One spawn request, as {@link admitSpawn} judges it. */
 export interface SpawnAdmissionRequest {
@@ -1318,6 +1358,12 @@ export interface SpawnAdmissionRequest {
   cwd: string;
   /** An explicit model on the delegation call, if any. */
   model?: string;
+  /**
+   * An explicit remote environment for the child (`local` or a configured
+   * host name), if any. Omitted, the child inherits the parent's
+   * environment — see {@link resolveChildEnvironment}.
+   */
+  environment?: string;
   origin: SpawnOrigin;
 }
 
@@ -1333,6 +1379,8 @@ export type SpawnAdmission =
       chain: string[];
       task: string;
       cwd: string;
+      /** The child's resolved environment (`local` or a configured host). */
+      environment: string;
       /** The diagnosed run's id, set only for a `system-health-check` origin. */
       healthCheckOf?: string;
     }
@@ -1342,9 +1390,11 @@ export type SpawnAdmission =
  * Decides whether a spawn may proceed, before anything is spent: no run dir,
  * no registry entry, no pane. Pure — the roster and lineage come in.
  *
- * Four checks, in this order: `cwd` must be a non-empty string (a hostile
+ * Five checks, in this order: `cwd` must be a non-empty string (a hostile
  * meta.json can hand the health-check path anything, and an empty model
- * `cwd` is no path at all), then the agent must exist in `rosterAll` (the
+ * `cwd` is no path at all), then the environment must resolve through
+ * {@link resolveChildEnvironment} (an explicit unknown name is refused,
+ * naming the valid values), then the agent must exist in `rosterAll` (the
  * refusal lists what this lineage may spawn under normal rules), then
  * {@link lineageRejection} (with `{ system: true }` only for a health check),
  * then {@link childFallbackChain} must yield a chain. The herdr name check is
@@ -1353,11 +1403,16 @@ export type SpawnAdmission =
  * @param request - What was asked for, and by whom.
  * @param rosterAll - Every known agent (`delegationRoster(...).all`).
  * @param lineage - The spawning process's ancestry, oldest first.
+ * @param hostNames - Configured remote host names, for environment validation.
+ * @param inheritedEnvironment - The spawning process's current environment,
+ *   inherited when the request names no environment of its own.
  */
 export function admitSpawn(
   request: SpawnAdmissionRequest,
   rosterAll: readonly AgentInfo[],
   lineage: string[],
+  hostNames: readonly string[] = [],
+  inheritedEnvironment: string = LOCAL_ENV,
 ): SpawnAdmission {
   // A hostile meta.json can hand the health-check path a non-string cwd, and a
   // model can pass an empty one: both would throw inside the trust probes and
@@ -1366,6 +1421,11 @@ export function admitSpawn(
   if (typeof request.cwd !== "string" || request.cwd === "") {
     return { ok: false, error: "subagent: the run's working directory is not a usable path." };
   }
+  const resolvedEnvironment = resolveChildEnvironment(request.environment, inheritedEnvironment, hostNames);
+  if ("error" in resolvedEnvironment) {
+    return { ok: false, error: resolvedEnvironment.error };
+  }
+  const environment = resolvedEnvironment.env;
   // Looked up in the whole roster, not the spawnable part: a known agent this
   // caller may not spawn must get lineageRejection's specific refusal, not
   // "Unknown agent".
@@ -1417,6 +1477,7 @@ export function admitSpawn(
     chain,
     task: request.task,
     cwd: request.cwd,
+    environment,
     ...(request.origin.kind === "system-health-check"
       ? { healthCheckOf: request.origin.targetRunId }
       : {}),

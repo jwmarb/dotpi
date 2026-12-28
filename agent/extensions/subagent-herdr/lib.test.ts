@@ -15,6 +15,7 @@ import { ENV_AGENT_DIR, agentsDir, skillsDir } from "../lib/layout.js";
 import { ROOT_SESSION_ENV } from "../lib/session-identity.js";
 import { resourceRoots } from "../lib/project-layer.js";
 import { FALLBACK_MODEL_REF } from "../model-fallback/lib.js";
+import { ENV_VAR, LOCAL_ENV } from "../lib/remote-env.js";
 import {
   admitSpawn,
   appendSkillCatalogue,
@@ -44,6 +45,7 @@ import {
   readRunRecordFromDisk,
   rootsForRun,
   REPORT_TOOL_NAME,
+  resolveChildEnvironment,
   selectSkills,
   skillEntriesFromPi,
   SKILLS_WILDCARD,
@@ -1589,7 +1591,14 @@ describe("buildChildEnv", () => {
     // The profile dir crosses with every child, so the var is isolated exactly
     // as the sibling tests do: set here, asserted forwarded, restored after.
     const prev = process.env[ENV_AGENT_DIR];
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
     try {
+      // The remote-environment vars cross too (see the environment tests
+      // below), so clear them here: this exact-equality expectation is
+      // about the run identity, not the ambient environment.
+      delete process.env[ENV_VAR];
+      delete process.env.PI_REMOTE_CWD;
       process.env[ENV_AGENT_DIR] = "/tmp/fakeprofile";
       const env = buildChildEnv({ runId: "sub-0008", agent: "worker" }, "w5:p1", "/runs/sub-0008");
       expect(env).toEqual({
@@ -1606,6 +1615,10 @@ describe("buildChildEnv", () => {
     } finally {
       if (prev === undefined) delete process.env[ENV_AGENT_DIR];
       else process.env[ENV_AGENT_DIR] = prev;
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
     }
   });
 
@@ -1762,6 +1775,110 @@ describe("buildChildEnv", () => {
       "/runs/sub-0032",
     );
     expect(healthCheck[ROOT_SESSION_ENV]).toBe("root-health");
+  });
+
+  test("forwards the parent's published environment and cwd map when no explicit environment is supplied", () => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
+    try {
+      process.env[ENV_VAR] = "hornet";
+      process.env.PI_REMOTE_CWD = '{\"hornet\":\"/srv/work\"}';
+      const env = buildChildEnv({ runId: "sub-0017", agent: "worker" }, "w5:p1", "/runs/sub-0017");
+      expect(env[ENV_VAR]).toBe("hornet");
+      expect(env.PI_REMOTE_CWD).toBe('{\"hornet\":\"/srv/work\"}');
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
+    }
+  });
+
+  test("an explicit environment overrides the parent's published value, but the cwd map still crosses verbatim", () => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
+    try {
+      process.env[ENV_VAR] = "hornet";
+      process.env.PI_REMOTE_CWD = '{\"hornet\":\"/srv/work\",\"eagle\":\"/srv/eagle\"}';
+      const env = buildChildEnv(
+        { runId: "sub-0018", agent: "worker" },
+        "w5:p1",
+        "/runs/sub-0018",
+        ["worker"],
+        undefined,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        "eagle",
+      );
+      expect(env[ENV_VAR]).toBe("eagle");
+      // A child on a different host selects its own entry from the map, so
+      // the parent's map crosses unchanged even for an explicit environment.
+      expect(env.PI_REMOTE_CWD).toBe('{\"hornet\":\"/srv/work\",\"eagle\":\"/srv/eagle\"}');
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
+    }
+  });
+
+  test("an explicit local environment is stamped, not left to the parent's published value", () => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    try {
+      process.env[ENV_VAR] = "hornet";
+      const env = buildChildEnv(
+        { runId: "sub-0019", agent: "worker" },
+        "w5:p1",
+        "/runs/sub-0019",
+        ["worker"],
+        undefined,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        LOCAL_ENV,
+      );
+      expect(env[ENV_VAR]).toBe(LOCAL_ENV);
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+    }
+  });
+
+  test("omits both remote vars when neither an explicit environment nor published values exist", () => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
+    try {
+      delete process.env[ENV_VAR];
+      delete process.env.PI_REMOTE_CWD;
+      const env = buildChildEnv({ runId: "sub-0020", agent: "worker" }, "w5:p1", "/runs/sub-0020");
+      expect(ENV_VAR in env).toBe(false);
+      expect("PI_REMOTE_CWD" in env).toBe(false);
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
+    }
+  });
+
+  test("omits empty published remote values instead of forwarding them", () => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
+    try {
+      process.env[ENV_VAR] = "";
+      process.env.PI_REMOTE_CWD = "";
+      const env = buildChildEnv({ runId: "sub-0021", agent: "worker" }, "w5:p1", "/runs/sub-0021");
+      expect(ENV_VAR in env).toBe(false);
+      expect("PI_REMOTE_CWD" in env).toBe(false);
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
+    }
   });
 
   test("legacy records and malformed inherited ids remain absent", () => {
@@ -2918,6 +3035,65 @@ describe("launchAttempt fallback chain handoff", () => {
   test("a successful start reports the pane and tab it got", async () => {
     const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", stubLauncher(null), stubChain);
     expect(out).toMatchObject({ ok: true, paneId: "w9:p1", tabId: "w9:t1" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// launchAttempt — per-launch environment handoff
+// ---------------------------------------------------------------------------
+
+describe("launchAttempt environment handoff", () => {
+  const withParentEnv = async (run: () => Promise<void>) => {
+    const prevRemoteEnv = process.env[ENV_VAR];
+    const prevRemoteCwd = process.env.PI_REMOTE_CWD;
+    try {
+      process.env[ENV_VAR] = "dev";
+      process.env.PI_REMOTE_CWD = '{"dev":"/srv/dev","prod":"/srv/prod"}';
+      await run();
+    } finally {
+      if (prevRemoteEnv === undefined) delete process.env[ENV_VAR];
+      else process.env[ENV_VAR] = prevRemoteEnv;
+      if (prevRemoteCwd === undefined) delete process.env.PI_REMOTE_CWD;
+      else process.env.PI_REMOTE_CWD = prevRemoteCwd;
+    }
+  };
+
+  test("a record's admitted environment overrides the parent's published value", async () => {
+    await withParentEnv(async () => {
+      const r = recordingLauncher();
+      const out = await launchAttempt(stubAgent, { ...stubRec, environment: "prod" }, "/tmp", "/tmp/p.md", r.launcher, stubChain);
+      expect(out.ok).toBe(true);
+      expect(r.env()?.[ENV_VAR]).toBe("prod");
+      expect(r.env()?.PI_REMOTE_CWD).toBe('{"dev":"/srv/dev","prod":"/srv/prod"}');
+    });
+  });
+
+  test("a legacy record without an environment inherits the parent's published value", async () => {
+    await withParentEnv(async () => {
+      const r = recordingLauncher();
+      const out = await launchAttempt(stubAgent, stubRec, "/tmp", "/tmp/p.md", r.launcher, stubChain);
+      expect(out.ok).toBe(true);
+      expect(r.env()?.[ENV_VAR]).toBe("dev");
+    });
+  });
+
+  test("an explicit local environment on the record stamps local", async () => {
+    await withParentEnv(async () => {
+      const r = recordingLauncher();
+      const out = await launchAttempt(stubAgent, { ...stubRec, environment: LOCAL_ENV }, "/tmp", "/tmp/p.md", r.launcher, stubChain);
+      expect(out.ok).toBe(true);
+      expect(r.env()?.[ENV_VAR]).toBe(LOCAL_ENV);
+    });
+  });
+
+  test("a non-string environment on the record falls back to the parent's published value", async () => {
+    await withParentEnv(async () => {
+      const r = recordingLauncher();
+      const rec = { ...stubRec, environment: 42 } as unknown as typeof stubRec;
+      const out = await launchAttempt(stubAgent, rec, "/tmp", "/tmp/p.md", r.launcher, stubChain);
+      expect(out.ok).toBe(true);
+      expect(r.env()?.[ENV_VAR]).toBe("dev");
+    });
   });
 });
 
@@ -4399,6 +4575,39 @@ describe("normalizeChildCwd", () => {
   });
 });
 
+describe("resolveChildEnvironment", () => {
+  test("an omitted request inherits a configured host", () => {
+    expect(resolveChildEnvironment(undefined, "hornet", ["hornet", "eagle"])).toEqual({ env: "hornet" });
+  });
+
+  test("an omitted request inherits local when the parent is local", () => {
+    expect(resolveChildEnvironment(undefined, LOCAL_ENV, ["hornet"])).toEqual({ env: LOCAL_ENV });
+  });
+
+  test("a phantom inherited value falls back to local, never to a phantom", () => {
+    expect(resolveChildEnvironment(undefined, "ghost", ["hornet"])).toEqual({ env: LOCAL_ENV });
+    expect(resolveChildEnvironment(undefined, "", ["hornet"])).toEqual({ env: LOCAL_ENV });
+  });
+
+  test("an explicit local overrides an inherited host", () => {
+    expect(resolveChildEnvironment(LOCAL_ENV, "hornet", ["hornet"])).toEqual({ env: LOCAL_ENV });
+  });
+
+  test("an explicit configured host overrides the inherited value", () => {
+    expect(resolveChildEnvironment("eagle", "hornet", ["hornet", "eagle"])).toEqual({ env: "eagle" });
+    expect(resolveChildEnvironment("eagle", "ghost", ["hornet", "eagle"])).toEqual({ env: "eagle" });
+  });
+
+  test("an unknown explicit value errors naming the valid values", () => {
+    expect(resolveChildEnvironment("ghost", "hornet", ["hornet", "eagle"])).toEqual({
+      error: 'unknown environment "ghost" — valid: local, hornet, eagle',
+    });
+    expect(resolveChildEnvironment("ghost", LOCAL_ENV, [])).toEqual({
+      error: 'unknown environment "ghost" — valid: local',
+    });
+  });
+});
+
 describe("admitSpawn", () => {
   const mk = (name: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
     name,
@@ -4520,6 +4729,7 @@ describe("admitSpawn", () => {
       chain: ["openai/gpt-5.6-sol"],
       task: "do the thing",
       cwd: "/work",
+      environment: LOCAL_ENV,
     });
     expect("healthCheckOf" in out).toBe(false);
   });
@@ -4547,9 +4757,47 @@ describe("admitSpawn", () => {
       chain: ["openai/gpt-5.6-sol", "qwen/qwen3.8-27b"],
       task: "do the thing",
       cwd: "/work",
+      environment: LOCAL_ENV,
       healthCheckOf: "sub-1a2b",
     });
   });
+  test("an omitted environment inherits a configured host", () => {
+    const out = admitSpawn(req("reviewer"), roster, ["worker"], ["hornet", "eagle"], "hornet");
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.environment).toBe("hornet");
+  });
+
+  test("a phantom inherited environment falls back to local at admission", () => {
+    const out = admitSpawn(req("reviewer"), roster, ["worker"], ["hornet"], "ghost");
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.environment).toBe(LOCAL_ENV);
+  });
+
+  test("an explicit local or host environment overrides the inherited value", () => {
+    const local = admitSpawn({ ...req("reviewer"), environment: LOCAL_ENV }, roster, ["worker"], ["hornet", "eagle"], "hornet");
+    expect(local.ok).toBe(true);
+    if (local.ok) expect(local.environment).toBe(LOCAL_ENV);
+    const host = admitSpawn({ ...req("reviewer"), environment: "eagle" }, roster, ["worker"], ["hornet", "eagle"], "hornet");
+    expect(host.ok).toBe(true);
+    if (host.ok) expect(host.environment).toBe("eagle");
+  });
+
+  test("an unknown explicit environment is refused before agent lookup, naming the valid values", () => {
+    // The agent is unknown too: the environment refusal must win, because
+    // admission validates the environment before it looks the agent up.
+    expect(admitSpawn({ ...req("nobody"), environment: "ghost" }, roster, ["worker"], ["hornet", "eagle"], "hornet")).toEqual({
+      ok: false,
+      error: 'unknown environment "ghost" — valid: local, hornet, eagle',
+    });
+  });
+
+  test("the cwd refusal still precedes the environment refusal", () => {
+    expect(admitSpawn({ ...req("worker"), cwd: "", environment: "ghost" }, roster, ["orchestrator"], ["hornet"])).toEqual({
+      ok: false,
+      error: "subagent: the run's working directory is not a usable path.",
+    });
+  });
+
 });
 
 describe("the fleet delegation graph (agents/*.md callable_by)", () => {

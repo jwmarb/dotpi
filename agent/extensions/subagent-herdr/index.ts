@@ -184,6 +184,8 @@ import {
   endSessionAsyncLaunch,
   invalidateSessionAsyncRun,
 } from "../lib/session-async.js";
+import { ENV_VAR, LOCAL_ENV } from "../lib/remote-env.js";
+import { hostNames } from "../lib/remote-tunnel.js";
 import {
   ancestorLabel,
   isRunStatus,
@@ -656,6 +658,13 @@ interface SpawnParams {
    */
   card?: string;
   /**
+   * An explicit per-launch remote environment for the child (`local` or a
+   * configured host name). Omitted, the child inherits this process's
+   * published environment; an explicit value is per-launch only and never
+   * moves this process's environment.
+   */
+  environment?: string;
+  /**
    * Who is asking: a model's tool delegation, or the extension's own health
    * check of `targetRunId`. Internal — it is not part of the public `subagent`
    * schema, and only the system origin relaxes `callable_by`.
@@ -770,6 +779,7 @@ export async function launchAttempt(
     childAncestry(process.env),
     rootSessionId,
     childReplyKeys(process.env, replyKeyPair.publicKey),
+    typeof rec.environment === "string" ? rec.environment : undefined,
   );
   const label = `${agent.name} ${rec.runId}`;
   const pane = await launcher.createChildPane(rec.cwd, label, env);
@@ -984,9 +994,12 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
             : params.cwd ?? baseCwd,
         model: params.model,
         origin: params.origin,
+        environment: params.environment,
       },
       roster.all,
       lineage,
+      hostNames(),
+      process.env[ENV_VAR] ?? LOCAL_ENV,
     );
     if (!admission.ok) return { ok: false, error: admission.error };
     const { agent, chain } = admission;
@@ -1044,6 +1057,10 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
       // the caller's current session id when it has one (the tool path);
       // nested processes ignore it and keep the inherited root.
       ...(rootSessionId !== undefined ? { rootSessionId } : {}),
+      // The admitted environment, stamped on every new record (including
+      // `local`): launchAttempt passes it through, and a health check
+      // inherits it from the target's record.
+      environment: admission.environment,
     };
     const dir = dirFor(runId);
     mkdirSync(dir, { recursive: true });
@@ -1270,6 +1287,10 @@ async function spawnHealthCheckRun(
       cwd: target.cwd,
       task: buildHealthCheckTask(target, dirFor(target.runId), trigger),
       origin: { kind: "system-health-check", targetRunId: target.runId },
+      // The target's environment, when stamped: a diagnosis runs where the
+      // run it diagnoses ran, not in whatever environment this process
+      // happens to publish. Legacy targets (no string) inherit as usual.
+      ...(typeof target.environment === "string" ? { environment: target.environment } : {}),
     },
     target.cwd,
     // A health check inherits the TRUST GRANT of the run it diagnoses — the
@@ -1457,6 +1478,7 @@ export default function (pi: ExtensionAPI): void {
       "Do not poll, spin, or stall after delegating — and do not ask the user to wait. Ending your turn is how you wait.",
       "You can spawn several subagents in one turn; they run concurrently in their own tabs and their completions are batched into one wake-up.",
       "Pass `card` on every delegation that answers to a board card (the `k`-id from `/kanban`), then `link` the returned run id to that card — the child sees the card, builds its todo list from it, and the board shows that list live.",
+      "Pass `environment` (`local` or a configured host name) only when the child should run in a different environment than yours: it is per-launch only and never moves your environment. Omit it to inherit yours. A health check inherits its target's environment."
     ],
     parameters: Type.Object({
       agent: Type.String({ description: "Name of the agent to delegate to (see Available Agents)" }),
@@ -1467,13 +1489,14 @@ export default function (pi: ExtensionAPI): void {
       cwd: Type.Optional(Type.String({ description: "Working directory for the child (default: the orchestrator's cwd)" })),
       model: Type.Optional(Type.String({ description: "Model override for the child: `provider/id` or `provider/id|level` (level: off|minimal|low|medium|high|xhigh|max; a pi-style `ref:level` is translated when the ref is plain). `fallback/auto` is not accepted — the router cannot route to itself. Default: the agent's declared model." })),
       card: Type.Optional(Type.String({ description: "Kanban card id (`k3`) this delegation does. Advisory: the shape is validated only — a card the board lacks yields a run the board cannot match — and `card` does NOT link the run to the card; the delegator must also `kanban op link` it. The child is told the id and must build its todo list from the card before any work; the board shows that list live. Refused if not a well-formed card id." })),
+      environment: Type.Optional(Type.String({ description: "Per-launch remote environment for the child: `local` or a configured host name. Omitted, the child inherits this process's current environment. An explicit value applies to this launch only and never moves this process's environment." }))
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       // Only the public schema's fields cross: `origin` is internal and a system
       // origin relaxes the `callable_by` guard, so a model must not be able to
       // smuggle one in as an extra property. Never spread `params`.
-      const { agent, task, cwd, model, card } = params;
+      const { agent, task, cwd, model, card, environment } = params;
       if (card !== undefined && !CARD_ID_PATTERN.test(card)) {
         return {
           content: [
@@ -1493,7 +1516,7 @@ export default function (pi: ExtensionAPI): void {
         fallbackSessionId = undefined;
       }
       const out = await spawnRun(
-        { agent, task, cwd, model, card, origin: { kind: "tool-delegation" } },
+        { agent, task, cwd, model, card, environment, origin: { kind: "tool-delegation" } },
         ctx.cwd,
         projectRoots({
           profileDir: agentDir(),
@@ -1517,7 +1540,8 @@ export default function (pi: ExtensionAPI): void {
             text:
               `Delegated to ${rec.agent}: task ${rec.runId}${rec.card ? ` card ${rec.card}` : ""} is running in tab ${rec.tabId} (pane ${rec.paneId}) of this workspace. ` +
               `Do NOT wait for it — there is no blocking wait. Finish this turn (do any other work you have first). ` +
-              `${rec.agent} will wake you with a new message when it reports something or finishes, and you continue from there.`,
+              `${rec.agent} will wake you with a new message when it reports something or finishes, and you continue from there.` +
+              (typeof rec.environment === "string" && rec.environment !== LOCAL_ENV ? ` Child environment: ${rec.environment}.` : ""),
           },
         ],
         details: { ok: true, task: rec.runId, agent: rec.agent, tabId: rec.tabId, paneId: rec.paneId },
