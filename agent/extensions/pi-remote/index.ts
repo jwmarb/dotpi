@@ -119,7 +119,7 @@ import {
 	createRemoteResourceErrorSnapshot,
 	commitRemoteResourceSnapshot,
 	bumpRemoteResourceSwitchGeneration,
-	currentRemoteResourceSnapshotIsValid,
+	isRemoteResourceSnapshotFor,
 	getRemoteResourceProvider,
 	getRemoteResourceRuntimeHooks,
 	invalidateRemoteResourceSnapshot,
@@ -187,13 +187,22 @@ export function publishRemoteCwdEnv(): void {
 	if (liveCwd !== undefined) provider?.observeLiveCwd?.(host, liveCwd);
 	const cwd = liveCwd ?? provider?.currentCwd();
 	const pair = `${host}\u0000${cwd ?? ""}`;
+	// Validity against the pair being published, not against
+	// `PI_REMOTE_ENV` seeding (which may lag the env slot).
+	const matchesLivePair = (): boolean => {
+		const snapshot = provider?.current();
+		return Boolean(snapshot && cwd && isRemoteResourceSnapshotFor(snapshot, host, cwd));
+	};
 	if (lastPublishedCwdPair === undefined) {
 		lastPublishedCwdPair = pair;
+		// The first publish is not exempt: a mismatch already present
+		// when publishing starts must invalidate, not wait for a change.
+		if (provider && !matchesLivePair()) invalidateRemoteResourceSnapshot("cwd changed");
 		return;
 	}
 	if (pair !== lastPublishedCwdPair) {
 		lastPublishedCwdPair = pair;
-		if (provider && !currentRemoteResourceSnapshotIsValid()) invalidateRemoteResourceSnapshot("cwd changed");
+		if (provider && !matchesLivePair()) invalidateRemoteResourceSnapshot("cwd changed");
 	}
 }
 
@@ -850,10 +859,22 @@ async function gateTargetCwd(name: string, requestedCwd: string | undefined): Pr
 	return current;
 }
 
-/** Move the target tunnel cwd, called only after the target snapshot prepared. */
-async function moveTargetCwd(name: string, requestedCwd: string | undefined): Promise<void> {
-	if (requestedCwd === undefined || requestedCwd === "") return;
+/**
+ * Move the target tunnel cwd, called only after the target snapshot prepared.
+ * Returns the cwd captured before the move, so a later commit-step failure
+ * can restore it; `undefined` when no move was requested.
+ */
+async function moveTargetCwd(name: string, requestedCwd: string | undefined): Promise<string | undefined> {
+	if (requestedCwd === undefined || requestedCwd === "") return undefined;
+	const previous = await opsFor(name).cwd();
 	await opsFor(name).setCwd(requestedCwd);
+	return previous;
+}
+
+/** Restore a tunnel cwd captured by {@link moveTargetCwd}. */
+async function restoreTargetCwd(name: string, previousCwd: string | undefined): Promise<void> {
+	if (previousCwd === undefined || previousCwd === "") return;
+	await opsFor(name).setCwd(previousCwd);
 }
 
 /**
@@ -911,7 +932,10 @@ gateTarget?: (name: string, cwd: string | undefined) => Promise<string>;
 	/** Test seam: target snapshot preparation. */
 	prepareTarget?: (target: { host: string; cwd: string }) => Promise<RemoteResourceSnapshot | undefined>;
 	/** Test seam: tunnel cwd move, run only after preparation succeeds. */
-	moveTargetCwd?: (name: string, cwd: string | undefined) => Promise<void>;
+	/** Test seam: tunnel cwd move, run only after preparation succeeds. Returns the previous cwd. */
+	moveTargetCwd?: (name: string, cwd: string | undefined) => Promise<string | undefined>;
+	/** Test seam: restore a tunnel cwd captured by `moveTargetCwd` after a later failure. */
+	restoreTargetCwd?: (name: string, previousCwd: string | undefined) => Promise<void>;
 }
 
 /** Serializes `switchEnvironment` commits so concurrent movers never interleave. */
@@ -954,6 +978,7 @@ async function doSwitchEnvironment(
 	const previousLastTarget = getRemoteResourceProvider()?.getLastTarget?.();
 	const previousLiveTarget = getRemoteResourceProvider()?.getLiveTarget?.();
 	let moved = false;
+	let previousTargetCwd: string | undefined;
 	try {
 		let snapshot: RemoteResourceSnapshot | undefined;
 		if (name !== LOCAL_ENV) {
@@ -965,7 +990,9 @@ async function doSwitchEnvironment(
 				: prepareTargetSnapshot(name, targetCwd));
 			if (snapshot?.error) throw new Error(snapshot.error);
 			// Tunnel cwd moves only after preparation succeeds.
-			await (options.moveTargetCwd ?? moveTargetCwd)(name, options.cwd);
+			// Tunnel cwd moves only after preparation succeeds; keep the
+			// previous cwd so a later commit-step failure can restore it.
+			previousTargetCwd = await (options.moveTargetCwd ?? moveTargetCwd)(name, options.cwd);
 			bumpRemoteResourceSwitchGeneration();
 			invalidateRemoteResourceSnapshot("switch");
 		} else {
@@ -1023,6 +1050,16 @@ async function doSwitchEnvironment(
 			// Invalidate any refresh captured before this rollback so it cannot
 			// reclaim the new snapshot over the restored previous one.
 			bumpRemoteResourceSwitchGeneration();
+		}
+		if (previousTargetCwd !== undefined) {
+			// The cwd move is not covered by the env/snapshot rollback above:
+			// restore it whenever the move happened, even if `setEnv` itself
+			// never ran.
+			try {
+				await (options.restoreTargetCwd ?? restoreTargetCwd)(name, previousTargetCwd);
+			} catch {
+				// Rollback is best-effort; the original failure still propagates.
+			}
 		}
 		throw error;
 	} finally {

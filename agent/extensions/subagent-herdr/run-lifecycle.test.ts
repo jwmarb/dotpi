@@ -324,6 +324,15 @@ describe("run lifecycle: a delegating run holds itself open", () => {
     const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
     expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
     expect(r.status).toBe("failed");
+    expect(w.count("extract")).toBe(1);
+    // Releasing the spawns changes the memo key, so the unchanged stamp
+    // re-extracts and the clean run revives instead of staying failed.
+    w.pending.delete("sub-0001");
+    const revived = await w.lifecycle.sweep([r]);
+    expect(revived.transitions).toHaveLength(1);
+    expect(revived.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion" });
+    expect(r.status).toBe("done");
+    expect(w.count("extract")).toBe(2);
   });
 
   test("completionSignal: the third input blocks a clean answer but never a sidecar", () => {
@@ -1100,6 +1109,15 @@ describe("run lifecycle: an enforcement-paused run holds itself open", () => {
     const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
     expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
     expect(r.status).toBe("failed");
+    expect(w.count("extract")).toBe(1);
+    // Releasing the pause changes the memo key, so the unchanged stamp
+    // re-extracts and the clean run revives instead of staying failed.
+    w.paused.delete("sub-0001");
+    const revived = await w.lifecycle.sweep([r]);
+    expect(revived.transitions).toHaveLength(1);
+    expect(revived.transitions[0]).toMatchObject({ from: "failed", to: "done", cause: "late-completion" });
+    expect(r.status).toBe("done");
+    expect(w.count("extract")).toBe(2);
   });
 
   test("completionSignal: the fourth input blocks a clean answer but never a sidecar", () => {

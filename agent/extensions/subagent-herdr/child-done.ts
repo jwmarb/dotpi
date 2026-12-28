@@ -2064,8 +2064,14 @@ export default function (pi: ExtensionAPI) {
           };
         case "held":
           return {
+            // `isError` so the model reads this as a held call to wait on,
+            // not as a success to acknowledge and close on — and so the
+            // parent's extractor treats it as a refusal boundary: a held
+            // call defers for future input, and the answer written after
+            // the reply must be able to supersede whatever preceded it.
+            isError: true,
             content: [{ type: "text", text: outcome.guidance }],
-            details: { hold: outcome.hold },
+            details: { kind: "held", hold: outcome.hold },
           };
         case "completed":
           return {

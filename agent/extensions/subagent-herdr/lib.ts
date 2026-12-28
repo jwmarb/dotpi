@@ -805,14 +805,17 @@ export interface RunResult {
  *
  * Text *after* a successful done call is still excluded: the model frequently emits one
  * short closing remark ("Done.") that would otherwise shadow the real answer.
- * The one exception is an explicit answer refusal: when the matching
- * `subagent_done` tool result is a failure whose `details.kind` keys the refusal
- * as `kind: "answer-refusal"` and carry a finite numeric
+ * The exceptions are a non-success `subagent_done` result. An explicit
+ * answer refusal: when the matching `subagent_done` tool result is a failure
+ * whose `details.kind` is `"answer-refusal"` with a finite numeric
  * `details.attemptsLeft`, and no qualifying answer already sits at or
- * before the done call, the last *salvageable* assistant message after
- * that refusal becomes the boundary, because the child was told to write
- * its answer and end its turn instead of calling the tool again. A
- * card-only refusal (`kind: "card-refusal"`, and no `attemptsLeft`) and
+ * before the done call, the last *salvageable* assistant message after that
+ * refusal becomes the boundary, because the child was told to write its
+ * answer and end its turn instead of calling the tool again. A held result
+ * (`details.kind: "held"`, `isError: true`) widens the same way, but
+ * regardless of any qualifying answer at or before the held call: the hold
+ * defers for a reply or review, so the answer written after it supersedes.
+ * A card-only refusal (`kind: "card-refusal"`, and no `attemptsLeft`) and
  * the pending-spawn / paused refusals (no `attemptsLeft`, no kind) never
  * widen the boundary, so a short closing remark after them cannot shadow
  * the answer the child already wrote.
@@ -919,17 +922,21 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
   }
 
   // The answer boundary for every backward search below. Normally `doneIdx`,
-  // but an explicit answer refusal — the matching failed `subagent_done`
-  // tool result, keyed by `doneCall.id`, with `details.kind` of
-  // `"answer-refusal"` and a finite numeric `details.attemptsLeft` — moves
-  // it to the last salvageable assistant entry after that refusal, so an
-  // answer written on the refused turn is still recoverable without letting
-  // a trailing short remark shadow it. Widening is skipped entirely when a
-  // qualifying answer already sits at or before `doneIdx`: that is exactly
-  // the card-only shape (the answer exists, only the list blocks), where
-  // the pre-done answer must win. `doneMessage` and the done-argument
-  // salvage stay keyed to the original `doneCall` at `doneIdx`; only the
-  // search boundary moves.
+  // but a non-success `subagent_done` result — the matching failed tool
+  // result, keyed by `doneCall.id` — moves it to the last salvageable
+  // assistant entry after that result, so an answer written after the
+  // non-success call is still recoverable without letting a trailing short
+  // remark shadow it. Two kinds widen: an explicit answer refusal
+  // (`details.kind` of `"answer-refusal"` with a finite numeric
+  // `details.attemptsLeft`), and a held result (`details.kind` of
+  // `"held"`, `isError: true`). Answer-refusal widening is skipped
+  // entirely when a qualifying answer already sits at or before `doneIdx`:
+  // that is exactly the card-only shape (the answer exists, only the list
+  // blocks), where the pre-done answer must win. A held result widens
+  // regardless: it defers for future input (a reply-wait or plan review),
+  // so the answer written after the reply supersedes whatever preceded the
+  // held call. `doneMessage` and the done-argument salvage stay keyed to
+  // the original `doneCall` at `doneIdx`; only the search boundary moves.
   let answerBoundaryIdx = doneIdx;
   const hasQualifyingAtOrBeforeDone = (() => {
     for (let i = 0; i <= doneIdx; i++) {
@@ -938,20 +945,23 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
     }
     return false;
   })();
-  if (doneIdx >= 0 && doneCall?.id && !hasQualifyingAtOrBeforeDone) {
+  if (doneIdx >= 0 && doneCall?.id) {
     for (let i = doneIdx + 1; i < parsed.length; i++) {
       const m = parsed[i].message;
       if (
         m?.role !== "toolResult" ||
         m.toolName !== DONE_TOOL_NAME ||
         m.toolCallId !== doneCall.id ||
-        m.isError !== true ||
-        m.details?.kind !== "answer-refusal" ||
-        typeof m.details?.attemptsLeft !== "number" ||
-        !Number.isFinite(m.details.attemptsLeft)
+        m.isError !== true
       ) {
         continue;
       }
+      const held = m.details?.kind === "held";
+      const answerRefusal =
+        m.details?.kind === "answer-refusal" &&
+        typeof m.details?.attemptsLeft === "number" &&
+        Number.isFinite(m.details.attemptsLeft);
+      if (!held && !(answerRefusal && !hasQualifyingAtOrBeforeDone)) continue;
       for (let j = parsed.length - 1; j > i; j--) {
         const after = parsed[j].message;
         if (after?.role === "assistant" && qualifiesAsSalvage(visibleTextOf(after), systemPrompt)) {

@@ -446,7 +446,43 @@ describe("switchEnvironment review fixes", () => {
 		).rejects.toThrow("prepare boom");
 		expect(order).toEqual(["prepare"]);
 		expect(currentEnv()).toBe("devhost");
-	});
+    expect(currentEnv()).toBe("devhost");
+  });
+
+  test("a commit-step failure after the cwd move restores the previous cwd", async () => {
+    resetEnvForTesting();
+    setEnv("devhost");
+    const provider = makeFakeProvider([]);
+    const previous = makeSnapshot("devhost", "/srv/b/proj");
+    provider.commit(previous);
+    registerRemoteResourceProvider(provider);
+    registerRemoteResourceRuntimeHooks({
+      applyRemoteSnapshot: () => {
+        throw new Error("apply boom");
+      },
+      rebuildSystemPrompt: () => {},
+    });
+    const moved: string[] = [];
+    const restored: Array<[string, string | undefined]> = [];
+    await expect(
+      piRemote.switchEnvironment(makeConfig(), "prodhost", fakePi(), () => {}, undefined, {
+        cwd: "/srv/p/proj",
+        gateTarget: async () => "/srv/p/proj",
+        prepareTarget: async () => makeSnapshot("prodhost", "/srv/p/proj"),
+        moveTargetCwd: async (name, cwd) => {
+          moved.push(`${name}:${cwd}`);
+          return "/srv/b/proj";
+        },
+        restoreTargetCwd: async (name, previousCwd) => {
+          restored.push([name, previousCwd]);
+        },
+      }),
+    ).rejects.toThrow("apply boom");
+    expect(moved).toEqual(["prodhost:/srv/p/proj"]);
+    expect(restored).toEqual([["prodhost", "/srv/b/proj"]]);
+    expect(currentEnv()).toBe("devhost");
+    expect(getRemoteResourceProvider()?.current()).toBe(previous);
+  });
 
 	test("local switch reload failure rolls back env and snapshot", async () => {
 		resetEnvForTesting();
@@ -539,5 +575,23 @@ describe("publishRemoteCwdEnv invalidation", () => {
 		piRemote.publishRemoteCwdEnv();
 		expect(provider.current()?.error).toBeTruthy();
 		expect(provider.current()?.skills).toEqual([]);
+		expect(provider.current()?.skills).toEqual([]);
+	});
+
+	test("first publish invalidates a snapshot that already mismatches", async () => {
+		// Fresh module: `lastPublishedCwdPair` starts unset, so this is the
+		// first publish — the mismatch must not wait for a second change.
+		const fresh = await importIndex();
+		const order: string[] = [];
+		const provider = makeFakeProvider(order);
+		provider.currentCwd = () => "/srv/two";
+		registerRemoteResourceProvider(provider);
+		resetEnvForTesting();
+		setEnv("devhost");
+		process.env.PI_REMOTE_ENV = "devhost";
+		provider.commit(makeSnapshot("devhost", "/srv/one"));
+		order.length = 0;
+		fresh.publishRemoteCwdEnv();
+		expect(order.some((entry) => entry.startsWith("invalidate:"))).toBe(true);
 	});
 });

@@ -484,7 +484,8 @@ export function launchedBy(rec: RunRecord, parent: ParentRef): boolean {
  * applied identically by the child that wants to stop and the parent that
  * would otherwise settle it.
  *
- * **Unfinished means: no `.exit` sidecar, and a status that is not terminal**
+ * **Unfinished means: no *validated* `.exit` sidecar (a readable finite
+ * `at`), and a status that is not terminal**
  * ({@link isTerminalRecord}: `done`, `cancelled`, `failed` *with*
  * `failedAttempts`, or a bare `failed` once `REVIVAL_WINDOW_MS` has passed
  * since it settled — while that window runs a bare `failed` is the lifecycle's
@@ -507,10 +508,14 @@ export function launchedBy(rec: RunRecord, parent: ParentRef): boolean {
  * @param candidates - Every record the caller can see, with the directory it
  *   was read from ({@link listRunCandidates} produces this shape).
  * @param now - The caller's clock, so the rule is testable without sleeping.
- * @param hasSidecar - "Is this run finished?" — {@link hasExitSidecar} for every
- *   live caller. Injectable only so a replay can ask the same rule *as of* a past
- *   moment (a sidecar counts once its own `at` is no later than that moment)
- *   without a second copy of the rule drifting from this one.
+ * @param hasSidecar - "Is this run finished?" — by default the validated
+ *   {@link readExitSidecarAt} check: a sidecar counts only when it parses
+ *   with a finite `at`, so a torn or malformed `.exit` holds the parent
+ *   exactly as the lifecycle refuses to settle on it. {@link hasExitSidecar}
+ *   (existence alone) must not be substituted here. Injectable only so a
+ *   replay can ask the same rule *as of* a past moment (a sidecar counts
+ *   once its own `at` is no later than that moment) without a second copy
+ *   of the rule drifting from this one.
  *
  * @param isTerminal - "Can this spawn still produce a sidecar?" — {@link
  *   isTerminalRecord} on the record for every live caller. Injectable for the
@@ -526,7 +531,7 @@ export function pendingSpawnsOf(
 	run: ParentRef,
 	candidates: readonly { rec: RunRecord; dir: string }[],
 	now: number,
-	hasSidecar: (dir: string, runId: string) => boolean = hasExitSidecar,
+	hasSidecar: (dir: string, runId: string) => boolean = (dir, runId) => readExitSidecarAt(dir, runId) !== undefined,
 	isTerminal: (rec: RunRecord, now: number) => boolean = isTerminalRecord,
 ): RunRecord[] {
 	const pending: RunRecord[] = [];

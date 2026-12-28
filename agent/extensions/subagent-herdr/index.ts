@@ -186,7 +186,6 @@ import {
 } from "../lib/session-async.js";
 import {
   ancestorLabel,
-  hasExitSidecar,
   isRunStatus,
   launchedBy,
   listRunCandidates,
@@ -310,7 +309,9 @@ const replyKeyPair = processReplyKeyPair();
  */
 
 const evidence = createEvidenceReader({
-  hasExitSidecar,
+  // Validated sidecar proof (finite `at`): a torn or malformed `.exit`
+  // must not read as finished here any more than in the lifecycle.
+  hasExitSidecar: (dir, runId) => readExitSidecarAt(dir, runId) !== undefined,
   // The fourth input: a run whose `enforcement-paused.json` marker is active
   // is waiting for the orchestrator to fix the broken rule, so its clean
   // waiting-turn answer is not completion. Read off disk through the dir the
@@ -603,7 +604,7 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   probe: probeAgent,
   close: (paneId) => closePane(paneId),
   extract: extractRunResult,
-  hasSidecar: hasExitSidecar,
+  hasSidecar: (dir, runId) => readExitSidecarAt(dir, runId) !== undefined,
   // The timestamp proof for the sidecar-first arm: only a readable
   // sidecar with a finite `at` settles, and `finishedAt` takes that `at`.
   sidecarAt: readExitSidecarAt,
@@ -1602,7 +1603,7 @@ export default function (pi: ExtensionAPI): void {
     // The foreign stale-running `done` verdict's five `completionSignal`
     // inputs, bound to the same disk reads as the lifecycle and evidence
     // reader above.
-    hasExitSidecar: (rec) => hasExitSidecar(dirFor(rec.runId), rec.runId),
+    hasExitSidecar: (rec) => readExitSidecarAt(dirFor(rec.runId), rec.runId) !== undefined,
     hasPendingSpawns: (rec) => pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0,
     isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
     isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
@@ -1814,7 +1815,7 @@ export default function (pi: ExtensionAPI): void {
           await settleOrphans(allRunCandidates(), {
             lifecycle,
             sidecarAt: readExitSidecarAt,
-            hasSidecar: hasExitSidecar,
+            hasSidecar: (dir, runId) => readExitSidecarAt(dir, runId) !== undefined,
             resolve: liveCopyOf,
             skip: ownedHere,
             findParent: (rec) => {

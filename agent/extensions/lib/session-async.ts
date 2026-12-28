@@ -42,13 +42,18 @@ import { isSessionId } from "./session-identity.js";
 import {
 	DEFER_MAX_MS,
 	deferWithin,
-	hasExitSidecar,
 	isRealDirectory,
 	listRunCandidateDirs,
+	readExitSidecarAt,
 	readRunRecordFromDisk,
 	runsDir as herdrRunsDir,
 	type RunRecord,
 } from "../subagent-herdr/rundir.js";
+
+/** Validated sidecar proof: only a readable sidecar with a finite `at` counts. */
+function hasValidatedExitSidecar(dir: string, runId: string): boolean {
+	return readExitSidecarAt(dir, runId) !== undefined;
+}
 
 /** The answer to "does this session still own pending async work?" */
 export interface SessionAsyncActivity {
@@ -62,7 +67,7 @@ export interface SessionAsyncProbeOptions {
 	now?: number;
 	listDirs?: typeof listRunCandidateDirs;
 	readRecord?: typeof readRunRecordFromDisk;
-	hasSidecar?: typeof hasExitSidecar;
+	hasSidecar?: typeof hasValidatedExitSidecar;
 }
 
 /** How a discovered record was classified for one session. */
@@ -142,7 +147,7 @@ function classifyRecord(
 	dir: string,
 	runId: string,
 	now: number,
-	hasSidecar: typeof hasExitSidecar,
+	hasSidecar: typeof hasValidatedExitSidecar,
 ): DiskEntry {
 	if (rec === undefined) return { kind: "invalid", dir };
 	const root = rec.rootSessionId;
@@ -167,7 +172,7 @@ function readAndClassify(
 	sessionId: string,
 	now: number,
 	readRecord: typeof readRunRecordFromDisk,
-	hasSidecar: typeof hasExitSidecar,
+	hasSidecar: typeof hasValidatedExitSidecar,
 ): DiskEntry {
 	let rec: RunRecord | undefined;
 	try {
@@ -191,7 +196,7 @@ function revalidateActive(
 	sessionId: string,
 	now: number,
 	readRecord: typeof readRunRecordFromDisk,
-	hasSidecar: typeof hasExitSidecar,
+	hasSidecar: typeof hasValidatedExitSidecar,
 ): DiskEntry {
 	if (!isRealDirectory(entry.dir)) return { kind: "invalid", dir: entry.dir };
 	let rec: RunRecord | undefined;
@@ -218,7 +223,7 @@ function discover(
 	now: number,
 	listDirs: typeof listRunCandidateDirs,
 	readRecord: typeof readRunRecordFromDisk,
-	hasSidecar: typeof hasExitSidecar,
+	hasSidecar: typeof hasValidatedExitSidecar,
 ): boolean {
 	const wasForced = cache.forceDiscovery;
 	let candidates: Array<{ runId: string; dir: string }>;
@@ -249,7 +254,7 @@ function overlayPending(
 	entry: LaunchEntry,
 	sessionId: string,
 	now: number,
-	hasSidecar: typeof hasExitSidecar,
+	hasSidecar: typeof hasValidatedExitSidecar,
 ): boolean {
 	if (!isSessionId(entry.rootSessionId) || entry.rootSessionId !== sessionId) return false;
 	if (!Number.isFinite(entry.startedAt) || now - entry.startedAt >= DEFER_MAX_MS) return false;
@@ -274,7 +279,7 @@ export function probeSessionAsync(
 	const now = options.now ?? Date.now();
 	const listDirs = options.listDirs ?? listRunCandidateDirs;
 	const readRecord = options.readRecord ?? readRunRecordFromDisk;
-	const hasSidecar = options.hasSidecar ?? hasExitSidecar;
+	const hasSidecar = options.hasSidecar ?? hasValidatedExitSidecar;
 	const cache = cacheFor(sessionId, runsDir);
 
 	// Actives discovered by an earlier probe are revalidated on every

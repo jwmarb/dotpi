@@ -22,7 +22,7 @@ import {
 } from "./session-async.js";
 import {
   DEFER_MAX_MS,
-  hasExitSidecar,
+  readExitSidecarAt,
   listRunCandidateDirs,
   readRunRecordFromDisk,
 } from "../subagent-herdr/rundir.js";
@@ -30,6 +30,9 @@ import {
 const NOW = 1_700_000_000_000;
 const SESSION_A = "root-a";
 const SESSION_B = "root-b";
+
+/** Validated sidecar proof, mirroring the probe default. */
+const hasValidatedSidecar = (dir: string, runId: string): boolean => readExitSidecarAt(dir, runId) !== undefined;
 
 const dirs: string[] = [];
 
@@ -71,7 +74,7 @@ function writeRun(base: string, runId: string, over: Record<string, unknown> = {
 function writeSidecar(dir: string, runId: string): void {
   const session = join(dir, `1750000000000_${runId}.jsonl`);
   writeFileSync(session, "{}\n");
-  writeFileSync(`${session}.exit`, "{}\n");
+  writeFileSync(`${session}.exit`, JSON.stringify({ at: NOW }));
 }
 
 /**
@@ -98,7 +101,7 @@ function counting(base: string) {
       now,
       listDirs,
       readRecord,
-      hasSidecar: hasExitSidecar,
+      hasSidecar: hasValidatedSidecar,
     });
   return {
     probe,
@@ -216,6 +219,26 @@ describe("probeSessionAsync", () => {
     writeSidecar(dir, "sub-a111");
     expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
     expect(c.readTotal).toBe(2);
+  });
+
+  test("a malformed sidecar does not end disk activity until a finite `at` lands", () => {
+    const base = freshBase();
+    const dir = writeRun(base, "sub-a111", { rootSessionId: SESSION_A });
+    const c = counting(base);
+    expect(c.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
+
+    // A torn `{}` (or unparseable) sidecar proves nothing: the probe must
+    // keep reporting pending, exactly as the lifecycle refuses to settle.
+    const session = join(dir, "1750000000000_sub-a111.jsonl");
+    writeFileSync(session, "{}\n");
+    writeFileSync(`${session}.exit`, "{}\n");
+    expect(c.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
+    writeFileSync(`${session}.exit`, "{not json");
+    expect(c.probe(SESSION_A)).toEqual({ pending: true, count: 1 });
+
+    // A readable sidecar with a finite `at` ends activity.
+    writeFileSync(`${session}.exit`, JSON.stringify({ at: NOW }));
+    expect(c.probe(SESSION_A)).toEqual({ pending: false, count: 0 });
   });
 
   test("in-flight overlay covers missing metadata and is removed on launch failure", () => {
@@ -417,7 +440,7 @@ describe("probeSessionAsync", () => {
           return listRunCandidateDirs(bases);
         },
         readRecord: readRunRecordFromDisk,
-        hasSidecar: hasExitSidecar,
+        hasSidecar: hasValidatedSidecar,
       });
     // The failed forced scan fails open; the invalidation survives it.
     expect(probe(NOW + 10)).toEqual({ pending: false, count: 0 });
@@ -438,7 +461,7 @@ describe("probeSessionAsync", () => {
         now,
         listDirs: (bases) => (returnEmpty ? [] : listRunCandidateDirs(bases)),
         readRecord: readRunRecordFromDisk,
-        hasSidecar: hasExitSidecar,
+        hasSidecar: hasValidatedSidecar,
       });
     expect(probe(NOW + 10)).toEqual({ pending: false, count: 0 });
     // The record appears after the empty forced scan, still inside
@@ -473,7 +496,7 @@ describe("probeSessionAsync", () => {
           return listRunCandidateDirs(bases);
         },
         readRecord: readRunRecordFromDisk,
-        hasSidecar: hasExitSidecar,
+        hasSidecar: hasValidatedSidecar,
       });
     // Past the discovery interval with a failing enumeration: the
     // cached active record is not trusted, only the live watch and

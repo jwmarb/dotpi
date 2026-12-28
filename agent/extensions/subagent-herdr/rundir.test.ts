@@ -136,6 +136,18 @@ describe("pendingSpawnsOf", () => {
     expect(hasExitSidecar(c.dir, "sub-bbbb")).toBe(true);
   });
 
+  test("a malformed sidecar does not release the parent: only a finite `at` counts", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-pending-"));
+    const dir = makeRunDir(base, "sub-bbbb");
+    const session = join(dir, "1700000000000_sub-bbbb.jsonl");
+    // A torn `{}` sidecar exists on disk, but proves nothing.
+    writeFileSync(`${session}.exit`, "{}\n");
+    const rec = record({ runId: "sub-bbbb", parentRunId: "sub-aaaa" });
+    expect(pendingSpawnsOf({ runId: "sub-aaaa" }, [{ rec, dir }], NOW).map((r) => r.runId)).toEqual(["sub-bbbb"]);
+    expect(hasExitSidecar(dir, "sub-bbbb")).toBe(true); // existence alone is not the rule
+    writeFileSync(`${session}.exit`, JSON.stringify({ type: "done", at: NOW - 30_000 }));
+    expect(pendingSpawnsOf({ runId: "sub-aaaa" }, [{ rec, dir }], NOW)).toEqual([]);
+  });
   test("a terminal record with no sidecar releases the parent — no sidecar is ever coming", () => {
     // The rule the strict sidecar-only version got wrong: a cancelled spawn or a
     // launch that died before its process started can never write a sidecar, so

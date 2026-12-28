@@ -3645,4 +3645,51 @@ describe("subagent_done execute: refusal result shape", () => {
       else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
     }
   });
+
+  test("a held done is a non-success result keyed {kind: 'held'}", async () => {
+    const runDir = mkdtempSync(join(tmpdir(), "child-done-held-"));
+    writeFileSync(join(runDir, "system-prompt.md"), RESULT_PROMPT);
+    upsertRunHold(runDir, replyWaitHold("orchestrator", "w1:p1"));
+    const savedCard = process.env.PI_KANBAN_CARD;
+    const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
+    const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.PI_SUBAGENT_RUN_DIR = runDir;
+    process.env.PI_SUBAGENT_RUN_ID = "sub-9331";
+    const tools = new Map<string, any>();
+    const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+    const pi = {
+      registerTool: (def: any) => tools.set(def.name, def),
+      on(event: string, handler: (...args: unknown[]) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      sendUserMessage: () => {},
+    } as unknown as ExtensionAPI;
+    try {
+      delete process.env.PI_KANBAN_CARD;
+      childDone(pi);
+      const branch = {
+        sessionManager: {
+          getSessionFile: () => "/tmp/s.jsonl",
+          getBranch: () => [
+            { message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "<result>\nthe answer\n</result>" }] } },
+          ],
+        },
+      };
+      const held = await tools.get("subagent_done").execute("call_held", {}, undefined, undefined, branch);
+      // Non-success: the model must not read it as a completion, and the
+      // parent's extractor must widen past it to the post-reply answer.
+      expect(held.isError).toBe(true);
+      expect(held.details).toEqual({ kind: "held", hold: "reply-wait" });
+      for (const h of handlers.get("session_shutdown") ?? []) h();
+    } finally {
+      if (savedCard === undefined) delete process.env.PI_KANBAN_CARD;
+      else process.env.PI_KANBAN_CARD = savedCard;
+      if (savedRunDir === undefined) delete process.env.PI_SUBAGENT_RUN_DIR;
+      else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
+      if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+    }
+  });
 });

@@ -62,7 +62,7 @@ export interface RunLifecycleEffects {
   close(paneId: string): Promise<boolean>;
   /** Read the run's transcript answer. */
   extract(runDir: string, runId: string): Promise<RunResult>;
-  /** Is the run's `.exit` sidecar on disk? */
+  /** Validated `.exit` sidecar proof: a readable sidecar with a finite `at`. */
   hasSidecar(runDir: string, runId: string): boolean;
   /**
    * When the run's `.exit` sidecar was written — the timestamp proof, as
@@ -344,12 +344,12 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   };
 
   /** THE completion predicate: {@link completionSignal} through this lifecycle's effects. */
-  const completed = (rec: RunRecord, result: RunResult, held?: boolean): boolean =>
+  const completed = (rec: RunRecord, result: RunResult, held?: boolean, pending?: boolean, paused?: boolean): boolean =>
     completionSignal(
       hasValidatedSidecar(rec),
       result,
-      effects.hasPendingSpawns?.(rec) ?? false,
-      effects.isEnforcementPaused?.(rec) ?? false,
+      pending ?? (effects.hasPendingSpawns?.(rec) ?? false),
+      paused ?? (effects.isEnforcementPaused?.(rec) ?? false),
       held ?? (effects.isHeld?.(rec) ?? false),
     );
 
@@ -536,25 +536,34 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   const reviveNow = async (rec: RunRecord): Promise<RunObservation | undefined> => {
     if (!revivable(rec, effects.now())) return undefined;
     const stamp = effects.evidenceStamp(effects.runDirOf(rec.runId), rec.runId);
-    // Hold state is part of the key: a held examination records the held key,
-    // so releasing the hold re-extracts even when the evidence stamp is
-    // unchanged, instead of skipping a clean run inside the revival window.
-    const key = JSON.stringify([stamp ?? null, effects.isHeld?.(rec) ?? false]);
+    // Hold, pending-spawn and pause state are part of the key: an examination
+    // records the key of the state it decided under, so releasing any of
+    // them re-extracts even when the evidence stamp is unchanged, instead
+    // of skipping a clean run inside the revival window.
+    const key = JSON.stringify([
+      stamp ?? null,
+      effects.isHeld?.(rec) ?? false,
+      effects.hasPendingSpawns?.(rec) ?? false,
+      effects.isEnforcementPaused?.(rec) ?? false,
+    ]);
     const changed = !examined.has(rec.runId) || examinedStamps.get(rec.runId) !== key;
     if (!changed) return undefined;
     const result = await extract(rec);
-    // One post-extraction hold snapshot, shared by the decision and the
-    // memo: re-reading `isHeld` for the memo could see a hold released
-    // between the two reads and store an unheld key, which the next
-    // sweep would match and skip a clean run.
+    // One post-extraction snapshot of every blocking input, shared by the
+    // decision and the memo: re-reading any of them for the memo could see
+    // a release between the two reads and store an unblocked key, which the
+    // next sweep would match and skip a clean run.
     const held = effects.isHeld?.(rec) ?? false;
-    if (!completed(rec, result, held)) {
-      // Record the examination only now, on that snapshot: a hold that
-      // appeared during extraction and is released before the next sweep
-      // leaves the held key behind, so that sweep re-extracts instead
-      // of skipping the clean run on the pre-extraction (unheld) key.
+    const pending = effects.hasPendingSpawns?.(rec) ?? false;
+    const paused = effects.isEnforcementPaused?.(rec) ?? false;
+    if (!completed(rec, result, held, pending, paused)) {
+      // Record the examination only now, on that snapshot: a hold, pending
+      // spawn or pause that appeared during extraction and is released
+      // before the next sweep leaves the blocked key behind, so that sweep
+      // re-extracts instead of skipping the clean run on the pre-extraction
+      // (unblocked) key.
       examined.add(rec.runId);
-      examinedStamps.set(rec.runId, JSON.stringify([stamp ?? null, held]));
+      examinedStamps.set(rec.runId, JSON.stringify([stamp ?? null, held, pending, paused]));
       return undefined;
     }
     const t = await finishDone(rec, "late-completion");

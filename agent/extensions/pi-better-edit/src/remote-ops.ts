@@ -65,10 +65,12 @@ export function remoteOps(): RemoteOps | undefined {
  * local is the unconditional default, so `currentEnvHost()`'s undefined is the
  * signal). The trio's `host` parameter is declared only while this is true, so a
  * local-environment session never offers it — a call cannot name a host the
- * environment refuses to route to.
+ * environment refuses to route to. Inside a `withHost` run the per-call
+ * override is the routing host, so an embedded host routes even while the
+ * environment itself is local.
  */
 export function remoteEnabled(): boolean {
-  return remoteConfig() !== undefined && currentEnvHost() !== undefined;
+  return remoteConfig() !== undefined && activeHost() !== undefined;
 }
 
 /**
@@ -310,14 +312,15 @@ export function fileKey(path: string): string {
   return remoteEnabled() && host !== undefined ? `${host}::${path}` : path;
 }
 
-/**
- * The inverse of `fileKey` for a stored path that feeds file I/O back. Local mode is the
- * identity (keys never carry a prefix). In remote mode a plain absolute path passes through
- * untouched — the strip only matches a `<host>::` prefix immediately before a `/`, so a
- * filename that merely contains `::` is never shortened.
+/** The inverse of `fileKey` for a stored path that feeds file I/O back. Decoding
+ * is unconditional: a stored `host::path` key must shed its prefix whatever
+ * the ambient environment is (a cut intent replayed by a local-environment
+ * edit still names its host), and local keys never carry a prefix. In remote
+ * mode a plain absolute path passes through untouched — the strip only matches
+ * a `<host>::` prefix immediately before a `/`, so a filename that merely
+ * contains `::` is never shortened.
  */
 export function unfileKey(path: string): string {
-  if (!remoteEnabled()) return path;
   return path.replace(/^[^/]*?::(?=\/)/, "");
 }
 

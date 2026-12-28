@@ -154,7 +154,7 @@ export interface OrphanSettleDeps extends SettleDeps {
   findParent(rec: RunRecord): RunRecord | undefined;
   /** Ask herdr about one pane. At most once per distinct pane per call. */
   probeOwnerPane(paneId: string): Promise<AgentProbe>;
-  /** Is this run's `.exit` sidecar on disk? */
+  /** Validated `.exit` sidecar proof: a readable sidecar with a finite `at`. */
   hasSidecar(dir: string, runId: string): boolean;
 }
 

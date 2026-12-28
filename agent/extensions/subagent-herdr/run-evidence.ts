@@ -39,7 +39,7 @@
  * path would pay a bounded 4 MB tail read plus the `system-prompt.md` read for
  * every foreign `running` record on every `status`/`result` call, serially in the
  * id loop — on the answer branch; the sidecar branch pays neither, with or
- * without the memo, because `hasExitSidecar` decides first. The sidecar check
+ * without the memo, because the validated sidecar check decides first. The sidecar check
  * runs before the memo, so a sidecar that arrives re-proves; the stamp re-proves
  * a transcript (or prompt file) that moves, and the pause and hold states — read after the
  * sidecar short-circuit and compared alongside the stamp — re-prove a marker
@@ -102,7 +102,7 @@ export type CompletionEvidence =
 
 /** Everything {@link createEvidenceReader} reads outside itself. */
 export interface RunEvidenceDeps {
-  /** Is the run's `.exit` sidecar on disk? The first input, and the short-circuit. */
+  /** Validated `.exit` sidecar proof (finite `at`): the first input, and the short-circuit. */
   hasExitSidecar(runDirPath: string, runId: string): boolean;
   /**
    * Is the run's `enforcement-paused.json` marker active? The fourth input to

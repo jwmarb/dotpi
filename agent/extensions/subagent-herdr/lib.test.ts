@@ -847,6 +847,49 @@ describe("extractRunResult", () => {
       expect(r.stopReason).toBe("stop");
       expect(r.salvagedFrom).toBeUndefined();
     });
+
+    test("a held done recovers the final answer written after the reply, over a trailing remark", async () => {
+      // Held-done -> reply -> clean end: the child called subagent_done while a
+      // reply-wait was active, got the authorized reply, wrote its final
+      // answer, and ended the turn without another subagent_done. The held
+      // result is a non-success boundary, so the answer after it must win.
+      const r = await runWith("sub-0143", [
+        doneCallEntry(),
+        refusalEntry({ details: { kind: "held", hold: "reply-wait" } }),
+        textEntry("<result>the final answer after the reply</result>"),
+        textEntry("Done."),
+      ], true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("<result>the final answer after the reply</result>");
+      expect(r.stopReason).toBe("stop");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
+    test("a held done supersedes a qualifying answer already on the held call", async () => {
+      // A held call is a deferral, not a refusal of a bad answer: the child
+      // may have answered before the hold and still revise after the reply.
+      // Unlike an answer-refusal, a held result must widen even when a
+      // qualifying answer already sits at or before the held call.
+      const r = await runWith("sub-0144", [
+        doneCallEntry("call_held", "<result>the answer before the held call</result>"),
+        refusalEntry({ id: "call_held", details: { kind: "held", hold: "reply-wait" } }),
+        textEntry("<result>the revised answer after the reply</result>"),
+      ], true);
+      expect(r.answered).toBe(true);
+      expect(r.text).toBe("<result>the revised answer after the reply</result>");
+      expect(r.stopReason).toBe("stop");
+      expect(r.salvagedFrom).toBeUndefined();
+    });
+
+    test("a non-error held result does not widen", async () => {
+      const r = await runWith("sub-0145", [
+        doneCallEntry(),
+        refusalEntry({ isError: false, details: { kind: "held", hold: "reply-wait" } }),
+        textEntry("<result>the post-held answer</result>"),
+      ], true);
+      expect(r.answered).toBe(false);
+      expect(r.text).toBe("");
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -1389,9 +1432,10 @@ describe("extractRunResult", () => {
     // change does not break the pin.
     const lifecycle = readFileSync(new URL("./run-lifecycle.ts", import.meta.url), "utf-8");
     const reader = readFileSync(new URL("./run-evidence.ts", import.meta.url), "utf-8");
-    // `held` is optional: reviveNow passes one post-extraction snapshot;
-    // other callers fall back to the effect read.
-    expect(/const completed = \(rec: RunRecord, result: RunResult(?:, held\?: boolean)?\): boolean =>\s*completionSignal\(/.test(lifecycle)).toBe(true);
+    // `held`, `pending` and `paused` are optional: reviveNow passes one
+    // post-extraction snapshot of every blocking input; other callers fall
+    // back to the effect reads.
+    expect(/const completed = \(rec: RunRecord, result: RunResult(?:, held\?: boolean)?(?:, pending\?: boolean)?(?:, paused\?: boolean)?\): boolean =>\s*completionSignal\(/.test(lifecycle)).toBe(true);
     expect(/completionSignal\(sidecar,/.test(reader)).toBe(true);
     // The wake path's evidence read is bounded: the reader passes the shared
     // cap as the tail argument. Without it `extractRunResult` reverts to a
