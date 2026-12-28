@@ -316,6 +316,12 @@ export async function withPendingRemoteTarget<T>(
 	return pendingRemoteTargetSlot.run(target, () => fn());
 }
 
+/** The pending target's cwd for one host, or undefined when no matching preparation is in flight. */
+export function pendingRemoteTargetCwd(host: string): string | undefined {
+	const pending = pendingRemoteTargetSlot.getStore();
+	return pending && pending.host === host ? pending.cwd : undefined;
+}
+
 /**
  * Virtual mode: a pending-target preparation, or a remote session with the
  * resource-view provider installed. `PI_REMOTE_ENV` alone does NOT switch

@@ -84,6 +84,7 @@ import {
 	controlPathFor,
 	isLocalBinaryStale,
 	mapPath,
+	pendingRemoteTargetCwd,
 	pushCommandFor,
 	readRemoteConfig,
 	resolveHost,
@@ -1784,7 +1785,7 @@ function buildOps(cfg: RemoteConfig, h: RemoteHostConfig, t: HostTunnel): Remote
 			if (allowance.exact.has(candidate)) return { remote: candidate };
 			if (kind === "probe" && allowance.skillRoots.has(candidate)) return { remote: candidate };
 		}
-		const d = mapPath(cfg, h, p, t.cwd ?? "");
+		const d = mapPath(cfg, h, p, pendingRemoteTargetCwd(h.name) ?? (t.cwd ?? ""));
 		if (d.kind === "error") throw new Error(d.message);
 		return d.kind === "remote" ? { remote: d.path } : { local: true };
 	};

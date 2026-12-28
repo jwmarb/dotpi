@@ -97,6 +97,7 @@ import {
 	selfCheck,
 	setRefusal,
 	startAll,
+	ensureReady,
 	stopAll,
 	tunnelStates,
 	remoteCwdOf,
@@ -925,6 +926,7 @@ async function doSwitchEnvironment(
 	try {
 		let snapshot: RemoteResourceSnapshot | undefined;
 		if (name !== LOCAL_ENV) {
+			await ensureReady(name);
 			const targetCwd = await (options.gateTarget ?? gateTargetCwd)(name, options.cwd);
 			snapshot = await (options.prepareTarget
 				? options.prepareTarget({ host: name, cwd: targetCwd })
@@ -1101,6 +1103,7 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				// the ping, else a remote `$HOME` exec through the same gate);
 				// `ops.setCwd` sends the path directly, ungated by `mapPath`, so
 				// a remote absolute home path is correct here.
+				await ensureReady(resolved.env);
 				const ops = opsFor(resolved.env);
 				const remoteCwd = await ops.cwd();
 				targetDir = dir || (await execRemoteHome(config, resolved.env, ops, remoteCwd, remoteHomeOf(resolved.env)));
