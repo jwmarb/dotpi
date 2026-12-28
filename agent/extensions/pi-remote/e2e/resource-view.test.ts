@@ -112,7 +112,7 @@ export default function (pi) {
       cwd: current?.cwd ?? null,
       error: current?.error ?? null,
       skills: current?.skills.map((s) => s.name) ?? null,
-      contextFiles: current?.contextFiles.map((f) => f.path) ?? null,
+      contextFiles: current?.contextFiles.map((f) => ({ path: f.path, content: f.content })) ?? null,
     }) + "\\n");
   });
 }
@@ -269,9 +269,10 @@ live("remote-resource-view over a real PI_TEST_BIN tunnel", () => {
 			expect(record.skills as string[]).toContain("b-skill");
 			expect(record.skills as string[]).toContain("ancestor-skill");
 			expect(record.skills as string[]).not.toContain("a-skill");
-			expect(record.contextFiles as string[]).toContain(`${FIXTURE}/AGENTS.md`);
-			expect(record.contextFiles as string[]).toContain("/srv/e2e-dev/rv-root/AGENTS.md");
-			expect(record.contextFiles as string[]).not.toContain(path.join(child.project, "AGENTS.md"));
+			const contextFiles = record.contextFiles as Array<{ path: string; content: string }>;
+			expect(contextFiles.some((f) => f.path === `${FIXTURE}/AGENTS.md` && f.content.includes("B_CONTEXT_MARKER"))).toBe(true);
+			expect(contextFiles.some((f) => f.path === "/srv/e2e-dev/rv-root/AGENTS.md" && f.content.includes("B_ANCESTOR_CONTEXT_MARKER"))).toBe(true);
+			expect(contextFiles.some((f) => f.content.includes("A_CONTEXT_MARKER"))).toBe(false);
 			const commands = await waitForCommands(child, (names) => names.includes("skill:b-skill"), "skill:b-skill in get_commands");
 			const names = commands.map((c) => c.name);
 			expect(names).toContain("skill:b-skill");

@@ -131,9 +131,11 @@ import { registerRemoteResourceViewProvider } from "./resource-view.js";
 /** Fail the loader closed when a remote tunnel or refresh fails. */
 function failRemoteSnapshot(reason: string): void {
 	const provider = getRemoteResourceProvider();
-	const current = provider?.current();
-	if (!current || current.error) return;
-	const snapshot = createRemoteResourceErrorSnapshot(current.cwd, reason, current.key.split("\u0000")[1] ?? undefined);
+	if (!provider) return;
+	const current = provider.current();
+	const cwd = current?.cwd ?? provider.currentCwd?.() ?? "";
+	const host = current?.key.split("\u0000")[1] ?? process.env.PI_REMOTE_ENV;
+	const snapshot = createRemoteResourceErrorSnapshot(cwd, reason, host);
 	commitRemoteResourceSnapshot(snapshot);
 	getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
 }
@@ -977,6 +979,7 @@ async function doSwitchEnvironment(
 		if (snapshot) {
 			commitRemoteResourceSnapshot(snapshot);
 			getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
+			getRemoteResourceRuntimeHooks()?.rebuildSystemPrompt?.();
 			bumpRemoteResourceSwitchGeneration();
 		}
 		if (name === LOCAL_ENV) await reloadLocalResourcesForSwitch();
@@ -993,11 +996,17 @@ async function doSwitchEnvironment(
 				if (provider && previousSnapshot) provider.commit(previousSnapshot);
 				if (provider && typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
 				if (provider && typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
-				if (previousSnapshot) {
-					// A local reload may have changed the loader even when no remote
-					// snapshot was committed for this switch; restore it unconditionally.
+				if (previousEnv === LOCAL_ENV) {
+					// Restore the local loader and prompt state after a failed remote switch.
+					try {
+						await reloadLocalResourcesForSwitch();
+					} catch {
+						// Rollback is best-effort; the original failure still propagates.
+					}
+				} else if (previousSnapshot) {
 					try {
 						getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(previousSnapshot);
+						getRemoteResourceRuntimeHooks()?.rebuildSystemPrompt?.();
 					} catch {
 						// Loader restoration is best-effort; the original failure still propagates.
 					}
