@@ -768,14 +768,12 @@ describe("extension factory startup seeding", () => {
 });
 
 describe("S 1.4 parity (no 1.11-only methods invented)", () => {
-	test("Task 5 adds reloadResources to S resource-loader; _currentBaseSystemPromptOptions stays K-only", () => {
+	test("S 1.4 parity: no invented reloadResources; _currentBaseSystemPromptOptions stays K-only", () => {
 		const resourceLoaderSource = readFileSync(`${S_ROOT}/resource-loader.js`, "utf-8");
 		const agentSessionSource = readFileSync(`${S_ROOT}/agent-session.js`, "utf-8");
-		// Real method definition (not a bare substring), delegating to reload().
-		expect(resourceLoaderSource).toMatch(/async reloadResources\(\) \{\s*return this\.reload\(\);/);
+		expect(resourceLoaderSource).not.toContain("reloadResources");
 		const dts = readFileSync(`${S_ROOT}/resource-loader.d.ts`, "utf-8");
-		const classSection = dts.slice(dts.indexOf("export declare class DefaultResourceLoader"));
-		expect(classSection).toContain("reloadResources(): Promise<void>;");
+		expect(dts).not.toContain("reloadResources");
 		// S _prepareRun assigns this._baseSystemPromptOptions directly; the
 		// K-only helper must not appear as a method definition or assignment
 		// (a prose mention in a comment is not proof of the method).

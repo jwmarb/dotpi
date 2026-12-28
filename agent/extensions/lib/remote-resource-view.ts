@@ -196,9 +196,8 @@ export function currentRemoteResourceSnapshotIsValid(): boolean {
 	const snapshot = provider.current();
 	if (!snapshot || snapshot.error) return false;
 	const expectedCwd = provider.currentCwd?.();
-	return expectedCwd !== undefined
-		? isRemoteResourceSnapshotFor(snapshot, host, expectedCwd)
-		: isRemoteResourceSnapshotFor(snapshot, host, snapshot.cwd);
+	if (expectedCwd === undefined) return false;
+	return isRemoteResourceSnapshotFor(snapshot, host, expectedCwd);
 }
 
 export function commitRemoteResourceSnapshot(snapshot: RemoteResourceSnapshot): void {

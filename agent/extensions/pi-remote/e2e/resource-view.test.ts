@@ -26,6 +26,9 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
+if (process.env.PI_REMOTE_E2E === "1" && !process.env.PI_TEST_BIN) {
+	throw new Error("PI_TEST_BIN is required when PI_REMOTE_E2E=1");
+}
 const live = process.env.PI_REMOTE_E2E === "1" && process.env.PI_TEST_BIN ? describe : describe.skip;
 const PI_TEST_BIN = process.env.PI_TEST_BIN ?? "";
 const DEV = "dev";
@@ -123,6 +126,10 @@ function bootChild(): Child {
 	const driverDir = path.join(agentDir, "driver");
 	mkdirSync(driverDir, { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
+	// The stock CLI may force project trust off while remote mode is active; seed
+	// the project as trusted so a later local switch can restore local-A resources.
+	writeFileSync(path.join(agentDir, "trust.json"), JSON.stringify({ [project]: true }));
+	writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
 	// Load only pi-remote plus its lib dependency from the worktree as global
 	// extensions. Stock pi's resource pre-pass loads global extensions; a
 	// project extension is not registered early enough for the bridge.
@@ -262,7 +269,9 @@ live("remote-resource-view over a real PI_TEST_BIN tunnel", () => {
 			expect(record.skills as string[]).toContain("b-skill");
 			expect(record.skills as string[]).toContain("ancestor-skill");
 			expect(record.skills as string[]).not.toContain("a-skill");
-			expect((record.contextFiles as string[]).some((p) => p.endsWith("AGENTS.md"))).toBe(true);
+			expect(record.contextFiles as string[]).toContain(`${FIXTURE}/AGENTS.md`);
+			expect(record.contextFiles as string[]).toContain("/srv/e2e-dev/rv-root/AGENTS.md");
+			expect(record.contextFiles as string[]).not.toContain(path.join(child.project, "AGENTS.md"));
 			const commands = await waitForCommands(child, (names) => names.includes("skill:b-skill"), "skill:b-skill in get_commands");
 			const names = commands.map((c) => c.name);
 			expect(names).toContain("skill:b-skill");
@@ -314,9 +323,11 @@ live("remote-resource-view over a real PI_TEST_BIN tunnel", () => {
 		const child = bootChild();
 		try {
 			await waitForCommands(child, (names) => names.includes("skill:b-skill"), "skill:b-skill in get_commands");
-			await rpcCall(child, 301, { type: "prompt", message: "/remote-env local" }).catch(() => undefined);
+			const localSwitch = await rpcCall(child, 301, { type: "prompt", message: "/remote-env local" });
+			expect(localSwitch.success).toBe(true);
 			await waitForCommands(child, (names) => names.includes("skill:a-skill") && !names.includes("skill:b-skill"), "local-A skills after /remote-env local");
-			await rpcCall(child, 302, { type: "prompt", message: `/remote-env agent@${DEV} ${FIXTURE}` }).catch(() => undefined);
+			const remoteSwitch = await rpcCall(child, 302, { type: "prompt", message: `/remote-env agent@${DEV} ${FIXTURE}` });
+			expect(remoteSwitch.success).toBe(true);
 			await waitForCommands(child, (names) => names.includes("skill:b-skill") && !names.includes("skill:a-skill"), "remote-B skills after switching back");
 		} finally {
 			child.proc.kill("SIGTERM");
@@ -334,6 +345,7 @@ live("remote-resource-view over a real PI_TEST_BIN tunnel", () => {
 				const commands = await getCommands(child, 401);
 				const names = commands.map((c) => c.name);
 				expect(names).not.toContain("skill:a-skill");
+				expect(names).not.toContain("skill:b-skill");
 				const down = await rpcCall(child, 402, { type: "bash", command: "cat collision.txt" }).catch((error) => ({ success: false, error: String(error) }));
 				const downOutput = String((down.data as { output?: string } | undefined)?.output ?? down.error ?? "");
 				expect(downOutput).not.toContain("A_COLLISION_BYTES");

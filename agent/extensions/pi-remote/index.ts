@@ -116,6 +116,7 @@ import {
 } from "../lib/footer-cwd.js";
 import {
 	clearRemoteResourceProvider,
+	createRemoteResourceErrorSnapshot,
 	commitRemoteResourceSnapshot,
 	bumpRemoteResourceSwitchGeneration,
 	currentRemoteResourceSnapshotIsValid,
@@ -126,6 +127,34 @@ import {
 	type RemoteResourceSnapshot,
 } from "../lib/remote-resource-view.js";
 import { registerRemoteResourceViewProvider } from "./resource-view.js";
+
+/** Fail the loader closed when a remote tunnel or refresh fails. */
+function failRemoteSnapshot(reason: string): void {
+	const provider = getRemoteResourceProvider();
+	const current = provider?.current();
+	if (!current || current.error) return;
+	const snapshot = createRemoteResourceErrorSnapshot(current.cwd, reason, current.key.split("\u0000")[1] ?? undefined);
+	commitRemoteResourceSnapshot(snapshot);
+	getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
+}
+
+/** Recover the remote snapshot after a tunnel that failed and is ready again. */
+async function recoverRemoteSnapshot(host: string): Promise<void> {
+	const provider = getRemoteResourceProvider();
+	const hooks = getRemoteResourceRuntimeHooks();
+	if (!provider || !hooks) return;
+	const current = provider.current();
+	if (!current?.error) return;
+	const cwd = provider.currentCwd?.() ?? current.cwd;
+	try {
+		const snapshot = await prepareRemoteResourceSnapshot({ reason: "switch", target: { host, cwd } });
+		if (!snapshot || snapshot.error) return;
+		commitRemoteResourceSnapshot(snapshot);
+		hooks.applyRemoteSnapshot?.(snapshot);
+	} catch {
+		// Recovery is best-effort; the tunnel state remains visible.
+	}
+}
 /** The config read once at import: the whole extension is gated on it. */
 const cfg = remoteConfig();
 
@@ -922,7 +951,6 @@ async function doSwitchEnvironment(
 	const previousLastTarget = getRemoteResourceProvider()?.getLastTarget?.();
 	const previousLiveTarget = getRemoteResourceProvider()?.getLiveTarget?.();
 	let moved = false;
-	let committed = false;
 	try {
 		let snapshot: RemoteResourceSnapshot | undefined;
 		if (name !== LOCAL_ENV) {
@@ -948,14 +976,13 @@ async function doSwitchEnvironment(
 		publishRemoteCwdEnv();
 		if (snapshot) {
 			commitRemoteResourceSnapshot(snapshot);
-			committed = true;
 			getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(snapshot);
 			bumpRemoteResourceSwitchGeneration();
 		}
+		if (name === LOCAL_ENV) await reloadLocalResourcesForSwitch();
 		applyActiveSet(pi);
 		setStatus(statusLineText(config, currentEnv(), tunnelStates()));
 		ui?.refreshAutocomplete?.();
-		if (name === LOCAL_ENV) await reloadLocalResourcesForSwitch();
 	} catch (error) {
 		if (moved) {
 			try {
@@ -966,14 +993,19 @@ async function doSwitchEnvironment(
 				if (provider && previousSnapshot) provider.commit(previousSnapshot);
 				if (provider && typeof provider.setLastTarget === "function") provider.setLastTarget(previousLastTarget);
 				if (provider && typeof provider.setLiveTarget === "function") provider.setLiveTarget(previousLiveTarget);
-				if (committed && previousSnapshot) {
-					// The loader was synced to the new snapshot; restore it too.
+				if (previousSnapshot) {
+					// A local reload may have changed the loader even when no remote
+					// snapshot was committed for this switch; restore it unconditionally.
 					try {
 						getRemoteResourceRuntimeHooks()?.applyRemoteSnapshot?.(previousSnapshot);
 					} catch {
 						// Loader restoration is best-effort; the original failure still propagates.
 					}
 				}
+				applyActiveSet(pi);
+				publishRemoteCwdEnv();
+				setStatus(statusLineText(config, previousEnv, tunnelStates()));
+				ui?.refreshAutocomplete?.();
 			} catch {
 				// Rollback is best-effort; the original failure still propagates.
 			}
@@ -1002,7 +1034,7 @@ export async function reloadAfterRemoteEnvCommand(ctx: {
 	try {
 		await reloadFn();
 	} catch (error) {
-		invalidateRemoteResourceSnapshot(`reload failed: ${error instanceof Error ? error.message : String(error)}`);
+		failRemoteSnapshot(`reload failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
 
@@ -1202,6 +1234,15 @@ export default function (pi: ExtensionAPI): void {
 			if (refusalReason() === undefined) setStatus();
 			appendLog(`host ${s.name} → ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
 			publishRemoteCwdEnv();
+
+			if (currentEnvHost() === s.name && s.state !== "ready") {
+				const current = getRemoteResourceProvider()?.current();
+				if (current && !current.error) failRemoteSnapshot(`tunnel ${s.name} ${s.state}${s.detail ? `: ${s.detail}` : ""}`);
+			}
+			if (currentEnvHost() === s.name && s.state === "ready") {
+				const current = getRemoteResourceProvider()?.current();
+				if (current?.error) void recoverRemoteSnapshot(s.name);
+			}
 			// `pi.events` is a per-process EventEmitter, so this event reaches the
 			// kanban handler in THIS process only — and it fires after `publishStates`
 			// wrote, so that handler reads this transition's snapshot. Another process's
