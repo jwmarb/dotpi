@@ -142,16 +142,6 @@ export interface LoopState extends LoopOptions {
 	verifications: number;
 	/** Ceiling on gate audits — each one costs an expensive model call. */
 	maxVerifications: number;
-	/**
-	 * Watch ids that were already pending when the loop started: `startLoop`
-	 * snapshots `pendingWatchIds()` into this set. The settle handler pauses
-	 * only on ids OUTSIDE it — a watch armed across a session switch/reload can
-	 * have its wake dropped (the on-halt send wrapper swallows the throw from
-	 * the invalidated runtime), so pausing on a pre-existing id could wedge the
-	 * loop on a wake that never arrives. Watches armed after the start are the
-	 * loop's own: their wakes reach this session, so pausing on them is safe.
-	 */
-	watchBaseline: ReadonlySet<string>;
 }
 
 /**
@@ -708,8 +698,8 @@ export interface SettleObservations {
 	wroteFiles: boolean;
 	/** A user message is queued: the next turn belongs to the human. */
 	hasPendingMessages: boolean;
-	/** The process-wide pending `on_halt` watch ids, read at this instant. */
-	pendingWatchIds: readonly string[];
+	/** Count of pending async work owned by the current root session, read at this instant. */
+	pendingAsyncCount: number;
 }
 
 /**
@@ -736,9 +726,10 @@ export type SettlePlan =
 	/** A latch is down, or the user has a queued message: not the loop's turn. */
 	| { kind: "ignore" }
 	/**
-	 * A watch the loop armed is still pending: this turn ended to WAIT, not to
-	 * report. Not an iteration — no progress accounting, no dispatch; the
-	 * `[on_halt]` wake starts the next turn and that settle decides.
+	 * Async work owned by this root session is still pending: this turn ended
+	 * to WAIT, not to report. Not an iteration — no progress accounting, no
+	 * dispatch; the reconciler resumes the loop once the work is gone and the
+	 * grace period has elapsed.
 	 */
 	| { kind: "pause" }
 	| { kind: "stop"; reason: StopReason; progress?: SettleProgress }
@@ -746,19 +737,6 @@ export type SettlePlan =
 	| { kind: "ask-extension"; progress: SettleProgress }
 	| { kind: "continue"; progress: SettleProgress; stalled: boolean; nextIteration: number };
 
-/**
- * How many of `pending` the loop is waiting on: the ids outside `baseline`, the
- * set that was already pending when the loop started. The footer marker and the
- * pause decision read the same number, so the `⏸` a user sees is exactly the
- * watch the loop is paused on.
- */
-export function armedWatchCount(pending: readonly string[], baseline: ReadonlySet<string>): number {
-	let armed = 0;
-	for (const id of pending) {
-		if (!baseline.has(id)) armed += 1;
-	}
-	return armed;
-}
 
 /**
  * The pure decision at `agent_settled`: what the loop does with the turn that
@@ -771,7 +749,7 @@ export function armedWatchCount(pending: readonly string[], baseline: ReadonlySe
  *     a queued user message ⇒ `ignore`.
  *  2. `aborted` ⇒ stop cancelled, `error` ⇒ stop error. Re-prompting after a
  *     human hit escape is the extension fighting the human.
- *  3. A watch the loop armed is pending ⇒ `pause`. Deliberately BEFORE progress
+ *  3. Pending async work owned by this root session ⇒ `pause`. Deliberately BEFORE progress
  *     and completion: a `<promise>DONE</promise>` signed while a watched process
  *     may still be writing the tree is not auditable — the gate's baseline and
  *     evidence would race that process — so the claim is dropped and the
@@ -793,11 +771,11 @@ export function settlePlan(state: LoopState | undefined, obs: SettleObservations
 	if (obs.lastStop === "aborted") return { kind: "stop", reason: "cancelled" };
 	if (obs.lastStop === "error") return { kind: "stop", reason: "error" };
 
-	// Only a watch the loop did NOT find pending at its start can pause it: a
-	// watch armed across a session switch/reload may have had its wake dropped by
-	// the invalidated runtime, and pausing on that is a wedge. The baseline makes
-	// the wedge unreachable, and self-healing once the stale id settles.
-	if (armedWatchCount(obs.pendingWatchIds, state.watchBaseline) > 0) return { kind: "pause" };
+	// Any pending async work owned by this root session pauses the settle,
+	// including work already pending when the loop started. The reconciler
+	// (`reconciliation.ts`) polls the shared probe and resumes after the
+	// grace period, so a dropped wake cannot wedge the loop.
+	if (obs.pendingAsyncCount > 0) return { kind: "pause" };
 
 	// 4. Progress accounting runs FIRST, before the completion branch, so a turn
 	// that claims completion is still judged on what it actually did.
@@ -967,17 +945,18 @@ export function renderOpening(state: LoopState): string {
 }
 
 /**
- * One-line status string for the footer. `pendingWatches` is the number of
- * live `on_halt` watches: a positive count appends the ` ⏸ on_halt×N` marker —
- * the loop is paused waiting for a background wake, not stalled. The marker
+ * One-line status string for the footer. `pendingAsync` is the count of
+ * pending async work owned by the current root session: a positive count
+ * appends the generic ` ⏸ async×N` marker — the loop is paused waiting
+ * for background work, not stalled. The marker
  * rides on the NON-VERIFYING line only: while a gate audit runs the footer
  * reports the audit phase instead. The default `0` keeps every existing caller
  * rendering the bare line.
  */
-export function statusLine(state: LoopState, pendingWatches = 0): string {
+export function statusLine(state: LoopState, pendingAsync = 0): string {
 	const label = state.ultrawork ? "ulw" : "ralph";
 	const stall = state.stallCount > 0 ? ` ⚠${state.stallCount}` : "";
-	const waiting = pendingWatches > 0 ? ` ⏸ on_halt×${pendingWatches}` : "";
+	const waiting = pendingAsync > 0 ? ` ⏸ async×${pendingAsync}` : "";
 	// While the gate runs the loop is doing something the user cannot otherwise
 	// see (a headless child), so the footer says so explicitly.
 	if (state.verifying) {

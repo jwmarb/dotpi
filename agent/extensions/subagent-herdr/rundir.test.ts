@@ -58,6 +58,7 @@ import {
   hasExitSidecar,
   isTerminalRecord,
   launchedBy,
+  listRunCandidateDirs,
   listRunCandidates,
   launchingPath,
   pendingSpawnsOf,
@@ -588,6 +589,46 @@ describe("RunRecord.projectDir round-trip", () => {
   });
 });
 
+describe("RunRecord.rootSessionId round-trip", () => {
+  /** A runs dir holding one run dir whose meta.json is `meta` verbatim. */
+  const runsDirWith = (runId: string, meta: unknown): string => {
+    const runsDir = mkdtempSync(join(tmpdir(), "rundir-rootsession-"));
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, "meta.json"), typeof meta === "string" ? meta : JSON.stringify(meta, null, 2));
+    return runsDir;
+  };
+
+  test("rootSessionId round-trips through meta.json", () => {
+    const runsDir = runsDirWith("sub-ea11", record({ runId: "sub-ea11", rootSessionId: "root-aaa" }));
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea11");
+    expect(loaded).toBeDefined();
+    expect(loaded?.rootSessionId).toBe("root-aaa");
+  });
+
+  test("legacy records load without rootSessionId", () => {
+    // The field is simply absent from the JSON — the pre-change shape.
+    const meta = { ...record({ runId: "sub-ea12" }) };
+    expect("rootSessionId" in meta).toBe(false);
+    const runsDir = runsDirWith("sub-ea12", meta);
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea12");
+    expect(loaded).toBeDefined();
+    expect(loaded?.rootSessionId).toBeUndefined();
+  });
+
+  test("a non-string rootSessionId is not record-fatal", () => {
+    // A planted value widens through the reader like any other field; the
+    // guarded read sites (buildChildEnv) treat a non-string as absent.
+    const runsDir = runsDirWith(
+      "sub-ea13",
+      record({ runId: "sub-ea13", rootSessionId: 42 } as unknown as Partial<RunRecord> & { runId: string }),
+    );
+    const loaded = readRunRecordFromDisk(runsDir, "sub-ea13");
+    expect(loaded).toBeDefined();
+    expect(loaded?.runId).toBe("sub-ea13");
+  });
+});
+
 describe("runDirBasesOf", () => {
   // One base is the production shape now that a persona switch is gone; the
   // second is kept for a future caller that adopts another process's runs dir.
@@ -693,6 +734,118 @@ describe("listRunCandidates", () => {
     mkdirSync(join(base, "sub-b555"), { recursive: true });
     writeFileSync(launchingPath(join(base, "sub-b555")), "not json");
     expect(listRunCandidates([base])).toEqual([]);
+  });
+
+  test("an unreadable first-base record does not shadow a valid second-base record", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    // First base: one id with no meta.json at all, one with corrupt
+    // meta.json. Neither successful read claims the id.
+    mkdirSync(join(first, "sub-a111"), { recursive: true });
+    mkdirSync(join(first, "sub-b222"), { recursive: true });
+    writeFileSync(join(first, "sub-b222", "meta.json"), "{not json");
+    // Second base: valid records for both ids.
+    runDirWith(second, "sub-a111");
+    runDirWith(second, "sub-b222");
+    expect(listRunCandidates([first, second]).map((c) => [c.rec.runId, c.dir] as const).sort()).toEqual([
+      ["sub-a111", join(second, "sub-a111")],
+      ["sub-b222", join(second, "sub-b222")],
+    ]);
+  });
+
+  test("a listing error other than a missing base is contained per base, not thrown", () => {
+    const fileBase = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const filePath = join(fileBase, "sub-eeee");
+    writeFileSync(filePath, "{}");
+    const valid = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    runDirWith(valid, "sub-a111");
+    // ENOTDIR: a plain file where a runs dir should be. `listRunCandidates`
+    // contains the error per base — records already gathered are kept and a
+    // later valid base is still read — so a broken base cannot make the
+    // module-load `loadRegistry` scan throw or hide a valid base behind it.
+    expect(listRunCandidates([filePath])).toEqual([]);
+    expect(listRunCandidates([valid, filePath]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
+    expect(listRunCandidates([filePath, valid]).map((c) => c.rec.runId)).toEqual(["sub-a111"]);
+    // The strict half stays strict: `listRunCandidateDirs` is what the
+    // session-async probe enumerates, and its non-ENOENT errors must still
+    // propagate so the probe can fail open instead of treating a broken
+    // base as empty.
+    expect(() => listRunCandidateDirs([filePath])).toThrow();
+    // ENOENT: a missing base is still "nothing to enumerate".
+    expect(listRunCandidates([join(fileBase, "missing")])).toEqual([]);
+    expect(listRunCandidateDirs([join(fileBase, "missing")])).toEqual([]);
+  });
+
+  test("duplicate ids in both bases keep the first base's record", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    // Same id in both bases, distinguishable by the record's agent: the
+    // first base wins, and a second-base-only id still comes through.
+    const writeWithAgent = (base: string, runId: string, agent: string) => {
+      const dir = join(base, runId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "meta.json"), JSON.stringify(record({ runId, agent }), null, 2));
+    };
+    writeWithAgent(first, "sub-a111", "first");
+    writeWithAgent(second, "sub-a111", "second");
+    writeWithAgent(second, "sub-b222", "second");
+    const found = listRunCandidates([first, second]);
+    expect(found.map((c) => [c.rec.runId, c.dir, c.rec.agent] as const).sort()).toEqual([
+      ["sub-a111", join(first, "sub-a111"), "first"],
+      ["sub-b222", join(second, "sub-b222"), "second"],
+    ]);
+  });
+});
+
+describe("listRunCandidateDirs", () => {
+  test("real directories are admitted without reading metadata", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    mkdirSync(join(base, "sub-a111"), { recursive: true }); // no meta.json
+    mkdirSync(join(base, "sub-a222"), { recursive: true });
+    expect(listRunCandidateDirs([base]).map((c) => c.runId).sort()).toEqual(["sub-a111", "sub-a222"]);
+    expect(new Map(listRunCandidateDirs([base]).map((c) => [c.runId, c.dir]))).toEqual(new Map([
+      ["sub-a111", join(base, "sub-a111")],
+      ["sub-a222", join(base, "sub-a222")],
+    ]));
+  });
+
+  test("plain files and non-run-id names are rejected", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    writeFileSync(join(base, "sub-eeee"), "{}");
+    mkdirSync(join(base, "not-a-run"), { recursive: true });
+    expect(listRunCandidateDirs([base])).toEqual([]);
+  });
+
+  test.skipIf(!CAN_SYMLINK)("symlinked run entries are rejected", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const planted = mkdtempSync(join(tmpdir(), "rundir-planted-"));
+    mkdirSync(join(planted, "sub-ffff"), { recursive: true });
+    symlinkSync(join(planted, "sub-ffff"), join(base, "sub-ffff"));
+    mkdirSync(join(base, "sub-a222"), { recursive: true });
+    expect(listRunCandidateDirs([base])).toEqual([
+      { runId: "sub-a222", dir: join(base, "sub-a222") },
+    ]);
+  });
+
+  test("duplicate ids retain first-base behavior", () => {
+    const first = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const second = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    mkdirSync(join(first, "sub-a111"), { recursive: true });
+    mkdirSync(join(second, "sub-a111"), { recursive: true });
+    mkdirSync(join(second, "sub-b222"), { recursive: true });
+    expect(listRunCandidateDirs([first, second]).map((c) => c.runId).sort()).toEqual(["sub-a111", "sub-b222"]);
+    expect(new Map(listRunCandidateDirs([first, second]).map((c) => [c.runId, c.dir]))).toEqual(new Map([
+      ["sub-a111", join(first, "sub-a111")],
+      ["sub-b222", join(second, "sub-b222")],
+    ]));
+  });
+
+  test("a missing base enumerates as empty and a non-ENOENT listing error throws", () => {
+    expect(listRunCandidateDirs([join(tmpdir(), "rundir-missing-base")])).toEqual([]);
+    const fileBase = mkdtempSync(join(tmpdir(), "rundir-scan-"));
+    const filePath = join(fileBase, "sub-eeee");
+    writeFileSync(filePath, "{}");
+    expect(() => listRunCandidateDirs([filePath])).toThrow();
   });
 });
 

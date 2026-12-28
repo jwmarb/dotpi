@@ -78,7 +78,10 @@ afterAll(() => {
 import * as realHerdr from "./herdr.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeRunHold, type RunHold, type RunRecord } from "./rundir.js";
+import { formatExitSidecar, formatNotice, formatReportLine, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeRunHold, readRunRecordFromDisk, runsDir, type RunHold, type RunRecord } from "./rundir.js";
+import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
+import * as realSessionAsync from "../lib/session-async.js";
+import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
 import { canonicalRulePath, invokeEnforcementResume } from "../lib/enforcements.js";
 import type {
   PARENT_PROOF_TTL_MS as ParentProofTtlMs,
@@ -171,6 +174,17 @@ test("the prompt-readiness mock preserves real named exports for sibling suites"
 // when `lifecycle.cancel(rec)` is dispatched first. This transparent wrapper
 // records the *call itself*, in the same timeline as the abort signal, so a
 // test can prove dispatch order rather than completion order.
+// Invalidation spy for `session-async`: `saveMeta`, launch begin, and
+// launch end all call `invalidateSessionAsyncRun`, so a post-spawn probe
+// alone cannot prove `saveMeta`'s invalidation ran. `inSaveMeta` is set
+// by the lifecycle mock below around every `effects.saveMeta` call, so
+// the session-async mock can tag which invalidation came from `saveMeta`
+// itself. Delegates to the real module whenever `enabled` is false.
+const sessionAsyncInvalidationState = {
+  enabled: false,
+  inSaveMeta: false,
+  calls: [] as Array<{ runId: string; viaSaveMeta: boolean }>,
+};
 const lifecycleState = {
   order: [] as string[],
 };
@@ -182,7 +196,19 @@ const realRunLifecycleExports = { ...realRunLifecycle };
 mock.module("./run-lifecycle.js", () => ({
   ...realRunLifecycleExports,
   createRunLifecycle: (effects: RunLifecycleEffects): RunLifecycle => {
-    const lifecycle = realRunLifecycleExports.createRunLifecycle(effects);
+    // Tag every `effects.saveMeta` call so the session-async invalidation
+    // spy can tell a `saveMeta`-driven invalidation from begin/end's.
+    const lifecycle = realRunLifecycleExports.createRunLifecycle({
+      ...effects,
+      saveMeta: (rec: RunRecord) => {
+        sessionAsyncInvalidationState.inSaveMeta = true;
+        try {
+          effects.saveMeta(rec);
+        } finally {
+          sessionAsyncInvalidationState.inSaveMeta = false;
+        }
+      },
+    });
     return {
       ...lifecycle,
       cancel: (rec: RunRecord, opts?: Parameters<RunLifecycle["cancel"]>[1]) => {
@@ -190,6 +216,22 @@ mock.module("./run-lifecycle.js", () => ({
         return lifecycle.cancel(rec, opts);
       },
     };
+  },
+}));
+// Invalidation spy (see `sessionAsyncInvalidationState` above): snapshot
+// the real exports before registering, as with the mocks above, so the
+// factory delegating to them cannot recurse into itself.
+const realSessionAsyncExports = { ...realSessionAsync };
+mock.module("../lib/session-async.js", () => ({
+  ...realSessionAsyncExports,
+  invalidateSessionAsyncRun: (runId: string) => {
+    if (sessionAsyncInvalidationState.enabled) {
+      sessionAsyncInvalidationState.calls.push({
+        runId,
+        viaSaveMeta: sessionAsyncInvalidationState.inSaveMeta,
+      });
+    }
+    return realSessionAsyncExports.invalidateSessionAsyncRun(runId);
   },
 }));
 // ---------------------------------------------------------------------------
@@ -494,6 +536,10 @@ afterEach(() => {
   jest.clearAllTimers();
   jest.useRealTimers();
   readinessState.enabled = false;
+  // Global probe/watch registries survive module busts (Symbol.for),
+  // so restore them here as well as in beforeEach-style setup.
+  resetSessionAsyncForTesting();
+  resetWatchesForTesting();
 });
 
 // ---------------------------------------------------------------------------
@@ -2024,6 +2070,245 @@ describe("run ownership (cross-process sweep)", () => {
       stub.getShutdownHandler()();
     },
   );
+});
+describe("root session ownership (public spawn path)", () => {
+  const ROOT_SESSION_ENV = "PI_SUBAGENT_ROOT_SESSION_ID";
+  const captureOwnershipEnv = () => ({
+    root: process.env[ROOT_SESSION_ENV],
+    runId: process.env.PI_SUBAGENT_RUN_ID,
+  });
+  const restoreOwnershipEnv = (saved: { root: string | undefined; runId: string | undefined }) => {
+    if (saved.root === undefined) delete process.env[ROOT_SESSION_ENV];
+    else process.env[ROOT_SESSION_ENV] = saved.root;
+    if (saved.runId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+    else process.env.PI_SUBAGENT_RUN_ID = saved.runId;
+  };
+  const readMeta = (runId: string) =>
+    JSON.parse(readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "subagent-runs", runId, "meta.json"), "utf-8")) as Record<string, unknown>;
+
+  test("herdr stamps direct, nested, and health-check records and child env without replacing nested root", async () => {
+    // Direct: a root process stamps its current session id on the record
+    // and forwards it to the child pane.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "root-direct-1";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBe("root-direct-1");
+        expect(readMeta(out.details.task).rootSessionId).toBe("root-direct-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Nested: a child process keeps the inherited root; its own run id
+    // must not replace it on the record or in the grandchild's env.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        process.env.PI_SUBAGENT_RUN_ID = "sub-child1";
+        process.env[ROOT_SESSION_ENV] = "root-nested-1";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBe("root-nested-1");
+        expect(readMeta(out.details.task).rootSessionId).toBe("root-nested-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Health check: a system-spawned check stamps the same root.
+    {
+      const saved = captureOwnershipEnv();
+      const seenEnvs: Array<Record<string, string> | undefined> = [];
+      const realCreate = herdrState.createChildPane;
+      const realProbe = herdrState.probeAgent;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnvs.push(env);
+        return realCreate(cwd, label, env);
+      };
+      herdrState.probeAgent = async () => live("working");
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "root-health-1";
+        const createExtension = await freshExtension([
+          { runId: "sub-eeee", agent: "explorer", hasSession: false, hasSidecar: false, paneId: "w9:pT" },
+        ]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        stub.getInputHandler()({
+          text: formatNotice("sub-eeee", "explorer", "stalled", "phase=tool elapsedMs=600000 tool=bash"),
+        });
+        await flushWindow();
+        expect(seenEnvs.length).toBeGreaterThan(0);
+        expect(seenEnvs[0]?.[ROOT_SESSION_ENV]).toBe("root-health-1");
+        const tasks = await listTasks(stub as any);
+        const hcs = tasks.filter((t) => t.agent === "healthcheck" && t.status === "running");
+        expect(hcs.length).toBe(1);
+        expect(readMeta(hcs[0].task).rootSessionId).toBe("root-health-1");
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        herdrState.probeAgent = realProbe;
+        restoreOwnershipEnv(saved);
+      }
+    }
+  });
+
+  test("a failed spawnRun launch leaves no overlay and saveMeta invalidation re-reads the failed record", async () => {
+    const saved = captureOwnershipEnv();
+    const realStart = herdrState.startAgent;
+    const SESSION = "root-failed-1";
+    try {
+      delete process.env.PI_SUBAGENT_RUN_ID;
+      process.env[ROOT_SESSION_ENV] = SESSION;
+      const createExtension = await freshExtension([]);
+      const stub = stubPi();
+      createExtension(stub.pi);
+      const dir = runsDir(process.env.PI_CODING_AGENT_DIR!);
+      const now = Date.now();
+      // Prime the probe cache with an empty enumeration, so the
+      // post-spawn probe is inside the discovery window: only an
+      // invalidation can force rediscovery. The spy is armed only
+      // for the spawn below, so the calls it records are the
+      // spawn's own begin / saveMeta / end invalidations.
+      resetSessionAsyncForTesting();
+      expect(probeSessionAsync(SESSION, { runsDir: dir, now })).toEqual({ pending: false, count: 0 });
+      sessionAsyncInvalidationState.enabled = true;
+      sessionAsyncInvalidationState.calls = [];
+      // Drive a real spawnRun failure: startAgent refuses, so
+      // launchRegisteredRun marks the record failed via saveMeta.
+      herdrState.startAgent = async () => ({ ok: false, error: null });
+      const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+        details: { ok: boolean };
+      };
+      expect(out.details.ok).toBe(false);
+      const entries = readdirSync(dir);
+      expect(entries.length).toBe(1);
+      const runId = entries[0]!;
+      const meta = readMeta(runId);
+      expect(meta.status).toBe("failed");
+      expect(meta.rootSessionId).toBe(SESSION);
+      // Require `saveMeta`'s invalidation itself, not just the
+      // overlay's: begin and end invalidate too, and either alone
+      // would make the probe below rediscover the failed record,
+      // so the probe alone cannot catch a deleted `saveMeta`
+      // invalidation. The spawn must invalidate exactly three
+      // times for this run — begin, then `saveMeta` (tagged by
+      // the lifecycle mock), then end — in that order.
+      expect(sessionAsyncInvalidationState.calls).toEqual([
+        { runId, viaSaveMeta: false },
+        { runId, viaSaveMeta: true },
+        { runId, viaSaveMeta: false },
+      ]);
+      // Immediate probe at the same `now`: no overlay may survive
+      // the finally, and the failed record must be re-read (not a
+      // stale running classification, and not skipped discovery).
+      const reads = new Map<string, number>();
+      const probe = probeSessionAsync(SESSION, {
+        runsDir: dir,
+        now,
+        readRecord: (base, id) => {
+          reads.set(id, (reads.get(id) ?? 0) + 1);
+          return readRunRecordFromDisk(base, id);
+        },
+      });
+      expect(probe).toEqual({ pending: false, count: 0 });
+      expect(reads.get(runId)).toBe(1);
+      stub.getShutdownHandler()();
+    } finally {
+      sessionAsyncInvalidationState.enabled = false;
+      sessionAsyncInvalidationState.calls = [];
+      herdrState.startAgent = realStart;
+      restoreOwnershipEnv(saved);
+    }
+  });
+
+
+  test("legacy records and malformed inherited ids remain absent", async () => {
+    // Legacy: no root id in the process env, so no stamp anywhere.
+    {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        delete process.env.PI_SUBAGENT_RUN_ID;
+        delete process.env[ROOT_SESSION_ENV];
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBeUndefined();
+        expect("rootSessionId" in readMeta(out.details.task)).toBe(false);
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+    // Malformed inherited id: a value pi would never mint stamps nothing,
+    // for a root process and for a nested one alike.
+    for (const nested of [false, true]) {
+      const saved = captureOwnershipEnv();
+      let seenEnv: Record<string, string> | undefined;
+      const realCreate = herdrState.createChildPane;
+      herdrState.createChildPane = async (cwd: string, label: string, env?: Record<string, string>) => {
+        seenEnv = env;
+        return realCreate(cwd, label, env);
+      };
+      try {
+        if (nested) process.env.PI_SUBAGENT_RUN_ID = "sub-child1";
+        else delete process.env.PI_SUBAGENT_RUN_ID;
+        process.env[ROOT_SESSION_ENV] = "bad id!";
+        const createExtension = await freshExtension([]);
+        const stub = stubPi();
+        createExtension(stub.pi);
+        const out = (await spawnThroughTool(stub, "t1", { agent: "healthcheck", task: "a self-contained task" })) as {
+          details: { ok: boolean; task: string };
+        };
+        expect(out.details.ok).toBe(true);
+        expect(seenEnv?.[ROOT_SESSION_ENV]).toBeUndefined();
+        expect("rootSessionId" in readMeta(out.details.task)).toBe(false);
+        stub.getShutdownHandler()();
+      } finally {
+        herdrState.createChildPane = realCreate;
+        restoreOwnershipEnv(saved);
+      }
+    }
+  });
 });
 describe("foreign running records answered from completion evidence (display-only)", () => {
   // The bug, reproduced on live tool output (2026-10-30): `subagent_tasks`

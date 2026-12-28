@@ -177,6 +177,12 @@ import {
 } from "../lib/enforcements.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
 import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { rootSessionIdForProcess, syncRootSessionForSessionStart } from "../lib/session-identity.js";
+import {
+  beginSessionAsyncLaunch,
+  endSessionAsyncLaunch,
+  invalidateSessionAsyncRun,
+} from "../lib/session-async.js";
 import {
   ancestorLabel,
   hasExitSidecar,
@@ -437,6 +443,9 @@ function saveMeta(rec: RunRecord): void {
   // spawns block prints, a record that settles — so the memo closes on every
   // writer rather than on a clock.
   invalidateRunScan();
+  // A meta write can also stamp or transition this run's root ownership,
+  // so the session probe's cached classification must be re-read too.
+  invalidateSessionAsyncRun(rec.runId);
 }
 
 /**
@@ -740,6 +749,7 @@ export async function launchAttempt(
   launcher: Launcher = realLauncher,
   fallbackChain: readonly string[],
   signal?: AbortSignal,
+  rootSessionId?: string,
 ): Promise<AttemptOutcome> {
   // The child's pane env: its run identity, and — the key to child →
   // orchestrator messaging — this orchestrator's own pane id, which herdr
@@ -756,6 +766,7 @@ export async function launchAttempt(
     fallbackChain,
     rec.card,
     childAncestry(process.env),
+    rootSessionId,
     childReplyKeys(process.env, replyKeyPair.publicKey),
   );
   const label = `${agent.name} ${rec.runId}`;
@@ -924,115 +935,136 @@ export async function launchAttempt(
  * transcript and burned tokens; re-running it is a decision for the caller,
  * not a reflex here.
  */
-async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoots): Promise<SpawnOutcome> {
-  // This process's ancestry, written by whoever spawned us. Drives both the
-  // cycle check and `callable_by`, and is the one input here a model cannot
-  // influence.
-  const lineage = parseLineage(process.env[LINEAGE_ENV]);
-  // The health-check path hands us `target.cwd` straight from a hostile /
-  // truncated meta.json (`loadRegistry` validates only the runId), so a
-  // non-string baseCwd is possible: the trust probes below
-  // (`hasTrustRequiringProjectResources`, `join`) would throw on it. Bogus
-  // cwds are now refused by `admitSpawn` before any pane; `baseCwdSafe` stays
-  // only as the stamping guard.
-  const baseCwdSafe = typeof baseCwd === "string" && baseCwd ? baseCwd : undefined;
-  // Resolve against the ordered roots the caller computed — the project layer
-  // first, when it is active — plus every skill's agents. Unlike the prompt
-  // inventory this does not gate on the loaded set: spawning happens with no
-  // session context, and a skill loaded mid-session would otherwise be invisible
-  // here and fail a delegation the agent was just told to make.
-  const roster = await delegationRoster({ roots, lineage });
-
-  // Refuse before spending anything: no run dir, no registry entry, no pane.
-  const admission = admitSpawn(
-    {
-      agent: params.agent,
-      task: params.task,
-      // A relative model-chosen cwd is resolved against the parent's cwd
-      // (never the herdr server's) before admission, so the record, the
-      // pane, and the trust flag all see one absolute path.
-      cwd:
-        typeof params.cwd === "string"
-          ? normalizeChildCwd(params.cwd, baseCwd, homedir())
-          : params.cwd ?? baseCwd,
-      model: params.model,
-      origin: params.origin,
-    },
-    roster.all,
-    lineage,
-  );
-  if (!admission.ok) return { ok: false, error: admission.error };
-  const { agent, chain } = admission;
-
+async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoots, fallbackSessionId?: string): Promise<SpawnOutcome> {
+  // Allocate the run id and open the session-async launch overlay before
+  // the first await and before any meta.json write, so a probe counts
+  // this run from the moment the launch begins. The overlay is retired
+  // in the finally below, on every exit — admission refusals included.
+  const rootSessionId = rootSessionIdForProcess(process.env, fallbackSessionId);
   const runId = makeRunId();
-
-  // Validate the name herdr will actually receive, not the definition name:
-  // scoping costs 9 characters, so a legal bare name can still exceed herdr's
-  // 32-char ceiling once scoped. Checking the bare string let that through to
-  // fail late, after a pane had been opened and closed.
-  const nameProblem = childNameRejection(agent.name, runId);
-  if (nameProblem) return { ok: false, error: nameProblem };
-
-  // The project's `.pi` dir the record tracks, whenever the admission project
-  // carried trust-requiring resources: `resourceRoots` sets it when the layer
-  // was loaded, and the fallback keeps it tracked when the layer was NOT, so
-  // an untrusted child still gets its `--no-approve` (`childApproveFlag`
-  // derives from the pair). Presence is not the trust state — that is
-  // `projectTrusted`; legacy records lack both and load as profile-only.
-  const trustRequired = baseCwdSafe !== undefined && hasTrustRequiringProjectResources(baseCwdSafe);
-  const trackedProjectDir = roots.projectDir ?? (trustRequired ? join(baseCwdSafe!, ".pi") : undefined);
-
-  const rec: RunRecord = {
+  const startedAt = Date.now();
+  const sessionAsyncLaunch = beginSessionAsyncLaunch({
     runId,
-    agent: agent.name,
-    task: admission.task,
-    cwd: admission.cwd,
-    ...(trackedProjectDir !== undefined
-      ? { projectDir: trackedProjectDir, projectTrusted: roots.projectDir !== undefined }
-      : {}),
-    // The parsed head ref, for diagnostics only: the child runs on the router,
-    // and which physical model answers is up to it.
-    model: parseChainItem(chain[0]!)!.ref,
-    status: "running",
-    startedAt: Date.now(),
-    // The chain handed to the router, recorded so a reader of a finished run
-    // can see what the child could hop between.
-    fallbackChain: [...chain],
-    ...(admission.healthCheckOf ? { healthCheckOf: admission.healthCheckOf } : {}),
-    // The spawning parent's pane, stamped before the record is registered:
-    // only this pane's process may autonomously sweep the run (see
-    // isOwnedBy). Absent when the process has no pane of its own.
-    ...(process.env.HERDR_PANE_ID ? { ownerPane: process.env.HERDR_PANE_ID } : {}),
-    // This process's own run id, when it has one: the parent relation
-    // `pendingSpawnsOf` selects on. Process-stamped like the pane above and the
-    // ancestry chain (never model-supplied), and gated on the run-id pattern for
-    // the same reason `loadRegistry` gates on it — the value comes from this
-    // process's env, and an env a parent could not have set is not a parent.
-    ...(process.env.PI_SUBAGENT_RUN_ID && RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
-      ? { parentRunId: process.env.PI_SUBAGENT_RUN_ID }
-      : {}),
-    // The card this run does, when the parent passed one (see SpawnParams).
-    ...(params.card !== undefined ? { card: params.card } : {}),
-  };
-  const dir = dirFor(runId);
-  mkdirSync(dir, { recursive: true });
-  // Register in-memory now, not only on disk: subagent_tasks resolves ids
-  // from this map, and a fresh spawn must be statusable — and cancellable —
-  // within the same process before its pane exists (the disk registry is what
-  // a *restarted* parent rebuilds). The launch marker goes in first and comes
-  // out only once the launch has settled, so no sweep in between reads the
-  // pane-less record as evidence.
-  const launchAbort = new AbortController();
-  launchingRunIds.add(rec.runId);
-  launchingAbortControllers.set(rec.runId, launchAbort);
-  runs.set(rec.runId, rec);
-  writeLaunchMarker(rec, dir);
+    rootSessionId,
+    dir: dirFor(runId),
+    startedAt,
+  });
   try {
-    return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal);
+    // This process's ancestry, written by whoever spawned us. Drives both the
+    // cycle check and `callable_by`, and is the one input here a model cannot
+    // influence.
+    const lineage = parseLineage(process.env[LINEAGE_ENV]);
+    // The health-check path hands us `target.cwd` straight from a hostile /
+    // truncated meta.json (`loadRegistry` validates only the runId), so a
+    // non-string baseCwd is possible: the trust probes below
+    // (`hasTrustRequiringProjectResources`, `join`) would throw on it. Bogus
+    // cwds are now refused by `admitSpawn` before any pane; `baseCwdSafe` stays
+    // only as the stamping guard.
+    const baseCwdSafe = typeof baseCwd === "string" && baseCwd ? baseCwd : undefined;
+    // Resolve against the ordered roots the caller computed — the project layer
+    // first, when it is active — plus every skill's agents. Unlike the prompt
+    // inventory this does not gate on the loaded set: spawning happens with no
+    // session context, and a skill loaded mid-session would otherwise be invisible
+    // here and fail a delegation the agent was just told to make.
+    const roster = await delegationRoster({ roots, lineage });
+
+    // Refuse before spending anything: no run dir, no registry entry, no pane.
+    const admission = admitSpawn(
+      {
+        agent: params.agent,
+        task: params.task,
+        // A relative model-chosen cwd is resolved against the parent's cwd
+        // (never the herdr server's) before admission, so the record, the
+        // pane, and the trust flag all see one absolute path.
+        cwd:
+          typeof params.cwd === "string"
+            ? normalizeChildCwd(params.cwd, baseCwd, homedir())
+            : params.cwd ?? baseCwd,
+        model: params.model,
+        origin: params.origin,
+      },
+      roster.all,
+      lineage,
+    );
+    if (!admission.ok) return { ok: false, error: admission.error };
+    const { agent, chain } = admission;
+
+
+    // Validate the name herdr will actually receive, not the definition name:
+    // scoping costs 9 characters, so a legal bare name can still exceed herdr's
+    // 32-char ceiling once scoped. Checking the bare string let that through to
+    // fail late, after a pane had been opened and closed.
+    const nameProblem = childNameRejection(agent.name, runId);
+    if (nameProblem) return { ok: false, error: nameProblem };
+
+    // The project's `.pi` dir the record tracks, whenever the admission project
+    // carried trust-requiring resources: `resourceRoots` sets it when the layer
+    // was loaded, and the fallback keeps it tracked when the layer was NOT, so
+    // an untrusted child still gets its `--no-approve` (`childApproveFlag`
+    // derives from the pair). Presence is not the trust state — that is
+    // `projectTrusted`; legacy records lack both and load as profile-only.
+    const trustRequired = baseCwdSafe !== undefined && hasTrustRequiringProjectResources(baseCwdSafe);
+    const trackedProjectDir = roots.projectDir ?? (trustRequired ? join(baseCwdSafe!, ".pi") : undefined);
+
+    const rec: RunRecord = {
+      runId,
+      agent: agent.name,
+      task: admission.task,
+      cwd: admission.cwd,
+      ...(trackedProjectDir !== undefined
+        ? { projectDir: trackedProjectDir, projectTrusted: roots.projectDir !== undefined }
+        : {}),
+      // The parsed head ref, for diagnostics only: the child runs on the router,
+      // and which physical model answers is up to it.
+      model: parseChainItem(chain[0]!)!.ref,
+      status: "running",
+      startedAt,
+      // The chain handed to the router, recorded so a reader of a finished run
+      // can see what the child could hop between.
+      fallbackChain: [...chain],
+      ...(admission.healthCheckOf ? { healthCheckOf: admission.healthCheckOf } : {}),
+      // The spawning parent's pane, stamped before the record is registered:
+      // only this pane's process may autonomously sweep the run (see
+      // isOwnedBy). Absent when the process has no pane of its own.
+      ...(process.env.HERDR_PANE_ID ? { ownerPane: process.env.HERDR_PANE_ID } : {}),
+      // This process's own run id, when it has one: the parent relation
+      // `pendingSpawnsOf` selects on. Process-stamped like the pane above and the
+      // ancestry chain (never model-supplied), and gated on the run-id pattern for
+      // the same reason `loadRegistry` gates on it — the value comes from this
+      // process's env, and an env a parent could not have set is not a parent.
+      ...(process.env.PI_SUBAGENT_RUN_ID && RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
+        ? { parentRunId: process.env.PI_SUBAGENT_RUN_ID }
+        : {}),
+      // The card this run does, when the parent passed one (see SpawnParams).
+      ...(params.card !== undefined ? { card: params.card } : {}),
+      // The root session that owns this run's async work: process-stamped
+      // identity, never a model-supplied parameter. `fallbackSessionId` is
+      // the caller's current session id when it has one (the tool path);
+      // nested processes ignore it and keep the inherited root.
+      ...(rootSessionId !== undefined ? { rootSessionId } : {}),
+    };
+    const dir = dirFor(runId);
+    mkdirSync(dir, { recursive: true });
+    // Register in-memory now, not only on disk: subagent_tasks resolves ids
+    // from this map, and a fresh spawn must be statusable — and cancellable —
+    // within the same process before its pane exists (the disk registry is what
+    // a *restarted* parent rebuilds). The launch marker goes in first and comes
+    // out only once the launch has settled, so no sweep in between reads the
+    // pane-less record as evidence.
+    const launchAbort = new AbortController();
+    launchingRunIds.add(rec.runId);
+    launchingAbortControllers.set(rec.runId, launchAbort);
+    runs.set(rec.runId, rec);
+    writeLaunchMarker(rec, dir);
+    try {
+      return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal, rootSessionId);
+    } finally {
+      launchingRunIds.delete(rec.runId);
+      launchingAbortControllers.delete(rec.runId);
+      removeLaunchMarker(dir);
+    }
   } finally {
-    launchingRunIds.delete(rec.runId);
-    launchingAbortControllers.delete(rec.runId);
-    removeLaunchMarker(dir);
+    endSessionAsyncLaunch(sessionAsyncLaunch);
   }
 }
 
@@ -1054,6 +1086,7 @@ async function launchRegisteredRun(
   task: string,
   chain: readonly string[],
   signal?: AbortSignal,
+  rootSessionId?: string,
 ): Promise<SpawnOutcome> {
   // A closure, not an inline comparison: TypeScript keeps `rec.status`
   // narrowed across awaits, and the cancel that changes it happens elsewhere.
@@ -1134,7 +1167,7 @@ async function launchRegisteredRun(
   // so an unservable chain fails at the first request, after the prompt is in.
   let attempt: AttemptOutcome;
   try {
-    attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal);
+    attempt = await launchAttempt(agent, rec, dir, promptPath, realLauncher, chain, signal, rootSessionId);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const paneId =
@@ -1343,6 +1376,21 @@ export default function (pi: ExtensionAPI): void {
   // here, once per fresh parent session. A fleet child skips it: its cwd is the
   // parent's admission cwd and the parent already saw the notice.
   pi.on("session_start", async (event, ctx) => {
+    // Root session identity first, before the child early return: nested
+    // processes sync too (retaining or re-stamping the inherited root).
+    // Guarded so a legacy test context without a session manager cannot
+    // break session start; an unusable session id leaves the env alone.
+    try {
+      syncRootSessionForSessionStart({
+        env: process.env,
+        reason: event.reason,
+        sessionId: typeof ctx.sessionManager?.getSessionId === "function" ? ctx.sessionManager.getSessionId() : undefined,
+        sessionFile: typeof ctx.sessionManager?.getSessionFile === "function" ? ctx.sessionManager.getSessionFile() : undefined,
+        previousSessionFile: event.previousSessionFile,
+      });
+    } catch {
+      // Session identity never breaks a session start.
+    }
     // pi re-decides project trust on EVERY reason, so the frozen snapshot of
     // the trust gate's second half re-probes with it (factory scope above).
     trustSnapshot.reset();
@@ -1427,6 +1475,13 @@ export default function (pi: ExtensionAPI): void {
           details: { ok: false },
         };
       }
+      let fallbackSessionId: string | undefined;
+      try {
+        fallbackSessionId = ctx.sessionManager?.getSessionId();
+      } catch {
+        // A legacy test context without a session manager: env identity only.
+        fallbackSessionId = undefined;
+      }
       const out = await spawnRun(
         { agent, task, cwd, model, card, origin: { kind: "tool-delegation" } },
         ctx.cwd,
@@ -1436,6 +1491,7 @@ export default function (pi: ExtensionAPI): void {
           isProjectTrusted: ctx.isProjectTrusted(),
           hasTrustRequiringResources: trustSnapshot.get(ctx.cwd),
         }),
+        fallbackSessionId,
       );
       if (!out.ok || !out.rec) {
         return {

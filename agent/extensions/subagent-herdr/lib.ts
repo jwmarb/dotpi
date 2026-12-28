@@ -15,6 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { type AgentInfo, type AgentShadow, frontmatterOf } from "../lib/agents.js";
 import { ENV_AGENT_DIR } from "../lib/layout.js";
+import { isSessionId, ROOT_SESSION_ENV } from "../lib/session-identity.js";
 import { resourceRoots, type ResourceRoots } from "../lib/project-layer.js";
 import { findSkills, findSkillsIn } from "../lib/skill-tree.js";
 // The chain env var's name is owned by the extension that reads it, so the two
@@ -162,13 +163,14 @@ export interface ChildLaunchOptions {
  * delivery.
  */
 export function buildChildEnv(
-  rec: { runId: string; agent: string },
+  rec: { runId: string; agent: string; rootSessionId?: unknown },
   parentPaneId: string | undefined,
   runDir: string,
   childLineage: string[] = [rec.agent],
   fallbackChain?: readonly string[],
   card?: string,
   ancestry: readonly AncestorEntry[] = [],
+  rootSessionId?: string,
   replyKeys: readonly ReplyKeyEntry[] = [],
 ): Record<string, string> {
   const env: Record<string, string> = {
@@ -197,6 +199,14 @@ export function buildChildEnv(
   }
   if (ancestry.length > 0) env[ANCESTRY_ENV] = formatAncestry(ancestry);
   if (replyKeys.length > 0) env[REPLY_KEYS_ENV] = formatReplyKeys(replyKeys);
+  // The root session identity crosses only when it names a valid session
+  // id: an explicit argument wins over the record's stamp, and a malformed
+  // value from either source crosses nothing — never a guess at ownership.
+  if (rootSessionId !== undefined) {
+    if (isSessionId(rootSessionId)) env[ROOT_SESSION_ENV] = rootSessionId;
+  } else if (isSessionId(rec.rootSessionId)) {
+    env[ROOT_SESSION_ENV] = rec.rootSessionId;
+  }
   return env;
 }
 

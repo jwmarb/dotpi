@@ -10,6 +10,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
 	pendingWatchIds,
+	pendingWatchIdsForSession,
 	releaseWatch,
 	resetWatchesForTesting,
 	trackWatch,
@@ -60,5 +61,57 @@ describe("on-halt watch registry", () => {
 		trackWatch("halt-1");
 		trackWatch("halt-1");
 		expect(pendingWatchIds()).toEqual(["halt-1"]);
+	});
+
+	test("tagged watches are filtered by root session and legacy or foreign entries are ignored", () => {
+		trackWatch("halt-1", "root-a");
+		trackWatch("halt-2", "root-b");
+		trackWatch("halt-3");
+		trackWatch("halt-4", "bad id!");
+		trackWatch("halt-5", "root-a");
+		expect(pendingWatchIds()).toEqual(["halt-1", "halt-2", "halt-3", "halt-4", "halt-5"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-1", "halt-5"]);
+		expect(pendingWatchIdsForSession("root-b")).toEqual(["halt-2"]);
+		expect(pendingWatchIdsForSession("root-unknown")).toEqual([]);
+		expect(pendingWatchIdsForSession("bad id!")).toEqual([]);
+		expect(pendingWatchIdsForSession("")).toEqual([]);
+	});
+
+	test("track and release remain idempotent with session tags and insertion order", () => {
+		trackWatch("halt-2", "root-a");
+		trackWatch("halt-1", "root-b");
+		// A duplicate track must not replace an existing valid owner or move the id.
+		trackWatch("halt-2", "root-b");
+		trackWatch("halt-2");
+		expect(pendingWatchIds()).toEqual(["halt-2", "halt-1"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-2"]);
+		expect(pendingWatchIdsForSession("root-b")).toEqual(["halt-1"]);
+		// An untagged entry gains a tag on a later valid track, without moving.
+		trackWatch("halt-3");
+		trackWatch("halt-3", "root-a");
+		expect(pendingWatchIds()).toEqual(["halt-2", "halt-1", "halt-3"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-2", "halt-3"]);
+		releaseWatch("halt-1");
+		releaseWatch("halt-1");
+		releaseWatch("halt-99");
+		expect(pendingWatchIds()).toEqual(["halt-2", "halt-3"]);
+		// Re-tracking a released id appends it as a fresh entry.
+		trackWatch("halt-1", "root-a");
+		expect(pendingWatchIds()).toEqual(["halt-2", "halt-3", "halt-1"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-2", "halt-3", "halt-1"]);
+	});
+
+	test("legacy Set registry entries remain readable but untagged", () => {
+		(globalThis as Record<symbol, unknown>)[Symbol.for("dotpi.on-halt.watches")] = new Set([
+			"halt-legacy-1",
+			"halt-legacy-2",
+		]);
+		expect(pendingWatchIds()).toEqual(["halt-legacy-1", "halt-legacy-2"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual([]);
+		trackWatch("halt-new", "root-a");
+		expect(pendingWatchIds()).toEqual(["halt-legacy-1", "halt-legacy-2", "halt-new"]);
+		expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-new"]);
+		releaseWatch("halt-legacy-1");
+		expect(pendingWatchIds()).toEqual(["halt-legacy-2", "halt-new"]);
 	});
 });

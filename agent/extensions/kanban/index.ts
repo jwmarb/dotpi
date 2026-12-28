@@ -105,6 +105,8 @@ import {
 import { readRunInfos } from "./runs.js";
 import { currentEnvHost } from "../lib/remote-env.js";
 import { remoteConfig } from "../lib/remote-tunnel.js";
+import { probeSessionAsync } from "../lib/session-async.js";
+import { rootSessionIdForProcess } from "../lib/session-identity.js";
 import { RUN_TODOS_EVENT } from "../lib/todo.js";
 import { TUNNEL_STATE_EVENT, readMergedTunnelStates, tunnelStatesDir } from "../lib/tunnel-states.js";
 
@@ -853,7 +855,17 @@ export default function kanban(pi: ExtensionAPI) {
 	 * gated on `context.canContinue` (it reads false at handler time; see
 	 * agent/extensions/AGENTS.md).
 	 */
-	pi.on("agent_before_settle", async (event) => {
+	pi.on("agent_before_settle", async (event, ctx) => {
+		// This root session still owns pending async work: suppress the reminder
+		// entirely — before the outcome check, `nudgeFor`, and `nudged.add` — so
+		// the next settle after the work finishes still nudges on this state.
+		// Missing/invalid session context (or a probe failure) fails open.
+		try {
+			const rootSessionId = rootSessionIdForProcess(process.env, ctx?.sessionManager?.getSessionId?.());
+			if (rootSessionId !== undefined && probeSessionAsync(rootSessionId).pending) return;
+		} catch {
+			// fail open to the existing behavior below
+		}
 		if (event.outcome !== "completed") return;
 		const nudge = nudgeFor(state, runInfos());
 		if (!nudge || nudged.has(nudge.signature)) return;
