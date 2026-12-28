@@ -180,3 +180,4 @@ agent/enforcements/*.tmp
 !/scripts/bin/
 !/scripts/cache/
 !/scripts/images/**
+agent/crashes.json
