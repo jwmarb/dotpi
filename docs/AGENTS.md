@@ -12,10 +12,11 @@ the authority; these documents record intent and history and are snapshots of th
 |---|---|
 | `model-configuration.md` | The only living guide: how models are configured across the session/router, the subagent chain and pi-blackhole workers. `:3` warns it was verified against pi 1.4.0 on 2026-11-02 — line refs drift, grep before quoting |
 | `architecture-review-YYYY-MM-DD.md` | One file per review; the ruling record that replaced the removed `CONTEXT.md`/`docs/adr/`. Each opens by naming earlier records and asserting their rulings still hold; `architecture-review-2026-10.md` is dated 2026-10-02 inside (:1) |
-| `superpowers/specs/YYYY-MM-DD-<topic>-design.md` | Design specs written by the `brainstorming` skill (`-design` suffix mandatory). Header may carry `Date: … · Size: … · Status: …`; several carry none |
-| `superpowers/plans/YYYY-MM-DD-<feature-name>.md` | Implementation plans from `writing-plans`: "For agentic workers" callout, `**Goal:**`, `### Task N:` with `- [ ]` steps |
+| `superpowers/specs/YYYY-MM-DD-<topic>-design.md` | Design specs written by the `brainstorming` skill (`-design` suffix mandatory). Header may carry `Date: … · Module: …`; several carry none in their first lines |
+| `superpowers/plans/YYYY-MM-DD-<feature-name>.md` | Implementation plans from `writing-plans`: the full template has a "For agentic workers" callout, `**Goal:**`, `### Task N:` with `- [ ]` steps — template drift is common, so do not assume every plan has all three |
 | `superpowers/notes/YYYY-MM-DD-<topic>.md` | Measured probe findings, cited by plan task numbers (one file today) |
 
+Untracked `2026-12-26-*` plans/specs are drafts in progress; check `git status` before citing them as committed records.
 ## CONVENTIONS
 
 - Only `model-configuration.md` is **living**; every `architecture-review-*.md` and

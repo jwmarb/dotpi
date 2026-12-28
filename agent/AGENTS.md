@@ -11,9 +11,9 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
 
 | Question | Answer |
 |---|---|
-| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here. Skill-shipped agents also live in `skills/<category>/<leaf>/agents/*.md` (3 under `technical-analysis`, each declaring `callable_by`, pinned by `subagent-herdr/lib.test.ts:4145-4149`) |
+| Which agents exist, on what model | `agents/*.md` — 10: explorer, healthcheck, librarian, advisor, planner, reviewer, spiker, summarizer, verifier, worker. Read frontmatter for models; never copy a table here. Skill-shipped agents also live in `skills/<category>/<leaf>/agents/*.md` (`technical-analysis` is the only real provider: `journal-curator`, `journal-observer`, `journal-reflector`; the other `agents/` dirs hold `openai.yaml` only — `lib/skill-catalogue.test.ts:129-136`) |
 | Which skills exist / are slash-only | `find agent/skills -name SKILL.md`; `grep -rl 'disable-model-invocation: true' agent/skills` — count with the grep, never keep a number here. Category dirs are whatever `ls agent/skills` shows; `skills/other/` is the personal-identity slot, absent on this host (measured 2026-12-07) — the `.gitignore` rule `*/skills/other/uarizona-hpc/` ignores that one skill, not the directory |
-| Skill with its own tool/agents | `technical-analysis` is the only skill declaring `tools: trade_journal` (3 `agents/*.md`, no `openai.yaml`); `automate-browser` declares `allowed-tools:` + `hidden: true` — its directory is `research/agent-browser`, so leaf dir ≠ frontmatter `name:`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
+| Skill with its own tool/agents | `technical-analysis` is the only skill declaring `tools: trade_journal` (`skills/finance/technical-analysis/SKILL.md:3`, 3 `agents/*.md`, each `callable_by: orchestrator`, no `openai.yaml`); `automate-browser` declares `allowed-tools:` + `hidden: true` — its directory is `research/agent-browser`, so leaf dir ≠ frontmatter `name:`. Other `agents/` dirs hold `openai.yaml` only (presentation, defines no agents) |
 | Prompt templates | `prompts/git-commit.md` (`name: git-commits`) |
 | Builtins / packages / router | `settings.json`: `extensions` = `+builtin:mcp`, `+builtin:codemode`, `-builtin:llama.cpp`, `-builtin:herdr`; `defaultProvider/defaultModel` = `fallback/auto`; `defaultThinkingLevel: xhigh`; `modelFallback.*`; `remoteAgent`; `subagentCategories`; `packages`; `piBolt.*`; `startupFetch` |
 | Provider overrides | `models.json` — `providers.<name>.{baseUrl, api, apiKey, models[{id, contextWindow, maxTokens}]}`; `eagle` → `http://eagle.lan:8080/v1` (LAN host, not portable) |
@@ -40,8 +40,8 @@ grammars are pinned by `extensions/lib/agents.test.ts` and `skill-catalogue.test
 
 ## ANTI-PATTERNS
 
-- Hand-editing gitignored state: `sessions/`, `subagent-runs/`, `verify-images/`, `fff/`, `npm/`, `git/`, `cache/`, `.firecrawl/`, `pi-blackhole/*`, `auth.json`, `models-store.json`, `mcp-auth.json`, `trust.json`, `run-history.jsonl`, `settings.json.bak`, `crashes.json`, `logs/`, `analytics/`, `*.log`. **Exception:** tracked `pi-blackhole/pi-blackhole-config.json` (edit directly or `/blackhole settings`). Ignore shapes differ (contents vs path); check `git check-ignore -v <path>`.
-- `du`/`grep -r` over all of `agent/` (~1.9 GB: runs, sessions, skill `node_modules`, npm).
+- Hand-editing gitignored state: `sessions/`, `subagent-runs/`, `verify-images/`, `fff/`, `npm/`, `git/`, `cache/`, `.firecrawl/`, `pi-blackhole/*`, `auth.json`, `models-store.json`, `mcp-auth.json`, `trust.json`, `run-history.jsonl`, `settings.json.bak`, `logs/`, `analytics/`, `*.log` (`agent/crashes.json` is **tracked** — `git ls-files` — do not treat it as ignored state). **Exception:** tracked `pi-blackhole/pi-blackhole-config.json` (edit directly or `/blackhole settings`). Ignore shapes differ (contents vs path); check `git check-ignore -v <path>`.
+- `du`/`grep -r` over all of `agent/` (~2.3 GB on this host: `subagent-runs/` 669M, `sessions/` 229M, `extensions/` 947M, skills 299M, npm 63M). Count with `du -sh`, never keep a number here.
 - Following `git/github.com/obra/superpowers/AGENTS.md` — the vendored package's guide, not this repo's.
 - Editing `docker/verify-base.Dockerfile` without building and running it; every line was a bug first.
 - Duplicating a skill to tweak a section, or restating one `superpowers` already ships.

@@ -8,11 +8,10 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 
 ## STRUCTURE
 - `agent/` — everything pi loads at runtime (extensions, agents, skills, prompts, themes, settings, machine state). Authoring grammars: `agent/AGENTS.md`
+- `agent/extensions/` — local pi extensions; **every top-level `*.ts` is auto-loaded at startup** (a subdir is entered only via its `index.ts`). Per-file inventory: `agent/extensions/AGENTS.md`. Count with `ls agent/extensions/*.ts | wc -l`. Subdir extensions with their own KB: `kanban/`, `model-fallback/`, `ralph-loop/`, `subagent-herdr/`, `pi-better-edit/`, `pi-remote/`.
+- `agent/extensions/pi-remote/` — the routed-tools extension (`bash`/`write`/`grep`/`find`/`ls` + `host` parameter) AND its `rust/` agent crate (static `x86_64-unknown-linux-musl` build; wire `AGENT_VERSION` `0.4.0` — the crate's `Cargo.toml` `version` is `0.1.0`, NOT the source of truth). Built binary lands gitignored at `bin/pi-remote-agent`, pushed to every configured host. Tier KB: `agent/extensions/pi-remote/AGENTS.md`.
 
-- `agent/extensions/` — local pi extensions; **every top-level `*.ts` is auto-loaded at startup** (a subdir is entered only via its `index.ts`). Per-file inventory: `agent/extensions/AGENTS.md`. Count with `ls agent/extensions/*.ts | wc -l`.
-- `agent/extensions/pi-remote/rust/` — the pi-remote agent crate (Rust/cargo; static `x86_64-unknown-linux-musl` build). Its built binary lands gitignored at `agent/extensions/pi-remote/bin/pi-remote-agent` — the same artifact is pushed to every configured host.
-
-- `agent/agents/` — subagent definitions (Markdown + YAML frontmatter). `agent/skills/` — skills library grouped by category, `skills/<category>/<skill>/SKILL.md`; `agent/prompts/` — prompt templates (`git-commit.md`: Conventional Commits); `agent/themes/` — `tokyo-night.json`
+- `agent/agents/` — subagent definitions (Markdown + YAML frontmatter; grammar in `agent/AGENTS.md`). `agent/skills/` — skills library grouped by category, `skills/<category>/<leaf>/SKILL.md`; `agent/prompts/` — prompt templates (`git-commit.md`: Conventional Commits); `agent/themes/` — `tokyo-night.json`
 
 - **Skills identity is the leaf directory name, never its category path** — that is what makes refiling a skill a pure `git mv`. Every skill sits under a category, including a gitignored personal one (`lib/skill-catalogue.test.ts` walks the **live tree** and fails on one left loose). The loaded set is what is on disk plus what `settings.json` `packages` contributes — count with `find agent/skills -name SKILL.md`; every hand-maintained total in this repo has drifted. A package skill's category lives in `extensions/lib/skill-categories.ts` because its checkout is vendored.
 
@@ -69,6 +68,7 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 | Install declared npm deps / check the repo | `scripts/setup-deps.sh` / `scripts/check.sh` (`CHECK_STAGED=1` for the index) |
 | Fresh machine → working config | `install.sh` / `install.ps1` |
 | Explain the setup to a human | `README.md` |
+| Track a dated decision or design record | `docs/` — living-vs-dated rules in `docs/AGENTS.md` |
 | Make anything **branded** | `~/jwmarb` — read its `AGENTS.md` first; the brand's values, contrast rules and mark live there, not here |
 | Why this repo is shaped this way | `docs/architecture-review-*.md` — the ruling record that replaced the removed `CONTEXT.md`/`docs/adr/`, one file per review |
 

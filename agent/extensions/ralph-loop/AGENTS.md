@@ -35,9 +35,10 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
 ## THE GATES
 
 - Static runs first and short-circuits on any non-approve. Runtime runs only for `runtime|both`. `DEFAULT_MAX_VERIFICATIONS` = 3 (`lib.ts:348`). The static timeout is 180 s (`lib.ts:351`).
-- `inconclusive` is a first-class verdict. It **stops the loop** and never approves. The causes include no Docker daemon (`image.ts:518-523`), no manifest (`:547-555`), and a failed image build (`:587`).
+- `inconclusive` is a first-class verdict. It **stops the loop** and never approves. The causes include no Docker daemon (`image.ts:517-522`), no manifest (`:546-554`), and a failed image build (`:587`).
 - The gate children are headless `piExecutable() -p --no-session --model fallback/auto --tools …`, with the chain set as `PI_FALLBACK_CHAIN` by `withChainEnv`. Never pass `--provider` or `--no-extensions`, because the serving provider is `litellm.ts`, which is an extension. If an agent file has no `model`, the fallbacks are `advisor` → `openai/gpt-5.6-sol` and `verifier` → `anthropic/claude-opus-5`.
 - Images: the base is `ralph-verify/base:latest` (`image.ts:89`), built on demand from `agentDir()/docker/verify-base.Dockerfile`. The project image is `ralph-verify/<slug>:<16-hex sha256>` over manifests, lockfiles, the shipped Dockerfile and the web flag. Synthesized Dockerfiles go to `agentDir()/verify-images/<slug>/` and never into the verified tree. A project that ships its own Dockerfile never pulls the browser base.
+- Both gate fallback models (`GATE_FALLBACK_MODEL`, `index.ts:103`; `RUNTIME_FALLBACK_MODEL`, `runtime-gate.ts:50`) are inert with the current fleet: `advisor.md:7` and `verifier.md:7` each declare `model`.
 
 ## CONVENTIONS (local)
 
@@ -53,8 +54,8 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
 ## COMMANDS
 
 ```sh
-bun test agent/extensions/ralph-loop/lib.test.ts
-cd agent/extensions/ralph-loop && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json
+bun test agent/extensions/ralph-loop/            # lib, index, reconciliation
+cd agent/extensions/ralph-loop && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json   # tests not in include
 ```
 
 ## ANTI-PATTERNS
