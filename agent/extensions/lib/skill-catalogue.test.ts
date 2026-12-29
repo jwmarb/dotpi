@@ -1,24 +1,21 @@
 /**
- * Live-tree invariants for the categorized skills library.
+ * Live-tree invariants for the flat skills library.
  *
  * Every other skill test uses a tmpdir fixture, which is the right default: a
  * unit test that depends on the real `agent/skills/` is a test that breaks when
  * you add a skill. This file deliberately does the opposite, because the failure
  * mode that motivated it is invisible to fixtures.
  *
- * `agent/skills/` was flat — `skills/<skill>/SKILL.md` — and three readers
- * hardcoded that shape as a one-level `readdir`:
- *
- *   - `loadSkillToolOwners` (skill-activation.ts): tool gating
- *   - `discoverSkillAgents` (agents.ts): the 24 skills shipping `agents/`
- *   - `discoverSkills` (subagent-herdr/lib.ts): the `skills:` frontmatter key
- *
- * Nesting into `skills/<category>/<skill>/` breaks all three *silently*: pi's
- * own loader recurses (`dist/core/skills.js`), so the skill still appears in the
- * catalogue and still loads by hand. What disappears is its tooling — a
+ * `agent/skills/` is flat — `skills/<skill>/SKILL.md` — and the shared walker
+ * in `skill-tree.ts` finds skills at any depth, so the three readers below
+ * (`loadSkillToolOwners`, `discoverSkillAgents`, `discoverSkills`) all see the
+ * same tree pi's own loader recurses into (`dist/core/skills.js`). A reader
+ * that scanned only one level would break *silently*: pi would still show the
+ * skill in the catalogue and still load it by hand, while its tooling — a
  * `trade_journal` that is never offered, an `agents/` directory that is never
- * found. Nothing throws. The skill simply stops working, and the first symptom
- * is a model that cannot explain why its tool is missing.
+ * found — disappeared with no error. The skill would simply stop working, and
+ * the first symptom would be a model that cannot explain why its tool is
+ * missing.
  *
  * So these tests assert reachability against the tree as it actually is on
  * disk. They are intentionally count-free where a count would rot: the
@@ -150,9 +147,9 @@ describe("reader reachability (the silent-loss guard)", () => {
     }
   });
 
-  test("restricting discovery to one skill still works when it is nested", async () => {
-    // The `only` filter matches on the directory name, not the path. If nesting
-    // ever changed that identity, `skills: technical-analysis` would resolve to
+  test("restricting discovery to one skill matches its directory name", async () => {
+    // The `only` filter matches on the skill's directory name, not its path.
+    // If that identity changed, `skills: technical-analysis` would resolve to
     // nothing while looking perfectly correct in the agent file.
     const target = skillFiles
       .map((f) => dirname(f))
@@ -168,23 +165,23 @@ describe("reader reachability (the silent-loss guard)", () => {
     expect(new Set(agents.map((a) => a.skill))).toEqual(new Set([target]));
   });
 
-  test("activation keys a nested SKILL.md path to its directory, not its category", async () => {
+  test("activation keys a SKILL.md path to its directory name", async () => {
     // A `/skill:x` invocation and a read_skill both route through
-    // skillDirFromPath. Returning the category would activate the wrong thing
-    // for every skill at once.
+    // skillDirFromPath. Returning anything but the directory name would
+    // activate the wrong thing for every skill at once.
     for (const f of skillFiles) {
       expect(skillDirFromPath(f)).toBe(basename(dirname(f)));
     }
   });
 });
 
-describe("category layout", () => {
-  test("no skill sits loose at the top level of the library", () => {
-    // The point of the reorganization: every skill lives under a category. A
-    // skill added flat still works, so only a test keeps the tree tidy.
-    // The separator is the platform's: a hardcoded "/" split would call
-    // every Windows path one segment and report the whole tree as loose.
-    const loose = skillFiles.filter((f) => relative(SKILLS, f).split(sep).length < 3);
-    expect(loose).toEqual([]);
+describe("flat layout", () => {
+  test("every skill sits directly under the library root", () => {
+    // The library is flat: every SKILL.md is `<skill>/SKILL.md`, exactly two
+    // segments below the skills root. The separator is the platform's: a
+    // hardcoded "/" split would call every Windows path one segment and
+    // report the whole tree as non-flat.
+    const notFlat = skillFiles.filter((f) => relative(SKILLS, f).split(sep).length !== 2);
+    expect(notFlat).toEqual([]);
   });
 });

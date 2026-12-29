@@ -6,7 +6,7 @@
  * rule: lib is import-only) — a string in, a string out, no session, no I/O:
  * the renderer shapes the engine's output, never a second reader of the
  * format. The template is the repo's research-report house style (REPORT.md
- * in `agent/skills/research/research-a-topic`, as realised in
+ * in `agent/skills/research-a-topic`, as realised in
  * `~/reports/self-improving-harnesses.html`): header with the sample sizes,
  * key findings, one section per axis, inline SVG bar charts with a visible
  * source note each, the opportunities section showing open/closed/fresh, and

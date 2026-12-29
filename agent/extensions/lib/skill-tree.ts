@@ -1,9 +1,10 @@
 /**
  * Where skills live on disk — the single owner of the skills-tree *layout*.
  *
- * `agent/skills/` is organized by category (`skills/<category>/<skill>/SKILL.md`)
- * rather than flat (`skills/<skill>/SKILL.md`), and this module is the one place
- * that knows how to find a skill in it.
+ * `agent/skills/` is a flat library (`skills/<skill>/SKILL.md`), and this module
+ * is the one place that knows how to find a skill in it. The walker is generic,
+ * so other roots — such as a project's `.pi/skills/` — may nest and still be
+ * found.
  *
  * It exists because the alternative already bit this repo once. Three readers
  * each did their own one-level `readdir` of `agent/skills/`:
@@ -12,7 +13,7 @@
  *   - `discoverSkillAgents` (`agents.ts`) — skill-shipped subagents
  *   - `discoverSkills` (`subagent-herdr/lib.ts`) — the `skills:` key
  *
- * Nesting breaks all three **silently**. pi's own loader recurses
+ * A one-level scan breaks all three **silently**. pi's own loader recurses
  * (`dist/core/skills.js`), so a nested skill still appears in the catalogue and
  * still loads when invoked — but a one-level reader never sees its frontmatter,
  * so its `tools:` is never registered and its `agents/` never found. Measured,
@@ -30,7 +31,7 @@
  * @module extensions/lib/skill-tree
  */
 import { readdir as fsReaddir } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 
 /** The filename that marks a directory as a skill root. */
 const SKILL_FILE = "SKILL.md";
@@ -38,7 +39,8 @@ const SKILL_FILE = "SKILL.md";
 /**
  * How deep to search below the skills directory.
  *
- * Two levels covers `<category>/<skill>/` with room for one more nesting tier.
+ * One level covers the flat `<skill>/` library, with room for nesting in
+ * other roots.
  * The cap is a safety rail, not a feature: `readdir` follows symlinks, and a
  * link pointing at an ancestor would otherwise recurse until the process died.
  * A skill buried deeper than this is simply not found — which the live-tree test
@@ -49,27 +51,19 @@ const MAX_DEPTH = 4;
 /** A skill located on disk. */
 export interface SkillLocation {
   /**
-   * The skill directory's own name — `technical-analysis`, never
-   * `finance/technical-analysis`.
+   * The skill directory's own name — `technical-analysis`, never a parent
+   * path.
    *
    * This is the skill's *identity*: the string the `skills:` frontmatter key
    * names, that `skillDirFromPath` derives from a loaded path, and that the tool
-   * gate matches on. Keeping it independent of the category is what makes
-   * recategorizing a skill a pure move with no edits anywhere else.
+   * gate matches on. Keeping it independent of where the skill sits below the
+   * root is what makes moving a skill a pure move with no edits anywhere else.
    */
   dir: string;
   /** Absolute path to the skill's `SKILL.md`. */
   path: string;
   /** Absolute path to the skill's directory (the parent of `SKILL.md`). */
   root: string;
-  /**
-   * The category path above the skill, POSIX-separated (`finance`), or
-   * undefined for a skill sitting directly in the skills root.
-   *
-   * Derived from the location rather than declared in frontmatter: one source of
-   * truth, so a skill cannot be filed in one place and claim another.
-   */
-  category?: string;
 }
 
 /**
@@ -115,7 +109,6 @@ export async function findSkills(
         dir: segments[segments.length - 1] ?? "",
         path: join(dir, SKILL_FILE),
         root: dir,
-        category: segments.length > 1 ? segments.slice(0, -1).join("/") : undefined,
       });
       return;
     }
@@ -129,8 +122,8 @@ export async function findSkills(
   }
 
   await walk(skillsDirPath, 0);
-  // A skill at the root has no category segment and yields dir "" — drop it
-  // rather than letting an empty identity match an empty `skills:` entry.
+  // A skill at the root itself yields dir "" — drop it rather than letting an
+  // empty identity match an empty `skills:` entry.
   return out.filter((s) => s.dir !== "").sort((a, b) => a.dir.localeCompare(b.dir));
 }
 
@@ -170,33 +163,6 @@ export async function findSkillsIn(
   return out.sort((a, b) => a.dir.localeCompare(b.dir));
 }
 
-/**
- * The category directory a skill's `SKILL.md` sits under, if any.
- *
- * Derived from the path rather than read from frontmatter, so the tree the human
- * can see is the only thing that decides where a skill is filed. There is no
- * second declaration to drift from it.
- *
- * Returns undefined for a path outside `skillsDirPath` — a package or
- * project-local skill. That is not a failure: those are categorized by name
- * instead (`skill-categories.ts`), because this repo does not own their layout.
- *
- * @param skillsDirPath - Absolute path to the skills library.
- * @param skillFilePath - Absolute path to a skill's `SKILL.md`.
- */
-export function categoryFromPath(
-  skillsDirPath: string,
-  skillFilePath: string,
-): string | undefined {
-  const rel = relative(skillsDirPath, skillFilePath);
-  // `relative` escapes with ".." when the target is outside the root; on Windows
-  // it can also return an absolute path across drives. Either means "not ours".
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-  // <category…>/<skill>/SKILL.md — anything above the skill directory is the
-  // category, so a deeper tier joins into one POSIX-separated label.
-  const segments = rel.split(sep).filter(Boolean);
-  return segments.length > 2 ? segments.slice(0, -2).join("/") : undefined;
-}
 /**
  * True when `p` is `root` itself or nested under it, honoring the separator:
  * `/a/bc` is NOT under `/a/b`. Pure string logic — no `realpath`, so a caller

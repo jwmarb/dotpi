@@ -11,7 +11,6 @@
  * @module lib/prompt-inputs
  */
 import { gateTools } from "./skill-activation.js";
-import { categoryFromPath, isUnder } from "./skill-tree.js";
 
 // ---------------------------------------------------------------------------
 // Tool-name constants
@@ -47,17 +46,11 @@ export const KANBAN_TOOL = "kanban";
 // Types
 // ---------------------------------------------------------------------------
 
-/**
- * One discovered skill. `pathCategory` is optional because pi's own skill list
- * has no such field: a caller that already knows the category (e.g. one that
- * resolved it on an earlier walk) passes it, and everyone else lets
- * {@link derivePromptInputs} read it off the path.
- */
+/** One discovered skill, as pi reports it. */
 export interface PromptSkill {
   name: string;
   description: string;
   filePath: string;
-  pathCategory?: string;
   /**
    * pi's `disable-model-invocation` frontmatter flag, carried through so a
    * caller's catalogue renderer can hide the skill without re-reading the file.
@@ -83,15 +76,6 @@ export interface DeriveInputsOptions {
   owners: ReadonlyMap<string, string>;
   /** Whether a skill directory is active this session. */
   isActive: (skillDir: string) => boolean;
-  /**
-   * The skills library these skills belong to: one absolute path, or the
-   * ordered roots from `project-layer.ts` (project layer first). The category
-   * lookup uses the FIRST root a skill's path lies under — a project skill is
-   * categorized against the project dir, a profile skill against the profile
-   * dir — and a skill under no root falls through to the first root, which is
-   * exactly the single-library behaviour.
-   */
-  skillsLibrary: string | readonly string[];
 }
 
 /** The derived inventories and capability flags — not the builder-only fields. */
@@ -103,7 +87,6 @@ export interface DerivedPromptInputs {
     name: string;
     description: string;
     filePath: string;
-    pathCategory: string | undefined;
     disableModelInvocation: boolean | undefined;
   }>;
   contextInventory: Array<{ path: string }>;
@@ -121,7 +104,7 @@ export interface DerivedPromptInputs {
  * `selectedTools` is never mutated (the caller assigns the result).
  *
  * The builder-specific fields (`agentInventory`, `customPrompt`,
- * `appendSystemPrompt`, `cwd`, `skillsLibrary`) deliberately are *not* derived
+ * `appendSystemPrompt`, `cwd`) deliberately are *not* derived
  * here: they are read straight off the caller's own options, so this module has
  * no opinion about a shape its only caller has of its own.
  */
@@ -139,29 +122,12 @@ export function derivePromptInputs(o: DeriveInputsOptions): DerivedPromptInputs 
     }));
 
   // --- Build skill inventory ---
-  // The category comes from the skill's own path when it has one, so the tree
-  // on disk is the source of truth and refiling a skill needs no code edit.
-  // Against the ordered roots, each skill is categorized under the FIRST root
-  // its path lies under (a project skill against the project dir, an agent
-  // skill against the agent dir); a skill under no root falls through
-  // against the first root and yields no category, as it does against a single
-  // library. A caller that already resolved a category keeps its answer.
-  const libraries = Array.isArray(o.skillsLibrary) ? o.skillsLibrary : [o.skillsLibrary];
-  const skillInventory = o.skills.map((skill) => {
-    const matched = libraries.find((lib) => isUnder(lib, skill.filePath));
-    // A flat project skill (`<root>/<skill>/SKILL.md`, no category dir) has no
-    // path category of its own; the synthetic "project" label keeps it out of
-    // the "other" catch-all. Only the project root (never the LAST one, the
-    // agent's) gets it — a flat agent skill stays uncategorized.
-    const category = skill.pathCategory ?? categoryFromPath(matched ?? libraries[0]!, skill.filePath);
-    return {
-      name: skill.name,
-      description: skill.description,
-      filePath: skill.filePath,
-      disableModelInvocation: skill.disableModelInvocation,
-      pathCategory: category ?? (matched !== undefined && matched !== libraries[libraries.length - 1] ? "project" : undefined),
-    };
-  });
+  const skillInventory = o.skills.map((skill) => ({
+    name: skill.name,
+    description: skill.description,
+    filePath: skill.filePath,
+    disableModelInvocation: skill.disableModelInvocation,
+  }));
 
   // --- Build context file inventory ---
   const contextInventory = o.contextFiles.map((f) => ({

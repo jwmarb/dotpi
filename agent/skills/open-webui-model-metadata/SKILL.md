@@ -22,7 +22,7 @@ workspace record is updated; one that has **no** record gets its record **create
 ## Where this lives
 
 - **Canonical**: `/home/joseph/open-webui-quality-improvements/open-webui-auto-model-metadata/harness/SKILL.md`
-- **Catalog copy**: `~/.pi/agent/skills/local-tools/open-webui-model-metadata/SKILL.md` — a
+- **Catalog copy**: `~/.pi/agent/skills/open-webui-model-metadata/SKILL.md` — a
   byte-identical install. Refresh with `cp <canonical> <copy>`; edit only the canonical.
 
 ## Prerequisites

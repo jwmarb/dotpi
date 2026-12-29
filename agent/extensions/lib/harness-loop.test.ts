@@ -253,7 +253,7 @@ describe("frozen-path audit and promotion decision", () => {
                      "agent/extensions/harness-loop.ts", "agent/extensions/lib/analytics-gate.ts",
                      "scripts/harness-loop.ts", "agent/analytics/meta-harness/fixtures/manifest.json"])
       expect(isFrozenPath(p)).toBe(true);
-    for (const p of ["agent/extensions/lib/analytics.ts", "agent/skills/finance/fundamental-analysis/SKILL.md", "agent/agents/worker.md"])
+    for (const p of ["agent/extensions/lib/analytics.ts", "agent/skills/fundamental-analysis/SKILL.md", "agent/agents/worker.md"])
       expect(isFrozenPath(p)).toBe(false);
   });
 
@@ -493,7 +493,7 @@ describe("isSnapshotPath and the snapshot lists", () => {
   });
 
   test("isSnapshotPath keeps the harness surface and drops machine state and frozen paths", () => {
-    for (const p of ["agents/worker.md", "skills/finance/fundamental-analysis/SKILL.md", "extensions/lib/analytics.ts", "settings.json"]) expect(isSnapshotPath(p)).toBe(true);
+    for (const p of ["agents/worker.md", "skills/fundamental-analysis/SKILL.md", "extensions/lib/analytics.ts", "settings.json"]) expect(isSnapshotPath(p)).toBe(true);
     for (const p of ["sessions/proj-a/s.jsonl", "analytics/meta-harness/loop_state.json", "subagent-runs/sub-1/exit", ".env", "crashes.json",
                      "extensions/lib/harness-loop.ts", "extensions/lib/analytics-gate.ts"]) expect(isSnapshotPath(p)).toBe(false);
   });

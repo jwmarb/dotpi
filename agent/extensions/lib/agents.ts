@@ -199,7 +199,7 @@ export async function discoverAgentsIn(
 /**
  * Scans every skill's `agents/` directory for agent definitions, across one
  * skills library or an ordered list of them, wherever a skill sits in its
- * category tree.
+ * tree below its root.
  *
  * Skills may ship their own subagents beside the skill that drives them — a
  * journal-writing agent belongs with the journal skill, not in the global
@@ -219,7 +219,7 @@ export async function discoverAgentsIn(
  *                    same-named profile skill — `agents/` included.
  * @param only - When given, restrict discovery to these skill directory names
  *               (the loaded set) — matched on the skill's own directory name,
- *               not its category path. Omit to scan every skill.
+ *               not a parent path. Omit to scan every skill.
  * @param projectDir - The project `.pi` dir, when the list carries a project
  *                    layer: an agent whose skill dir is at or under it is
  *                    tagged `origin: "project"`, the rest `"profile"`. Omit
@@ -232,13 +232,13 @@ export async function discoverSkillAgents(
   projectDir?: string,
 ): Promise<AgentInfo[]> {
   const dirs = Array.isArray(skillsDirs) ? skillsDirs : [skillsDirs];
-  // Locating skills belongs to `skill-tree.ts`: skills are nested under a
-  // category, and the one-level readdir this used to do returned no agents at
+  // Locating skills belongs to `skill-tree.ts`: skills may nest below a
+  // root, and the one-level readdir this used to do returned no agents at
   // all once a skill moved — with no error, so the agents just vanished.
   let skills = await findSkillsIn(dirs);
   if (only) {
     // Filter on the skill directory name, not the path, so `skills:
-    // technical-analysis` keeps working regardless of which category files it.
+    // technical-analysis` keeps working regardless of where it sits below the root.
     const allowed = new Set(only);
     skills = skills.filter((s) => allowed.has(s.dir));
   }

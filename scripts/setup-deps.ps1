@@ -8,7 +8,7 @@
 #     (typescript + @types/node for the typecheck scope) since MCP moved to pi's
 #     built-in extension -- every extension LOADS without this script. It is
 #     still run automatically so `tsc -p` works in a fresh clone.
-#   - a skill (`agent\skills\<category>\<name>\`), where the dependency is what
+#   - a skill (`agent\skills\<name>\`), where the dependency is what
 #     the skill's own tool imports at run time, so a missing tree is a skill that
 #     fails when invoked rather than one that merely cannot be type-checked.
 #
@@ -51,7 +51,7 @@ if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
 # without this script having to restate either exclusion. The Get-ChildItem
 # fallback keeps a non-git export working, and prunes the same two shapes.
 $manifests = @()
-$gitList = & git ls-files -- 'agent/extensions/*/package.json' 'agent/skills/*/package.json' 'agent/skills/*/*/package.json' 2>$null
+$gitList = & git ls-files -- 'agent/extensions/*/package.json' 'agent/skills/*/package.json' 2>$null
 if ($gitList) {
     $manifests = @($gitList | ForEach-Object { Join-Path $root $_ })
 } else {

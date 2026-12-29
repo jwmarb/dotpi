@@ -9,13 +9,13 @@
 #     (typescript + @types/node for the typecheck scope) since MCP moved to pi's
 #     built-in extension -- every extension LOADS without this script. It is
 #     still run automatically so `tsc -p` works in a fresh clone.
-#   - a skill (`agent/skills/<category>/<name>/`), where the dependency is what
+#   - a skill (`agent/skills/<name>/`), where the dependency is what
 #     the skill's own tool imports at run time, so a missing tree is a skill that
 #     fails when invoked rather than one that merely cannot be type-checked.
 #
 # Both roots are scanned because the interface this script advertises is "install
 # every dependency set this repo declares", and a glob naming only one of them
-# made that false silently: `git mv`-ing the create-readme skill into a category
+# made that false silently: `git mv`-ing the create-readme skill under the old categorized layout
 # left its 232 MB tree orphaned at the old path, and `check_mermaid.mjs` failed
 # with `Cannot find package 'jsdom'` while this script reported success.
 #
@@ -67,7 +67,7 @@ found=0
 # own manifests are not ours to install) and every generated node_modules tree,
 # without this script having to restate either exclusion. The fallback keeps a
 # non-git export working, and prunes the same two shapes by hand.
-if manifests=$(git ls-files -- 'agent/extensions/*/package.json' 'agent/skills/*/package.json' 'agent/skills/*/*/package.json' 2>/dev/null) && [ -n "$manifests" ]; then
+if manifests=$(git ls-files -- 'agent/extensions/*/package.json' 'agent/skills/*/package.json' 2>/dev/null) && [ -n "$manifests" ]; then
 	:
 else
 	manifests=$(find agent/extensions agent/skills -name package.json \

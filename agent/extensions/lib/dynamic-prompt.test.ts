@@ -1154,33 +1154,30 @@ describe("the retired plan tool leaves no trace", () => {
 describe("the skill catalogue", () => {
   const lib = "/home/u/.pi/agent/skills";
 
-  test("groups library skills by their path category, one line each", () => {
+  test("lists library skills flat, one line each, sorted by name", () => {
     const p = build({
       skillInventory: [
         {
           name: "rust-style",
           description: "Idiomatic Rust",
-          filePath: `${lib}/language-style/rust-style/SKILL.md`,
-          pathCategory: "language-style",
+          filePath: `${lib}/rust-style/SKILL.md`,
         },
         {
           name: "cpp-style",
           description: "Idiomatic C++",
-          filePath: `${lib}/language-style/cpp-style/SKILL.md`,
-          pathCategory: "language-style",
+          filePath: `${lib}/cpp-style/SKILL.md`,
         },
       ],
       skillsLibrary: lib,
     });
-    expect(p).toContain("**language-style**");
     expect(p).toContain("- **cpp-style** — Idiomatic C++");
     expect(p).toContain("- **rust-style** — Idiomatic Rust");
-    // Names sort alphabetically within a category (`groupByCategory`), not in
-    // discovery order, so the prompt is byte-stable across runs — asserted here
-    // against insertion order deliberately, which was the reverse.
+    // Names sort alphabetically, not in discovery order, so the prompt is
+    // byte-stable across runs — asserted here against insertion order
+    // deliberately, which was the reverse.
     expect(p.indexOf("cpp-style")).toBeLessThan(p.indexOf("rust-style"));
     // A library skill's path is implied by the root, so it must not be repeated.
-    expect(p).not.toContain(`${lib}/language-style/rust-style/SKILL.md`);
+    expect(p).not.toContain(`${lib}/rust-style/SKILL.md`);
   });
 
   test("carries every skill's description, which is the whole routing signal", () => {
@@ -1192,8 +1189,7 @@ describe("the skill catalogue", () => {
         {
           name: "wayfinder",
           description: "Find your way around an unfamiliar repo",
-          filePath: `${lib}/planning-and-tickets/wayfinder/SKILL.md`,
-          pathCategory: "planning-and-tickets",
+          filePath: `${lib}/wayfinder/SKILL.md`,
         },
       ],
       skillsLibrary: lib,
@@ -1209,8 +1205,7 @@ describe("the skill catalogue", () => {
         {
           name: "mute",
           description: "   ",
-          filePath: `${lib}/other/mute/SKILL.md`,
-          pathCategory: "other",
+          filePath: `${lib}/mute/SKILL.md`,
         },
       ],
       skillsLibrary: lib,
@@ -1226,8 +1221,7 @@ describe("the skill catalogue", () => {
         {
           name: "rust-style",
           description: "d",
-          filePath: `${lib}/language-style/rust-style/SKILL.md`,
-          pathCategory: "language-style",
+          filePath: `${lib}/rust-style/SKILL.md`,
         },
       ],
       skillsLibrary: lib,
@@ -1264,41 +1258,17 @@ describe("the skill catalogue", () => {
     expect(p).toContain(`- **solo** (\`${odd}\`) — d`);
   });
 
-  test("falls back to the uncategorized bucket rather than dropping a skill", () => {
+  test("an unrooted skill renders with its inline full path and no catch-all heading", () => {
     const p = build({
       skillInventory: [
         { name: "mystery", description: "d", filePath: "/x/mystery/SKILL.md" },
       ],
       skillsLibrary: lib,
     });
-    expect(p).toContain("**other**");
-    expect(p).toContain("mystery");
+    expect(p).toContain("- **mystery** (`/x/mystery/SKILL.md`) — d");
+    expect(p).not.toContain("**other**");
   });
 
-  test("orders categories by CATEGORY_ORDER, not alphabetically", () => {
-    // language-style sorts after architecture-and-design alphabetically but
-    // comes first by design; the ordering carries meaning.
-    const p = build({
-      skillInventory: [
-        {
-          name: "brainstorm-x",
-          description: "d",
-          filePath: `${lib}/architecture-and-design/brainstorm-x/SKILL.md`,
-          pathCategory: "architecture-and-design",
-        },
-        {
-          name: "rust-style",
-          description: "d",
-          filePath: `${lib}/language-style/rust-style/SKILL.md`,
-          pathCategory: "language-style",
-        },
-      ],
-      skillsLibrary: lib,
-    });
-    expect(p.indexOf("**language-style**")).toBeLessThan(
-      p.indexOf("**architecture-and-design**"),
-    );
-  });
   // pi's `disable-model-invocation` frontmatter flag: such a skill is reachable
   // through `/skill:name` only, so advertising it spends tokens on an invitation
   // to refuse. pi's own formatter hides them the same way.
@@ -1308,14 +1278,12 @@ describe("the skill catalogue", () => {
         {
           name: "rust-style",
           description: "Idiomatic Rust",
-          filePath: `${lib}/language-style/rust-style/SKILL.md`,
-          pathCategory: "language-style",
+          filePath: `${lib}/rust-style/SKILL.md`,
         },
         {
           name: "auto-update",
           description: "Refreshes the fleet on startup",
-          filePath: `${lib}/local/auto-update/SKILL.md`,
-          pathCategory: "local",
+          filePath: `${lib}/auto-update/SKILL.md`,
           disableModelInvocation: true,
         },
       ],
@@ -1334,8 +1302,7 @@ describe("the skill catalogue", () => {
         {
           name: "auto-update",
           description: "d",
-          filePath: `${lib}/local/auto-update/SKILL.md`,
-          pathCategory: "local",
+          filePath: `${lib}/auto-update/SKILL.md`,
           disableModelInvocation: true,
         },
       ],
@@ -1365,7 +1332,7 @@ describe("the MCP servers section", () => {
         {
           name: "rust-style",
           description: "d",
-          filePath: "/home/u/.pi/agent/skills/language-style/rust-style/SKILL.md",
+          filePath: "/home/u/.pi/agent/skills/rust-style/SKILL.md",
         },
       ],
       contextInventory: [{ path: "/work/repo/AGENTS.md" }],
@@ -1561,8 +1528,7 @@ describe("section ordering", () => {
         {
           name: "rust-style",
           description: "d",
-          filePath: `${lib}/language-style/rust-style/SKILL.md`,
-          pathCategory: "language-style",
+          filePath: `${lib}/rust-style/SKILL.md`,
         },
       ],
       contextInventory: [{ path: "/work/repo/AGENTS.md" }],
@@ -1696,7 +1662,7 @@ describe("promptInputs", () => {
         cwd: "/w",
         selectedTools: ["read", "kanban"],
         toolSnippets: { read: "read a file", kanban: "the board" },
-        skills: [{ name: "triage", description: "d", filePath: `${LIB}/review/triage/SKILL.md` }],
+        skills: [{ name: "triage", description: "d", filePath: `${LIB}/triage/SKILL.md` }],
         contextFiles: [{ path: "/w/AGENTS.md", content: "body" }],
         promptGuidelines: ["Be brief.", "  "],
       },
@@ -1707,8 +1673,7 @@ describe("promptInputs", () => {
       {
         name: "triage",
         description: "d",
-        filePath: `${LIB}/review/triage/SKILL.md`,
-        pathCategory: "review",
+        filePath: `${LIB}/triage/SKILL.md`,
       },
     ]);
     expect(out.buildOptions.contextInventory).toEqual([{ path: "/w/AGENTS.md" }]);

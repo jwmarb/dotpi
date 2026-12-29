@@ -119,7 +119,7 @@ Per-file task (self-contained — the child sees nothing else):
 Remove AI slop from: {file_path}
 
 First read the remove-ai-slop skill (`read_skill`, name `remove-ai-slop`; it lives at
-agent/skills/review-and-verification/remove-ai-slop/SKILL.md in the agent dir).
+agent/skills/remove-ai-slop/SKILL.md in the agent dir).
 
 Run its Phase 3 deletion ladder on this file (delete entirely / reuse / platform-stdlib / simplify in place); only code that must exist proceeds to smell removal.
 

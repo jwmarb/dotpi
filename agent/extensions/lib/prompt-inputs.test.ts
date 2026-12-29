@@ -21,13 +21,11 @@ import { join, resolve } from "node:path";
 import { derivePromptInputs, type DeriveInputsOptions } from "./prompt-inputs.js";
 
 /**
- * Fixture roots, spelled the way the derivation sees them: `isUnder`
- * honors the platform separator (`root + sep`), and a POSIX-only
+ * Fixture root, spelled the way the derivation sees it: a POSIX-only
  * "/home/u/..." root never matches a `join`-built path on Windows. Every
- * fixture path is built with `join` from these same constants.
+ * fixture path is built with `join` from this same constant.
  */
 const LIB = resolve("/home/u/.pi/agent/skills");
-const PROJ = resolve("/proj/.pi/skills");
 
 /** A minimal call; each test overrides only what it is about. */
 function inputs(overrides: Partial<DeriveInputsOptions> = {}) {
@@ -38,7 +36,6 @@ function inputs(overrides: Partial<DeriveInputsOptions> = {}) {
     lineage: [],
     owners: new Map(),
     isActive: () => false,
-    skillsLibrary: LIB,
     ...overrides,
   });
 }
@@ -144,100 +141,33 @@ describe("derivePromptInputs", () => {
     for (const f of out.contextInventory) expect(Object.keys(f)).toEqual(["path"]);
   });
 
-  test("skills carry their path category", () => {
+  test("skills carry only name, description, filePath and disableModelInvocation", () => {
+    // `toStrictEqual` pins the exact key set, and the flag is still carried.
     const out = inputs({
       skills: [
-        { name: "triage", description: "d", filePath: join(LIB, "review-and-verification", "triage", "SKILL.md") },
-      ],
-    });
-    expect(out.skillInventory).toEqual([
-      {
-        name: "triage",
-        description: "d",
-        filePath: join(LIB, "review-and-verification", "triage", "SKILL.md"),
-        pathCategory: "review-and-verification",
-      },
-    ]);
-  });
-
-  // The four-field `toEqual` above cannot see this field: `toEqual` ignores
-  // undefined-valued keys, so a derivation that dropped it entirely would still
-  // pass it. `toStrictEqual` is what pins the copy.
-  test("the disableModelInvocation flag is carried through", () => {
-    const out = inputs({
-      skills: [
-        { name: "plain", description: "d", filePath: join(LIB, "review", "plain", "SKILL.md") },
+        { name: "plain", description: "d", filePath: join(LIB, "plain", "SKILL.md") },
         {
           name: "hidden",
           description: "d",
-          filePath: join(LIB, "review", "hidden", "SKILL.md"),
+          filePath: join(LIB, "hidden", "SKILL.md"),
           disableModelInvocation: true,
         },
       ],
     });
-    expect(out.skillInventory[1]).toStrictEqual({
-      name: "hidden",
-      description: "d",
-      filePath: join(LIB, "review", "hidden", "SKILL.md"),
-      disableModelInvocation: true,
-      pathCategory: "review",
-    });
-    // A skill without the flag stays undefined, not false: the renderer's test is
-    // `!== true`, and a derivation that invented `false` would read as a value.
+    expect(out.skillInventory).toStrictEqual([
+      {
+        name: "plain",
+        description: "d",
+        filePath: join(LIB, "plain", "SKILL.md"),
+        disableModelInvocation: undefined,
+      },
+      {
+        name: "hidden",
+        description: "d",
+        filePath: join(LIB, "hidden", "SKILL.md"),
+        disableModelInvocation: true,
+      },
+    ]);
     expect(out.skillInventory[0].disableModelInvocation).toBeUndefined();
-  });
-
-  test("an explicit pathCategory is kept; a skill outside the library gets undefined", () => {
-    // A caller that already resolved each category passes it through, and a
-    // path resolved against another root must not be re-derived against this
-    // process's library.
-    const out = inputs({
-      skills: [
-        { name: "demo", description: "d", filePath: "/elsewhere/demo/SKILL.md", pathCategory: "local" },
-        { name: "pkg", description: "d", filePath: "/home/u/.pi/other/pkg/SKILL.md" },
-      ],
-    });
-    expect(out.skillInventory.map((s) => s.pathCategory)).toEqual(["local", undefined]);
-  });
-
-  // A skill is categorized against the FIRST root its path lies under, not
-  // the last or the process's own library: a project skill under the project
-  // root keeps its project category, a profile skill keeps its profile
-  // category, and a skill under no root stays uncategorized.
-  test("an ordered root set categorizes each skill under its own root", () => {
-    const out = inputs({
-      skillsLibrary: [PROJ, LIB],
-      skills: [
-        { name: "proj-skill", description: "d", filePath: join(PROJ, "local", "proj-skill", "SKILL.md") },
-        { name: "lib-skill", description: "d", filePath: join(LIB, "review", "lib-skill", "SKILL.md") },
-        { name: "pkg", description: "d", filePath: "/home/u/.pi/other/pkg/SKILL.md" },
-      ],
-    });
-    expect(out.skillInventory.map((s) => s.pathCategory)).toEqual(["local", "review", undefined]);
-  });
-
-  // A flat project skill (`<project-skills>/<skill>/SKILL.md`) has no category
-  // in its path. Without the synthetic "project" label it would render under
-  // the "other" catch-all, the group for skills this repo does not own.
-  test("a flat project skill gets the synthetic 'project' category; a flat profile skill does not", () => {
-    const out = inputs({
-      skillsLibrary: [PROJ, LIB],
-      skills: [
-        { name: "proj-skill", description: "d", filePath: join(PROJ, "proj-skill", "SKILL.md") },
-        { name: "lib-skill", description: "d", filePath: join(LIB, "review", "lib-skill", "SKILL.md") },
-        { name: "flat-lib", description: "d", filePath: join(LIB, "flat-lib", "SKILL.md") },
-      ],
-    });
-    expect(out.skillInventory.map((s) => s.pathCategory)).toEqual(["project", "review", undefined]);
-  });
-
-  test("with a single library root nothing is 'project'", () => {
-    // The profile-only shape: the one root IS the last root, so a flat skill
-    // there stays uncategorized, as before.
-    const out = inputs({
-      skillsLibrary: LIB,
-      skills: [{ name: "flat-lib", description: "d", filePath: join(LIB, "flat-lib", "SKILL.md") }],
-    });
-    expect(out.skillInventory.map((s) => s.pathCategory)).toEqual([undefined]);
   });
 });

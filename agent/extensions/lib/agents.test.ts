@@ -154,7 +154,7 @@ describe("discoverAgents", () => {
 
 /**
  * Builds a throwaway skills library shaped like the real one:
- * `<root>/<category>/<skill>/{SKILL.md,agents/<file>.md}`.
+ * `<root>/<skill>/{SKILL.md,agents/<file>.md}`.
  *
  * The `SKILL.md` is not decoration. Discovery identifies a skill by that file
  * (the same rule pi applies), so a fixture without one describes a directory
@@ -162,14 +162,13 @@ describe("discoverAgents", () => {
  * The earlier flat, SKILL.md-less fixture passed only against a reader that
  * assumed every child of the root was a skill.
  *
- * Every skill is filed under `cat-<skill>` so the category differs per skill,
- * which is what proves the identity comes from the skill directory and not from
- * its position.
+ * Every skill sits directly under the root, so the identity comes from the
+ * skill directory itself.
  */
 function skillsFixture(label: string, layout: Record<string, Record<string, string>>): string {
   const root = join(tmpdir(), `skills-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   for (const [skill, files] of Object.entries(layout)) {
-    const skillRoot = join(root, `cat-${skill}`, skill);
+    const skillRoot = join(root, skill);
     const dir = join(skillRoot, "agents");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
@@ -185,6 +184,30 @@ function skillsFixture(label: string, layout: Record<string, Record<string, stri
 
 const def = (name: string, extra = "") =>
   `---\nname: ${name}\ndescription: ${name} agent\n${extra}---\nBody for ${name}.`;
+
+/**
+ * Like `skillsFixture`, but layout keys are slash-separated paths, so a key
+ * like `"parent-research/research"` builds `<root>/parent-research/research/`
+ * (with `SKILL.md` + `agents/*.md` under that nested path). The skill's
+ * identity is its leaf directory (`research`), not the parent segment.
+ */
+function nestedSkillsFixture(label: string, layout: Record<string, Record<string, string>>): string {
+  const root = join(tmpdir(), `skills-nested-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  for (const [path, files] of Object.entries(layout)) {
+    const skillRoot = join(root, ...path.split("/"));
+    const dir = join(skillRoot, "agents");
+    mkdirSync(dir, { recursive: true });
+    const name = path.split("/").at(-1)!;
+    writeFileSync(
+      join(skillRoot, "SKILL.md"),
+      `---\nname: ${name}\ndescription: ${name} skill\n---\nBody.`,
+    );
+    for (const [file, body] of Object.entries(files)) {
+      writeFileSync(join(dir, file), body);
+    }
+  }
+  return root;
+}
 
 describe("discoverSkillAgents", () => {
   test("returns [] for a missing skills directory", async () => {
@@ -229,7 +252,7 @@ describe("discoverSkillAgents", () => {
       },
     });
     // A real skill (it has a SKILL.md) that ships no agents/ at all.
-    const plain = join(root, "cat-plain", "plain-skill");
+    const plain = join(root, "plain-skill");
     mkdirSync(plain, { recursive: true });
     writeFileSync(join(plain, "SKILL.md"), "---\nname: plain-skill\ndescription: x\n---\n");
     const agents = await discoverSkillAgents(root);
@@ -428,19 +451,31 @@ describe("delegationRoster", () => {
       "technical-analysis": { "observer.md": def("observer") },
       research: { "digger.md": def("digger") },
     });
-    // Matched on the skill's directory name, not its category path (`cat-research`).
     const roster = await delegationRoster({
       roots: { agentsDirs: [agentsDir], skillsDirs: [skillsDir] },
       lineage: [],
       activeSkills: ["technical-analysis"],
     });
     expect(roster.all.map((a) => a.name)).toEqual(["observer", "worker"]);
-    const byCategory = await delegationRoster({
-      roots: { agentsDirs: [agentsDir], skillsDirs: [skillsDir] },
-      lineage: [],
-      activeSkills: ["cat-research"],
+  });
+
+  test("activeSkills matches a nested skill by its leaf directory name, not its parent", async () => {
+    const agentsDir = agentsFixture("nested-some-skills", { "worker.md": def("worker") });
+    const skillsDir = nestedSkillsFixture("roster-nested", {
+      "parent-research/research": { "digger.md": def("digger") },
+      "technical-analysis": { "observer.md": def("observer") },
     });
-    expect(byCategory.all.map((a) => a.name)).toEqual(["worker"]);
+    const rosterFor = (activeSkills: string[]) =>
+      delegationRoster({
+        roots: { agentsDirs: [agentsDir], skillsDirs: [skillsDir] },
+        lineage: [],
+        activeSkills,
+      });
+    // The parent segment is not a skill identity: no skill is named
+    // `parent-research`, so only the global worker remains.
+    expect((await rosterFor(["parent-research"])).all.map((a) => a.name)).toEqual(["worker"]);
+    expect((await rosterFor(["research"])).all.map((a) => a.name)).toEqual(["digger", "worker"]);
+    expect((await rosterFor(["technical-analysis"])).all.map((a) => a.name)).toEqual(["observer", "worker"]);
   });
 
   test("an agent the lineage rejects is in .all but not in .spawnable", async () => {
@@ -463,7 +498,7 @@ describe("delegationRoster", () => {
 describe("delegationRoster with roots", () => {
   /**
    * A project tree the way the trust gate sees it: `<base>/.pi/agents/*.md`
-   * plus `<base>/.pi/skills/<category>/<skill>/{SKILL.md,agents/*.md}`.
+   * plus `<base>/.pi/skills/<skill>/{SKILL.md,agents/*.md}`.
    * Returns `base`, so `resourceRoots({ cwd: base })` finds its `.pi`.
    */
   function projectTree(label: string): string {
@@ -471,24 +506,24 @@ describe("delegationRoster with roots", () => {
     const projectDir = join(base, ".pi");
     mkdirSync(join(projectDir, "agents"), { recursive: true });
     writeFileSync(join(projectDir, "agents", "worker.md"), def("worker"));
-    const foo = join(projectDir, "skills", "cat-foo", "foo");
+    const foo = join(projectDir, "skills", "foo");
     mkdirSync(join(foo, "agents"), { recursive: true });
     writeFileSync(join(foo, "SKILL.md"), "---\nname: foo\ndescription: foo\n---\nBody.");
     writeFileSync(join(foo, "agents", "journal.md"), def("journal"));
     return base;
   }
 
-  /** A profile tree: `<dir>/agents/*.md` plus `<dir>/skills/<category>/<skill>/…`. */
+  /** A profile tree: `<dir>/agents/*.md` plus `<dir>/skills/<skill>/…`. */
   function profileTree(label: string): string {
     const profileDir = join(tmpdir(), `pl-prof-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     mkdirSync(join(profileDir, "agents"), { recursive: true });
     writeFileSync(join(profileDir, "agents", "worker.md"), def("worker"));
     writeFileSync(join(profileDir, "agents", "explorer.md"), def("explorer"));
-    const foo = join(profileDir, "skills", "cat-foo", "foo");
+    const foo = join(profileDir, "skills", "foo");
     mkdirSync(join(foo, "agents"), { recursive: true });
     writeFileSync(join(foo, "SKILL.md"), "---\nname: foo\ndescription: foo (profile)\n---\nBody.");
     writeFileSync(join(foo, "agents", "journal.md"), def("journal"));
-    const research = join(profileDir, "skills", "cat-research", "research");
+    const research = join(profileDir, "skills", "research");
     mkdirSync(join(research, "agents"), { recursive: true });
     writeFileSync(join(research, "SKILL.md"), "---\nname: research\ndescription: research\n---\nBody.");
     writeFileSync(join(research, "agents", "digger.md"), def("digger"));

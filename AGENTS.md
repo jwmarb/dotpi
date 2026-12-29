@@ -10,10 +10,9 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 - `agent/` — everything pi loads at runtime (extensions, agents, skills, prompts, themes, settings, machine state). Authoring grammars: `agent/AGENTS.md`
 - `agent/extensions/` — local pi extensions; **every top-level `*.ts` is auto-loaded at startup** (a subdir is entered only via its `index.ts`). Per-file inventory: `agent/extensions/AGENTS.md`. Count with `ls agent/extensions/*.ts | wc -l`. Subdir extensions with their own KB: `kanban/`, `model-fallback/`, `ralph-loop/`, `subagent-herdr/`, `pi-better-edit/`, `pi-remote/`.
 - `agent/extensions/pi-remote/` — the routed-tools extension (`bash`/`write`/`grep`/`find`/`ls` + `host` parameter) AND its `rust/` agent crate (static `x86_64-unknown-linux-musl` build; wire `AGENT_VERSION` `0.4.0` — the crate's `Cargo.toml` `version` is `0.1.0`, NOT the source of truth). Built binary lands gitignored at `bin/pi-remote-agent`, pushed to every configured host. Tier KB: `agent/extensions/pi-remote/AGENTS.md`.
+- `agent/agents/` — subagent definitions (Markdown + YAML frontmatter; grammar in `agent/AGENTS.md`). `agent/skills/` — flat skills library, `skills/<leaf>/SKILL.md`; `agent/prompts/` — prompt templates (`git-commit.md`: Conventional Commits); `agent/themes/` — `tokyo-night.json`
 
-- `agent/agents/` — subagent definitions (Markdown + YAML frontmatter; grammar in `agent/AGENTS.md`). `agent/skills/` — skills library grouped by category, `skills/<category>/<leaf>/SKILL.md`; `agent/prompts/` — prompt templates (`git-commit.md`: Conventional Commits); `agent/themes/` — `tokyo-night.json`
-
-- **Skills identity is the leaf directory name, never its category path** — that is what makes refiling a skill a pure `git mv`. Every skill sits under a category, including a gitignored personal one (`lib/skill-catalogue.test.ts` walks the **live tree** and fails on one left loose). The loaded set is what is on disk plus what `settings.json` `packages` contributes — count with `find agent/skills -name SKILL.md`; every hand-maintained total in this repo has drifted. A package skill's category lives in `extensions/lib/skill-categories.ts` because its checkout is vendored.
+- **Skills identity is the leaf directory name** — that is what makes refiling a skill a pure `git mv`. Every skill sits directly under `agent/skills/` (flat), including a gitignored personal one (`lib/skill-catalogue.test.ts` walks the **live tree** and fails on a nested skill). The loaded set is what is on disk plus what `settings.json` `packages` contributes — count with `find agent/skills -name SKILL.md`; every hand-maintained total in this repo has drifted.
 
 - `agent/settings.json` — pi config (default provider/model/thinking, retry, `extensions`, `packages` with `git:`/`npm:` refs, `modelFallback`). `agent/models.json` — provider overrides (`eagle` → `http://eagle.lan:8080/v1`, LAN-only).
 
@@ -39,7 +38,7 @@ Personal configuration repository for the `pi` coding agent — the runtime is P
 | Check for / install a pi update | `agent/extensions/auto-update/` (`/update`, `pi_update`; ≤ once per 4h) |
 | What each extension owns | `agent/extensions/AGENTS.md` |
 | Add/modify a subagent | `agent/agents/<name>.md` (grammar: `agent/AGENTS.md`) |
-| Add a skill / refiler it / categorize a package skill | `agent/skills/<category>/<name>/SKILL.md`; move the dir; `lib/skill-categories.ts` |
+| Add a skill / refiler it | `agent/skills/<name>/SKILL.md`; move the dir |
 | Find a skill wherever it sits | `agent/extensions/lib/skill-tree.ts` (the one walker) |
 | Default model / provider / thinking / retry | `agent/settings.json` (`$schema` → `schemas/pi-settings.schema.json`) |
 | Provider key, model catalog, pricing, thinking mapping | `agent/extensions/litellm.ts` + `agent/.env` |

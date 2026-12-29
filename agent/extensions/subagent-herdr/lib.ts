@@ -618,10 +618,10 @@ export function appendCardBrief(promptBody: string, card: string): string {
  * skipped: one broken skill must not cost an agent its whole catalogue.
  *
  * Locating the skills is `../lib/skill-tree.ts`'s job for the same reason: they
- * are nested under category directories, and the one-level scan this used to do
+ * may nest below a root, and the one-level scan this used to do
  * silently returned nothing for a skill that had moved. The entry's `dir` stays
  * the skill's own directory name — the identity `skills:` and
- * `skill-activation.ts` both match on — never its category path.
+ * `skill-activation.ts` both match on — never a parent path.
  *
  * This is the **fallback** path — normally a child's catalogue comes from pi's
  * own resolved skill list via {@link skillEntriesFromPi}, which also covers

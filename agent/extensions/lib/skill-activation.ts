@@ -232,8 +232,8 @@ export function parseOwnedTools(frontmatter: string): string[] {
  * tools go dark: shadowing is wholesale, by design.
  *
  * Finds skills at any depth via `skill-tree.ts`, so a skill keeps its tool
- * when it is filed under a category. The key is always the skill *directory*
- * name, never its category path, because that is what the active set holds.
+ * at any depth below a root. The key is always the skill *directory*
+ * name, never a parent path, because that is what the active set holds.
  *
  * Reads every skill's frontmatter once per process and memoizes the result
  * PER DIRECTORY: the gate runs on every `before_agent_start`, and re-reading
@@ -288,8 +288,8 @@ async function scanSkillDir(
 ): Promise<Map<string, string[]>> {
   const rf = readFile ?? ((p: string) => fsReadFile(p, "utf-8"));
 
-  // Location is `skill-tree.ts`'s job, not this module's: a skill is nested
-  // under its category, and a local `readdir` here would silently stop finding
+  // Location is `skill-tree.ts`'s job, not this module's: a skill may nest
+  // below a root, and a local `readdir` here would silently stop finding
   // `tools:` the moment one moved (verified — it returned an empty map).
   const located = await findSkills(dir, readdir);
 

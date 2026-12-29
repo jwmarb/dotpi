@@ -23,7 +23,6 @@ import { projectRoots, TrustRequiringSnapshot, type ResourceRoots } from './lib/
 import { KANBAN_TOOL, QUESTIONNAIRE_TOOL, derivePromptInputs } from './lib/prompt-inputs.js';
 import { currentEnv, envPromptSection } from './lib/remote-env.js';
 import { remoteConfig, remoteCwds } from './lib/remote-tunnel.js';
-import { groupByCategory } from './lib/skill-categories.js';
 import {
   SkillActivation,
   clearSkillToolOwnersCache,
@@ -186,7 +185,8 @@ export default function (pi: ExtensionAPI) {
       roster,
       owners,
       isActive: (d) => activation.has(d),
-      // The category lookup needs the ordered roots (project layer included when the trust rule admitted it), not this process's library alone.
+      // The ordered roots (project layer included when the trust rule admitted it);
+      // `promptInputs` derives the single `buildOptions.skillsLibrary` from them.
       skillsLibrary: roots.skillsDirs,
     });
 
@@ -274,7 +274,7 @@ export interface PromptInputsOptions {
   /** Whether a skill directory is active this session. */
   isActive: (skillDir: string) => boolean;
   /**
-   * The skills library for the CATEGORY lookup: one path, or the ordered roots
+   * The skills library: one path, or the ordered roots
    * from `project-layer.ts` (the handler passes `roots.skillsDirs`). The
    * builder field `buildOptions.skillsLibrary` stays a single path — the
    * profile's `skillsDir()` when an ordered root set is passed — because the
@@ -311,7 +311,6 @@ export function promptInputs(opts: PromptInputsOptions): PromptInputsResult {
     lineage: opts.lineage,
     owners: opts.owners,
     isActive: opts.isActive,
-    skillsLibrary: opts.skillsLibrary,
   });
 
   return {
@@ -348,8 +347,8 @@ export function promptInputs(opts: PromptInputsOptions): PromptInputsResult {
 // ---------------------------------------------------------------------------
 
 /**
- * Renders the skill catalogue as category headings with one line per skill:
- * name, path when it is not implied, and description.
+ * Renders the skill catalogue as a flat list, one line per skill, sorted
+ * alphabetically by name: name, path when it is not implied, and description.
  *
  * The description is here on purpose. An earlier format printed bare names to
  * save the tokens 52 descriptions cost on every request, and the saving was
@@ -367,16 +366,14 @@ export function promptInputs(opts: PromptInputsOptions): PromptInputsResult {
  * unusual, but a name the model cannot resolve is a skill it cannot open, and
  * silence there would be the one failure this format must not have.
  *
- * @param skills - The inventory, each with its description and the category
- * from its path if any.
+ * @param skills - The inventory, each with its description.
  * @param library - Absolute path to this repo's skills library.
  */
-function renderSkillCategories(
+function renderSkillCatalogue(
   skills: Array<{
     name: string;
     description: string;
     filePath: string;
-    pathCategory?: string;
   }>,
   library: string,
 ): string {
@@ -386,9 +383,7 @@ function renderSkillCategories(
     return s.filePath.endsWith(suffix) ? s.filePath.slice(0, -suffix.length) : undefined;
   };
 
-  const inLibrary = (s: { name: string; filePath: string; pathCategory?: string }) =>
-    s.pathCategory !== undefined &&
-    s.filePath === `${library}/${s.pathCategory}/${s.name}/SKILL.md`;
+  const inLibrary = (s: { name: string; filePath: string }) => rootOf(s) === library;
 
   // Roots worth declaring: those outside the library that more than one skill
   // shares. A one-off root costs the same either way and reads better inline.
@@ -400,22 +395,20 @@ function renderSkillCategories(
   }
   const shared = new Set([...counts.entries()].filter(([, n]) => n > 1).map(([r]) => r));
 
-  const body = groupByCategory(skills)
-    .map(({ category, skills: list }) => {
-      const lines = list.map((s) => {
-        const root = rootOf(s);
-        // The path is printed only when neither the library prose nor a
-        // declared root already implies it.
-        const where = inLibrary(s) || (root && shared.has(root)) ? '' : ` (\`${s.filePath}\`)`;
-        // An empty description would leave a dangling dash, and a skill the
-        // model cannot route to is the failure this section exists to avoid —
-        // so say that the description is missing rather than printing nothing.
-        const desc = s.description.trim() || '(no description — open it to find out)';
-        return `- **${s.name}**${where} — ${desc}`;
-      });
-      return `**${category}**\n${lines.join('\n')}`;
+  const body = [...skills]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((s) => {
+      const root = rootOf(s);
+      // The path is printed only when neither the library prose nor a
+      // declared root already implies it.
+      const where = inLibrary(s) || (root && shared.has(root)) ? '' : ` (\`${s.filePath}\`)`;
+      // An empty description would leave a dangling dash, and a skill the
+      // model cannot route to is the failure this section exists to avoid —
+      // so say that the description is missing rather than printing nothing.
+      const desc = s.description.trim() || '(no description — open it to find out)';
+      return `- **${s.name}**${where} — ${desc}`;
     })
-    .join('\n\n');
+    .join('\n');
 
   if (shared.size === 0) return body;
   // Sorted so the prompt stays byte-stable run to run.
@@ -452,16 +445,13 @@ export function buildOrchestratorPrompt(opts: {
   agentInventory: AgentInfo[];
   toolInventory: Array<{ name: string; description: string }>;
   /**
-   * Every discovered skill. `pathCategory` is set when the skill's location
-   * declares its category (a local one); package and project skills leave it
-   * undefined and are grouped by name instead. `disableModelInvocation` is
-   * pi's frontmatter flag, and the catalogue hides the skills that carry it.
+   * Every discovered skill. `disableModelInvocation` is pi's frontmatter
+   * flag, and the catalogue hides the skills that carry it.
    */
   skillInventory: Array<{
     name: string;
     description: string;
     filePath: string;
-    pathCategory?: string;
     disableModelInvocation?: boolean;
   }>;
   contextInventory: Array<{ path: string }>;
@@ -936,7 +926,7 @@ still open instead.
   // Descriptions, and the instruction to reach for them first. Both are
   // deliberate reversals of an earlier design, so the reasoning matters.
   //
-  // This section used to be two-tier — category headings with bare names — and
+  // This section used to be two-tier — headings with bare names — and
   // framed skills as purely advisory ("you decide when they apply"). That cost
   // ~4.2k tokens less per request, and what it bought was a model that mostly
   // did not open them: a bare name is a weak routing signal, and "advisory" is
@@ -977,10 +967,10 @@ To use a skill, read its \`SKILL.md\` with \`read_skill\`: the line below is a
 routing signal, the file is the method. The human can also invoke one with
 \`/skill:name\`.
 
-Most live at \`${opts.skillsLibrary}/<category>/<name>/SKILL.md\`; the ones that do
+Most live at \`${opts.skillsLibrary}/<name>/SKILL.md\`; the ones that do
 not carry their path inline below.
 
-${renderSkillCategories(catalogSkills, opts.skillsLibrary)}
+${renderSkillCatalogue(catalogSkills, opts.skillsLibrary)}
 
 **How to use this catalogue:**
 - **Check it before you plan.** For any task beyond a one-line answer, scan for a

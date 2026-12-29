@@ -4,8 +4,8 @@
  * the project layer scans through.
  *
  * Every fixture is a tmpdir tree shaped like the real library
- * (`<root>/<category>/<skill>/SKILL.md`), because a flat, SKILL.md-less
- * fixture describes a tree that is not a skills tree at all.
+ * (`<root>/<skill>/SKILL.md`), because a SKILL.md-less fixture describes a
+ * tree that is not a skills tree at all.
  *
  * Run from the repo root: `bun test agent/extensions/lib/skill-tree.test.ts`
  */
@@ -16,11 +16,11 @@ import { join, sep } from "node:path";
 
 import { findSkills, findSkillsIn, isUnder } from "./skill-tree.js";
 
-/** A throwaway skills root: `<root>/<category>/<skill>/SKILL.md`. */
+/** A throwaway skills root: `<root>/<skill>/SKILL.md`. */
 function skillRoot(label: string, skills: Record<string, string>): string {
   const root = join(tmpdir(), `skills-tree-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   for (const [skill, body] of Object.entries(skills)) {
-    const dir = join(root, `cat-${skill}`, skill);
+    const dir = join(root, skill);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), body);
   }
@@ -31,15 +31,28 @@ const skill = (name: string, tools = "") =>
   `---\nname: ${name}\ndescription: ${name} skill\n${tools}---\nBody.`;
 
 describe("findSkills", () => {
-  test("finds nested skills, keyed by directory name", async () => {
-    const root = skillRoot("nested", {
+  test("finds flat skills, keyed by directory name", async () => {
+    const root = skillRoot("flat", {
       "technical-analysis": skill("technical-analysis"),
       tdd: skill("tdd"),
     });
     const skills = await findSkills(root);
     expect(skills.map((s) => s.dir)).toEqual(["tdd", "technical-analysis"]);
-    expect(skills[1].category).toBe("cat-technical-analysis");
-    expect(skills[1].root).toBe(join(root, "cat-technical-analysis", "technical-analysis"));
+    expect(skills[1].root).toBe(join(root, "technical-analysis"));
+  });
+
+  test("still recurses into nested roots, for non-library roots like a project skills dir", async () => {
+    // The library is flat, but the walker is generic: a nested skill under
+    // another root is still found, keyed by directory name, with only
+    // dir/path/root to assert on.
+    const root = join(tmpdir(), `skills-tree-nested-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const dir = join(root, "nested", "deep", "nested-skill");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), skill("nested-skill"));
+    const skills = await findSkills(root);
+    expect(skills).toEqual([
+      { dir: "nested-skill", path: join(dir, "SKILL.md"), root: dir },
+    ]);
   });
 
   test("a missing root yields []", async () => {
@@ -63,8 +76,8 @@ describe("findSkillsIn", () => {
     const skills = await findSkillsIn([a, b]);
     expect(skills.map((s) => s.dir)).toEqual(["bar", "baz", "foo"]);
     const foo = skills.find((s) => s.dir === "foo")!;
-    expect(foo.root).toBe(join(a, "cat-foo", "foo"));
-    expect(foo.path).toBe(join(a, "cat-foo", "foo", "SKILL.md"));
+    expect(foo.root).toBe(join(a, "foo"));
+    expect(foo.path).toBe(join(a, "foo", "SKILL.md"));
   });
 
   test("keeps distinct skills from every root", async () => {
@@ -79,9 +92,6 @@ describe("findSkillsIn", () => {
     expect(skills.map((s) => s.dir)).toEqual(["alpha"]);
   });
 
-  test("an empty list yields []", async () => {
-    expect(await findSkillsIn([])).toEqual([]);
-  });
   test("an empty list yields []", async () => {
     expect(await findSkillsIn([])).toEqual([]);
   });

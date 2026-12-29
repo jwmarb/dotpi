@@ -12,7 +12,7 @@
 
 This repo is my `.pi` configuration — the home directory of the [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) coding agent, published the way others publish a dotfiles repo. It lives at `~/.pi`, the directory pi reads for its agent configuration.
 
-It owns everything I tune: local TypeScript extensions that pi auto-loads at startup, a fleet of subagent definitions, a categorized skills library (local skills plus the ones from the [superpowers](https://github.com/obra/superpowers) package), prompt templates, the tokyo-night TUI theme, the default model/provider settings, the LiteLLM provider wiring, and the MCP config. Everything a pi session *generates* — session transcripts, caches, vendored package checkouts, run directories — is gitignored, per the rule written into [.gitignore](.gitignore): if deleting it costs nothing but a re-run, it is ignored.
+It owns everything I tune: local TypeScript extensions that pi auto-loads at startup, a fleet of subagent definitions, a flat skills library (local skills plus the ones from the [superpowers](https://github.com/obra/superpowers) package), prompt templates, the tokyo-night TUI theme, the default model/provider settings, the LiteLLM provider wiring, and the MCP config. Everything a pi session *generates* — session transcripts, caches, vendored package checkouts, run directories — is gitignored, per the rule written into [.gitignore](.gitignore): if deleting it costs nothing but a re-run, it is ignored.
 
 ## Why use .pi?
 
@@ -24,7 +24,7 @@ This repo makes the whole setup versioned and portable — clone it, point `~/.p
 
 - 🧩 **Local extensions, auto-loaded:** every top-level `agent/extensions/*.ts` ships into every session — a `questionnaire` tool that asks you multiple-choice questions in the TUI, a `/sessions` browser for resuming past work, a `/diff` widget for session changes, a dynamic system prompt built from your discovered inventory, and an update check that runs at most every 4 hours.
 - 🤖 **A subagent fleet you can delegate to:** nine specialized definitions (explorer, librarian, oracle, planner, reviewer, spiker, summarizer, verifier, worker), each with its own model, fallback chain, and tool allowlist — read-only by construction where a verdict needs to be independent.
-- 🃏 **A skills library with progressive disclosure:** each skill is a `SKILL.md` entry point plus reference docs loaded on demand, filed under a category directory; the slash-only ones never fire mid-task without you. Most are maintained here; the rest come from the [superpowers](https://github.com/obra/superpowers) package, whose always-on bootstrap extension is deliberately left disabled so it does not override the orchestrator prompt.
+- 🃏 **A skills library with progressive disclosure:** each skill is a `SKILL.md` entry point plus reference docs loaded on demand, sitting directly under `agent/skills/`; the slash-only ones never fire mid-task without you. Most are maintained here; the rest come from the [superpowers](https://github.com/obra/superpowers) package, whose always-on bootstrap extension is deliberately left disabled so it does not override the orchestrator prompt.
 - 🔁 **Completion loops with verification gates:** `/ralph-loop <goal>` re-prompts the agent until it signs off with a completion tag, and `--verify` can audit that claim with a read-only oracle pass and a Dockerized runtime pass before accepting it.
 - 🧑‍🤝‍🧑 **Event-driven delegation:** the `subagent` tool spawns each child in its own herdr tab and ends the turn — the child wakes the parent with a notice when it reports, so you can message a running child mid-flight.
 - 🌐 **MCP via pi's built-in extension:** [agent/mcp.json](agent/mcp.json) holds the servers, keys stay `${VAR}` placeholders, and `/mcp` signs in, reconnects, and changes tool exposure from the TUI.
@@ -156,7 +156,7 @@ Both live in `agent/.env` (template: [agent/.env.example](agent/.env.example)), 
 | --------------------------------- | -------------------------------------------------------------------------------------- |
 | `agent/extensions/`               | Local pi extensions; every top-level `*.ts` is auto-loaded at startup (inventory: [`agent/extensions/AGENTS.md`](agent/extensions/AGENTS.md)) |
 | `agent/agents/`                   | Subagent definitions — Markdown + YAML frontmatter                                     |
-| `agent/skills/`                   | Skills library, `<category>/<skill>/SKILL.md` + reference docs                          |
+| `agent/skills/`                   | Skills library, `<skill>/SKILL.md` + reference docs                          |
 | `agent/prompts/`                  | Prompt templates (`git-commit.md`: Conventional Commits)                                |
 | `agent/themes/`                   | TUI theme (`tokyo-night.json`)                                                         |
 | `agent/settings.json`             | pi config: default provider/model/thinking level, retry policy, installed packages      |
@@ -236,7 +236,7 @@ Run pi from a checkout that carries its own `.pi/` and that tree layers over the
 <REPO_ROOT>/.pi/
 ├── settings.json   # even `{}` — makes pi ask for trust (see below)
 ├── agents/         # *.md, same frontmatter as agent/agents/; worker.md here replaces the global worker
-├── skills/         # <skill>/SKILL.md (or <category>/<skill>/SKILL.md), shadows a same-named global skill
+├── skills/         # <skill>/SKILL.md, shadows a same-named global skill
 ├── mcp.json        # pi core: project MCP servers / overrides
 └── SYSTEM.md, prompts/, themes/, extensions/   # pi core
 ```
@@ -247,7 +247,7 @@ Prefer skills nested under `.pi/agents/` (`.pi/agents/skills/<skill>/SKILL.md`)?
 
 ## Skills 🃏
 
-Every skill lives under a category directory — `agent/skills/<category>/<skill>/SKILL.md` — and the skill directory's *name* is its identity, so refiling one is a pure `git mv`. A test walks the live tree and fails if a skill is left loose at the top level. Each skill is a `SKILL.md` entry point with sibling docs (`tests.md`, `REPORT.md`, `PATTERNS.md`, …) loaded on demand — progressive disclosure. Some set `disable-model-invocation: true`: interview and workflow skills that need a human in the loop fire only from a slash command. Personal-identity skills are kept on disk and gitignored rather than placeholdered, under a category like everything else.
+Every skill lives directly under `agent/skills/<skill>/SKILL.md` — and the skill directory's *name* is its identity, so refiling one is a pure `git mv`. A test walks the live tree and fails if a skill is nested. Each skill is a `SKILL.md` entry point with sibling docs (`tests.md`, `REPORT.md`, `PATTERNS.md`, …) loaded on demand — progressive disclosure. Some set `disable-model-invocation: true`: interview and workflow skills that need a human in the loop fire only from a slash command. Personal-identity skills are kept on disk and gitignored rather than placeholdered.
 
 ```sh
 find agent/skills -name SKILL.md | wc -l                        # the local set, as it actually is
