@@ -79,7 +79,7 @@ import * as realHerdr from "./herdr.js";
 import * as realRemoteTunnel from "../lib/remote-tunnel.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
-import { formatExitSidecar, formatNotice, formatReportLine, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeRunHold, readRunRecordFromDisk, runsDir, type RunHold, type RunRecord } from "./rundir.js";
+import { encodePaneNotice, PANE_NOTICE_PREFIX, PLAN_POINTER_PREFIX, formatExitSidecar, formatNotice, formatReportLine, formatPlanPointer, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, planBodyHash, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeLiveWatchSnapshot, writeRunHold, readRunRecordFromDisk, runsDir, type PlanPointer, type RunHold, type RunRecord } from "./rundir.js";
 import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
 import * as realSessionAsync from "../lib/session-async.js";
 import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
@@ -758,6 +758,36 @@ describe("wake path (extension factory)", () => {
     getShutdownHandler()();
   });
 
+  test("a hex-encoded pane notice is handled like the plain notice and wakes with the same briefing", async () => {
+    const createExtension = await freshExtension([
+      { runId: "sub-cccc", agent: "worker", answer: "solo done", hasSession: true, hasSidecar: true },
+    ]);
+    const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+    createExtension(pi);
+    const result = getInputHandler()({
+      text: encodePaneNotice(formatNotice("sub-cccc", "worker", "done")),
+    });
+    expect(result.action).toBe("handled");
+    await advance(0);
+    expect(sent.length).toBe(1);
+    expect(sent[0].options?.deliverAs).toBe("steer");
+    expect(sent[0].text).toContain("solo done");
+    getShutdownHandler()();
+  });
+
+  test("a malformed encoded notice continues without a briefing", async () => {
+    const createExtension = await freshExtension([]);
+    const { pi, sent, getInputHandler, getShutdownHandler } = stubPi();
+    createExtension(pi);
+    const handler = getInputHandler();
+    expect(handler({ text: `${PANE_NOTICE_PREFIX}ff` }).action).toBe("continue");
+    expect(handler({ text: `${PANE_NOTICE_PREFIX}zz` }).action).toBe("continue");
+    expect(handler({ text: encodePaneNotice("hello human") }).action).toBe("continue");
+    await flushWindow();
+    expect(sent.length).toBe(0);
+    getShutdownHandler()();
+  });
+
   test(
     "a nested child's selfLabel validates a reroute marker end-to-end",
     async () => {
@@ -1369,6 +1399,165 @@ describe("wake path (extension factory)", () => {
     },
   );
 });
+
+describe("plan pointer wake", () => {
+  const PLAN_RUN = "sub-9331";
+  const PLAN_NONCE = "0123456789abcdef0123456789abcdef";
+  const plannerFixture = (agent = "planner") => [{ runId: PLAN_RUN, agent, answer: "session answer", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" }];
+  const runDirOf = (dir: string) => join(dir, "subagent-runs", PLAN_RUN);
+  const holdFor = (at: number, over: Partial<RunHold> = {}): RunHold => makeRunHold({ kind: "plan-review", createdAt: at, ownerPane: "w9:pPlanner", ownerRunId: PLAN_RUN, target: "orchestrator", targetPane: TEST_OWN_PANE, targetRunId: "", nonce: PLAN_NONCE, ...over });
+  const setup = async (opts: { at?: number; message?: string; hold?: RunHold | null; reports?: string | null; agent?: string } = {}) => {
+    const at = opts.hold ? opts.hold.createdAt : (opts.at ?? Date.now());
+    const { factory, dir } = await freshExtensionWithDir(plannerFixture(opts.agent));
+    const message = opts.message ?? "# Plan\nstep one";
+    if (opts.hold !== null) {
+      if (opts.hold) writeRunHold(runDirOf(dir), { holds: [opts.hold] });
+      else upsertRunHold(runDirOf(dir), holdFor(at));
+    }
+    if (opts.reports !== null) writeFileSync(join(runDirOf(dir), "reports.jsonl"), opts.reports ?? JSON.stringify({ at, message }) + "\n");
+    return { factory, dir, at, message };
+  };
+  const pointerText = (at: number, message: string, reroute?: PlanPointer["reroute"]): string => {
+    const pointer: PlanPointer = { runId: PLAN_RUN, nonce: PLAN_NONCE, at, hash: planBodyHash(message), ...(reroute ? { reroute } : {}) };
+    // Manual JSON: a reroute pointer exceeds the producer's 240-byte cap.
+    return encodePaneNotice(`${PLAN_POINTER_PREFIX}${JSON.stringify(pointer)}`);
+  };
+  const start = async (factory: (pi: any) => void) => { const stub = stubPi(); factory(stub.pi); return stub; };
+
+  test("plan pointer: a multi-KB plan through a valid pointer wakes with the full trimmed body, not pointer text", async () => {
+    const body = "# Large plan\n" + "step detail ".repeat(400) + "FINAL-MARKER";
+    const message = `  ${body}  `;
+    const { factory, at } = await setup({ message });
+    const stub = await start(factory);
+    expect(stub.getInputHandler()({ text: pointerText(at, message) }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(1);
+    expect(stub.sent[0].text).toContain("FINAL-MARKER");
+    expect(stub.sent[0].text).toContain("reports sent to you");
+    expect(stub.sent[0].text).not.toContain(PLAN_POINTER_PREFIX);
+    stub.getShutdownHandler()();
+  });
+
+  test("plan pointer: a producer-formatted pointer and an exact reroute wake", async () => {
+    const { factory, at, message } = await setup({});
+    const stub = await start(factory);
+    const reroute = { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" };
+    expect(stub.getInputHandler()({ text: pointerText(at, message, reroute) }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(1);
+    expect(stub.sent[0].text).toContain("step one");
+    expect(formatPlanPointer({ runId: PLAN_RUN, nonce: PLAN_NONCE, at, hash: planBodyHash(message) })).toBeDefined();
+    stub.getShutdownHandler()();
+  });
+
+  test("plan pointer: duplicate current pointers are suppressed within one factory", async () => {
+    const { factory, at, message } = await setup({});
+    const stub = await start(factory);
+    const text = pointerText(at, message);
+    expect(stub.getInputHandler()({ text }).action).toBe("handled");
+    expect(stub.getInputHandler()({ text }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(1);
+    stub.getShutdownHandler()();
+  });
+
+  test("plan pointer: stale revised holds, mismatched reports and missing holds are consumed without enqueue", async () => {
+    // Hold created before the report (stale revision).
+    const stale = await setup({ at: 1700000001000, message: "plan B" });
+    const stub1 = await start(stale.factory);
+    expect(stub1.getInputHandler()({ text: pointerText(1700000002000, "plan B") }).action).toBe("handled");
+    await flushWindow();
+    expect(stub1.sent).toHaveLength(0);
+    stub1.getShutdownHandler()();
+    // Report at a different timestamp than the pointer/hold.
+    const off = await setup({ at: 1700000001000, message: "plan C", reports: JSON.stringify({ at: 1700000001001, message: "plan C" }) + "\n" });
+    const stub2 = await start(off.factory);
+    expect(stub2.getInputHandler()({ text: pointerText(1700000001000, "plan C") }).action).toBe("handled");
+    await flushWindow();
+    expect(stub2.sent).toHaveLength(0);
+    stub2.getShutdownHandler()();
+    // No hold at all.
+    const missing = await setup({ hold: null });
+    const stub3 = await start(missing.factory);
+    expect(stub3.getInputHandler()({ text: pointerText(missing.at, missing.message) }).action).toBe("handled");
+    await flushWindow();
+    expect(stub3.sent).toHaveLength(0);
+    stub3.getShutdownHandler()();
+  });
+
+  test("plan pointer: non-planner, expired, nonce-mismatched, multiple and target-pane-mismatched holds never enqueue", async () => {
+    const cases: Array<Parameters<typeof setup>[0]> = [
+      { agent: "worker" },
+      { at: 1000, message: "old plan" },
+      { hold: holdFor(Date.now(), { nonce: "ffffffffffffffffffffffffffffffff" }) },
+      { hold: holdFor(Date.now(), { targetPane: "w9:other" }) },
+      { hold: holdFor(Date.now(), { ownerPane: "w9:pForeign" }) },
+    ];
+    for (const c of cases) {
+      const { factory, at, message } = await setup(c);
+      const stub = await start(factory);
+      expect(stub.getInputHandler()({ text: pointerText(at, message) }).action).toBe("handled");
+      await flushWindow();
+      expect(stub.sent).toHaveLength(0);
+      stub.getShutdownHandler()();
+    }
+    // Two matching holds: exactly-one fails.
+    const { factory, dir, at, message } = await setup({});
+    writeRunHold(runDirOf(dir), { holds: [holdFor(at), holdFor(at)] });
+    const stub = await start(factory);
+    expect(stub.getInputHandler()({ text: pointerText(at, message) }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(0);
+    stub.getShutdownHandler()();
+  });
+
+  test("plan pointer: missing, corrupt and hash-mismatched reports are consumed without enqueue", async () => {
+    const cases: Array<{ at?: number; reports: string | null }> = [
+      { reports: null },
+      { reports: "not json\n" },
+      { at: 1700000000123, reports: JSON.stringify({ at: 1700000000123, message: "other" }) + "\n" },
+    ];
+    for (const c of cases) {
+      const { factory, at, message } = await setup(c);
+      const stub = await start(factory);
+      expect(stub.getInputHandler()({ text: pointerText(at, message) }).action).toBe("handled");
+      await flushWindow();
+      expect(stub.sent).toHaveLength(0);
+      stub.getShutdownHandler()();
+    }
+  });
+
+  test("plan pointer: malformed outer hex continues while a bad pointer is handled, and ordinary notices are unchanged", async () => {
+    const { factory } = await setup({});
+    const stub = await start(factory);
+    expect(stub.getInputHandler()({ text: `${PANE_NOTICE_PREFIX}zz` }).action).toBe("continue");
+    expect(stub.getInputHandler()({ text: encodePaneNotice(`${PLAN_POINTER_PREFIX}{bad`) }).action).toBe("handled");
+    expect(stub.getInputHandler()({ text: formatNotice(PLAN_RUN, "planner", "report", "ordinary body") }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(1);
+    // The ordinary notice still wakes through the disk-rendered report briefing.
+    expect(stub.sent[0].text).toContain("step one");
+    stub.getShutdownHandler()();
+  });
+
+  test("plan pointer: the hook is synchronous and recreation against the same on-disk hold may wake again", async () => {
+    const { factory, dir, at, message } = await setup({});
+    const stub = await start(factory);
+    const result = stub.getInputHandler()({ text: pointerText(at, message) });
+    expect(result).not.toBeInstanceOf(Promise);
+    expect(result.action).toBe("handled");
+    // A second factory created before the first flush has its own duplicate set,
+    // so the same on-disk hold may wake again.
+    const factory2 = await loadExtensionInDir(dir);
+    const stub2 = await start(factory2);
+    expect(stub2.getInputHandler()({ text: pointerText(at, message) }).action).toBe("handled");
+    await flushWindow();
+    expect(stub.sent).toHaveLength(1);
+    expect(stub2.sent).toHaveLength(1);
+    stub2.getShutdownHandler()();
+  });
+});
+
 
 describe("run ownership (cross-process sweep)", () => {
   // The registry at ~/.pi/agent/subagent-runs is global: every pi process
@@ -5943,6 +6132,8 @@ describe("run-hold parent orchestration (Task 4)", () => {
     makeRunHold({ kind: "plan-review", createdAt, ownerPane: paneId, ownerRunId: runId, target: "orchestrator", targetPane: TEST_OWN_PANE, targetRunId: "" });
   const replyWaitHold = (runId: string, paneId: string, target: RunHold["target"], targetPane: string, targetRunId: string, targetPublicKey?: string): RunHold =>
     makeRunHold({ kind: "reply-wait", createdAt: Date.now(), ownerPane: paneId, ownerRunId: runId, target, targetPane, targetRunId, nonce: makeReplyNonce(), ...(targetPublicKey !== undefined ? { targetPublicKey } : {}) });
+  const asyncWaitHold = (runId: string, paneId: string): RunHold =>
+    makeRunHold({ kind: "async-wait", createdAt: Date.now(), ownerPane: paneId, ownerRunId: runId, target: "parent", targetPane: paneId, targetRunId: runId, watchIds: ["halt-1"] });
   const expired = (hold: RunHold): RunHold => ({ ...hold, createdAt: Date.now() - 1000, timeoutAt: Date.now() });
 
   test("plan-review hold blocks clean settlement and expires as cancelled with a diagnostic", async () => {
@@ -5984,6 +6175,53 @@ describe("run-hold parent orchestration (Task 4)", () => {
     const meta = readMeta(dir, "sub-2222");
     expect(meta.status).toBe("cancelled");
     expect(String(meta.diagnostic)).toContain("reply wait timed out");
+    stub.getShutdownHandler()();
+  });
+
+  test("async-wait hold expires as cancelled with its own diagnostic", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-3333", agent: "planner", answer: "the plan", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    herdrState.probeAgent = async () => live("done");
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-3333"), { holds: [expired(asyncWaitHold("sub-3333", "w9:pPlanner"))] });
+    await livenessInterval();
+    await flushWindow();
+    const meta = readMeta(dir, "sub-3333");
+    expect(meta.status).toBe("cancelled");
+    expect(String(meta.diagnostic)).toContain("async wait timed out");
+    expect(String(meta.diagnostic)).not.toContain("reply wait timed out");
+    expect(String(meta.diagnostic)).not.toContain("plan review timed out");
+    stub.getShutdownHandler()();
+  });
+
+  test("an active async-wait hold keeps a clean planner result running through liveness", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-4444", agent: "planner", answer: "the plan", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    // `live("done")` reaches result extraction and the hold predicate:
+    // `live("idle")` would settle (or not) before `isHeld` is ever read.
+    herdrState.probeAgent = async () => live("done");
+    const stub = stubPi();
+    factory(stub.pi);
+    writeRunHold(runDirOf(dir, "sub-4444"), { holds: [asyncWaitHold("sub-4444", "w9:pPlanner")] });
+    await livenessInterval();
+    await flushWindow();
+    expect(readMeta(dir, "sub-4444").status).toBe("running");
+    stub.getShutdownHandler()();
+  });
+
+  test("unheld control: the same clean planner result completes through liveness", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-4444", agent: "planner", answer: "the plan", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    herdrState.probeAgent = async () => live("done");
+    const stub = stubPi();
+    factory(stub.pi);
+    await livenessInterval();
+    await flushWindow();
+    expect(readMeta(dir, "sub-4444").status).toBe("done");
     stub.getShutdownHandler()();
   });
 
@@ -6122,6 +6360,119 @@ describe("run-hold parent orchestration (Task 4)", () => {
       herdrState.closePane = savedClose;
       herdrState.probeAgent = savedProbe;
     }
+  });
+
+  test("approve refuses when an async-wait appears during the pane probe", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => {
+      writeRunHold(runDirOf(dir, "sub-1111"), {
+        holds: [planReviewHold("sub-1111", "w9:pPlanner"), asyncWaitHold("sub-1111", "w9:pPlanner")],
+      });
+      writeLiveWatchSnapshot(runDirOf(dir, "sub-1111"), "sub-1111", ["halt-1"]);
+      return live("idle");
+    };
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner")] });
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("async-wait");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+      expect(readMeta(dir, "sub-1111").status).toBe("running");
+      expect(closed).toEqual([]);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve allows a stale async-wait hold when live watches are empty", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => live("idle");
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner"), asyncWaitHold("sub-1111", "w9:pPlanner")] });
+      expect(writeLiveWatchSnapshot(runDirOf(dir, "sub-1111"), "sub-1111", [])).toBe(true);
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("approved");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: true, status: "done" });
+      expect(readMeta(dir, "sub-1111").status).toBe("done");
+      expect(closed).toEqual(["w9:pPlanner"]);
+      expect(existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json"))).toBe(false);
+      expect(existsSync(join(runDirOf(dir, "sub-1111"), "live-watches.json"))).toBe(false);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve allows a stale async-wait hold after a watch-set change", async () => {
+    const { factory, dir } = await freshExtensionWithDir([
+      { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+    ]);
+    const closed: string[] = [];
+    const savedClose = herdrState.closePane;
+    const savedProbe = herdrState.probeAgent;
+    herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+    herdrState.probeAgent = async () => live("idle");
+    try {
+      const stub = stubPi();
+      factory(stub.pi);
+      writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner"), asyncWaitHold("sub-1111", "w9:pPlanner")] });
+      expect(writeLiveWatchSnapshot(runDirOf(dir, "sub-1111"), "sub-1111", ["halt-2"])).toBe(true);
+      const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain("approved");
+      expect(out.details["sub-1111"]).toMatchObject({ approved: true, status: "done" });
+      expect(readMeta(dir, "sub-1111").status).toBe("done");
+      expect(closed).toEqual(["w9:pPlanner"]);
+      expect(existsSync(join(runDirOf(dir, "sub-1111"), "run-hold.json"))).toBe(false);
+      expect(existsSync(join(runDirOf(dir, "sub-1111"), "live-watches.json"))).toBe(false);
+    } finally {
+      herdrState.closePane = savedClose;
+      herdrState.probeAgent = savedProbe;
+    }
+  });
+
+  test("approve fails closed when the live watch snapshot is unavailable or malformed", async () => {
+    const runCase = async (setup: (dir: string) => void) => {
+      const { factory, dir } = await freshExtensionWithDir([
+        { runId: "sub-1111", agent: "planner", hasSession: true, hasSidecar: false, paneId: "w9:pPlanner" },
+      ]);
+      const closed: string[] = [];
+      const savedClose = herdrState.closePane;
+      const savedProbe = herdrState.probeAgent;
+      herdrState.closePane = async (paneId: string) => { closed.push(paneId); return true; };
+      herdrState.probeAgent = async () => live("idle");
+      try {
+        const stub = stubPi();
+        factory(stub.pi);
+        writeRunHold(runDirOf(dir, "sub-1111"), { holds: [planReviewHold("sub-1111", "w9:pPlanner"), asyncWaitHold("sub-1111", "w9:pPlanner")] });
+        setup(dir);
+        const out = (await stub.getTool("subagent_tasks").execute("t1", { action: "approve", ids: ["sub-1111"] }, undefined, () => {}, {})) as { content: { text: string }[]; details: Record<string, unknown> };
+        expect(out.content[0]!.text).toContain("async-wait");
+        expect(out.details["sub-1111"]).toMatchObject({ approved: false, status: "running" });
+        expect(readMeta(dir, "sub-1111").status).toBe("running");
+        expect(closed).toEqual([]);
+      } finally {
+        herdrState.closePane = savedClose;
+        herdrState.probeAgent = savedProbe;
+      }
+    };
+    await runCase(() => {});
+    await runCase((dir) => { writeFileSync(join(runDirOf(dir, "sub-1111"), "live-watches.json"), "not json"); });
   });
 
   test("approve refuses when a pending spawn appears during the pane probe", async () => {

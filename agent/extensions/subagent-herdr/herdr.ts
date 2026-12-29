@@ -198,8 +198,9 @@ export function classifyExecFailure(e: unknown): HerdrCall {
  * @param args - CLI arguments, no shell involved (tasks are long and full of
  *        quotes; a shell in the middle is a quoting accident waiting to happen).
  * @param timeoutMs - Kill the CLI process after this long (default 30 s).
+ * @param signal - Abort the CLI process when this fires (e.g. transport close).
  */
-export async function herdr(args: string[], timeoutMs = HERDR_TIMEOUT_MS): Promise<HerdrCall> {
+export async function herdr(args: string[], timeoutMs = HERDR_TIMEOUT_MS, signal?: AbortSignal): Promise<HerdrCall> {
   let stdout: string;
   let stderr: string;
   try {
@@ -207,10 +208,15 @@ export async function herdr(args: string[], timeoutMs = HERDR_TIMEOUT_MS): Promi
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       encoding: "utf-8",
+      signal,
     });
     stdout = out.stdout;
     stderr = out.stderr;
   } catch (e) {
+    if (signal?.aborted) {
+      const ex = e as { stderr?: string; stdout?: string };
+      return { ok: false, data: null, error: "aborted", stderr: ex.stderr ?? "", stdout: ex.stdout ?? "", exitOk: false };
+    }
     return classifyExecFailure(e);
   }
 

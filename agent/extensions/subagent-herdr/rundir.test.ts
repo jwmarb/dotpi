@@ -10,7 +10,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,11 @@ import {
   writeEnforcementPaused,
   resetEnforcementPausedTemp,
   REVIVAL_WINDOW_MS,
+  asyncWaitMatchesWatches,
+  liveWatchSnapshotPath,
+  readLiveWatchSnapshot,
+  removeLiveWatchSnapshot,
+  writeLiveWatchSnapshot,
   activeRunHolds,
   findActiveReplyWait,
   formatReplyKeys,
@@ -1125,6 +1130,124 @@ describe("run holds and reply directives", () => {
     removeAllRunHolds(dir);
     expect(existsSync(runHoldPath(dir))).toBe(false);
   });
+  test("async-wait round-trips with watchIds and preserves other kinds on upsert", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-async-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", ownerRunId: "sub-9331", target: "parent" as const, targetPane: "w1:pParent", targetRunId: "sub-9331" };
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "async-wait", watchIds: ["halt-1", "halt-2"] }));
+    const holds = readRunHold(dir).holds;
+    expect(holds.map((h) => h.kind).sort()).toEqual(["async-wait", "plan-review"]);
+    expect(holds.find((h) => h.kind === "async-wait")?.watchIds).toEqual(["halt-1", "halt-2"]);
+    // A same-kind async-wait replacement leaves the plan-review entry intact
+    // and replaces the owned entry exactly: new watchIds and createdAt.
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "async-wait", watchIds: ["halt-3"], createdAt: NOW + 1_000 }));
+    const replaced = readRunHold(dir).holds;
+    expect(replaced.map((h) => h.kind).sort()).toEqual(["async-wait", "plan-review"]);
+    const replacedAsync = replaced.find((h) => h.kind === "async-wait");
+    expect(replacedAsync?.watchIds).toEqual(["halt-3"]);
+    expect(replacedAsync?.createdAt).toBe(NOW + 1_000);
+    expect(replacedAsync?.ownerPane).toBe("w1:pParent");
+    expect(replacedAsync?.ownerRunId).toBe("sub-9331");
+    expect(replacedAsync?.target).toBe("parent");
+    expect(replacedAsync?.targetPane).toBe("w1:pParent");
+    expect(replacedAsync?.targetRunId).toBe("sub-9331");
+    // A foreign same-kind hold survives an owned replacement.
+    const foreign = { ...base, ownerPane: "w1:other", ownerRunId: "sub-2222", targetPane: "w1:other", targetRunId: "sub-2222" };
+    upsertRunHold(dir, makeRunHold({ ...foreign, kind: "async-wait", watchIds: ["foreign-1"], createdAt: NOW + 2_000 }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "async-wait", watchIds: ["halt-4"], createdAt: NOW + 3_000 }));
+    const afterForeign = readRunHold(dir).holds;
+    expect(afterForeign.filter((h) => h.kind === "async-wait").map((h) => [h.ownerPane, h.watchIds]).sort()).toEqual([
+      ["w1:other", ["foreign-1"]],
+      ["w1:pParent", ["halt-4"]],
+    ]);
+    expect(afterForeign.find((h) => h.kind === "plan-review")?.createdAt).toBe(NOW);
+    expect(afterForeign.find((h) => h.ownerPane === "w1:pParent" && h.kind === "async-wait")?.createdAt).toBe(NOW + 3_000);
+  });
+
+  test("async-wait normalisation clamps timeoutAt and rejects missing or malformed watchIds", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-async-bad-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", target: "parent" as const, targetPane: "w1:pParent" };
+    const clamped: RunHold = { kind: "async-wait", createdAt: NOW, timeoutAt: NOW + DEFER_MAX_MS * 10, ownerPane: "w1:pP", target: "parent", targetPane: "w1:pP", watchIds: ["halt-1"] };
+    writeRunHold(dir, { holds: [clamped] });
+    expect(readRunHold(dir).holds[0].timeoutAt).toBe(NOW + DEFER_MAX_MS);
+    expect(() => upsertRunHold(dir, { ...clamped, watchIds: undefined })).toThrow();
+    expect(() => upsertRunHold(dir, { ...clamped, watchIds: [] })).toThrow();
+    expect(() => upsertRunHold(dir, { ...clamped, watchIds: [""] })).toThrow();
+    expect(() => upsertRunHold(dir, { ...clamped, kind: "bogus" as RunHold["kind"] })).toThrow();
+  });
+
+  test("owner-only async-wait removal preserves plan-review and reply-wait holds", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-async-owner-"));
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", ownerRunId: "sub-9331", target: "parent" as const, targetPane: "w1:pParent", targetRunId: "sub-9331" };
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "plan-review" }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "reply-wait", nonce: makeReplyNonce() }));
+    upsertRunHold(dir, makeRunHold({ ...base, kind: "async-wait", watchIds: ["halt-1"] }));
+    expect(removeRunHoldOwned(dir, "async-wait", "parent", { ownerPane: "w1:other", ownerRunId: "sub-9331" })).toBe(false);
+    expect(readRunHold(dir).holds).toHaveLength(3);
+    expect(removeRunHoldOwned(dir, "async-wait", "parent", { ownerPane: "w1:pParent", ownerRunId: "sub-9331" })).toBe(true);
+    expect(readRunHold(dir).holds.map((h) => h.kind).sort()).toEqual(["plan-review", "reply-wait"]);
+  });
+
+  test("asyncWaitMatchesWatches requires exact live watchIds", () => {
+    const base = { createdAt: NOW, ownerPane: "w1:pParent", ownerRunId: "sub-9331", target: "parent" as const, targetPane: "w1:pParent", targetRunId: "sub-9331" };
+    const hold = makeRunHold({ ...base, kind: "async-wait", watchIds: ["halt-1", "halt-2"] });
+    expect(asyncWaitMatchesWatches(hold, ["halt-1", "halt-2"])).toBe(true);
+    expect(asyncWaitMatchesWatches(hold, ["halt-1", "halt-3"])).toBe(false);
+    expect(asyncWaitMatchesWatches(hold, ["halt-2", "halt-1"])).toBe(false);
+    expect(asyncWaitMatchesWatches(hold, ["halt-1"])).toBe(false);
+    expect(asyncWaitMatchesWatches({ ...hold, watchIds: undefined }, ["halt-1", "halt-2"])).toBe(false);
+    expect(asyncWaitMatchesWatches(hold, [])).toBe(false);
+    expect(asyncWaitMatchesWatches(hold, undefined)).toBe(false);
+    expect(asyncWaitMatchesWatches(makeRunHold({ ...base, kind: "plan-review" }), ["halt-1", "halt-2"])).toBe(false);
+  });
+
+  test("live watch snapshot round-trips and validates malformed state", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-live-watch-"));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    expect(liveWatchSnapshotPath(dir)).toBe(join(dir, "live-watches.json"));
+    expect(writeLiveWatchSnapshot(dir, "sub-9331", ["halt-1"])).toBe(true);
+    expect(JSON.parse(readFileSync(liveWatchSnapshotPath(dir), "utf-8"))).toEqual({ version: 1, runId: "sub-9331", watchIds: ["halt-1"] });
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toEqual(["halt-1"]);
+    expect(readLiveWatchSnapshot(dir, "sub-2222")).toBeUndefined();
+    expect(writeLiveWatchSnapshot(dir, "sub-9331", [])).toBe(true);
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toEqual([]);
+    // Malformed documents are unavailable, never empty.
+    writeFileSync(liveWatchSnapshotPath(dir), "not json");
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 2, runId: "sub-9331", watchIds: ["halt-1"] }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 1, runId: "sub-2222", watchIds: ["halt-1"] }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 1, runId: "sub-9331", watchIds: "halt-1" }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 1, runId: "sub-9331", watchIds: [""] }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 1, runId: "sub-9331", watchIds: ["halt-1", "halt-1"] }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    writeFileSync(liveWatchSnapshotPath(dir), JSON.stringify({ version: 1, runId: "sub-9331", watchIds: ["halt-1", 2] }));
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toBeUndefined();
+    // Writes validate the same schema and fail without clobbering a valid state.
+    expect(writeLiveWatchSnapshot(dir, "sub-9331", ["halt-1", "halt-1"])).toBe(false);
+    expect(writeLiveWatchSnapshot(dir, "sub-9331", [""])).toBe(false);
+    expect(writeLiveWatchSnapshot(dir, "not-a-run-id", ["halt-1"])).toBe(false);
+    expect(writeLiveWatchSnapshot(dir, "sub-9331", ["halt-1"])).toBe(true);
+    expect(readLiveWatchSnapshot(dir, "sub-9331")).toEqual(["halt-1"]);
+    // A write into a missing directory fails and leaves no snapshot.
+    const missing = join(dir, "no-such-run");
+    expect(writeLiveWatchSnapshot(missing, "sub-9331", ["halt-1"])).toBe(false);
+    expect(existsSync(liveWatchSnapshotPath(missing))).toBe(false);
+    removeLiveWatchSnapshot(dir);
+    expect(existsSync(liveWatchSnapshotPath(dir))).toBe(false);
+    // Terminal cleanup removes both artifacts.
+    const cleanup = mkdtempSync(join(tmpdir(), "rundir-live-watch-cleanup-"));
+    upsertRunHold(cleanup, makeRunHold({ createdAt: NOW, ownerPane: "w1:pParent", ownerRunId: "sub-9331", target: "parent", targetPane: "w1:pParent", targetRunId: "sub-9331", kind: "async-wait", watchIds: ["halt-1"] }));
+    expect(writeLiveWatchSnapshot(cleanup, "sub-9331", ["halt-1"])).toBe(true);
+    removeAllRunHolds(cleanup);
+    expect(existsSync(runHoldPath(cleanup))).toBe(false);
+    expect(existsSync(liveWatchSnapshotPath(cleanup))).toBe(false);
+  });
+
+
   test("processReplyKeyPair is stable within a process and rotates only when the cache is cleared", () => {
     const cache = globalThis as unknown as Record<symbol, unknown>;
     const previous = cache[PROCESS_REPLY_KEYPAIR_KEY];
@@ -1385,4 +1508,115 @@ describe("run holds and reply directives", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("removeRunHold with a targetIdentity removes only the exact target, including undefined vs empty run id", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-target-"));
+    const owner = { ownerPane: "w1:pParent", ownerRunId: "sub-9331" };
+    const mk = (targetPane: string, targetRunId?: string) =>
+      makeRunHold({
+        kind: "async-wait",
+        createdAt: NOW,
+        ownerPane: owner.ownerPane,
+        ownerRunId: owner.ownerRunId,
+        target: "parent",
+        targetPane,
+        ...(targetRunId !== undefined ? { targetRunId } : {}),
+        watchIds: ["halt-1"],
+      });
+    upsertRunHold(dir, mk("w1:one"));
+    upsertRunHold(dir, mk("w1:two", ""));
+    upsertRunHold(dir, mk("w1:two", ""));
+    upsertRunHold(dir, mk("w1:two"));
+    upsertRunHold(dir, mk("w1:two", "sub-2222"));
+    expect(readRunHold(dir).holds).toHaveLength(4);
+    // Target identity without a run id removes only the undefined-run-id hold.
+    expect(removeRunHoldOwned(dir, "async-wait", "parent", owner, { targetPane: "w1:two" })).toBe(true);
+    expect(readRunHold(dir).holds.map((h) => [h.targetPane, h.targetRunId ?? null])).toEqual([
+      ["w1:one", null],
+      ["w1:two", ""],
+      ["w1:two", "sub-2222"],
+    ]);
+    // The empty-string run id is a distinct identity from undefined.
+    expect(removeRunHold(dir, "async-wait", "parent", owner, { targetPane: "w1:one", targetRunId: "" })).toBe(false);
+    expect(removeRunHold(dir, "async-wait", "parent", owner, { targetPane: "w1:one" })).toBe(true);
+    expect(readRunHold(dir).holds.map((h) => [h.targetPane, h.targetRunId ?? null])).toEqual([["w1:two", ""], ["w1:two", "sub-2222"]]);
+    expect(existsSync(join(dir, "run-hold.json.lock"))).toBe(false);
+  });
+
+  test("a stale run-hold lock is evicted and the mutation lands; a fresh empty lock blocks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-stale-lock-"));
+    const lock = join(dir, "run-hold.json.lock");
+    writeFileSync(lock, JSON.stringify({ token: "dead-owner", pid: 999999, createdAt: NOW - 60_000 }));
+    const old = new Date(NOW - 60_000);
+    utimesSync(lock, old, old);
+    upsertRunHold(dir, makeRunHold({ kind: "plan-review", createdAt: NOW, ownerPane: "w1:pP", target: "orchestrator", targetPane: "w1:pR" }));
+    expect(readRunHold(dir).holds).toHaveLength(1);
+    expect(existsSync(lock)).toBe(false);
+    // A fresh empty lock is live, not stale: the bounded wait times out and throws.
+    writeFileSync(lock, "");
+    expect(() => writeRunHold(dir, { holds: [] })).toThrow(/lock/i);
+    expect(existsSync(lock)).toBe(true);
+    rmSync(lock, { force: true });
+  });
+
+  const CONCURRENT_HOLD_SOURCE = `
+import { readdirSync, writeFileSync } from "node:fs";
+const [runDir, rundirPath, index] = process.argv.slice(2);
+const worker = Number(index);
+const rundir = await import(rundirPath);
+const holdFor = (tag) => rundir.makeRunHold({
+  kind: "async-wait", createdAt: 1700000000000 + worker * 100 + tag,
+  ownerPane: "w1:owner-" + worker, ownerRunId: "sub-9331", target: "parent",
+  targetPane: "w1:target-" + worker, targetRunId: "sub-9331", watchIds: ["halt-" + worker + "-" + tag],
+});
+// Barrier: every worker signals, then all wait for the whole pack.
+writeFileSync(runDir + "/ready-" + worker, "");
+const wait = new Int32Array(new SharedArrayBuffer(4));
+const deadline = Date.now() + 10000;
+while (readdirSync(runDir).filter((n) => n.startsWith("ready-")).length < 6 && Date.now() < deadline) Atomics.wait(wait, 0, 0, 5);
+// Concurrent bare writes and target-specific removals of throwaway holds.
+// Concurrent bare writes and target-specific removals of throwaway holds.
+// A peer's bare write may clobber this worker's throwaway hold between its
+// upsert and removal, so retry the upsert/remove pair until it lands.
+rundir.writeRunHold(runDir, { holds: [holdFor(0)] });
+let removed = false;
+for (let attempt = 0; attempt < 50 && !removed; attempt++) {
+  rundir.upsertRunHold(runDir, holdFor(1));
+  removed = rundir.removeRunHoldOwned(runDir, "async-wait", "parent", { ownerPane: "w1:owner-" + worker, ownerRunId: "sub-9331" }, { targetPane: "w1:target-" + worker, targetRunId: "sub-9331" });
+}
+if (!removed) throw new Error("temp removal missed after retries");
+writeFileSync(runDir + "/done-" + worker, "");
+const wait2 = new Int32Array(new SharedArrayBuffer(4));
+while (readdirSync(runDir).filter((n) => n.startsWith("done-")).length < 6 && Date.now() < deadline + 10000) Atomics.wait(wait2, 0, 0, 5);
+for (let i = 2; i < 8; i++) rundir.upsertRunHold(runDir, holdFor(i));
+console.log("WORKER-OK " + worker);
+`;
+
+  test("concurrent processes upserting distinct async-wait holds all survive, with no lock or temp left", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-hold-concurrent-"));
+    const runDir = join(dir, "run");
+    mkdirSync(runDir);
+    const probe = join(dir, "worker.ts");
+    writeFileSync(probe, CONCURRENT_HOLD_SOURCE, "utf-8");
+    const rundirPath = join(dirname(fileURLToPath(import.meta.url)), "rundir.ts");
+    // Bun.spawn, not node:child_process: child-done.test.ts's mock.module for
+    // node:child_process leaks into a combined invocation and would fake these.
+    const runWorker = async (index: number): Promise<void> => {
+      const child = Bun.spawn([process.execPath, probe, runDir, rundirPath, String(index)], { stdout: "pipe", stderr: "pipe" });
+      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      if (code !== 0) throw new Error(`worker ${index} exited ${code}: ${out}${err}`);
+    };
+    try {
+      await Promise.all([0, 1, 2, 3, 4, 5].map(runWorker));
+      const holds = readRunHold(runDir).holds;
+      expect(holds).toHaveLength(6);
+      expect(holds.map((h) => h.ownerPane).sort()).toEqual([0, 1, 2, 3, 4, 5].map((i) => `w1:owner-${i}`));
+      expect(holds.every((h) => h.watchIds?.[0] === `halt-${h.ownerPane.slice("w1:owner-".length)}-7`)).toBe(true);
+      expect(JSON.parse(readFileSync(runHoldPath(runDir), "utf-8"))).toHaveProperty("holds");
+      expect(readdirSync(runDir).filter((n) => n.includes("run-hold.json") && (n.endsWith(".lock") || n.endsWith(".tmp") || n.includes(".lock.")))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });

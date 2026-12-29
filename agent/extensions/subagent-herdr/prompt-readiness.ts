@@ -7,8 +7,10 @@
  *   `pane.agent_status_changed` with `idle` is also premature.
  * - Windows readiness requires `screen_detection_skipped === true` and a
  *   non-empty `agent_session.value`, observed through `pane.updated`.
- * - Linux herdr 0.9.0 instead reports `idle` + `interactive_ready: true`
- *   without those Windows-only fields and emits `pane.agent_status_changed`.
+ * - The full `screen_detection_skipped` + non-empty `agent_session` cue is sufficient
+ *   on every platform, including Linux, even for `done` without `interactive_ready`.
+ * - Linux herdr 0.9.0 additionally accepts `idle`/`done` + `interactive_ready: true`
+ *   regardless of optional Windows-only fields and emits `pane.agent_status_changed`.
  *   The controller subscribes to that pane-scoped event and probes `agent.get`.
  *
  * Reuses local `endpoint.ts` and `herdr-socket.ts` — no
@@ -88,11 +90,11 @@ function defaultReadLockFile(path: string): string | null {
 /**
  * Pure readiness predicate over an `agent.get` reply.
  *
- * Windows accepts ONLY `result.agent.screen_detection_skipped === true` paired
- * with a non-empty `result.agent.agent_session.value`. Linux herdr 0.9.0 accepts
- * the measured `idle` + `interactive_ready: true` pair when those Windows-only
- * fields are absent. Status-only, malformed, and transport/herdr errors are not
- * ready.
+ * The full `screen_detection_skipped === true` + non-empty `agent_session.value`
+ * cue is sufficient on every platform, including Linux. Windows has no other
+ * ready cue. Linux additionally accepts the measured `idle`/`done` +
+ * `interactive_ready: true` pair independently of optional session/screen
+ * metadata. Status-only, malformed, and transport/herdr errors are not ready.
  */
 export function isAgentPromptReady(reply: SocketReply, platform: string = process.platform): boolean {
   const outer = asRecord(reply);
@@ -103,17 +105,16 @@ export function isAgentPromptReady(reply: SocketReply, platform: string = proces
   if (!agent) return false;
   if (agent.screen_detection_skipped === true) {
     const session = asRecord(agent.agent_session);
-    return session !== undefined && typeof session.value === "string" && session.value.trim().length > 0;
+    if (session !== undefined && typeof session.value === "string" && session.value.trim().length > 0) {
+      return true;
+    }
   }
   if (platform !== "linux") return false;
 
-  // Linux herdr 0.9.0 omits the Windows-only fields above and exposes the
-  // measured readiness pair instead. Do not override a contradictory payload
-  // that does carry either Windows-only field.
-  return agent.agent_status === "idle" &&
-    agent.interactive_ready === true &&
-    agent.screen_detection_skipped === undefined &&
-    agent.agent_session === undefined;
+  // Linux herdr 0.9.0 exposes managed-launch readiness independently of
+  // optional session/screen metadata. `done` is herdr's unseen-idle state.
+  return (agent.agent_status === "idle" || agent.agent_status === "done") &&
+    agent.interactive_ready === true;
 }
 
 function paneIdFromEvent(event: HerdrEvent): string | undefined {
@@ -189,7 +190,16 @@ export function createPromptReadiness(paneId: string, deps: PromptReadinessDeps 
         probeInFlight = null;
       }
     };
-    probeInFlight = runLoop();
+    // Install the latch before starting the loop so a synchronous throw cannot
+    // finish and clear it before the assignment. Settle the deferred marker
+    // only when this loop finishes, so close() can still drain it.
+    let settleProbe!: () => void;
+    const probeDone = new Promise<void>((resolve) => {
+      settleProbe = resolve;
+    });
+    probeInFlight = probeDone;
+    const loop = runLoop();
+    void loop.then(settleProbe, settleProbe);
   };
 
   const close = (): Promise<void> => {

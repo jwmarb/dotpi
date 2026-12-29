@@ -711,12 +711,19 @@ describe("extension scans stay profile-only in remote mode", () => {
 describe("subagent-herdr remote-mode scans", () => {
 	function captureFactory() {
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
-		subagentHerdrFactory({
-			on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-				handlers.set(event, handler);
-			},
-			registerTool: () => undefined,
-		} as never);
+		const savedHerdrEnv = process.env.HERDR_ENV;
+		delete process.env.HERDR_ENV;
+		try {
+			subagentHerdrFactory({
+				on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+					handlers.set(event, handler);
+				},
+				registerTool: () => undefined,
+			} as never);
+		} finally {
+			if (savedHerdrEnv === undefined) delete process.env.HERDR_ENV;
+			else process.env.HERDR_ENV = savedHerdrEnv;
+		}
 		return handlers;
 	}
 

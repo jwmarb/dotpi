@@ -94,6 +94,11 @@ import {
   exitPath,
   type EnforcementPausedEntry,
   formatExitSidecar,
+  PANE_NOTICE_PREFIX,
+  encodePaneNotice,
+  formatPlanPointer,
+  planBodyHash,
+  type PlanPointer,
   formatNotice,
   formatReportLine,
   listRunCandidates,
@@ -118,6 +123,7 @@ import {
   type RunHoldTarget,
   type ReplyDirective,
   REPLY_KEYS_ENV,
+  asyncWaitMatchesWatches,
   activeRunHolds,
   findReplyKey,
   makeReplyNonce,
@@ -127,12 +133,15 @@ import {
   verifyReplyDirectiveSignature,
   visibleTextOf,
   type RunHoldOwner,
+  type RunHoldTargetIdentity,
 } from "./rundir.js";
-import { agentDir } from "../lib/layout.js";
+import { publishLiveWatchSnapshot } from "./live-watches.js";
+import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { registerEnforcementReportHook } from "../lib/enforcements.js";
-
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { pendingUntaggedWatchIds, pendingWatchIdsForSession } from "../lib/on-halt-watches.js";
+import { rootSessionIdForProcess } from "../lib/session-identity.js";
+import type { AgentBeforeSettleEvent, AgentBeforeSettleEventResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { openItems, parseTodoState, type TodoItem, type TodoState } from "../lib/todo.js";
 
@@ -227,13 +236,34 @@ export interface ChildDoneEffects {
    */
   pausedRules?: () => readonly EnforcementPausedEntry[];
 
-  /** Read this run's active holds. Absent means "no holds". */
+  /**
+   * This run's owned pending `on_halt` watch ids, read at the moment of the
+   * call. While any are pending the run is waiting on background work, not
+   * finished. Optional so callers/tests that do not know about watches
+   * behave exactly as before.
+   */
+  pendingWatches?: () => readonly string[];
+
+  /**
+   * Read this run's active holds. Absent means "no holds": the zero-watch
+   * clear is then a legacy no-op and the non-empty path trusts a successful
+   * `writeHold`. A present reader that throws is fail-closed ("retry").
+   */
   readHolds?(runDir: string): readonly RunHold[];
-  /** Upsert a hold in the run's `run-hold.json` marker. `false` on a failed write. */
+  /**
+   * Upsert a hold in the run's `run-hold.json` marker. `false` on a failed
+   * write. Absent with real pending watches is fail-closed ("retry");
+   * a present writer that returns `false` or throws is likewise a retry.
+   */
   writeHold?(runDir: string, hold: RunHold): boolean;
-  /** Clear only holds of `kind` (and `target` when given), preserving other kinds. */
-  /** Clear only holds of `kind` (and `target` when given), preserving other kinds. `owner` restricts removal to that pane/run-id pair. */
-  clearHold?(runDir: string, kind: RunHoldKind, target: RunHoldTarget, owner?: RunHoldOwner): boolean;
+  /**
+   * Clear only holds of `kind` (and `target` when given), preserving other
+   * kinds. `owner` restricts removal to that pane/run-id pair. Absent fails
+   * open on the zero-watch clear (there is no clear effect to prove); a
+   * present clearer that returns `false` or throws is a retry, even if a
+   * later read looks clear.
+   */
+  clearHold?(runDir: string, kind: RunHoldKind, target: RunHoldTarget, owner?: RunHoldOwner, targetIdentity?: RunHoldTargetIdentity): boolean;
 }
 
 /** Outcome of the `complete` operation. */
@@ -264,6 +294,17 @@ export interface NoticeHop {
   pane: string;
   /** The notice text the hop receives (the parent's hop is the bare notice). */
   notice: string;
+  /**
+   * True only for a hop proven to be the root orchestrator. A root hop whose
+   * `agent prompt` reports `agent_not_found` or `agent_not_ready` may fall back
+   * to a bounded `pane run` carrying an inert hex-encoded notice — never for a
+   * child hop.
+   */
+  allowPaneFallback?: boolean;
+  /** Plan-review hop: when the full notice overflows the encoded budget, a disk-backed pointer may be used instead. */
+  planReview?: boolean;
+  /** Disk-backed pointer for {@link planReview} hops, aligned to the hold and the report it points at. */
+  planPointer?: PlanPointer;
 }
 
 /** The full delivery route for one notice. */
@@ -274,6 +315,12 @@ export interface NoticeRoute {
   notice: string;
   /** The ancestor hops, nearest first; empty when the parent is alive. */
   fallbacks: NoticeHop[];
+  /** True only when hop 0 itself is proven to be the root orchestrator. */
+  allowPaneFallback?: boolean;
+  /** Plan-review route: when the full notice overflows the encoded budget, a disk-backed pointer may be used instead. */
+  planReview?: boolean;
+  /** Disk-backed pointer for {@link planReview} routes, aligned to the hold and the report it points at. */
+  planPointer?: PlanPointer;
 }
 
 /**
@@ -312,9 +359,15 @@ export function noticeRoute(
             parentRunId: head.runId,
             deliveredTo: ancestorLabel(entry),
           }),
+          ...(entry.runId === "" && entry.agent === "" ? { allowPaneFallback: true } : {}),
         }))
       : [];
-  return { pane: parentPane, notice, fallbacks };
+  return {
+    pane: parentPane,
+    notice,
+    fallbacks,
+    ...(head && head.pane === parentPane && head.runId === "" && head.agent === "" ? { allowPaneFallback: true } : {}),
+  };
 }
 
 /**
@@ -340,13 +393,17 @@ export function rootNoticeRoute(
   const notice = formatNotice(runId, agent, kind, message);
   const chain = parseAncestry(env[ANCESTRY_ENV]);
   const head = chain[0];
+  if (head && head.pane === parentPane && head.runId === "" && head.agent === "") {
+    // The verified parent head IS the root orchestrator.
+    return { pane: parentPane, notice, fallbacks: [], allowPaneFallback: true };
+  }
   if (head && head.pane === parentPane && head.runId !== "") {
     const above = chain.slice(1);
     // The root orchestrator is the outermost entry; walk from the far end.
     for (let i = above.length - 1; i >= 0; i--) {
       const entry = above[i];
       if (entry.runId === "" && entry.agent === "") {
-        return { pane: entry.pane, notice, fallbacks: [] };
+        return { pane: entry.pane, notice, fallbacks: [], allowPaneFallback: true };
       }
     }
   }
@@ -356,36 +413,155 @@ export function rootNoticeRoute(
 /**
  * The detached POSIX-sh walk that delivers a notice down its route.
  *
- * Positional args are `pane, notice` pairs, parent first. Each hop asks
+ * Positional args are `pane, notice, kind` triples, parent first, where `kind`
+ * is `root` only for a hop proven to be the root orchestrator. A root hop
+ * carries a fourth positional arg, {@link encodePaneNotice}'s inert
+ * hex-encoded envelope of the same notice; child hops carry no fourth arg,
+ * so a child hop is still consumed with `shift 3`. A root hop whose prompt
+ * reports `agent_not_found` or `agent_not_ready` falls back to a bounded
+ * carrying only that encoded payload: the hex contains no shell
+ * metacharacters and no notice grammar, so it is inert text in the pane,
+ * and the parent decodes it through `parseNotice`. Child hops never fall
+ * back. Every fallback attempt is bounded by `FALLBACK_BOUND` (GNU `timeout
+ * -k 5`), independently of the prompt probe's `PROBE_BOUND`; any nonzero
+ * result — `pane_not_found`, timeout, or CLI usage
+ * error — exits `1`. The fallback still races the occupant: `pane run`
+ * types into whatever shell now occupies the pane, so a pane whose agent
+ * died and was replaced between the prompt and the fallback can still
+ * receive the encoded payload.
+ *
  * herdr for the prompt; the prompt's own refusal is the liveness probe —
  * no separate `paneExists` call, because a probe-then-send pair is two round
- * trips with a race between them, and the walk must finish inside the
- * child's synchronous close/shutdown window (Assumption 2). A hop that is
- * gone (herdr's measured not-found code, `agent_not_found` — see `herdr.ts`
- * behaviour 8) is skipped; the first accepting hop ends the walk; any other
- * refusal (timeout, crash, any other code) stops it — an uncertain probe
- * says nothing about the parent, and a notice is worth losing to a live pane
- * that merely hiccuped (Assumption 3).
+ * child's synchronous close/shutdown window (Assumption 2). The walk's refusal
+ * semantics:
+ * - A hop that is gone (herdr's measured not-found code, `agent_not_found` —
+ *   see `herdr.ts` behaviour 8) is skipped; the first accepting hop ends the
+ *   walk.
+ * - `agent_not_ready` (herdr 0.9.5: the pane's foreground runtime no longer
+ *   matches the registered agent — measured live on the ssh-backed root pane,
+ *   where `pane process-info` still shows the pi-bolt group leader) is retried
+ *   twice with a one-second delay between attempts
+ *   (`PI_SUBAGENT_WALK_RETRY_DELAY` overrides the delay, validated to 0–30 s).
+ *   When the retries are
+ *   exhausted a root hop takes the occupant-checked pane run fallback above; a
+ *   child hop stops the walk. An uncertain probe says nothing about the
+ *   parent, and a notice is worth losing to a live pane that merely hiccuped
+ *   (Assumption 3).
+ * - Any other refusal (timeout, crash, any other code) stops the walk.
  *
  * Every probe in the walk is bounded, because the walk was the repo's only
  * unbounded *multi-hop* herdr call: a hung herdr CLI at hop 0 means the reroute
  * never happens — dead in its own target scenario — and the detached, unref'd
  * `sh` leaks with no parent left to reap it. (The one-level delivery — a child
  * with no ancestry — is a separate single unbounded call, pre-existing and out
- * of scope here.) The bound is `timeout(1)` at 30 s, the same patience
- * the repo gives any single herdr CLI round trip (`HERDR_TIMEOUT_MS` in
- * `herdr.ts`). herdr's own `--timeout` cannot carry it: measured on 0.9.0,
+ * of scope here.) The prompt probe uses any available `timeout(1)` at 30 s —
+ * GNU `timeout` additionally carries `-k 5`, so a TERM-ignoring child cannot
+ * outlive the bound; a non-GNU timeout is best-effort only. That is the same
+ * patience the repo gives any single herdr CLI round trip (`HERDR_TIMEOUT_MS`
+ * in `herdr.ts`). herdr's own `--timeout` cannot carry it: measured on 0.9.0,
  * `agent prompt --timeout <MS>` refuses without `--wait` ("--timeout requires
  * --wait", exit 2 — herdr.ts behaviour 9), and the walk's probe is the
- * non-wait form. When `timeout(1)` is absent the probe runs unbounded (the
- * pre-bound behaviour); the refusal semantics are unchanged either way, a
- * killed probe yields no `agent_not_found`, so it stops the walk like any
- * other reachability failure.
+ * non-wait form. With no `timeout(1)` at all the prompt probe runs unbounded
+ * (the pre-bound behaviour); a killed or silent probe yields no error document,
+ * so it stops the walk like any other reachability failure. The root pane-run
+ * fallback never relies on that best-effort bound: it requires a GNU timeout
+ *   with `-k 5` and `jq`, and fails closed otherwise. An invalid
+ *   `PI_SUBAGENT_WALK_TIMEOUT` keeps the probe at the 30 s default and disables
+ *   only the fallback.
  */
-export const NOTICE_WALK_SCRIPT = `if command -v timeout >/dev/null 2>&1; then BOUND="timeout 30"; else BOUND=""; fi
-while [ "$#" -ge 2 ]; do
-  err=$( { $BOUND herdr agent prompt "$1" "$2"; } 2>&1 ) && exit 0
-  case "$err" in *'"code":"agent_not_found"'*) shift 2 ;; *) exit 1 ;; esac
+export const NOTICE_WALK_SCRIPT = `PROBE_BOUND=""
+FALLBACK_BOUND=""
+RETRY_DELAY=1
+case "\${PI_SUBAGENT_WALK_RETRY_DELAY:-}" in
+  *[!0-9]*|"") ;;
+  *) RETRY_DELAY="\${PI_SUBAGENT_WALK_RETRY_DELAY}" ;;
+esac
+# Normalize zero padding without arithmetic on untrusted text: strip leading
+# zeros one at a time, keeping a single "0".
+while [ "\${RETRY_DELAY#0}" != "$RETRY_DELAY" ] && [ "\${#RETRY_DELAY}" -gt 1 ]; do
+  RETRY_DELAY=\${RETRY_DELAY#0}
+done
+case "$RETRY_DELAY" in
+  3[1-9]|[4-9][0-9]|???*) RETRY_DELAY=30 ;;
+esac
+# An invalid walk timeout keeps the probe at the 30 s default and disables only
+# the fallback; an unset or empty value means the 30 s default for both.
+PROBE_TIMEOUT=30
+FALLBACK_TIMEOUT=
+case "\${PI_SUBAGENT_WALK_TIMEOUT:-30}" in
+  *[!0-9]*) ;;
+  0*) ;;
+  *) PROBE_TIMEOUT="\${PI_SUBAGENT_WALK_TIMEOUT:-30}"; FALLBACK_TIMEOUT="$PROBE_TIMEOUT" ;;
+esac
+if command -v timeout >/dev/null 2>&1; then
+  timeout_version=$(timeout --version 2>/dev/null)
+  case "$timeout_version" in
+    *"GNU coreutils"*)
+      PROBE_BOUND="timeout -k 5 $PROBE_TIMEOUT"
+      if [ -n "$FALLBACK_TIMEOUT" ]; then
+        FALLBACK_BOUND="timeout -k 5 $FALLBACK_TIMEOUT"
+      fi
+      ;;
+    *)
+      PROBE_BOUND="timeout $PROBE_TIMEOUT"
+      ;;
+  esac
+fi
+while [ "$#" -ge 3 ]; do
+  tries=0
+  while :; do
+    restore_xtrace=
+    case $- in *x*) restore_xtrace=1; set +x ;; esac
+    err=$( { $PROBE_BOUND herdr agent prompt "$1" "$2"; } 2>&1 ) && exit 0
+    [ -z "$restore_xtrace" ] || set -x
+    case "$err" in
+      '{"error"'*'"code":"agent_not_found"'*| '{"id"'*'"code":"agent_not_found"'*) break ;;
+      '{"error"'*'"code":"agent_not_ready"'*| '{"id"'*'"code":"agent_not_ready"'*)
+        tries=$((tries + 1))
+        if [ "$tries" -lt 3 ]; then
+          sleep "$RETRY_DELAY" || break
+          continue
+        fi
+        break ;;
+      *) exit 1 ;;
+    esac
+  done
+  if [ "$3" = "root" ]; then
+    if [ "$#" -ge 4 ]; then
+      case "$4" in
+        "${PANE_NOTICE_PREFIX}"*)
+          payload=\${4#"${PANE_NOTICE_PREFIX}"}
+          case "$payload" in
+            *[!0-9a-f]*|"") exit 1 ;;
+          esac
+          [ $(( \${#payload} % 2 )) -eq 0 ] || exit 1
+          if [ -n "$FALLBACK_BOUND" ] && command -v jq >/dev/null 2>&1; then
+            restore_xtrace=
+            case $- in *x*) restore_xtrace=1; set +x ;; esac
+            info=$( { $FALLBACK_BOUND herdr pane process-info --pane "$1"; } 2>&1 ) || exit 1
+            [ -z "$restore_xtrace" ] || set -x
+            leader=$(printf '%s' "$info" | jq -r '
+              if (.result | type) != "object" or .result.type != "pane_process_info" or (.result.process_info | type) != "object" or (.result.process_info.foreground_processes | type) != "array" then "bad"
+              else
+                (.result.process_info.foreground_process_group_id // -1) as $pgid
+                | [.result.process_info.foreground_processes[]?
+                    | select((.pid | type) == "number" and (.name | type) == "string" and .pid == $pgid and (.name == "pi" or .name == "pi-bolt"))]
+                | length
+              end
+            ' 2>/dev/null) || exit 1
+            case "$leader" in
+              1) $FALLBACK_BOUND herdr pane run "$1" "$4" && exit 0 ;;
+            esac
+          fi
+          exit 1 ;;
+      esac
+    fi
+    exit 1
+  fi
+  case "$err" in
+    '{"error"'*'"code":"agent_not_found"'*| '{"id"'*'"code":"agent_not_found"'*) shift 3 ;;
+    *) exit 1 ;;
+  esac
 done
 exit 1
 `;
@@ -395,17 +571,77 @@ exit 1
  *
  * `sh -c` with the script as a positional string and the hops as positional
  * args: the notice text (quotes, `$`, newlines — the report body) is never
- * interpolated into the script, so it rides the argv byte-for-byte.
+ * interpolated into the script, so it rides the argv byte-for-byte. A root
+ * hop appends {@link encodePaneNotice}'s inert encoded envelope as a fourth
+ * arg for its `pane run` fallback; child hops stay triples.
  */
-export function noticeWalkArgv(route: NoticeRoute): string[] {
+const NOTICE_WALK_BUDGETS: Partial<Record<NodeJS.Platform, number>> = { darwin: 512, linux: 2048, win32: 4096 };
+
+/** Encoded cost of one fourth arg: doubled UTF-8 bytes plus the envelope prefix and quoting. */
+function encodedCost(payload: string): number {
+  return 2 * Buffer.byteLength(payload, "utf8") + 20; // envelope prefix (18) plus two quotes
+}
+
+/** The fourth arg for one root hop within the remaining route-wide budget, if any. */
+function hopFourthArg(notice: string, hop: { planReview?: boolean; planPointer?: PlanPointer }, remaining: number | undefined): { arg?: string; used: number } {
+  if (remaining === undefined) return { used: 0 };
+  const fullCost = encodedCost(notice);
+  if (fullCost <= remaining) return { arg: encodePaneNotice(notice), used: fullCost };
+  if (hop.planReview && hop.planPointer) {
+    const formatted = formatPlanPointer(hop.planPointer);
+    if (formatted !== undefined) {
+      const pointerCost = encodedCost(formatted);
+      if (pointerCost <= remaining) return { arg: encodePaneNotice(formatted), used: pointerCost };
+    }
+  }
+  return { used: 0 };
+}
+
+export function noticeWalkArgv(route: NoticeRoute, platform: NodeJS.Platform = process.platform): string[] {
+  let remaining = NOTICE_WALK_BUDGETS[platform];
+  const hopArgv = (pane: string, notice: string, root: boolean, hop: { planReview?: boolean; planPointer?: PlanPointer }): string[] => {
+    if (!root) return [pane, notice, "child"];
+    const fourth = hopFourthArg(notice, hop, remaining);
+    remaining = remaining === undefined ? undefined : remaining - fourth.used;
+    return fourth.arg ? [pane, notice, "root", fourth.arg] : [pane, notice, "root"];
+  };
   return [
     "-c",
     NOTICE_WALK_SCRIPT,
     "subagent-notice",
-    route.pane,
-    route.notice,
-    ...route.fallbacks.flatMap((h) => [h.pane, h.notice]),
+    ...hopArgv(route.pane, route.notice, route.allowPaneFallback === true, route),
+    ...route.fallbacks.flatMap((h) => hopArgv(h.pane, h.notice, h.allowPaneFallback === true, h)),
   ];
+}
+/** Conservative per-argument and total argv byte caps for spawnable commands. */
+const SPAWN_ARGV_BYTE_CAP: Partial<Record<NodeJS.Platform, number>> = { linux: 100_000, darwin: 100_000, win32: 30_000 };
+
+/**
+ * Whether every argument of a spawn fits the platform's command-line limits.
+ * Linux rejects a single argument above 131071 bytes and Windows caps the
+ * CreateProcess command line at 32767 characters; unknown platforms keep the
+ * historical behaviour rather than guessing.
+ */
+export function argvSpawnable(
+  argv: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  program = "",
+): boolean {
+  const cap = SPAWN_ARGV_BYTE_CAP[platform];
+  if (cap === undefined) return true;
+  const windows = platform === "win32";
+  // CreateProcessW's 32767-character command line is the program plus one
+  // space and one quoted argument per argv entry, plus the terminating NUL.
+  // Node/Bun's default Windows quoting can double quotes and backslashes, so
+  // budget the escaped form of the program and every argument, not raw bytes.
+  let total = windows ? 2 * Buffer.byteLength(program, "utf8") + 2 + argv.length + 1 : 0;
+  if (total > cap) return false;
+  for (const arg of argv) {
+    const bytes = Buffer.byteLength(arg, "utf8");
+    total += windows ? 2 * bytes + 2 : bytes;
+    if (total > cap) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -826,7 +1062,7 @@ function verifiedRootRoute(env: NodeJS.ProcessEnv, kind: NoticeKind, message: st
   if (!entry) return undefined;
   const runId = env.PI_SUBAGENT_RUN_ID ?? "unknown";
   const agent = env.PI_SUBAGENT_AGENT ?? "subagent";
-  return { pane: entry.pane, notice: formatNotice(runId, agent, kind, message), fallbacks: [] };
+  return { pane: entry.pane, notice: formatNotice(runId, agent, kind, message), fallbacks: [], allowPaneFallback: true };
 }
 
 /** Build a bounded hold for this child, or `undefined` without an owner pane. Reply-waits mint a fresh nonce. */
@@ -837,6 +1073,7 @@ function buildHold(
   targetPane: string,
   targetRunId?: string,
   now: number = Date.now(),
+  watchIds?: readonly string[],
 ): RunHold | undefined {
   const ownerPane = env.HERDR_PANE_ID;
   if (!ownerPane) return undefined;
@@ -844,6 +1081,7 @@ function buildHold(
   const runId = env.PI_SUBAGENT_RUN_ID;
   if (runId && RUN_ID_PATTERN.test(runId)) input.ownerRunId = runId;
   if (targetRunId !== undefined) input.targetRunId = targetRunId;
+  if (kind === "plan-review") input.nonce = makeReplyNonce();
   if (kind === "reply-wait") {
     // Stamp the target public key the child expects from its launch
     // `PI_SUBAGENT_REPLY_KEYS` env (the existing key-selection helper, keyed
@@ -856,6 +1094,10 @@ function buildHold(
     const expected = findReplyKey(parseReplyKeys(env[REPLY_KEYS_ENV]), targetPane, targetRunId);
     if (!expected) return undefined;
     input.targetPublicKey = expected.publicKey;
+  }
+  if (kind === "async-wait") {
+    if (!watchIds || watchIds.length === 0) return undefined;
+    input.watchIds = watchIds;
   }
   return makeRunHold(input);
 }
@@ -959,6 +1201,7 @@ export function createChildDoneHandshake(
     systemPrompt?: string,
     cardTodos?: TodoState,
   ): void;
+  onAgentBeforeSettle(event: AgentBeforeSettleEvent, ctx: ExtensionContext): AgentBeforeSettleEventResult | undefined;
   onInput(text: string, deliver?: (text: string) => boolean): { handled: false } | { handled: true; text: string };
 } {
   /** Written at most once: a second sidecar would tell the parent nothing new. */
@@ -976,6 +1219,13 @@ export function createChildDoneHandshake(
   /** The last plan body submitted for review, to suppress duplicate notices. */
   let lastPlanText: string | undefined;
   let planHoldFailedNudged = false;
+  /** Failed `agent_before_settle` continuations for an undurable async-wait sync, bounded by `MAX_CONTINUATIONS`. */
+  let asyncWaitContinuations = 0;
+  type DeferredEndArgs = { messages: readonly MessageLike[]; sessionFile: string | undefined; shutdown: () => void; systemPrompt?: string; cardTodos?: TodoState };
+  /** Turn-scoped snapshot of an `onAgentEnd` deferred only by a zero-watch clear retry or a watch-scan failure, for `onAgentBeforeSettle` to resume. */
+  let deferredEnd: DeferredEndArgs | undefined;
+  /** While set, nudges from a settle re-entry are buffered for the boundary instead of sent directly. */
+  let nudgeBuffer: string[] | undefined;
   /**
    * Reply-wait holds whose authorized reply has already been delivered to
    * the model, keyed by the full hold identity (see `replyWaitKey`). A
@@ -986,6 +1236,11 @@ export function createChildDoneHandshake(
    */
   const deliveredReplyWaits = new Set<string>();
   const nowFn = options?.now ?? Date.now;
+
+  function emitNudge(message: string): void {
+    if (nudgeBuffer) nudgeBuffer.push(message);
+    else effects.sendAnswerNudge(message);
+  }
 
   function heldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
     return {
@@ -1020,14 +1275,208 @@ export function createChildDoneHandshake(
     const runDir = env.PI_SUBAGENT_RUN_DIR;
     const readHolds = effects.readHolds;
     if (!runDir || !readHolds) return false;
-    let holds: readonly RunHold[];
+  const now = nowFn();
+  try {
+    return readHolds(runDir).some((h) => h.kind === "reply-wait" && now < h.timeoutAt && !deliveredReplyWaits.has(replyWaitKey(h)));
+  } catch {
+    return false;
+  }
+  }
+
+  /** This run's owned pending `on_halt` watch ids, at the moment of the call.
+   * `[]` when no provider is installed (legacy), `undefined` when the provider
+   * throws — a failed scan is not proof that no watches exist. */
+  function pendingWatchesNow(): readonly string[] | undefined {
+    if (!effects.pendingWatches) return [];
     try {
-      holds = readHolds(runDir);
+      return effects.pendingWatches();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The owner run id `buildHold` stamps for this run, exactly (absence included). */
+  function stampedOwnerRunId(): string | undefined {
+    const runId = env.PI_SUBAGENT_RUN_ID;
+    return runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
+  }
+
+  /** Whether `h` is this run's exact plan-review hold: full tuple, including exact run-id absence. */
+  function isOwnedPlanReviewHold(h: RunHold, routePane: string, now: number): boolean {
+    return h.kind === "plan-review" && now < h.timeoutAt && h.ownerPane === env.HERDR_PANE_ID && h.ownerRunId === stampedOwnerRunId() && h.target === "orchestrator" && h.targetPane === routePane && h.targetRunId === rootTargetRunId(env);
+  }
+
+  /** Whether an in-time plan-review hold with the complete exact identity exists. Read errors prove no duplicate. */
+  function hasActiveOwnedPlanReviewHold(routePane: string): boolean {
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    if (!runDir || !effects.readHolds) return false;
+    try {
+      return effects.readHolds(runDir).some((h) => isOwnedPlanReviewHold(h, routePane, nowFn()));
     } catch {
       return false;
     }
-    const now = nowFn();
-    return holds.some((h) => h.kind === "reply-wait" && now < h.timeoutAt && !deliveredReplyWaits.has(replyWaitKey(h)));
+  }
+
+
+  const asyncWaitGuidance =
+    "You still have pending on_halt watches, so your run is held on them. Do not call subagent_done again and do not close this session: the watch wake will start a fresh turn, and the hold times out on its own. End your turn.";
+
+  function asyncWaitHeldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
+    return { kind: "held", hold: "async-wait", guidance: asyncWaitGuidance };
+  }
+
+  function asyncSyncFailedOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
+    return {
+      kind: "held",
+      hold: "async-wait",
+      guidance:
+        "The async-wait marker could not be durably updated, so your run is not finished. Do not call subagent_done again and do not close this session: end your turn and the marker will be retried on the next turn. The hold times out on its own if the marker stays unwritable.",
+    };
+  }
+
+  /**
+   * The exact owner/target identity `buildHold` stamps for this run's
+   * async-wait hold, or `undefined` when no owner pane exists. Run ids are
+   * compared exactly, including absence, mirroring `removeRunHold`'s owner
+   * semantics; a non-run-id env value is never stamped, so it is never
+   * demanded either.
+   */
+  function asyncWaitIdentity():
+    | { ownerPane: string; ownerRunId?: string; target: "parent"; targetPane: string; targetRunId?: string }
+    | undefined {
+    const ownerPane = env.HERDR_PANE_ID;
+    if (!ownerPane) return undefined;
+    const runId = env.PI_SUBAGENT_RUN_ID;
+    const stamped = runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
+    // `ownerRunId` follows buildHold's pattern rule; `targetRunId` mirrors
+    // buildHold's verbatim pass of the env run id (undefined when unset).
+    return { ownerPane, ...(stamped !== undefined ? { ownerRunId: stamped } : {}), target: "parent", targetPane: ownerPane, ...(runId !== undefined ? { targetRunId: runId } : {}) };
+  }
+
+  function isOwnedAsyncWait(h: RunHold, identity: NonNullable<ReturnType<typeof asyncWaitIdentity>>): boolean {
+    return (
+      h.kind === "async-wait" &&
+      h.ownerPane === identity.ownerPane &&
+      h.ownerRunId === identity.ownerRunId &&
+      h.target === identity.target &&
+      h.targetPane === identity.targetPane &&
+      h.targetRunId === identity.targetRunId
+    );
+  }
+
+  /**
+   * Whether a durable (in-time) owned async-wait or plan-review hold exists on disk.
+   * An async-wait hold is durable only when its stamped `watchIds` exactly
+   * match the current live watch set: a stale hold whose watches cleared or
+   * changed, or whose live set is unknown (`undefined`), must not mask an
+   * undurable sync. The plan-review disjunct is unchanged.
+   */
+  function hasDurableOwnedHold(watches: readonly string[] | undefined): boolean {
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    const identity = asyncWaitIdentity();
+    if (!runDir || !effects.readHolds || !identity) return false;
+    try {
+      const now = nowFn();
+      const rootPane = verifiedRootEntry(env)?.pane;
+      return effects.readHolds(runDir).some(
+        (h) =>
+          now < h.timeoutAt &&
+          ((h.kind === "async-wait" && isOwnedAsyncWait(h, identity) && asyncWaitMatchesWatches(h, watches)) ||
+            (rootPane !== undefined && isOwnedPlanReviewHold(h, rootPane, now))),
+      );
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * Keep the durable async-wait marker in step with the live watch set.
+   * While watches are pending, the owned hold must carry the exact current
+   * `watchIds`; when they clear, only this owner's hold comes down. Present
+   * effects are fail-closed: a throwing read, a `false`/throwing write or
+   * clear, or a post-write/post-clear state that does not match is `retry`,
+   * never a presumed success — and a `false` clear is a retry even when a
+   * later read looks clear. Absent effects fail open only on the legacy
+   * zero-watch clear: with no `readHolds` there is no marker to sync, and
+   * with no `clearHold` there is no clear to prove, so the clear is
+   * `cleared`; a missing `writeHold` with real pending watches stays
+   * `retry`. Foreign same-kind holds are never read as ours and never
+   * rewritten or cleared.
+   */
+  function syncAsyncWaitHold(watches: readonly string[]): "held" | "cleared" | "retry" {
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    const identity = asyncWaitIdentity();
+    if (!runDir || !identity) return watches.length > 0 ? "retry" : "cleared";
+    if (watches.length > 0) {
+      if (effects.readHolds) {
+        let existing: RunHold | undefined;
+        try {
+          existing = effects.readHolds(runDir).find((h) => isOwnedAsyncWait(h, identity));
+        } catch {
+          return "retry";
+        }
+        if (existing && nowFn() < existing.timeoutAt && existing.watchIds !== undefined && existing.watchIds.length === watches.length && existing.watchIds.every((id, i) => id === watches[i])) {
+          asyncWaitContinuations = 0;
+          return "held";
+        }
+      }
+      if (!effects.writeHold) return "retry";
+      const hold = buildHold(env, "async-wait", "parent", identity.targetPane, env.PI_SUBAGENT_RUN_ID, nowFn(), watches);
+      if (!hold) return "retry";
+      let written = false;
+      try {
+        written = effects.writeHold(runDir, hold);
+      } catch {
+        written = false;
+      }
+      if (!written) return "retry";
+      if (!effects.readHolds) {
+        asyncWaitContinuations = 0;
+        return "held";
+      }
+      try {
+        const verified = effects.readHolds(runDir).find((h) => isOwnedAsyncWait(h, identity));
+        if (verified && nowFn() < verified.timeoutAt && verified.watchIds !== undefined && verified.watchIds.length === watches.length && verified.watchIds.every((id, i) => id === watches[i])) {
+          asyncWaitContinuations = 0;
+          return "held";
+        }
+      } catch {
+        return "retry";
+      }
+      return "retry";
+    }
+    if (!effects.readHolds) {
+      asyncWaitContinuations = 0;
+      return "cleared";
+    }
+    let hasOwned = false;
+    try {
+      hasOwned = effects.readHolds(runDir).some((h) => isOwnedAsyncWait(h, identity));
+    } catch {
+      return "retry";
+    }
+    if (!hasOwned) {
+      asyncWaitContinuations = 0;
+      return "cleared";
+    }
+    if (!effects.clearHold) {
+      asyncWaitContinuations = 0;
+      return "cleared";
+    }
+    const owner: RunHoldOwner = { ownerPane: identity.ownerPane, ...(identity.ownerRunId !== undefined ? { ownerRunId: identity.ownerRunId } : {}) };
+    let clearedHold = false;
+    try {
+      clearedHold = effects.clearHold(runDir, "async-wait", "parent", owner, { targetPane: identity.targetPane, ...(identity.targetRunId !== undefined ? { targetRunId: identity.targetRunId } : {}) });
+    } catch {
+      return "retry";
+    }
+    if (!clearedHold) return "retry";
+    try {
+      if (effects.readHolds(runDir).some((h) => isOwnedAsyncWait(h, identity))) return "retry";
+    } catch {
+      return "retry";
+    }
+    asyncWaitContinuations = 0;
+    return "cleared";
   }
 
   function replyWaitHeldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
@@ -1055,11 +1504,15 @@ export function createChildDoneHandshake(
   function attemptHoldPlan(messages: readonly MessageLike[]): { outcome: ChildDoneOutcome | undefined; durable: boolean } {
     const plan = planReviewBody(env, messages);
     if (plan === undefined) return { outcome: undefined, durable: false };
-    if (plan === lastPlanText) return { outcome: heldOutcome(), durable: true };
     const runDir = env.PI_SUBAGENT_RUN_DIR;
+    // Resolve the verified root route before duplicate suppression: the
+    // suppression tuple is keyed on the route pane, and a missing route
+    // must fail closed rather than masquerade as a duplicate.
     const route = verifiedRootRoute(env, "report", plan);
+    if (route && plan === lastPlanText && hasActiveOwnedPlanReviewHold(route.pane)) return { outcome: heldOutcome(), durable: true };
     const writeHold = effects.writeHold;
-    const hold = route && runDir && writeHold ? buildHold(env, "plan-review", "orchestrator", route.pane, rootTargetRunId(env), nowFn()) : undefined;
+    const submittedAt = nowFn();
+    const hold = route && runDir && writeHold ? buildHold(env, "plan-review", "orchestrator", route.pane, rootTargetRunId(env), submittedAt) : undefined;
     if (!route || !hold || !runDir || !writeHold) {
       return {
         outcome: holdPlanFailure("Your plan was found, but no verified orchestrator route is available, so it was not sent for review and your run is not finished. End your turn and resubmit the same plan on the next turn; do not call subagent_done."),
@@ -1079,17 +1532,23 @@ export function createChildDoneHandshake(
       };
     }
     lastPlanText = plan;
+    route.planReview = true;
+    let appended = false;
     try {
-      effects.appendReport(reportsPath(runDir), formatReportLine(plan));
+      effects.appendReport(reportsPath(runDir), formatReportLine(plan, submittedAt));
+      appended = true;
     } catch {
-      // fall through: delivery still happens
+      // fall through: delivery still happens, without a pointer
+    }
+    if (appended && typeof env.PI_SUBAGENT_RUN_ID === "string" && RUN_ID_PATTERN.test(env.PI_SUBAGENT_RUN_ID) && hold.nonce) {
+      const pointer: PlanPointer = { runId: env.PI_SUBAGENT_RUN_ID, nonce: hold.nonce, at: submittedAt, hash: planBodyHash(plan) };
+      if (formatPlanPointer(pointer) !== undefined) {
+        route.planReview = true;
+        route.planPointer = pointer;
+      }
     }
     effects.sendNotice(route);
     return { outcome: heldOutcome(), durable: true };
-  }
-
-  function holdPlan(messages: readonly MessageLike[]): ChildDoneOutcome | undefined {
-    return attemptHoldPlan(messages).outcome;
   }
 
   function onInput(text: string, deliver?: (text: string) => boolean): { handled: false } | { handled: true; text: string } {
@@ -1104,11 +1563,15 @@ export function createChildDoneHandshake(
     // (nonce binding makes at most one authorise) and release only the match.
     const now = nowFn();
     let hold: RunHold | undefined;
-    for (const candidate of (effects.readHolds?.(runDir) ?? []).filter((h) => h.kind === "reply-wait")) {
-      if (replySenderAuthorized(env, directive, candidate, now)) {
-        hold = candidate;
-        break;
+    try {
+      for (const candidate of (effects.readHolds?.(runDir) ?? []).filter((h) => h.kind === "reply-wait")) {
+        if (replySenderAuthorized(env, directive, candidate, now)) {
+          hold = candidate;
+          break;
+        }
       }
+    } catch {
+      return { handled: false };
     }
     if (!hold) return { handled: false };
     // Delivery precedes clearing: a failed steer leaves the hold in place
@@ -1135,7 +1598,7 @@ export function createChildDoneHandshake(
     const owner: RunHoldOwner = { ownerPane: env.HERDR_PANE_ID!, ownerRunId: runId };
     let cleared = false;
     try {
-      cleared = effects.clearHold?.(runDir, "reply-wait", hold.target, owner) ?? false;
+      cleared = effects.clearHold?.(runDir, "reply-wait", hold.target, owner, { targetPane: hold.targetPane, ...(hold.targetRunId !== undefined ? { targetRunId: hold.targetRunId } : {}) }) ?? false;
     } catch {
       cleared = false;
     }
@@ -1185,10 +1648,25 @@ export function createChildDoneHandshake(
       // plan hold so a child already waiting on a reply does not submit a
       // plan on top of it, and before the answer gate so a call with no
       // answer context cannot slip past it to the sidecar.
+      // Pending on_halt watches hold the run like pending spawns: unbounded,
+      // no sidecar/notice/nudge, and no answer-budget spend. The durable
+      // async-wait marker is synced here; when the watches clear, the
+      // plan-review hold must be durable before the marker comes down.
+      const watches = pendingWatchesNow();
+      if (watches === undefined) return asyncSyncFailedOutcome();
+      if (watches.length > 0) {
+        return syncAsyncWaitHold(watches) === "retry" ? asyncSyncFailedOutcome() : asyncWaitHeldOutcome();
+      }
       if (hasActiveReplyWait()) return replyWaitHeldOutcome();
       if (answer) {
-        const held = holdPlan(answer.messages);
-        if (held) return held;
+        const attempt = attemptHoldPlan(answer.messages);
+        if (attempt.outcome) {
+          if (attempt.durable && syncAsyncWaitHold([]) === "retry") return asyncSyncFailedOutcome();
+          return attempt.outcome;
+        }
+        if (syncAsyncWaitHold([]) === "retry") return asyncSyncFailedOutcome();
+      } else if (syncAsyncWaitHold([]) === "retry") {
+        return asyncSyncFailedOutcome();
       }
     }
 
@@ -1312,6 +1790,7 @@ export function createChildDoneHandshake(
     systemPrompt?: string,
     cardTodos?: TodoState,
   ): void {
+    deferredEnd = undefined;
     if (signalled) return;
     if (!sessionFile) return;
 
@@ -1344,18 +1823,41 @@ export function createChildDoneHandshake(
     // is already coming, because a nudge stacked on top of it is noise and the
     // continuation slot is worth more on the run's last turn.
     if (effects.pendingSpawns().length > 0) return;
+    // Pending on_halt watches hold the clean end like pending spawns: no
+    // sidecar, no notice, no nudge, no close, no shutdown. The durable
+    // async-wait marker is synced here; when the watches clear, the
+    // plan-review hold must be durable before the marker comes down.
+    const watches = pendingWatchesNow();
+    if (watches === undefined) {
+      deferredEnd = { messages, sessionFile, shutdown, systemPrompt, cardTodos };
+      return;
+    }
+    if (watches.length > 0) {
+      syncAsyncWaitHold(watches);
+      return;
+    }
     // A planner ending a turn with a complete <result> plan submits it for
     // review instead of finishing: same hold path as subagent_done, no nudge.
     const planAttempt = attemptHoldPlan(messages);
     if (planAttempt.outcome?.kind === "held") {
+      // The plan-review hold is durable first; only then may the async-wait
+      // marker come down, so the parent never sees an unheld clean answer.
+      if (planAttempt.durable) syncAsyncWaitHold([]);
       if (!planAttempt.durable && !planHoldFailedNudged) {
         planHoldFailedNudged = true;
-        effects.sendAnswerNudge(planAttempt.outcome.guidance);
+        emitNudge(planAttempt.outcome.guidance);
       }
       return;
     }
     if (planAttempt.outcome) return;
-
+    // Watches cleared and no plan: the async-wait marker must come down
+    // durably before the nudge/finish path below. A retry suppresses both:
+    // `agent_before_settle` retries the sync, and a persistent failure
+    // shuts down without a success sidecar instead of finishing clean.
+    if (syncAsyncWaitHold([]) === "retry") {
+      deferredEnd = { messages, sessionFile, shutdown, systemPrompt, cardTodos };
+      return;
+    }
     // A card child owes the board a settled list: an empty list (never built
     // from the card) and open items are a first-class reason to continue the
     // run, like a missing answer — one follow-up turn through the same
@@ -1383,7 +1885,7 @@ export function createChildDoneHandshake(
         // open items: the one continuation turn carries both. A settled list
         // gets no tail — `openItemsClause([])` returns "", so appending would
         // read "…:  are still open" and spend the one-shot nudge on nothing.
-        effects.sendAnswerNudge(
+        emitNudge(
           continuationMessage(requiresResultBlock(systemPrompt)) +
             (cardUnsettled && card !== undefined && acct ? cardNudgeTail(card, acct) : ""),
         );
@@ -1395,7 +1897,7 @@ export function createChildDoneHandshake(
       // recovers a stranded report at the clean-end path.
       if (!nudged && answered && cardUnsettled && card !== undefined && acct) {
         nudged = true;
-        effects.sendAnswerNudge(cardOnlyNudge(card, acct));
+        emitNudge(cardOnlyNudge(card, acct));
         return;
       }
       finishRun(sessionFile, shutdown);
@@ -1417,7 +1919,7 @@ export function createChildDoneHandshake(
       nudged = true;
       if (answered && card !== undefined && acct) {
         // The answer is fine; the card list is the only thing blocking.
-        effects.sendAnswerNudge(cardOnlyNudge(card, acct));
+        emitNudge(cardOnlyNudge(card, acct));
       } else {
         let nudge = nudgeMessage(requiresResultBlock(systemPrompt));
         // A card child that stops without an answer and has open items is,
@@ -1426,12 +1928,87 @@ export function createChildDoneHandshake(
         if (cardUnsettled && card !== undefined && acct) {
           nudge += cardNudgeTail(card, acct);
         }
-        effects.sendAnswerNudge(nudge);
+        emitNudge(nudge);
       }
       return;
     }
 
     finishRun(sessionFile, shutdown);
+  }
+  /**
+   * Settle boundary after `agent_end` deferred a clean end on an undurable
+   * async-wait sync. Retries the sync against the live watch set: a durable
+   * held or cleared marker settles normally; a retry with no durable owned
+   * hold continues with one bounded guidance turn so the marker can be
+   * retried. After `MAX_CONTINUATIONS` failed continuations the session
+   * shuts down without a success sidecar — a persistent marker failure is
+   * never converted into a clean completion.
+   */
+  function onAgentBeforeSettle(event: AgentBeforeSettleEvent, ctx: ExtensionContext): AgentBeforeSettleEventResult | undefined {
+    if (event.outcome !== "completed") {
+      deferredEnd = undefined;
+      return undefined;
+    }
+    if (signalled) return undefined;
+    const watches = pendingWatchesNow();
+    /** Bounded continuation for an undurable sync/scan: at the cap, shut down without a success sidecar. */
+    const boundedContinuation = (): AgentBeforeSettleEventResult | undefined => {
+      deferredEnd = undefined;
+      if (asyncWaitContinuations >= MAX_CONTINUATIONS) {
+        ctx.shutdown();
+        return undefined;
+      }
+      asyncWaitContinuations++;
+      return {
+        entries: [
+          ...event.entries,
+          { type: "custom_message" as const, customType: "subagent-async-wait", content: watches !== undefined && watches.length > 0 ? asyncWaitGuidance : asyncSyncFailedOutcome().guidance, display: true },
+        ],
+        continue: true,
+      };
+    };
+    const snapshot = deferredEnd;
+    if (snapshot) {
+      deferredEnd = undefined;
+      if (watches !== undefined && watches.length > 0) {
+        if (syncAsyncWaitHold(watches) !== "retry") return undefined;
+        if (hasDurableOwnedHold(watches)) return undefined;
+        return boundedContinuation();
+      }
+      if (watches !== undefined && syncAsyncWaitHold([]) === "cleared") {
+        const nudges: string[] = [];
+        const previousBuffer = nudgeBuffer;
+        nudgeBuffer = nudges;
+        try {
+          onAgentEnd(snapshot.messages, snapshot.sessionFile, snapshot.shutdown, snapshot.systemPrompt, snapshot.cardTodos);
+        } finally {
+          nudgeBuffer = previousBuffer;
+        }
+        if (nudges.length > 0) {
+          deferredEnd = undefined;
+          return {
+            entries: [...event.entries, ...nudges.map((content) => ({ type: "custom_message" as const, customType: "subagent-async-wait", content, display: true }))],
+            continue: true,
+          };
+        }
+        if (signalled || hasDurableOwnedHold(watches)) return undefined;
+        if (deferredEnd !== undefined) {
+          // Re-entry hit the same clear retry: bounded like any sync failure.
+          return boundedContinuation();
+        }
+        return undefined;
+      }
+      // Zero-watch clear retry (or a failed watch scan): fall through to the bounded path.
+      if (hasDurableOwnedHold(watches)) return undefined;
+      return boundedContinuation();
+    }
+    if (watches === undefined) {
+      if (hasDurableOwnedHold(watches)) return undefined;
+      return boundedContinuation();
+    }
+    if (syncAsyncWaitHold(watches) !== "retry") return undefined;
+    if (hasDurableOwnedHold(watches)) return undefined;
+    return boundedContinuation();
   }
 
   /**
@@ -1442,6 +2019,7 @@ export function createChildDoneHandshake(
    * spelled exactly once.
    */
   function finishRun(sessionFile: string, shutdown: () => void): void {
+    deferredEnd = undefined;
     signalled = effects.writeExitSidecar(
       exitPath(sessionFile),
       formatExitSidecar(),
@@ -1461,8 +2039,7 @@ export function createChildDoneHandshake(
     if (env.HERDR_ENV !== "1" || !paneId) return;
     effects.closePane(paneId);
   }
-
-  return { complete, report, onAgentEnd, onInput };
+  return { complete, report, onAgentEnd, onAgentBeforeSettle, onInput };
 }
 
 // ---------------------------------------------------------------------------
@@ -1780,6 +2357,19 @@ export function createChildWatchdog(
  * never see a subtree the other cannot; the predicate is the parent's own, so
  * "is this child waiting?" means one thing in both processes.
  */
+/**
+ * The `on_halt` watch ids this process owns, behind
+ * {@link ChildDoneEffects.pendingWatches}. A valid inherited root session
+ * id owns exactly its own watches; a missing or invalid root id falls back
+ * to the untagged watches only — never to `pendingWatchIds()`, which would
+ * pull in foreign owners. Registry errors propagate: an unprovable scan
+ * must not be laundered into "no watches".
+ */
+export function pendingWatchesOfEnv(env: NodeJS.ProcessEnv): readonly string[] {
+  const rootSessionId = rootSessionIdForProcess(env);
+  return rootSessionId ? pendingWatchIdsForSession(rootSessionId) : pendingUntaggedWatchIds();
+}
+
 export function pendingSpawnsOfEnv(
   env: NodeJS.ProcessEnv,
   now: number,
@@ -1796,7 +2386,7 @@ export function pendingSpawnsOfEnv(
   }));
 }
 
-function createNodeEffects(
+export function createNodeEffects(
   sendNudge: (message: string) => void,
   env: NodeJS.ProcessEnv = process.env,
 ): ChildDoneEffects {
@@ -1827,22 +2417,87 @@ function createNodeEffects(
       // A fallback-aware delivery rides the same detached process: one `sh`
       // that walks the hops in order, so the detach property holds for every
       // hop, and the walk's prompt is its own liveness probe.
-      if (route.fallbacks.length > 0) {
-        const child = spawn("sh", noticeWalkArgv(route), {
-          detached: true,
-          stdio: "ignore",
-        });
-        child.on("error", () => {});
-        child.unref();
-        return;
+      // Node and Bun reject U+0000 anywhere in argv, and report/plan text is
+      // model-derived: sanitize before any spawn or the notice is lost with a
+      // synchronous throw. Pointer hashes still match because they are computed
+      // over the original, unsanitized report.
+      if (route.notice.includes("\0") || route.fallbacks.some((h) => h.notice.includes("\0"))) {
+        const nulSafe = (text: string) => text.replaceAll("\0", "\uFFFD");
+        route = {
+          ...route,
+          notice: nulSafe(route.notice),
+          fallbacks: route.fallbacks.map((h) => ({ ...h, notice: nulSafe(h.notice) })),
+        };
       }
-      const child = spawn(
-        "herdr",
-        ["agent", "prompt", route.pane, route.notice],
-        { detached: true, stdio: "ignore" },
-      );
-      child.on("error", () => {});
-      child.unref();
+
+      let deliveryNotice = route.notice;
+      const spawnDirect = () => {
+        const directArgv = ["agent", "prompt", route.pane, deliveryNotice];
+        // The direct path carries the same raw notice as the walker: never spawn
+        // an argv the platform cannot accept, and never repeat it blindly from
+        // the asynchronous sh error callback.
+        if (!argvSpawnable(directArgv, process.platform, "herdr")) {
+          console.error("[subagent-herdr] direct notice argv exceeds the platform spawn limit; dropping the direct notice");
+          return;
+        }
+        try {
+          const direct = spawn("herdr", directArgv, {
+            detached: true,
+            stdio: "ignore",
+          });
+          direct.on("error", (error) => {
+            console.error("[subagent-herdr] direct notice spawn failed asynchronously", error);
+          });
+          direct.unref();
+        } catch (error) {
+          console.error("[subagent-herdr] direct notice spawn failed", error);
+        }
+      };
+      if (route.fallbacks.length > 0 || route.allowPaneFallback) {
+        let argv = noticeWalkArgv(route);
+        if (!argvSpawnable(argv, process.platform, "sh")) {
+          // The raw notice rides argv in every hop; the plan pointer only
+          // replaced the optional fourth arg. When the raw argv is not
+          // spawnable, a plan-review route can still deliver: send the compact
+          // encoded pointer as the notice itself, on both the prompt path and
+          // the pane-run fallback, so the parent resolves the full report from
+          // disk. Without a pointer there is no small payload to send.
+          const formatted =
+            route.allowPaneFallback === true && route.planReview && route.planPointer ? formatPlanPointer(route.planPointer) : undefined;
+          if (formatted === undefined) {
+            console.error("[subagent-herdr] walker notice argv exceeds the platform spawn limit and no plan pointer is available");
+          } else {
+            const pointerNotice = encodePaneNotice(formatted);
+            argv = ["-c", NOTICE_WALK_SCRIPT, "subagent-notice", route.pane, pointerNotice, "root", pointerNotice];
+            // The direct fallback must use the same compact payload: with an
+            // oversized raw notice and no shell, sending the raw argv would
+            // fail again and lose the plan even though the pointer is available.
+            deliveryNotice = pointerNotice;
+          }
+        }
+        if (argvSpawnable(argv, process.platform, "sh")) {
+          try {
+            const child = spawn("sh", argv, {
+              detached: true,
+              stdio: "ignore",
+            });
+            child.on("error", () => {
+              // No shell on this host (Windows without Git Bash, a minimal POSIX
+              // image): the walk cannot start, so still attempt the direct prompt
+              // rather than dropping the notice. Without a shell there is no walker
+              // to observe agent_not_found/agent_not_ready or reroute, so this is
+              // the original best-effort single-hop delivery to the immediate
+              // parent — exactly the behaviour before the walker existed.
+              spawnDirect();
+            });
+            child.unref();
+            return;
+          } catch (error) {
+            console.error("[subagent-herdr] walker spawn failed", error);
+          }
+        }
+      }
+      spawnDirect();
     },
 
     closePane(paneId) {
@@ -1852,11 +2507,19 @@ function createNodeEffects(
     sendAnswerNudge(message) {
       sendNudge(message);
     },
-
     pendingSpawns() {
       return pendingSpawnsOfEnv(env, Date.now());
     },
-
+    pendingWatches() {
+      const watches = pendingWatchesOfEnv(env);
+      // Publish the just-read set durably: a failed publication throws,
+      // so `pendingWatchesNow` reports the scan as unknown and the run
+      // fails closed instead of settling on an unpublished watch set.
+      if (!publishLiveWatchSnapshot(env, watches, env[ENV_AGENT_DIR])) {
+        throw new Error("live watch snapshot publication failed");
+      }
+      return watches;
+    },
     pausedRules() {
       const runDir = env.PI_SUBAGENT_RUN_DIR;
       return runDir ? readEnforcementPaused(runDir).paused : [];
@@ -1872,9 +2535,9 @@ function createNodeEffects(
         return false;
       }
     },
-    clearHold(runDir, kind, target, owner) {
+    clearHold(runDir, kind, target, owner, targetIdentity) {
       try {
-        return owner ? removeRunHoldOwned(runDir, kind, target, owner) : removeRunHold(runDir, kind, target);
+        return owner ? removeRunHoldOwned(runDir, kind, target, owner, targetIdentity) : removeRunHold(runDir, kind, target, undefined, targetIdentity);
       } catch {
         return false;
       }
@@ -2198,6 +2861,10 @@ export default function (pi: ExtensionAPI) {
       card !== undefined ? branchTodoState(ctx) : undefined,
     );
   });
+
+  // Settle boundary: retry an undurable async-wait sync after `agent_end`
+  // deferred, continuing with bounded guidance instead of finishing clean.
+  pi.on("agent_before_settle", (event, ctx) => handshake.onAgentBeforeSettle(event, ctx));
   // Child-side stall watchdog: independent of the handshake. It observes
   // streaming/tool phases and sends one `stalled` notice when a phase overruns
   // its threshold; the parent then decides whether to spawn a health check.

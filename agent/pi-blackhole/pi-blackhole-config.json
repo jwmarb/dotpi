@@ -12,7 +12,7 @@
       { "window": 32768, "ratio": 0.9 },
       { "window": 131072, "ratio": 0.8 },
       { "window": 262144, "ratio": 0.7 },
-      { "window": 524288, "ratio": 0.6 },
+      { "window": 524288, "ratio": 0.85 },
       { "window": 1048576, "ratio": 0.45 }
     ]
   },
@@ -42,27 +42,27 @@
   "model": {
     "provider": "litellm",
     "id": "qwen/qwen4-35b-a3b",
-    "contextWindow": 32768,
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "observerModel": {
     "provider": "litellm",
     "id": "qwen/qwen4-35b-a3b",
-    "contextWindow": 32768,
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "observerFallbackModels": [],
   "reflectorModel": {
     "provider": "litellm",
     "id": "qwen/qwen4-35b-a3b",
-    "contextWindow": 32768,
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "reflectorFallbackModels": [],
   "dropperModel": {
     "provider": "litellm",
     "id": "qwen/qwen4-35b-a3b",
-    "contextWindow": 32768,
+    "contextWindow": 1048576,
     "thinking": "off"
   },
   "dropperFallbackModels": [],

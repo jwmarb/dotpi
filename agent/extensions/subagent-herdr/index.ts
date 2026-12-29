@@ -196,16 +196,19 @@ import {
   pendingSpawnsOf,
   readExitSidecarAt,
   readEnforcementPaused,
+  asyncWaitMatchesWatches,
   activeRunHolds,
   expiredRunHold,
   findActiveReplyWait,
   processReplyKeyPair,
   staleReplyWaitFor,
   readRunHold,
+  readLiveWatchSnapshot,
   removeEnforcementPauseByPath,
   readRunRecordFromDisk,
   type Notice,
-  parseNotice,
+  parseIncomingNotice,
+  readPlanPointerReport,
   type RunRecord,
   type RunIdBearing,
   runDir,
@@ -252,6 +255,7 @@ import { settleOrphans, settleStuckRecords, STUCK_SIDECAR_MIN_AGE_MS } from "./s
 import { createBriefing, formatResultHeader, startedAtOf } from "./briefing.js";
 import { createEvidenceReader, evidenceStamp } from "./run-evidence.js";
 import { createPromptReadiness, type PromptReadinessFactory } from "./prompt-readiness.js";
+import { createRootHerdrReporter, type RootReporterHost } from "./root-reporter.js";
 
 // The terminal result cache moved to the release ledger; re-exported so its
 // importers keep their path.
@@ -638,7 +642,14 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   // this process owns: clearing a foreign run's marker would settle its
   // hold from a pane that is not its owner.
   clearHold: (rec) => {
-    if (isOwnedBy(rec, process.env.HERDR_PANE_ID)) removeAllRunHolds(dirFor(rec.runId));
+    if (isOwnedBy(rec, process.env.HERDR_PANE_ID)) {
+      try {
+        removeAllRunHolds(dirFor(rec.runId));
+      } catch {
+        // Lock timeout or fs error: leave the marker in place for a later retry
+        // instead of throwing into the lifecycle transition that called us.
+      }
+    }
   },
 });
 
@@ -1461,6 +1472,12 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
+  // The root-only herdr reporter, after the session-identity handler above
+  // and before the liveness backstop below: the root pane reports itself as
+  // agent `pi` (source `herdr:pi`) without enabling Pi-Bolt's `pi-bolt`
+  // built-in reporter. Delegated children register nothing.
+  createRootHerdrReporter(pi as unknown as RootReporterHost).register();
+
   // -------------------------------------------------------------------------
   // subagent
   // -------------------------------------------------------------------------
@@ -1635,6 +1652,8 @@ export default function (pi: ExtensionAPI): void {
     renderer: briefing,
   });
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+  const seenPlanPointers = new Set<string>();
+  const MAX_SEEN_PLAN_POINTERS = 1024;
   let livenessTimer: ReturnType<typeof setInterval> | undefined;
   let livenessTickInFlight = false;
 
@@ -1786,8 +1805,9 @@ export default function (pi: ExtensionAPI): void {
       }
       const expired = expiredRunHold(holdState, now);
       if (!expired) continue;
-      const cause = expired.kind === "plan-review" ? "review-timeout" : "reply-timeout";
-      const diagnostic = expired.kind === "plan-review" ? "plan review timed out" : "reply wait timed out";
+      const cause = expired.kind === "plan-review" ? "review-timeout" : expired.kind === "async-wait" ? "cancelled" : "reply-timeout";
+      const diagnostic =
+        expired.kind === "plan-review" ? "plan review timed out" : expired.kind === "async-wait" ? "async wait timed out" : "reply wait timed out";
       await lifecycle.cancel(rec, { cause, diagnostic });
     }
   };
@@ -1801,7 +1821,15 @@ export default function (pi: ExtensionAPI): void {
       if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
       if (readRunHold(dirFor(rec.runId)).holds.length === 0) continue;
       await lifecycle.cancel(rec, { cause, diagnostic: "owner session shut down while held" });
-      if (isOwnedBy(rec, ownerPane)) removeAllRunHolds(dirFor(rec.runId));
+      if (isOwnedBy(rec, ownerPane)) {
+        try {
+          removeAllRunHolds(dirFor(rec.runId));
+        } catch {
+          // Deferred: a lock timeout leaves the marker for the next cleanup pass
+          // rather than aborting the remaining owned runs.
+          continue;
+        }
+      }
     }
   };
 
@@ -1880,15 +1908,44 @@ export default function (pi: ExtensionAPI): void {
    * the user submits, and eating one would be a far worse bug than a late wake.
    */
   pi.on("input", (event) => {
-    const notice = parseNotice(event.text);
-    if (!notice) return { action: "continue" as const };
-    // Every parsed notice names a run this process may have lost — always the
-    // case for a re-routed one, often for a direct one after a parent restart:
-    // adopt it from the run dir (transcript and all) before it is enqueued, so
-    // the briefing renders the real block instead of the unregistered-run text.
-    if (RUN_ID_PATTERN.test(notice.runId)) adoptRunFromDisk(notice.runId);
-    enqueueNotice(notice);
-
+    const incoming = parseIncomingNotice(event.text);
+    if (incoming.kind === "not-a-notice") return { action: "continue" as const };
+    if (incoming.kind === "invalid-plan-pointer") return { action: "handled" as const };
+    if (incoming.kind === "notice") {
+      const notice = incoming.notice;
+      if (RUN_ID_PATTERN.test(notice.runId)) adoptRunFromDisk(notice.runId);
+      enqueueNotice(notice);
+      return { action: "handled" as const };
+    }
+    // A plan pointer: resolve it against this process's own hold and the run's
+    // report log, then enqueue the ordinary report notice for the full body.
+    // Anything that does not check out is still consumed — the raw pointer
+    // must never reach the model — but enqueues nothing.
+    const pointer = incoming.pointer;
+    const pointerKey = `${pointer.runId}:${pointer.nonce}:${pointer.at}:${pointer.hash}`;
+    if (seenPlanPointers.has(pointerKey)) return { action: "handled" as const };
+    const rec = adoptRunFromDisk(pointer.runId);
+    if (!rec || rec.agent !== "planner") return { action: "handled" as const };
+    const dir = dirFor(pointer.runId);
+    const now = Date.now();
+    const matching = readRunHold(dir).holds.filter(
+      (h) => h.kind === "plan-review" && h.ownerRunId === pointer.runId && h.nonce === pointer.nonce && h.createdAt === pointer.at && h.target === "orchestrator" && h.targetRunId === "" && (!rec.paneId || h.ownerPane === rec.paneId) && h.targetPane === process.env.HERDR_PANE_ID && now < h.timeoutAt,
+    );
+    if (matching.length !== 1) return { action: "handled" as const };
+    const report = readPlanPointerReport(dir, pointer);
+    if (!report) return { action: "handled" as const };
+    if (seenPlanPointers.size >= MAX_SEEN_PLAN_POINTERS) {
+      const oldest = seenPlanPointers.values().next().value;
+      if (oldest !== undefined) seenPlanPointers.delete(oldest);
+    }
+    seenPlanPointers.add(pointerKey);
+    enqueueNotice({
+      runId: pointer.runId,
+      agent: rec.agent,
+      kind: "report",
+      text: report.message.trim(),
+      ...(pointer.reroute ? { reroute: pointer.reroute } : {}),
+    });
     return { action: "handled" as const };
   });
 
@@ -2448,6 +2505,17 @@ async function dispatchTasks(
           const active = activeRunHolds(readRunHold(dirFor(candidate.runId)), Date.now());
           if (!active.some((h) => h.kind === "plan-review")) return "no active plan-review hold";
           if (active.some((h) => h.kind === "reply-wait")) return "an active reply-wait is still waiting";
+          if (active.some((h) => h.kind === "async-wait")) {
+            // An async-wait hold blocks only while its stamped watchIds
+            // still match the run's durable live-watch snapshot. An
+            // unavailable snapshot is not an empty set: fail closed.
+            // A valid empty or mismatched snapshot is a stale hold, and
+            // approval proceeds to the pending-spawn guard below.
+            const live = readLiveWatchSnapshot(dirFor(candidate.runId), candidate.runId);
+            if (live === undefined || active.some((h) => h.kind === "async-wait" && asyncWaitMatchesWatches(h, live))) {
+              return "an active async-wait is still waiting";
+            }
+          }
           invalidateRunScan();
           if (pendingSpawnsOf(candidate, allRunCandidates(), Date.now()).length > 0) return "pending spawns exist";
           return undefined;

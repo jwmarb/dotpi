@@ -40,7 +40,7 @@ import { signalNameFromNumber, type RemoteExecResult } from "./lib/remote-protoc
 import { hostNames, opsFor, remoteConfig } from "./lib/remote-tunnel.js";
 import { currentEnvHost } from "./lib/remote-env.js";
 import { formatElapsed, validateTimeout } from "./lib/wait-budget.js";
-import { releaseWatch, trackWatch } from "./lib/on-halt-watches.js";
+import { createLiveWatchHooks } from "./subagent-herdr/live-watches.js";
 import { rootSessionIdForProcess } from "./lib/session-identity.js";
 
 import { win32TreeKill } from "./lib/win32-kill.js";
@@ -852,11 +852,14 @@ export default function (pi: ExtensionAPI): void {
 		} catch {}
 	};
 	// Publish every live watch id into the process-wide registry
-	// (lib/on-halt-watches.ts) so the completion loop can tell a turn that
-	// ended to WAIT for a wake from one that ended to report. Map.set/Map.delete
-	// cannot throw, but the watchdog wraps them defensively for arbitrary hook
-	// implementations.
-	const hooks = { onWatch: trackWatch, onSettle: releaseWatch };
+	// (lib/on-halt-watches.ts) and into the run's durable live-watch
+	// snapshot (subagent-herdr/live-watches.ts), so both the completion
+	// loop in this process and the parent's approval guard in another
+	// can tell a turn that ended to WAIT for a wake from one that ended
+	// to report. The hooks mutate the registry first and publish the
+	// resulting set; publication failures are invalidated and never
+	// thrown into the watchdog.
+	const hooks = createLiveWatchHooks(process.env);
 	setWatchdog(createWatchdog({ ...createSpawnEffects(send), ...hooks }));
 	// Remote mode: one watchdog per configured host, each watching through that
 	// host's tunnel — `opsFor` runs at watch time, so a tunnel that is not up

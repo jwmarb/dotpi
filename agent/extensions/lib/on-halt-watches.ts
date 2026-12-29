@@ -112,6 +112,20 @@ export function pendingWatchIdsForSession(rootSessionId: string): string[] {
 	return ids;
 }
 
+/**
+ * The pending watch ids with no valid root-session owner, in insertion
+ * order. Tagged entries never count, whatever their owner; this is the
+ * fallback for a process with no usable root identity, and it must not
+ * widen into `pendingWatchIds()` — foreign owners stay excluded.
+ */
+export function pendingUntaggedWatchIds(): string[] {
+	const ids: string[] = [];
+	for (const [id, owner] of registry()) {
+		if (owner === undefined) ids.push(id);
+	}
+	return ids;
+}
+
 /** @internal — test seam: empty the registry between tests. */
 export function resetWatchesForTesting(): void {
 	registry().clear();

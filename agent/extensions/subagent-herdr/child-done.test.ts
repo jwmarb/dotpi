@@ -26,10 +26,13 @@ import childDone, {
   cardNudgeTail,
   createChildDoneHandshake,
   createChildWatchdog,
+  createNodeEffects,
+  argvSpawnable,
   continuationMessage,
   MAX_ASKS_PER_RUN,
   pendingSpawnsGuidance,
   pendingSpawnsOfEnv,
+  pendingWatchesOfEnv,
   MAX_CONTINUATIONS,
   MAX_REFUSED_COMPLETIONS,
   NOTICE_WALK_SCRIPT,
@@ -45,6 +48,11 @@ import childDone, {
 } from "./child-done.js";
 import {
   type EnforcementPausedEntry,
+  encodePaneNotice,
+  formatPlanPointer,
+  planBodyHash,
+  PANE_NOTICE_PREFIX,
+  type PlanPointer,
   formatNotice,
   formatReplyDirective,
   findActiveReplyWait,
@@ -56,12 +64,15 @@ import {
   REPLY_KEYS_ENV,
   type RunHold,
   readRunHold,
+  readLiveWatchSnapshot,
   runsDir,
   signReplyDirective,
   upsertRunHold,
   wrapReplyForHold,
 } from "./rundir.js";
 import { invokeEnforcementReport } from "../lib/enforcements.js";
+import { resetWatchesForTesting, trackWatch } from "../lib/on-halt-watches.js";
+import { ROOT_SESSION_ENV } from "../lib/session-identity.js";
 import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -144,6 +155,7 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
     // produces. Default empty, which is every test's world before a delegating
     // child existed.
     pendingSpawns: () => overrides.pendingSpawns?.() ?? [],
+    pendingWatches: () => overrides.pendingWatches?.() ?? [],
     pausedRules: () => overrides.pausedRules?.() ?? [],
     // Deliberately unrecorded: like pendingSpawns, reading holds is a
     // question, not a side effect.
@@ -152,9 +164,9 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
       calls.push({ name: "writeHold", args: [runDir, hold] });
       return overrides.writeHold?.(runDir, hold) ?? true;
     },
-    clearHold(runDir, kind, target, owner) {
-      calls.push({ name: "clearHold", args: [runDir, kind, target, owner] });
-      return overrides.clearHold?.(runDir, kind, target, owner) ?? true;
+    clearHold(runDir, kind, target, owner, targetIdentity) {
+      calls.push({ name: "clearHold", args: [runDir, kind, target, owner, targetIdentity] });
+      return overrides.clearHold?.(runDir, kind, target, owner, targetIdentity) ?? true;
     },
   };
 
@@ -993,6 +1005,7 @@ describe("agent_end truncation continuation", () => {
             parentRunId: "sub-96ba",
             deliveredTo: "orchestrator",
           }),
+          allowPaneFallback: true,
         },
       ]);
     });
@@ -1032,6 +1045,7 @@ describe("agent_end truncation continuation", () => {
     process.platform === "win32"
       ? process.env.PATH?.split(";").map((d) => join(d, "sh.exe")).find((p) => existsSync(p)) ?? "sh"
       : "/bin/sh";
+  const HAS_JQ = spawnSync("jq", ["--version"], { encoding: "utf-8" }).status === 0;
     /**
      * The fake herdr on PATH: records the pane it was prompted for, refuses
      * `DEAD` panes with the measured not-found code and `FLAKY` panes with a
@@ -1039,11 +1053,40 @@ describe("agent_end truncation continuation", () => {
      * `NOTICE_FILE`.
      */
     const FAKE_HERDR = `#!/bin/sh
-echo "$3" >> "$LOG"
-for dd in $DEAD; do [ "$dd" = "$3" ] && { if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"agent_not_found","message":"x"}}'; else printf '{"error":{"code":"agent_not_found","message":"x"}}' 1>&2; fi; exit 1; }; done
-for ff in $FLAKY; do [ "$ff" = "$3" ] && { if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"timeout"}}'; else printf '{"error":{"code":"timeout"}}' 1>&2; fi; exit 1; }; done
-printf '%s' "$4" > "$NOTICE_FILE"
-exit 0
+case "$1" in
+  agent)
+    echo "agent prompt $3" >> "$LOG"
+    for dd in $DEAD; do [ "$dd" = "$3" ] && { if [ "$ID_FIRST" = "1" ]; then doc='{"id":"cli:agent:prompt","error":{"code":"agent_not_found","message":"x"}}'; else doc='{"error":{"code":"agent_not_found","message":"x"}}'; fi; if [ "$STREAM" = "stdout" ]; then printf '%s' "$doc"; else printf '%s' "$doc" 1>&2; fi; exit 1; }; done
+    for ff in $FLAKY; do [ "$ff" = "$3" ] && { if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"timeout"}}'; else printf '{"error":{"code":"timeout"}}' 1>&2; fi; exit 1; }; done
+    for rr in $NOT_READY; do [ "$rr" = "$3" ] && { if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"agent_not_ready","message":"x"}}'; else printf '{"error":{"code":"agent_not_ready","message":"x"}}' 1>&2; fi; exit 1; }; done
+    for bb in $BLOCKED; do [ "$bb" = "$3" ] && { if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"agent_blocked","message":"x"}}'; else printf '{"error":{"code":"agent_blocked","message":"x"}}' 1>&2; fi; exit 1; }; done
+    for rc in $RECOVER; do
+      [ "$rc" = "$3" ] || continue
+      cf="$RECOVER_COUNT_DIR/recover-$rc"
+      n=0; [ -f "$cf" ] && n=$(cat "$cf")
+      n=$((n + 1)); printf '%s' "$n" > "$cf"
+      if [ "$n" -le 1 ]; then if [ "$STREAM" = "stdout" ]; then printf '{"error":{"code":"agent_not_ready","message":"x"}}'; else printf '{"error":{"code":"agent_not_ready","message":"x"}}' 1>&2; fi; exit 1; fi
+    done
+    printf '%s' "$4" > "$NOTICE_FILE"
+    exit 0 ;;
+  pane)
+    if [ "$2" = "process-info" ]; then
+      if [ -n "$PROCESS_INFO_SLEEP" ]; then sleep "$PROCESS_INFO_SLEEP"; fi
+      if [ -n "$PROCESS_INFO" ]; then printf '%s' "$PROCESS_INFO"; else printf '{"result":{"type":"pane_process_info","process_info":{"pane_id":"%s","foreground_process_group_id":100,"foreground_processes":[{"pid":100,"name":"pi"}]}}}' "$4"; fi
+      exit 0
+    fi
+    if [ "$2" = "run" ]; then
+      echo "pane run $3 $4" >> "$LOG"
+      for ff in $PANE_RUN_FAIL; do [ "$ff" = "$3" ] && exit 1; done
+      case "$PANE_RUN_OUTCOME" in
+        timeout) printf '%s' '{"error":{"code":"timeout"}}' 1>&2; exit 1 ;;
+      esac
+      printf '%s' "$4" > "$PANE_RUN_FILE"
+      exit 0
+    fi
+    exit 1 ;;
+  *) exit 1 ;;
+esac
 `;
 
     function runWalk(
@@ -1052,21 +1095,84 @@ exit 0
         dead?: string;
         flaky?: string;
         stream?: "stdout" | "stderr";
+        /** `pane run` refusal outcome: `timeout`. */
+        paneRunOutcome?: "timeout";
+        /** Panes whose `pane run` exits nonzero without a refusal code. */
+        paneRunFail?: string;
         /** Write the fake `timeout(1)` shim into the walk dir; its bound is recorded in this file. */
         timeoutLog?: string;
         /** PATH is the walk dir alone (no host PATH): `timeout(1)` is absent, so the probe is bare. */
         barePath?: boolean;
+        processInfo?: string;
+        processInfoSleep?: string;
+        /** Panes whose `agent prompt` always refuses with `agent_not_ready`. */
+        notReady?: string;
+        /** Panes whose first `agent prompt` refuses with `agent_not_ready`, then accepts. */
+        recover?: string;
+        /** Retry delay in seconds handed to the walk script (default production delay is 1). */
+        retryDelay?: string;
+        /** Panes whose `agent prompt` refuses with `agent_blocked`. */
+        blocked?: string;
+        /** Version string the fake timeout(1) reports for --version. */
+        timeoutVersion?: string;
+        /** File the fake sleep(1) records each delay in. */
+        sleepLog?: string;
+        /** Extra PATH entries after the walk dir (no host PATH when set). */
+        path?: string;
+        /** Make the fake sleep(1) exit 1. */
+        sleepFail?: boolean;
+        /** Emit id-first herdr error documents. */
+        idFirst?: boolean;
+        walkTimeout?: string;
+        /** Do not write the fake timeout shim (host GNU timeout is used). */
+        useRealTimeout?: boolean;
       } = {},
+      argvOverride?: string[],
     ) {
       const d = mkdtempSync(join(tmpdir(), "walk-"));
       const logFile = join(d, "log");
       const noticeFile = join(d, "notice");
+      const paneRunFile = join(d, "panerun");
       writeFileSync(join(d, "herdr"), FAKE_HERDR);
       chmodSync(join(d, "herdr"), 0o755);
-      if (opts.timeoutLog) {
-        // A fake timeout(1): records the bound it was given, then delegates.
-        writeFileSync(join(d, "timeout"), `#!/bin/sh\necho "$@" >> "$TIMEOUT_LOG"\nshift 1\nexec "$@"\n`);
+      if (!opts.barePath && !HAS_JQ) {
+        writeFileSync(join(d, "jq"), `#!/usr/bin/env bun
+const input = await Bun.stdin.text();
+try {
+  const data = JSON.parse(input);
+  const p = data?.result?.process_info;
+  if (data?.result?.type !== "pane_process_info" || !p || !Array.isArray(p.foreground_processes)) {
+    console.log("bad");
+  } else {
+    console.log(p.foreground_processes.filter((x) =>
+      x && typeof x.pid === "number" && typeof x.name === "string" &&
+      x.pid === p.foreground_process_group_id &&
+      (x.name === "pi" || x.name === "pi-bolt")
+    ).length);
+  }
+} catch {
+  process.exit(1);
+}
+`);
+        chmodSync(join(d, "jq"), 0o755);
+      }
+      if (!opts.barePath && !opts.useRealTimeout) {
+        // A fake timeout(1): reports the configured version, records the bound
+        // it was given when TIMEOUT_LOG is set, then runs the command directly.
+        // A non-GNU shim rejects -k, so a bound that wrongly carries it fails.
+        // The walk tests must not depend on the host's timeout(1) being present
+        // or GNU; useRealTimeout opts back into the host's real tools.
+        const timeoutVersion = opts.timeoutVersion ?? "timeout (GNU coreutils) 9.12";
+        const rejectK = timeoutVersion.includes("GNU coreutils")
+          ? ""
+          : `if [ "$1" = "-k" ]; then echo "timeout: invalid option" 1>&2; exit 1; fi\n`;
+        writeFileSync(join(d, "timeout"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "${timeoutVersion}"; exit 0; fi\n${rejectK}if [ -n "$TIMEOUT_LOG" ]; then echo "$@" >> "$TIMEOUT_LOG"; fi\nwhile [ "$1" = "-k" ]; do shift 2; done\nshift 1\nexec "$@"\n`);
         chmodSync(join(d, "timeout"), 0o755);
+        // A fake sleep(1): records the delay when SLEEP_LOG is set and returns
+        // at once, so retry tests never actually wait. SLEEP_FAIL=1 makes it
+        // fail, pinning the walk's behavior when sleep is unavailable.
+        writeFileSync(join(d, "sleep"), `#!/bin/sh\nif [ "$SLEEP_FAIL" = "1" ]; then exit 1; fi\nif [ -n "$SLEEP_LOG" ]; then echo "$@" >> "$SLEEP_LOG"; fi\nexit 0\n`);
+        chmodSync(join(d, "sleep"), 0o755);
       }
       const env: NodeJS.ProcessEnv = opts.barePath
         ? {
@@ -1075,22 +1181,47 @@ exit 0
             NOTICE_FILE: noticeFile,
             DEAD: opts.dead ?? "",
             FLAKY: opts.flaky ?? "",
+            PANE_RUN_FAIL: opts.paneRunFail ?? "",
+            PANE_RUN_OUTCOME: opts.paneRunOutcome ?? "",
+            PANE_RUN_FILE: paneRunFile,
             // The `timeout` shim logs its bound to `$TIMEOUT_LOG`; with
             // `barePath` the env is built from scratch, so the log target must
             // be defined there too — an unset var would write to `""`.
-            ...(opts.timeoutLog ? { TIMEOUT_LOG: opts.timeoutLog } : {}),
+            TIMEOUT_LOG: opts.timeoutLog ?? "",
+            ...(opts.processInfo !== undefined ? { PROCESS_INFO: opts.processInfo } : {}),
+            ...(opts.processInfoSleep !== undefined ? { PROCESS_INFO_SLEEP: opts.processInfoSleep } : {}),
+            NOT_READY: opts.notReady ?? "",
+            RECOVER: opts.recover ?? "",
+            RECOVER_COUNT_DIR: d,
+            BLOCKED: opts.blocked ?? "",
+            PI_SUBAGENT_WALK_RETRY_DELAY: opts.retryDelay ?? "0",
+            PI_SUBAGENT_WALK_TIMEOUT: opts.walkTimeout ?? "30",
           }
         : {
             ...process.env,
-            PATH: `${d}:${process.env.PATH}`,
+            PATH: opts.path ? `${d}:${opts.path}` : `${d}:${process.env.PATH}`,
             LOG: logFile,
             NOTICE_FILE: noticeFile,
             DEAD: opts.dead ?? "",
             FLAKY: opts.flaky ?? "",
+            PANE_RUN_FAIL: opts.paneRunFail ?? "",
+            PANE_RUN_OUTCOME: opts.paneRunOutcome ?? "",
+            PANE_RUN_FILE: paneRunFile,
             STREAM: opts.stream ?? "stderr",
-            ...(opts.timeoutLog ? { TIMEOUT_LOG: opts.timeoutLog } : {}),
+            TIMEOUT_LOG: opts.timeoutLog ?? "",
+            ...(opts.processInfo !== undefined ? { PROCESS_INFO: opts.processInfo } : {}),
+            ...(opts.processInfoSleep !== undefined ? { PROCESS_INFO_SLEEP: opts.processInfoSleep } : {}),
+            NOT_READY: opts.notReady ?? "",
+            RECOVER: opts.recover ?? "",
+            RECOVER_COUNT_DIR: d,
+            BLOCKED: opts.blocked ?? "",
+            SLEEP_LOG: opts.sleepLog ?? "",
+            SLEEP_FAIL: opts.sleepFail ? "1" : "",
+            ID_FIRST: opts.idFirst ? "1" : "",
+            PI_SUBAGENT_WALK_RETRY_DELAY: opts.retryDelay ?? "0",
+            PI_SUBAGENT_WALK_TIMEOUT: opts.walkTimeout ?? "30",
           };
-      const res = spawnSync(opts.barePath ? SH : "sh", noticeWalkArgv(route), {
+      const res = spawnSync(opts.barePath || opts.path ? SH : "sh", argvOverride ?? noticeWalkArgv(route), {
         env,
         encoding: "utf-8",
       });
@@ -1099,6 +1230,7 @@ exit 0
         status: res.status,
         hops,
         notice: existsSync(noticeFile) ? readFileSync(noticeFile, "utf-8") : undefined,
+        paneRun: existsSync(paneRunFile) ? readFileSync(paneRunFile, "utf-8") : undefined,
       };
     }
 
@@ -1112,19 +1244,19 @@ exit 0
       const argv = noticeWalkArgv(route);
       expect(argv[0]).toBe("-c");
       expect(argv[1]).toBe(NOTICE_WALK_SCRIPT);
-      expect(argv.slice(3)).toEqual(["p0", "n0", "p1", "n1"]);
+      expect(argv.slice(3)).toEqual(["p0", "n0", "child", "p1", "n1", "child"]);
     });
 
     test("stops at the first accepting hop", () => {
       const r = runWalk(route);
       expect(r.status).toBe(0);
-      expect(r.hops).toEqual(["p0"]);
+      expect(r.hops).toEqual(["agent prompt p0"]);
     });
 
     test("skips a gone hop and delivers to the next", () => {
       const r = runWalk(route, { dead: "p0" });
       expect(r.status).toBe(0);
-      expect(r.hops).toEqual(["p0", "p1"]);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt p1"]);
       // The hop-1 notice is the annotated hop's own text, not the bare parent
       // notice: the walk delivers what each hop was given.
       expect(r.notice).toBe("n1");
@@ -1136,20 +1268,20 @@ exit 0
       // stop the walk at hop 0.
       const r = runWalk(route, { dead: "p0", stream: "stdout" });
       expect(r.status).toBe(0);
-      expect(r.hops).toEqual(["p0", "p1"]);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt p1"]);
       expect(r.notice).toBe("n1");
     });
 
     test("stops on any other error without trying the next hop", () => {
       const r = runWalk(route, { flaky: "p0" });
       expect(r.status).toBe(1);
-      expect(r.hops).toEqual(["p0"]);
+      expect(r.hops).toEqual(["agent prompt p0"]);
     });
 
     test("all gone exits 1 after the last hop", () => {
       const r = runWalk(route, { dead: "p0 p1" });
       expect(r.status).toBe(1);
-      expect(r.hops).toEqual(["p0", "p1"]);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt p1"]);
     });
 
     test("the walker passes notice text verbatim", () => {
@@ -1178,7 +1310,398 @@ line two`;
       const r = runWalk(route, { barePath: true });
       expect(r.status).toBe(0);
       expect(r.notice).toBe("n0");
-      expect(r.hops).toEqual(["p0"]);
+      expect(r.hops).toEqual(["agent prompt p0"]);
+    });
+    const rootRoute: NoticeRoute = { pane: "r0", notice: "nr0", fallbacks: [], allowPaneFallback: true };
+    const paneRunHop = (pane: string, notice: string) => `pane run ${pane} ${encodePaneNotice(notice)}`;
+
+    test("root hops carry the original notice plus an encoded payload; child hops carry only a triple", () => {
+      expect(noticeWalkArgv(rootRoute).slice(3)).toEqual(["r0", "nr0", "root", encodePaneNotice("nr0")]);
+      const mixed: NoticeRoute = {
+        pane: "p0",
+        notice: "n0",
+        fallbacks: [{ pane: "r0", notice: "nr0", allowPaneFallback: true }],
+      };
+      expect(noticeWalkArgv(mixed).slice(3)).toEqual([
+        "p0", "n0", "child", "r0", "nr0", "root", encodePaneNotice("nr0"),
+      ]);
+      const childFallback: NoticeRoute = {
+        pane: "p0",
+        notice: "n0",
+        fallbacks: [{ pane: "p1", notice: "n1" }],
+      };
+      expect(noticeWalkArgv(childFallback).slice(3)).toEqual(["p0", "n0", "child", "p1", "n1", "child"]);
+    });
+
+    test("root fallback: the walk script uses only the hardened bounded pane run fallback, never raw pane input", () => {
+      expect(NOTICE_WALK_SCRIPT).toContain('herdr pane run "$1" "$4"');
+      expect(NOTICE_WALK_SCRIPT).toContain('while [ "$#" -ge 3 ]');
+      expect(NOTICE_WALK_SCRIPT).toContain("shift 3");
+      expect(NOTICE_WALK_SCRIPT).toContain("process-info");
+      expect(NOTICE_WALK_SCRIPT).toContain("jq");
+      expect(NOTICE_WALK_SCRIPT).toContain(PANE_NOTICE_PREFIX);
+      expect(NOTICE_WALK_SCRIPT).toContain("PI_SUBAGENT_WALK_TIMEOUT");
+      expect(NOTICE_WALK_SCRIPT).toContain("GNU coreutils");
+      expect(NOTICE_WALK_SCRIPT).not.toContain("send-checked");
+      expect(NOTICE_WALK_SCRIPT).not.toContain("send-text");
+      expect(NOTICE_WALK_SCRIPT).not.toContain("send-keys");
+      expect(NOTICE_WALK_SCRIPT).not.toContain("shift 4");
+    });
+
+    test("a gone root hop falls back to exactly one pane run carrying the encoded payload", () => {
+      const r = runWalk(rootRoute, { dead: "r0" });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt r0", paneRunHop("r0", "nr0")]);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+    test("a non-GNU timeout still bounds the prompt probe but disables the root fallback", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const r = runWalk(rootRoute, { dead: "r0", timeoutLog: join(d, "timeouts"), timeoutVersion: "timeout (busybox) 1.35" });
+      expect(r.status).toBe(1);
+      expect(r.hops).toEqual(["agent prompt r0"]);
+      expect(readFileSync(join(d, "timeouts"), "utf-8").trim()).toBe("30 herdr agent prompt r0 nr0");
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("the GNU bounds carry a kill-after for both the probe and the fallback", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const r = runWalk(rootRoute, { dead: "r0", timeoutLog: join(d, "timeouts") });
+      expect(r.status).toBe(0);
+      const log = readFileSync(join(d, "timeouts"), "utf-8");
+      expect(log).toContain("-k 5 30 herdr agent prompt r0");
+      expect(log).toContain(`-k 5 30 herdr pane run r0 ${encodePaneNotice("nr0")}`);
+    });
+
+    test("inherited xtrace cannot misclassify a foreign error when the notice mentions a notice code", () => {
+      const tricky = 'say "code":"agent_not_found" and "code":"agent_not_ready"';
+      const mixed: NoticeRoute = { pane: "p0", notice: tricky, fallbacks: [{ pane: "p1", notice: "n1" }] };
+      const r = runWalk(mixed, { blocked: "p0" }, ["-x", ...noticeWalkArgv(mixed)]);
+      expect(r.status).toBe(1);
+      expect(r.hops).toEqual(["agent prompt p0"]);
+      expect(r.notice).toBeUndefined();
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("a gone root hop still falls back under inherited xtrace", () => {
+      const r = runWalk(rootRoute, { dead: "r0" }, ["-x", ...noticeWalkArgv(rootRoute)]);
+      expect(r.status).toBe(0);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+    test("a malformed or odd-length prefixed payload never reaches pane run", () => {
+      const marker = join(mkdtempSync(join(tmpdir(), "walk-hex-")), "pwned");
+      const bad = runWalk(rootRoute, { dead: "r0" }, [
+        "-c", NOTICE_WALK_SCRIPT, "subagent-notice", "r0", "nr0", "root", `${PANE_NOTICE_PREFIX}ok; touch ${marker}`,
+      ]);
+      expect(bad.status).toBe(1);
+      expect(bad.paneRun).toBeUndefined();
+      expect(existsSync(marker)).toBe(false);
+      const odd = runWalk(rootRoute, { dead: "r0" }, [
+        "-c", NOTICE_WALK_SCRIPT, "subagent-notice", "r0", "nr0", "root", `${PANE_NOTICE_PREFIX}abc`,
+      ]);
+      expect(odd.status).toBe(1);
+      expect(odd.paneRun).toBeUndefined();
+    });
+
+    test("the retry delay knob is validated and capped", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const sleeps = (name: string) => readFileSync(join(d, name), "utf-8").trim().split("\n");
+      const invalid = runWalk(rootRoute, { notReady: "r0", retryDelay: "abc", sleepLog: join(d, "s1") });
+      expect(invalid.status).toBe(0);
+      expect(sleeps("s1")).toEqual(["1", "1"]);
+      const huge = runWalk(rootRoute, { notReady: "r0", retryDelay: "9999", sleepLog: join(d, "s2") });
+      expect(huge.status).toBe(0);
+      expect(sleeps("s2")).toEqual(["30", "30"]);
+      const zero = runWalk(rootRoute, { notReady: "r0", retryDelay: "0", sleepLog: join(d, "s3") });
+      expect(zero.status).toBe(0);
+      expect(sleeps("s3")).toEqual(["0", "0"]);
+    });
+
+
+    test("an invalid walk timeout still bounds the probe at the 30 s default but disables the fallback", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const r = runWalk(rootRoute, { dead: "r0", walkTimeout: "abc", timeoutLog: join(d, "timeouts") });
+      expect(r.status).toBe(1);
+      expect(r.paneRun).toBeUndefined();
+      expect(readFileSync(join(d, "timeouts"), "utf-8").trim()).toBe("-k 5 30 herdr agent prompt r0 nr0");
+    });
+
+    test("zero-padded retry delays are normalized before the cap", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const sleeps = (name: string) => readFileSync(join(d, name), "utf-8").trim().split("\n");
+      const ten = runWalk(rootRoute, { notReady: "r0", retryDelay: "010", sleepLog: join(d, "s4") });
+      expect(ten.status).toBe(0);
+      expect(sleeps("s4")).toEqual(["10", "10"]);
+      const zero = runWalk(rootRoute, { notReady: "r0", retryDelay: "000", sleepLog: join(d, "s5") });
+      expect(zero.status).toBe(0);
+      expect(sleeps("s5")).toEqual(["0", "0"]);
+      const one = runWalk(rootRoute, { notReady: "r0", retryDelay: "001", sleepLog: join(d, "s6") });
+      expect(one.status).toBe(0);
+      expect(sleeps("s6")).toEqual(["1", "1"]);
+    });
+
+    test("a failing sleep skips the remaining retries and still takes the root fallback", () => {
+      const r = runWalk(rootRoute, { notReady: "r0", retryDelay: "0", sleepFail: true });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt r0", paneRunHop("r0", "nr0")]);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+    test("GNU detection works on a PATH without grep", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-nogrep-"));
+      const bin = join(d, "bin");
+      mkdirSync(bin);
+      // A live root hop never reaches the occupancy probe, so no jq is needed:
+      // the exact probe argv proves GNU detection without grep.
+      const r = runWalk(rootRoute, { path: bin, timeoutLog: join(d, "timeouts") });
+      expect(r.status).toBe(0);
+      expect(r.notice).toBe("nr0");
+      expect(readFileSync(join(d, "timeouts"), "utf-8").trim()).toBe("-k 5 30 herdr agent prompt r0 nr0");
+    });
+
+    test("an id-first herdr error document still triggers the root fallback", () => {
+      const r = runWalk(rootRoute, { dead: "r0", idFirst: true });
+      expect(r.status).toBe(0);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+
+    test("agent_not_ready on a root hop retries then falls back to the bounded pane run", () => {
+      const r = runWalk(rootRoute, { notReady: "r0", retryDelay: "0" });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual([
+        "agent prompt r0",
+        "agent prompt r0",
+        "agent prompt r0",
+        paneRunHop("r0", "nr0"),
+      ]);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+    test("agent_not_ready that clears on retry delivers on the normal path without pane run", () => {
+      const r = runWalk(rootRoute, { recover: "r0", retryDelay: "0" });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt r0", "agent prompt r0"]);
+      expect(r.notice).toBe("nr0");
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("agent_not_ready on a root hop still requires the occupant check", () => {
+      const r = runWalk(rootRoute, {
+        notReady: "r0",
+        retryDelay: "0",
+        processInfo: '{"result":{"type":"pane_process_info","process_info":{"foreground_process_group_id":100,"foreground_processes":[{"pid":100,"name":"bash"}]}}}',
+      });
+      expect(r.status).toBe(1);
+      expect(r.hops).toEqual(["agent prompt r0", "agent prompt r0", "agent prompt r0"]);
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("agent_not_ready on a child hop stops the walk instead of rerouting", () => {
+      const r = runWalk(route, { notReady: "p0", retryDelay: "0" });
+      expect(r.status).toBe(1);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt p0", "agent prompt p0"]);
+      expect(r.notice).toBeUndefined();
+      expect(r.paneRun).toBeUndefined();
+    });
+
+
+    test("a gone root hop encodes a tricky notice for pane run", () => {
+      const tricky = `she said "hi" and $HOME and \`backtick\`\nline two`;
+      const r = runWalk({ pane: "r0", notice: tricky, fallbacks: [], allowPaneFallback: true }, { dead: "r0" });
+      expect(r.status).toBe(0);
+      expect(r.paneRun).toBe(encodePaneNotice(tricky));
+    });
+
+    test("a live root hop never calls pane run", () => {
+      const r = runWalk(rootRoute);
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt r0"]);
+      expect(r.notice).toBe("nr0");
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("a child hop never calls pane run: a gone child falls through to the next hop", () => {
+      const r = runWalk(route, { dead: "p0" });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt p1"]);
+      expect(r.notice).toBe("n1");
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("a gone child before a gone root delivers through the root pane run", () => {
+      const mixed: NoticeRoute = {
+        pane: "p0",
+        notice: "n0",
+        fallbacks: [{ pane: "r0", notice: "nr0", allowPaneFallback: true }],
+      };
+      const r = runWalk(mixed, { dead: "p0 r0" });
+      expect(r.status).toBe(0);
+      expect(r.hops).toEqual(["agent prompt p0", "agent prompt r0", paneRunHop("r0", "nr0")]);
+      expect(r.paneRun).toBe(encodePaneNotice("nr0"));
+    });
+
+    test("the pane run fallback is bounded by timeout(1) at 30 s", () => {
+      const d = mkdtempSync(join(tmpdir(), "walk-"));
+      const r = runWalk(rootRoute, { dead: "r0", timeoutLog: join(d, "timeouts") });
+      expect(r.status).toBe(0);
+      expect(readFileSync(join(d, "timeouts"), "utf-8")).toContain(`30 herdr pane run r0 ${encodePaneNotice("nr0")}`);
+    });
+
+    test("a pane run failure and a pane run timeout both fail the walk", () => {
+      for (const opts of [{ dead: "r0", paneRunFail: "r0" }, { dead: "r0", paneRunOutcome: "timeout" as const }]) {
+        const r = runWalk(rootRoute, opts);
+        expect(r.status).toBe(1);
+        expect(r.hops).toEqual(["agent prompt r0", paneRunHop("r0", "nr0")]);
+        expect(r.paneRun).toBeUndefined();
+      }
+    });
+
+    test("root fallback: without timeout(1) on PATH a gone root fails closed instead of a bare pane run", () => {
+      const r = runWalk(rootRoute, { dead: "r0", barePath: true });
+      expect(r.status).toBe(1);
+      expect(r.hops).toEqual(["agent prompt r0"]);
+      expect(r.paneRun).toBeUndefined();
+    });
+
+    test("a malformed root tuple never reaches pane run", () => {
+      const missing = runWalk(rootRoute, { dead: "r0" }, [
+        "-c", NOTICE_WALK_SCRIPT, "subagent-notice", "r0", "nr0", "root",
+      ]);
+      expect(missing.status).toBe(1);
+      expect(missing.hops).toEqual(["agent prompt r0"]);
+      expect(missing.paneRun).toBeUndefined();
+      const unprefixed = runWalk(rootRoute, { dead: "r0" }, [
+        "-c", NOTICE_WALK_SCRIPT, "subagent-notice", "r0", "nr0", "root", "nr0",
+      ]);
+      expect(unprefixed.status).toBe(1);
+      expect(unprefixed.hops).toEqual(["agent prompt r0"]);
+      expect(unprefixed.paneRun).toBeUndefined();
+    });
+
+    test("a shell-metacharacter notice is inert through the pane run fallback", () => {
+      const marker = join(mkdtempSync(join(tmpdir(), "walk-inert-")), "pwned");
+      const tricky = `$(touch ${marker}) \`touch ${marker}\` "hi" $HOME\nline two`;
+      const r = runWalk({ pane: "r0", notice: tricky, fallbacks: [], allowPaneFallback: true }, { dead: "r0" });
+      expect(r.status).toBe(0);
+      expect(r.paneRun).toBe(encodePaneNotice(tricky));
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    describe("plan pointer argv budgets", () => {
+      const pointer: PlanPointer = { runId: "sub-9331", nonce: "0123456789abcdef0123456789abcdef", at: 1, hash: "a".repeat(64) };
+      const planRoute = (notice: string, extra: Partial<NoticeRoute> = {}): NoticeRoute => ({ pane: "r0", notice, fallbacks: [], allowPaneFallback: true, planReview: true, planPointer: pointer, ...extra });
+      const fourth = (argv: string[]) => argv[6];
+
+      test("plan pointer: platform budgets accept an exact-fit encoded payload and unknown platforms emit no fourth arg", () => {
+        expect(noticeWalkArgv(planRoute("x".repeat(246)), "darwin").slice(3)).toEqual(["r0", "x".repeat(246), "root", encodePaneNotice("x".repeat(246))]);
+        expect(noticeWalkArgv(planRoute("x".repeat(1014)), "linux").slice(3)).toEqual(["r0", "x".repeat(1014), "root", encodePaneNotice("x".repeat(1014))]);
+        expect(noticeWalkArgv(planRoute("x".repeat(2038)), "win32").slice(3)).toEqual(["r0", "x".repeat(2038), "root", encodePaneNotice("x".repeat(2038))]);
+        expect(noticeWalkArgv(planRoute("hi"), "freebsd" as never).slice(3)).toEqual(["r0", "hi", "root"]);
+        // One byte past the darwin full-hex fit: the pointer (at=1) fits instead of no fourth arg.
+        expect(noticeWalkArgv(planRoute("x".repeat(247)), "darwin").slice(3)).toEqual(["r0", "x".repeat(247), "root", encodePaneNotice(formatPlanPointer(planRoute("x").planPointer!)!)]);
+      });
+
+      test("plan pointer: full hex is preferred and the pointer is used only after full hex overflows", () => {
+        expect(fourth(noticeWalkArgv(planRoute("small"), "linux"))).toBe(encodePaneNotice("small"));
+        const big = "y".repeat(2000);
+        expect(fourth(noticeWalkArgv(planRoute(big), "linux"))).toBe(encodePaneNotice(formatPlanPointer(pointer)!));
+        // Without planReview the pointer is never used.
+        expect(noticeWalkArgv(planRoute(big, { planReview: undefined }), "linux").slice(3)).toEqual(["r0", big, "root"]);
+        // A child hop carrying pointer metadata stays a bare triple.
+        const childWithPointer: NoticeRoute = { pane: "p0", notice: "n0", fallbacks: [{ pane: "r0", notice: big, allowPaneFallback: true, planReview: true, planPointer: pointer }] };
+        // The fallback is a root hop here, so its pointer is used; a non-root child hop below is not.
+        const childHop: NoticeRoute = { pane: "p0", notice: "n0", fallbacks: [{ pane: "p1", notice: big, planReview: true, planPointer: pointer }] };
+        expect(noticeWalkArgv(childHop, "linux").slice(3)).toEqual(["p0", "n0", "child", "p1", big, "child"]);
+      });
+
+      test("plan pointer: budgets are route-wide and child hops consume none", () => {
+        const first = "f".repeat(50); // encoded 120
+        const second = "s".repeat(200); // encoded 420 > remaining 392, pointer (at=1) fits
+        const r: NoticeRoute = { pane: "r0", notice: first, fallbacks: [{ pane: "r1", notice: second, allowPaneFallback: true, planReview: true, planPointer: pointer }], allowPaneFallback: true };
+        expect(noticeWalkArgv(r, "darwin").slice(3)).toEqual(["r0", first, "root", encodePaneNotice(first), "r1", second, "root", encodePaneNotice(formatPlanPointer(pointer)!) ]);
+        const childFirst: NoticeRoute = { pane: "p0", notice: "n".repeat(3000), fallbacks: [{ pane: "r0", notice: "hi", allowPaneFallback: true }] };
+        expect(noticeWalkArgv(childFirst, "darwin").slice(3)).toEqual(["p0", "n".repeat(3000), "child", "r0", "hi", "root", encodePaneNotice("hi")]);
+        // A second root hop after an exact-fit first gets no fourth arg.
+        const exact = "x".repeat(246);
+        const two: NoticeRoute = { pane: "r0", notice: exact, fallbacks: [{ pane: "r1", notice: "hi", allowPaneFallback: true, planReview: true, planPointer: pointer }], allowPaneFallback: true };
+        expect(noticeWalkArgv(two, "darwin").slice(3)).toEqual(["r0", exact, "root", encodePaneNotice(exact), "r1", "hi", "root"]);
+      });
+
+      test("plan pointer: pointer overflow omission when formatPlanPointer refuses a reroute pointer", () => {
+        const badPointer: PlanPointer = { ...pointer, reroute: { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "lead sub-1234" } };
+        const big = "y".repeat(2000);
+        expect(noticeWalkArgv(planRoute(big, { planPointer: badPointer }), "linux").slice(3)).toEqual(["r0", big, "root"]);
+      });
+
+      test("plan pointer: a captured plan-pointer payload executes through spawnSync and raw markers stay inert", () => {
+        const marker = join(mkdtempSync(join(tmpdir(), "walk-pointer-")), "pwned");
+        const plan = `$(touch ${marker}) \`touch ${marker}\`\n` + "z".repeat(2000);
+        const argv = noticeWalkArgv(planRoute(plan), "linux");
+        expect(argv[6]).toBe(encodePaneNotice(formatPlanPointer(pointer)!));
+        const r = runWalk(planRoute(plan), { dead: "r0" }, argv);
+        expect(r.status).toBe(0);
+        expect(r.paneRun).toBe(encodePaneNotice(formatPlanPointer(pointer)!));
+        expect(existsSync(marker)).toBe(false);
+        // Raw fourth-arg control: a raw marker payload is rejected before probing.
+        const raw = runWalk(rootRoute, { dead: "r0" }, ["-c", NOTICE_WALK_SCRIPT, "subagent-notice", "r0", "nr0", "root", `$(touch ${marker})`]);
+        expect(raw.status).toBe(1);
+        expect(raw.paneRun).toBeUndefined();
+        expect(existsSync(marker)).toBe(false);
+      });
+    });
+
+    describe("root fallback occupancy probe", () => {
+      const info = (processes: unknown[], paneId = "r0", pgid = 100) => JSON.stringify({
+        result: { type: "pane_process_info", process_info: { pane_id: paneId, foreground_process_group_id: pgid, foreground_processes: processes } },
+      });
+      const piLeader = (name = "pi", over: Record<string, unknown> = {}) => ({ pid: 100, name, ...over });
+
+      test("root fallback: a pi or pi-bolt foreground process-group leader delivers, regardless of pane_id", () => {
+        expect(runWalk(rootRoute, { dead: "r0", processInfo: info([piLeader()]) }).status).toBe(0);
+        expect(runWalk(rootRoute, { dead: "r0", processInfo: info([piLeader("pi-bolt")]) }).status).toBe(0);
+        expect(runWalk(rootRoute, { dead: "r0", processInfo: info([piLeader()], "some-other-pane") }).status).toBe(0);
+      });
+
+      test("root fallback: shell, non-leader and malformed process-info fail closed", () => {
+        for (const bad of [
+          info([piLeader("sh")]),
+          info([piLeader("pi", { pid: 101 })]),
+          info([piLeader()], "r0", 99),
+          info([piLeader(), piLeader("pi-bolt")]),
+          "not json",
+          JSON.stringify({ processes: [] }),
+          JSON.stringify({ processes: "nope" }),
+        ]) {
+          const r = runWalk(rootRoute, { dead: "r0", processInfo: bad });
+          expect(r.status).toBe(1);
+          expect(r.paneRun).toBeUndefined();
+        }
+      });
+
+      test("root fallback: missing jq or an invalid walk timeout fails closed", () => {
+        const d = mkdtempSync(join(tmpdir(), "walk-nojq-"));
+        const r = runWalk(rootRoute, { dead: "r0", barePath: true, timeoutLog: join(d, "timeouts") });
+        expect(r.status).toBe(1);
+        expect(r.paneRun).toBeUndefined();
+        for (const walkTimeout of ["0", "abc", "1.5", "-1", "30s", "030"]) {
+          const bad = runWalk(rootRoute, { dead: "r0", walkTimeout });
+          expect(bad.status).toBe(1);
+          expect(bad.paneRun).toBeUndefined();
+        }
+      });
+
+      test("root fallback: a real GNU timeout bounds a sleeping process-info probe", () => {
+        if (process.platform !== "linux") return;
+        const ver = spawnSync("timeout", ["--version"], { encoding: "utf-8" });
+        if (ver.status !== 0 || !String(ver.stdout).includes("GNU coreutils")) return;
+        const started = Date.now();
+        const r = runWalk(rootRoute, { dead: "r0", processInfoSleep: "2", walkTimeout: "1", useRealTimeout: true });
+        expect(r.status).toBe(1);
+        expect(r.paneRun).toBeUndefined();
+        expect(Date.now() - started).toBeLessThan(9000);
+      });
     });
   });
 
@@ -1776,6 +2299,7 @@ describe("createChildWatchdog", () => {
         "tool_execution_end",
         "tool_execution_update",
         "agent_end",
+        "agent_before_settle",
         "session_shutdown",
       ]) {
         expect(handlers.has(evt), `pi.on("${evt}") not registered`).toBe(true);
@@ -2470,6 +2994,7 @@ describe("rootNoticeRoute", () => {
     expect(route.pane).toBe("w1:p1");
     expect(route.notice).toBe(formatNotice("sub-9331", "reviewer", "report", "m"));
     expect(route.fallbacks).toEqual([]);
+    expect(route.allowPaneFallback).toBe(true);
   });
 
   test("picks the outermost root when several ancestors sit above the parent", () => {
@@ -2483,6 +3008,13 @@ describe("rootNoticeRoute", () => {
     )!;
     expect(route.pane).toBe("w1:p1");
     expect(route.fallbacks).toEqual([]);
+    expect(route.allowPaneFallback).toBe(true);
+  });
+
+  test("a verified parent head that is itself the root gets the pane fallback", () => {
+    const route = rootNoticeRoute({ ...ANCESTOR_ENV, PI_SUBAGENT_ANCESTRY: "w5:p3||" }, "report", "m")!;
+    expect(route.pane).toBe("w5:p3");
+    expect(route.allowPaneFallback).toBe(true);
   });
 
   test("a spoofed or mismatched head pane ignores the chain and falls back to the parent pane", () => {
@@ -2842,6 +3374,7 @@ describe("child-side plan review", () => {
   test("a changed revised plan refreshes the same marker and sends a new notice while an unchanged plan does not duplicate", () => {
     const written: RunHold[] = [];
     const { effects, calls } = makeRecordingEffects({
+      readHolds: () => written,
       writeHold: (_dir, h) => { written.push(h); return true; },
     });
     const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
@@ -2882,7 +3415,11 @@ describe("child-side plan review", () => {
   });
 
   test("complete/onAgentEnd while held perform no side effect for the same plan", () => {
-    const { effects, calls } = makeRecordingEffects();
+    const holds: RunHold[] = [];
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => holds,
+      writeHold: (_dir, h) => { holds.push(h); return true; },
+    });
     const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
     const ctx = { messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
     expect(handshake.complete("/tmp/s.jsonl", () => {}, ctx).kind).toBe("held");
@@ -2945,6 +3482,624 @@ describe("child-side plan review", () => {
     expect(outcome.kind).toBe("no-answer");
     expect(calls.some((c) => c.name === "writeHold")).toBe(false);
   });
+
+  test("the same plan with a hold differing in ownerRunId, targetPane, or targetRunId is not a duplicate", () => {
+    const ctx = { messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+    const variants: Array<(h: RunHold) => void> = [
+      (h) => { h.ownerRunId = "sub-2222"; },
+      (h) => { h.targetPane = "w9:other"; },
+      (h) => { delete h.targetRunId; },
+      (h) => { h.targetRunId = "sub-2222"; },
+    ];
+    for (const mutate of variants) {
+      const holds: RunHold[] = [];
+      const { effects, calls } = makeRecordingEffects({
+        readHolds: () => holds,
+        writeHold: (_dir, h) => { holds.push(h); return true; },
+      });
+      const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+      expect(handshake.complete("/tmp/s.jsonl", () => {}, ctx).kind).toBe("held");
+      expect(calls.filter((c) => c.name === "writeHold")).toHaveLength(1);
+      mutate(holds[0]!);
+      expect(handshake.complete("/tmp/s.jsonl", () => {}, ctx).kind).toBe("held");
+      expect(calls.filter((c) => c.name === "writeHold")).toHaveLength(2);
+      expect(calls.filter((c) => c.name === "sendNotice")).toHaveLength(2);
+    }
+  });
+
+  test("plan pointer: a plan submission mints a nonce and attaches a pointer aligned to the hold timestamp", () => {
+    const written: RunHold[] = [];
+    let time = 1700000000123;
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => written,
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV }, { now: () => time });
+    const plan = "# Plan\nstep one";
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, { messages: [withText(`<result>\n${plan}\n</result>`, "stop")], systemPrompt: RESULT_PROMPT }).kind).toBe("held");
+    expect(written[0]?.nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(written[0]?.createdAt).toBe(time);
+    const appended = calls.find((c) => c.name === "appendReport")?.args[1] as string;
+    expect(JSON.parse(appended)).toEqual({ at: time, message: plan });
+    const route = calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
+    expect(route.planReview).toBe(true);
+    expect(route.planPointer).toEqual({ runId: "sub-9331", nonce: written[0]!.nonce, at: time, hash: planBodyHash(plan) });
+    expect(formatPlanPointer(route.planPointer!)).toBeDefined();
+  });
+
+  test("plan pointer: a new revision gets a fresh nonce and a new submittedAt, while a failed append sends without a pointer", () => {
+    const written: RunHold[] = [];
+    let time = 1000;
+    const { effects, calls } = makeRecordingEffects({
+      readHolds: () => written,
+      writeHold: (_dir, h) => { written.push(h); return true; },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV }, { now: () => time });
+    const submit = (plan: string) => handshake.complete("/tmp/s.jsonl", () => {}, { messages: [withText(`<result>\n${plan}\n</result>`, "stop")], systemPrompt: RESULT_PROMPT });
+    expect(submit("plan A").kind).toBe("held");
+    time = 2000;
+    expect(submit("plan B").kind).toBe("held");
+    expect(written).toHaveLength(2);
+    expect(written[1]!.nonce).not.toBe(written[0]!.nonce);
+    expect(written[1]!.createdAt).toBe(2000);
+    const routes = calls.filter((c) => c.name === "sendNotice").map((c) => c.args[0] as NoticeRoute);
+    expect(routes[1]!.planPointer?.at).toBe(2000);
+    expect(routes[1]!.planPointer?.nonce).toBe(written[1]!.nonce);
+
+    const failing = makeRecordingEffects({
+      writeHold: () => true,
+      appendReport: () => { throw new Error("disk full"); },
+    });
+    const failed = createChildDoneHandshake(failing.effects, { ...PLANNER_ENV }, { now: () => 3000 });
+    expect(failed.complete("/tmp/s.jsonl", () => {}, { messages: [withText("<result>\nplan C\n</result>", "stop")], systemPrompt: RESULT_PROMPT }).kind).toBe("held");
+    const route = failing.calls.find((c) => c.name === "sendNotice")?.args[0] as NoticeRoute;
+    expect(route.planReview).toBe(true);
+    expect(route.planPointer).toBeUndefined();
+    expect(route.notice).toContain("plan C");
+  });
+
+});
+
+describe("async-wait: pending on_halt watches", () => {
+  /** A harness whose holds live in memory and whose watch set is mutable. */
+  function harness(initialWatches: string[], overrides: Partial<ChildDoneEffects> = {}) {
+    const holds: RunHold[] = [];
+    const state = { watches: [...initialWatches] };
+    const { effects, calls } = makeRecordingEffects({
+      ...overrides,
+      pendingWatches: () => state.watches,
+      readHolds: () => holds,
+      writeHold: (_dir, h) => { holds.push(h); return true; },
+      clearHold: (_dir, kind, _target, owner) => {
+        const idx = holds.findIndex((h) => h.kind === kind && (!owner || (h.ownerPane === owner.ownerPane && h.ownerRunId === owner.ownerRunId)));
+        if (idx >= 0) holds.splice(idx, 1);
+        return true;
+      },
+    });
+    return { effects, calls, holds, state };
+  }
+
+  const plan = { messages: [withText("<result>\n# Plan\nstep one\n</result>", "stop")], systemPrompt: RESULT_PROMPT };
+
+  test("pendingWatchesOfEnv returns only the inherited root session's watches", () => {
+    resetWatchesForTesting();
+    try {
+      trackWatch("halt-1", "root-a");
+      trackWatch("halt-2", "root-b");
+      trackWatch("halt-3");
+      expect(pendingWatchesOfEnv({ PI_SUBAGENT_RUN_ID: "sub-9331", [ROOT_SESSION_ENV]: "root-a" })).toEqual(["halt-1"]);
+      expect(pendingWatchesOfEnv({ PI_SUBAGENT_RUN_ID: "sub-9331", [ROOT_SESSION_ENV]: "bad id!" })).toEqual(["halt-3"]);
+      expect(pendingWatchesOfEnv({ PI_SUBAGENT_RUN_ID: "sub-9331" })).toEqual(["halt-3"]);
+    } finally {
+      resetWatchesForTesting();
+    }
+  });
+
+  test("createNodeEffects.pendingWatches publishes the snapshot and throws on publication failure", () => {
+    resetWatchesForTesting();
+    const savedAgentDir = process.env[ENV_AGENT_DIR];
+    const agent = mkdtempSync(join(tmpdir(), "child-done-live-watches-"));
+    try {
+      process.env[ENV_AGENT_DIR] = agent;
+      // No run directory: publication fails, so the adapter throws rather
+      // than letting the handshake settle on an unpublished watch set.
+      const failing = createNodeEffects(() => {}, { PI_SUBAGENT_RUN_ID: "sub-9331" });
+      expect(() => failing.pendingWatches()).toThrow("live watch snapshot publication failed");
+      mkdirSync(join(agent, "subagent-runs", "sub-9331"), { recursive: true });
+      trackWatch("halt-1");
+      const effects = createNodeEffects(() => {}, { PI_SUBAGENT_RUN_ID: "sub-9331" });
+      expect(effects.pendingWatches()).toEqual(["halt-1"]);
+      expect(readLiveWatchSnapshot(join(agent, "subagent-runs", "sub-9331"), "sub-9331")).toEqual(["halt-1"]);
+    } finally {
+      if (savedAgentDir === undefined) delete process.env[ENV_AGENT_DIR];
+      else process.env[ENV_AGENT_DIR] = savedAgentDir;
+      resetWatchesForTesting();
+    }
+  });
+
+  test("complete with pending watches holds as async-wait with no sidecar, notice, or close", () => {
+    const { effects, calls, holds } = harness(["halt-1", "halt-2"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") expect(outcome.hold).toBe("async-wait");
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
+    expect(calls.some((c) => c.name === "closePane")).toBe(false);
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ kind: "async-wait", target: "parent", targetPane: "pane-123", targetRunId: "sub-9331", watchIds: ["halt-1", "halt-2"] });
+  });
+
+  test("onAgentEnd with pending watches writes only the async-wait hold", () => {
+    const { effects, calls, holds } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    handshake.onAgentEnd(plan.messages, "/tmp/s.jsonl", () => {}, RESULT_PROMPT);
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    expect(calls.some((c) => c.name === "sendAnswerNudge")).toBe(false);
+    expect(calls.some((c) => c.name === "sendNotice")).toBe(false);
+    expect(holds).toHaveLength(1);
+    expect(holds[0].kind).toBe("async-wait");
+  });
+
+  test("repeated completions with the same watches write the hold only once", () => {
+    const { effects, calls } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, plan).kind).toBe("held");
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, plan).kind).toBe("held");
+    expect(calls.filter((c) => c.name === "writeHold")).toHaveLength(1);
+  });
+
+  test("pending spawns keep precedence over pending watches", () => {
+    const { effects, calls } = harness(["halt-1"], { pendingSpawns: () => [{ runId: "sub-2222", agent: "reviewer" }] });
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(outcome.kind).toBe("no-answer");
+    expect(calls.some((c) => c.name === "writeHold")).toBe(false);
+  });
+
+  test("when watches clear, the plan-review hold is written before async-wait is removed", () => {
+    const { effects, calls, holds, state } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    expect(handshake.complete("/tmp/s.jsonl", () => {}, plan).kind).toBe("held");
+    state.watches = [];
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") expect(outcome.hold).toBe("plan-review");
+    const planWrite = calls.findIndex((c) => c.name === "writeHold" && (c.args[1] as RunHold).kind === "plan-review");
+    const asyncClear = calls.findIndex((c) => c.name === "clearHold" && c.args[1] === "async-wait");
+    expect(planWrite).toBeGreaterThan(-1);
+    expect(asyncClear).toBeGreaterThan(planWrite);
+    expect(holds.map((h) => h.kind)).toEqual(["plan-review"]);
+    expect(calls.filter((c) => c.name === "sendNotice")).toHaveLength(1);
+  });
+
+  test("non-plan completion clears async-wait and finishes once watches clear", () => {
+    const { effects, calls, holds, state } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+    expect(holds).toHaveLength(1);
+    state.watches = [];
+    expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("completed");
+    expect(holds).toEqual([]);
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(true);
+  });
+
+  test("a clearHold for reply-wait does not touch an async-wait hold", () => {
+    const { effects, calls, holds, state } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(holds).toHaveLength(1);
+    state.watches = [];
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    // The plan-review transition cleared only async-wait; the reply-wait path
+    // is exercised separately, and no clearHold for reply-wait was issued.
+    expect(calls.filter((c) => c.name === "clearHold" && c.args[1] === "reply-wait")).toHaveLength(0);
+    expect(holds.map((h) => h.kind)).toEqual(["plan-review"]);
+  });
+
+  /** Mutable-hold harness with independently switchable write/clear failures. */
+  function syncHarness(initialWatches: string[], env: NodeJS.ProcessEnv = { ...PLANNER_ENV }) {
+    const holds: RunHold[] = [];
+    const state = { watches: [...initialWatches], writeHold: true, clearHold: true, readHolds: true };
+    const { effects, calls } = makeRecordingEffects({
+      pendingWatches: () => state.watches,
+      readHolds: () => {
+        if (!state.readHolds) throw new Error("read failed");
+        return holds;
+      },
+      writeHold: (_dir, h) => {
+        if (!state.writeHold) return false;
+        holds.push(h);
+        return true;
+      },
+      clearHold: (_dir, kind, _target, owner) => {
+        if (!state.clearHold) return false;
+        const idx = holds.findIndex((h) => h.kind === kind && (!owner || (h.ownerPane === owner.ownerPane && h.ownerRunId === owner.ownerRunId)));
+        if (idx >= 0) holds.splice(idx, 1);
+        return true;
+      },
+    });
+    return { effects, calls, holds, state, env };
+  }
+
+  const settleEvent = (outcome: "completed" | "aborted" | "error") => ({ type: "agent_before_settle", outcome, entries: [] }) as never;
+  const settleCtx = (onShutdown: () => void) => ({ shutdown: onShutdown }) as never;
+
+  test("a false or throwing writeHold with pending watches holds without any completion effect", () => {
+    for (const fail of ["false", "throw"] as const) {
+      const h = syncHarness(["halt-1"]);
+      if (fail === "false") h.state.writeHold = false;
+      else h.effects.writeHold = () => { throw new Error("write failed"); };
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      let shutdown = false;
+      const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }, plan);
+      expect(outcome.kind, fail).toBe("held");
+      expect(shutdown, fail).toBe(false);
+      expect(h.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane"), fail).toBe(false);
+    }
+  });
+
+  test("a false or throwing clearHold after watches clear suppresses completion", () => {
+    for (const fail of ["false", "throw"] as const) {
+      const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+      h.state.watches = [];
+      if (fail === "false") h.state.clearHold = false;
+      else h.effects.clearHold = () => { throw new Error("clear failed"); };
+      let shutdown = false;
+      expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }).kind, fail).toBe("held");
+      expect(shutdown, fail).toBe(false);
+      expect(h.calls.some((c) => c.name === "writeExitSidecar"), fail).toBe(false);
+      expect(h.holds.some((hold) => hold.kind === "async-wait"), fail).toBe(true);
+    }
+  });
+
+  test("a throwing readHolds after watches clear suppresses completion", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.complete("/tmp/s.jsonl", () => {});
+    h.state.watches = [];
+    h.state.readHolds = false;
+    let shutdown = false;
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+    expect(shutdown).toBe(false);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+  });
+
+  test("a watch-set change rewrites the owned hold with the exact new watchIds", () => {
+    const { effects, calls, state } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    state.watches = ["halt-2"];
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    const writes = calls.filter((c) => c.name === "writeHold");
+    expect(writes).toHaveLength(2);
+    expect((writes[1]!.args[1] as RunHold).watchIds).toEqual(["halt-2"]);
+  });
+
+  test("a foreign same-kind hold is never rewritten or cleared by the owned sync", () => {
+    const h = syncHarness(["halt-1"]);
+    h.holds.push(makeRunHold({ kind: "async-wait", createdAt: Date.now(), ownerPane: "w1:other", ownerRunId: "sub-2222", target: "parent", targetPane: "w1:other", targetRunId: "sub-2222", watchIds: ["foreign-1"] }));
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(h.holds.filter((hold) => hold.kind === "async-wait")).toHaveLength(2);
+    h.state.watches = [];
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    expect(h.holds.filter((hold) => hold.kind === "async-wait")).toHaveLength(1);
+    expect(h.holds[0]?.ownerPane).toBe("w1:other");
+  });
+
+  test("agent_before_settle: failed write continues, then a durable retry settles with no continuation", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    h.state.writeHold = false;
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => {}, undefined);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    let shutdown = false;
+    const first = handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }));
+    expect(shutdown).toBe(false);
+    expect(first?.continue).toBe(true);
+    expect(first?.entries).toHaveLength(1);
+    expect(first?.entries[0]).toMatchObject({ type: "custom_message", customType: "subagent-async-wait", display: true });
+    h.state.writeHold = true;
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(false);
+    expect(h.holds.some((hold) => hold.kind === "async-wait")).toBe(true);
+  });
+
+  test("agent_before_settle: repeated failures shut down after MAX_CONTINUATIONS with no success sidecar", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    h.state.writeHold = false;
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => {}, undefined);
+    let shutdown = false;
+    for (let i = 0; i < MAX_CONTINUATIONS; i++) {
+      expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue, `continuation ${i}`).toBe(true);
+    }
+    expect(shutdown).toBe(false);
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(true);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+  });
+
+  test("agent_before_settle: non-completed outcomes and a durable owned hold return undefined", () => {
+    const failing = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    failing.state.writeHold = false;
+    const failingHandshake = createChildDoneHandshake(failing.effects, failing.env);
+    let shutdown = false;
+    expect(failingHandshake.onAgentBeforeSettle(settleEvent("aborted"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(false);
+    const durable = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const durableHandshake = createChildDoneHandshake(durable.effects, durable.env);
+    expect(durableHandshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(durable.holds.some((hold) => hold.kind === "async-wait")).toBe(true);
+  });
+
+  test("agent_before_settle: watches cleared with a plan still submits the plan-review route", () => {
+    const h = syncHarness(["halt-1"]);
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    h.state.watches = [];
+    let shutdown = false;
+    handshake.onAgentEnd(plan.messages, "/tmp/s.jsonl", () => { shutdown = true; }, RESULT_PROMPT);
+    expect(shutdown).toBe(false);
+    expect(h.calls.filter((c) => c.name === "sendNotice")).toHaveLength(1);
+    expect(h.holds.map((hold) => hold.kind)).toEqual(["plan-review"]);
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(false);
+  });
+
+  test("a throwing pendingWatches provider defers complete and onAgentEnd with no side effects", () => {
+    const { effects, calls } = makeRecordingEffects({ pendingWatches: () => { throw new Error("scan failed"); } });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    let shutdown = false;
+    expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }, { messages: [withText("done", "stop")], systemPrompt: RESULT_PROMPT }).kind).toBe("held");
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, RESULT_PROMPT);
+    expect(shutdown).toBe(false);
+    expect(calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane" || c.name === "sendAnswerNudge" || c.name === "writeHold")).toBe(false);
+  });
+
+  test("deferredEnd: a zero-watch clear retry finishes exactly once on the next settle", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.complete("/tmp/s.jsonl", () => {});
+    h.state.watches = [];
+    h.state.clearHold = false;
+    let shutdown = false;
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+    expect(shutdown).toBe(false);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    h.state.clearHold = true;
+    const beforeSettle = h.calls.length;
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(true);
+    const names = h.calls.slice(beforeSettle).map((c) => c.name);
+    const firstSidecar = names.indexOf("writeExitSidecar");
+    expect(firstSidecar).toBeGreaterThan(-1);
+    expect(names.indexOf("sendNotice")).toBeGreaterThan(firstSidecar);
+    expect(names.indexOf("closePane")).toBeGreaterThan(names.indexOf("sendNotice"));
+    expect(h.calls.filter((c) => c.name === "writeExitSidecar")).toHaveLength(1);
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(h.calls.filter((c) => c.name === "writeExitSidecar")).toHaveLength(1);
+    expect(h.calls.filter((c) => c.name === "sendNotice")).toHaveLength(1);
+    expect(h.calls.filter((c) => c.name === "closePane")).toHaveLength(1);
+  });
+
+  test("deferredEnd: a nudge queued during settle re-entry becomes a boundary continuation, not a direct nudge", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    handshake.complete("/tmp/s.jsonl", () => {});
+    h.state.watches = [];
+    h.state.clearHold = false;
+    handshake.onAgentEnd([thinkingOnly("only reasoning")], "/tmp/s.jsonl", () => {}, RESULT_PROMPT);
+    h.state.clearHold = true;
+    const result = handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { throw new Error("must not shut down on a nudge"); }));
+    expect(result?.continue).toBe(true);
+    expect(result?.entries).toHaveLength(1);
+    expect(result?.entries[0]).toMatchObject({ type: "custom_message", display: true });
+    expect(String((result?.entries[0] as { content?: unknown }).content)).toContain("<result>");
+    expect(h.calls.some((c) => c.name === "sendAnswerNudge")).toBe(false);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+  });
+
+  test("stale async-wait hold does not mask persistent clearHold failure", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+    expect(h.holds.some((hold) => hold.kind === "async-wait" && hold.watchIds?.includes("halt-1"))).toBe(true);
+    h.state.watches = [];
+    h.state.clearHold = false;
+    let shutdown = false;
+    handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+    expect(shutdown).toBe(false);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(false);
+    // The hold is stale (live watches are empty) and the clear keeps failing:
+    // the first settle must continue, not silently accept the stale hold.
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue).toBe(true);
+    expect(shutdown).toBe(false);
+    for (let i = 1; i < MAX_CONTINUATIONS; i++) {
+      expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue, `continuation ${i}`).toBe(true);
+    }
+    expect(shutdown).toBe(false);
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))).toBeUndefined();
+    expect(shutdown).toBe(true);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+    expect(h.holds.some((hold) => hold.kind === "async-wait")).toBe(true);
+  });
+
+  test("stale async-wait hold does not mask failed watch-set rewrite", () => {
+    // DeferredEnd snapshot path: defer on a clear retry, then change the
+    // watch set and fail the rewrite before the settle.
+    {
+      const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+      h.state.watches = [];
+      h.state.clearHold = false;
+      handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => {}, undefined);
+      h.state.watches = ["halt-2"];
+      h.state.writeHold = false;
+      let shutdown = false;
+      expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue).toBe(true);
+      expect(shutdown).toBe(false);
+    }
+    // No-snapshot path: a direct settle with a changed watch set and a
+    // failing rewrite must request a bounded continuation.
+    {
+      const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+      h.state.watches = ["halt-2"];
+      h.state.writeHold = false;
+      let shutdown = false;
+      expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue).toBe(true);
+      expect(shutdown).toBe(false);
+    }
+  });
+
+  test("stale async-wait hold does not mask an unknown watch set", () => {
+    const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    const handshake = createChildDoneHandshake(h.effects, h.env);
+    expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+    expect(h.holds.some((hold) => hold.kind === "async-wait" && hold.watchIds?.includes("halt-1"))).toBe(true);
+    h.effects.pendingWatches = () => { throw new Error("scan failed"); };
+    let shutdown = false;
+    expect(handshake.onAgentBeforeSettle(settleEvent("completed"), settleCtx(() => { shutdown = true; }))?.continue).toBe(true);
+    expect(shutdown).toBe(false);
+    expect(h.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+  });
+
+  test("clearHold for an async-wait clear carries the exact target identity", () => {
+    const { effects, calls, state } = harness(["halt-1"]);
+    const handshake = createChildDoneHandshake(effects, { ...PLANNER_ENV });
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    state.watches = [];
+    handshake.complete("/tmp/s.jsonl", () => {}, plan);
+    const clear = calls.find((c) => c.name === "clearHold" && c.args[1] === "async-wait");
+    expect(clear?.args[4]).toEqual({ targetPane: "pane-123", targetRunId: "sub-9331" });
+  });
+
+  test("missing clearHold fails open without hiding present failures", () => {
+    // No owned hold: a missing clearHold cannot be required to clear nothing.
+    {
+      const h = syncHarness([], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      delete h.effects.clearHold;
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      let shutdown = false;
+      expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }).kind).toBe("completed");
+      expect(shutdown).toBe(true);
+      expect(h.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    }
+    {
+      const h = syncHarness([], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      delete h.effects.clearHold;
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      let shutdown = false;
+      handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+      expect(shutdown).toBe(true);
+      expect(h.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    }
+    // Owned hold: a missing clearHold fails open once watches clear, rather
+    // than deferring forever on an effect that was never installed.
+    {
+      const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      expect(handshake.complete("/tmp/s.jsonl", () => {}).kind).toBe("held");
+      expect(h.holds.some((hold) => hold.kind === "async-wait")).toBe(true);
+      h.state.watches = [];
+      delete h.effects.clearHold;
+      let shutdown = false;
+      expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }).kind).toBe("completed");
+      expect(shutdown).toBe(true);
+      expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(true);
+    }
+    {
+      const h = syncHarness(["halt-1"], { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      const handshake = createChildDoneHandshake(h.effects, h.env);
+      let firstShutdown = false;
+      handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { firstShutdown = true; }, undefined);
+      expect(firstShutdown).toBe(false);
+      expect(h.holds.some((hold) => hold.kind === "async-wait")).toBe(true);
+      h.state.watches = [];
+      delete h.effects.clearHold;
+      let shutdown = false;
+      handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+      expect(shutdown).toBe(true);
+      expect(h.calls.some((c) => c.name === "writeExitSidecar")).toBe(true);
+      expect(h.calls.some((c) => c.name === "sendNotice")).toBe(true);
+      expect(h.calls.some((c) => c.name === "closePane")).toBe(true);
+    }
+    // A present clearHold returning false is a retry even when a later read
+    // looks clear: the boolean is the verdict, not the read-back.
+    const makeFalseClear = () => {
+      let cleared = false;
+      const owned = makeRunHold({
+        kind: "async-wait",
+        createdAt: Date.now(),
+        ownerPane: "pane-123",
+        target: "parent",
+        targetPane: "pane-123",
+        targetRunId: "run-789",
+        watchIds: ["halt-1"],
+      });
+      return makeRecordingEffects({
+        pendingWatches: () => [],
+        readHolds: () => (cleared ? [] : [owned]),
+        clearHold: () => { cleared = true; return false; },
+      });
+    };
+    {
+      const rec = makeFalseClear();
+      const handshake = createChildDoneHandshake(rec.effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      let shutdown = false;
+      expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }).kind).toBe("held");
+      expect(shutdown).toBe(false);
+      expect(rec.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+    }
+    {
+      const rec = makeFalseClear();
+      const handshake = createChildDoneHandshake(rec.effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+      let shutdown = false;
+      handshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { shutdown = true; }, undefined);
+      expect(shutdown).toBe(false);
+      expect(rec.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+    }
+  });
+
+  test("absent writeHold with pending watches remains held with no completion effects", () => {
+    const make = () => {
+      const rec = makeRecordingEffects({ pendingWatches: () => ["halt-1"], readHolds: () => [] });
+      delete rec.effects.writeHold;
+      return rec;
+    };
+    const completeRec = make();
+    const completeHandshake = createChildDoneHandshake(completeRec.effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    let completeShutdown = false;
+    expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }).kind).toBe("held");
+    expect(completeShutdown).toBe(false);
+    expect(completeRec.calls.map((c) => c.name)).toEqual([]);
+    const endRec = make();
+    const endHandshake = createChildDoneHandshake(endRec.effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    let endShutdown = false;
+    endHandshake.onAgentEnd([withText("done", "stop")], "/tmp/s.jsonl", () => { endShutdown = true; }, undefined);
+    expect(endShutdown).toBe(false);
+    expect(endRec.calls.map((c) => c.name)).toEqual([]);
+  });
+
+  test("absent readHolds with a successful writeHold holds without read-back", () => {
+    const rec = makeRecordingEffects({ pendingWatches: () => ["halt-1"], writeHold: () => true });
+    delete rec.effects.readHolds;
+    const handshake = createChildDoneHandshake(rec.effects, { ...BASE_ENV, PI_SUBAGENT_RUN_DIR: "/tmp/run" });
+    let shutdown = false;
+    const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdown = true; });
+    expect(outcome.kind).toBe("held");
+    if (outcome.kind === "held") expect(outcome.hold).toBe("async-wait");
+    expect(shutdown).toBe(false);
+    expect(rec.calls.filter((c) => c.name === "writeHold")).toHaveLength(1);
+    expect(rec.calls.some((c) => c.name === "writeExitSidecar" || c.name === "sendNotice" || c.name === "closePane")).toBe(false);
+  });
+
 });
 
 describe("child-side reply-wait reports", () => {
@@ -3063,7 +4218,7 @@ describe("child-side reply release (onInput)", () => {
     const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
     expect(handshake.onInput(text)).toEqual({ handled: true, text });
     expect(calls.filter((c) => c.name === "clearHold")).toEqual([
-      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }, { targetPane: "w1:p1", targetRunId: "" }] },
     ]);
   });
   test("a tampered hold targetPublicKey neither authorises nor blocks a directive: verification stays env-anchored", () => {
@@ -3104,7 +4259,7 @@ describe("child-side reply release (onInput)", () => {
     const parentText = signedDirective(PARENT_KEYPAIR, { fromRunId: "sub-96ba", fromPane: "w5:p3", text: "parent answer", nonce: hold.nonce! });
     expect(handshake.onInput(parentText)).toEqual({ handled: true, text: parentText });
     expect(calls.filter((c) => c.name === "clearHold")).toEqual([
-      { name: "clearHold", args: ["/tmp/run", "reply-wait", "parent", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "parent", { ownerPane: "pane-123", ownerRunId: "sub-9331" }, { targetPane: "w5:p3", targetRunId: "sub-96ba" }] },
     ]);
   });
 
@@ -3256,7 +4411,7 @@ describe("child-side reply release (onInput)", () => {
       const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: holds[1]!.nonce! });
       expect(createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }).onInput(text)).toEqual({ handled: true, text });
       expect(calls.filter((c) => c.name === "clearHold")).toEqual([
-        { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
+        { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }, { targetPane: "w1:p1", targetRunId: "" }] },
       ]);
     }
   });
@@ -3344,7 +4499,7 @@ describe("child-side reply release (onInput)", () => {
     const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "go ahead", nonce: hold.nonce! });
     expect(handshake.onInput(text)).toEqual({ handled: true, text });
     expect(calls.filter((c) => c.name === "clearHold")).toEqual([
-      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }] },
+      { name: "clearHold", args: ["/tmp/run", "reply-wait", "orchestrator", { ownerPane: "pane-123", ownerRunId: "sub-9331" }, { targetPane: "w1:p1", targetRunId: "" }] },
     ]);
   });
 });
@@ -3440,50 +4595,97 @@ describe("child-side reply-wait completion hold (complete/onAgentEnd)", () => {
     expect(calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
   });
 
-  test("fail-open: a throwing readHolds, a missing readHolds, or a missing run dir proves no hold", () => {
-    // `hasActiveReplyWait` documents these arms as proving no hold, so both
-    // completion paths must finish normally rather than wedge.
-    const cases: Array<{
-      label: string;
-      make: () => { effects: ChildDoneEffects; calls: ReturnType<typeof makeRecordingEffects>["calls"] };
-      env: NodeJS.ProcessEnv;
-    }> = [
-      {
-        label: "throwing readHolds",
-        make: () => makeRecordingEffects({ readHolds: () => { throw new Error("hold read failed"); } }),
-        env: { ...SIGNED_CHILD_ENV },
-      },
-      {
-        label: "missing readHolds",
-        make: () => {
-          const rec = makeRecordingEffects();
-          delete rec.effects.readHolds;
-          return rec;
-        },
-        env: { ...SIGNED_CHILD_ENV },
-      },
-      {
-        label: "missing PI_SUBAGENT_RUN_DIR",
-        make: () => makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1", FRESH)] }),
-        env: { ...SIGNED_CHILD_ENV, PI_SUBAGENT_RUN_DIR: undefined },
-      },
-    ];
-    for (const { label, make, env } of cases) {
-      const completeRec = make();
-      const completeHandshake = createChildDoneHandshake(completeRec.effects, env, { now: () => NOW });
-      let completeShutdown = false;
-      expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }, ANSWER).kind, label).toBe("completed");
-      expect(completeShutdown, label).toBe(true);
-      expect(completeRec.calls.map((c) => c.name), label).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  test("fail-open: a missing run dir proves no hold and both paths finish normally", () => {
+    // With no run dir there is no marker to sync, so the async-wait gate is
+    // a no-op and both completion paths finish normally.
+    const make = () => makeRecordingEffects({ readHolds: () => [replyWaitHold("orchestrator", "w1:p1", FRESH)] });
+    const env = { ...SIGNED_CHILD_ENV, PI_SUBAGENT_RUN_DIR: undefined };
+    const completeRec = make();
+    const completeHandshake = createChildDoneHandshake(completeRec.effects, env, { now: () => NOW });
+    let completeShutdown = false;
+    expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }, ANSWER).kind).toBe("completed");
+    expect(completeShutdown).toBe(true);
+    expect(completeRec.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    const endRec = make();
+    const endHandshake = createChildDoneHandshake(endRec.effects, env, { now: () => NOW });
+    let endShutdown = false;
+    endHandshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
+    expect(endShutdown).toBe(true);
+    expect(endRec.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  });
 
-      const endRec = make();
-      const endHandshake = createChildDoneHandshake(endRec.effects, env, { now: () => NOW });
-      let endShutdown = false;
-      endHandshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
-      expect(endShutdown, label).toBe(true);
-      expect(endRec.calls.map((c) => c.name), label).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  test("a throwing readHolds remains fail-closed", () => {
+    // An unreadable marker proves neither held nor cleared, so both paths
+    // suppress every completion effect and leave the retry to the settle
+    // boundary (see the agent_before_settle suite).
+    const completeRec = makeRecordingEffects({ readHolds: () => { throw new Error("hold read failed"); } });
+    const completeHandshake = createChildDoneHandshake(completeRec.effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let completeShutdown = false;
+    expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }, ANSWER).kind).toBe("held");
+    expect(completeShutdown).toBe(false);
+    expect(completeRec.calls.map((c) => c.name)).toEqual([]);
+    const endRec = makeRecordingEffects({ readHolds: () => { throw new Error("hold read failed"); } });
+    const endHandshake = createChildDoneHandshake(endRec.effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let endShutdown = false;
+    endHandshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
+    expect(endShutdown).toBe(false);
+    expect(endRec.calls.map((c) => c.name)).toEqual([]);
+  });
+
+  test("missing readHolds fails open for complete and onAgentEnd", () => {
+    // Legacy callers without a hold reader have no marker to sync, so both
+    // paths finish normally with the ordinary sidecar/notice/close order.
+    const makeLegacy = () => {
+      const rec = makeRecordingEffects();
+      delete rec.effects.readHolds;
+      delete rec.effects.pendingWatches;
+      return rec;
+    };
+    const completeRec = makeLegacy();
+    const completeHandshake = createChildDoneHandshake(completeRec.effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let completeShutdown = false;
+    expect(completeHandshake.complete("/tmp/s.jsonl", () => { completeShutdown = true; }, ANSWER).kind).toBe("completed");
+    expect(completeShutdown).toBe(true);
+    expect(completeRec.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    const endRec = makeLegacy();
+    const endHandshake = createChildDoneHandshake(endRec.effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let endShutdown = false;
+    endHandshake.onAgentEnd(ANSWER.messages, "/tmp/s.jsonl", () => { endShutdown = true; }, RESULT_PROMPT);
+    expect(endShutdown).toBe(true);
+    expect(endRec.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+    // Nothing was deferred: a settle after the finish is a no-op and does
+    // not duplicate any completion effect.
+    expect(endHandshake.onAgentBeforeSettle(
+      { type: "agent_before_settle", outcome: "completed", entries: [] } as never,
+      { shutdown: () => { endShutdown = true; } } as never,
+    )).toBeUndefined();
+    expect(endRec.calls.map((c) => c.name)).toEqual(["writeExitSidecar", "sendNotice", "closePane"]);
+  });
+  test("a present readHolds returning a non-array fails closed instead of throwing", () => {
+    const rec = makeRecordingEffects({ readHolds: () => false as never });
+    delete rec.effects.pendingWatches;
+    const handshake = createChildDoneHandshake(rec.effects, { ...SIGNED_CHILD_ENV }, { now: () => NOW });
+    let shutdown = false;
+    expect(handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }, ANSWER).kind).toBe("held");
+    expect(shutdown).toBe(false);
+    expect(rec.calls.map((c) => c.name)).toEqual([]);
+  });
+
+  test("onInput fails closed when readHolds throws or returns a non-array", () => {
+    const hold = replyWaitHold("orchestrator", "w1:p1");
+    const text = signedDirective(ROOT_KEYPAIR, { fromRunId: "", fromPane: "w1:p1", text: "approved", nonce: hold.nonce! });
+    const readFailures = [
+      () => { throw new Error("read failed"); },
+      () => false as never,
+    ];
+    for (const readHolds of readFailures) {
+      const { effects, calls } = makeRecordingEffects({ readHolds });
+      expect(createChildDoneHandshake(effects, { ...SIGNED_CHILD_ENV }).onInput(text)).toEqual({ handled: false });
+      expect(calls.some((c) => c.name === "clearHold")).toBe(false);
     }
   });
+
+
 });
 
 test("Task 4 interop: a parent wrap from an active hold releases the child", () => {
@@ -3573,6 +4775,8 @@ describe("subagent_done execute: refusal result shape", () => {
     const savedCard = process.env.PI_KANBAN_CARD;
     const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
     const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    const savedHerdrPane = process.env.HERDR_PANE_ID;
+    const savedRootSessionId = process.env.PI_SUBAGENT_ROOT_SESSION_ID;
     process.env.PI_SUBAGENT_RUN_DIR = runDir;
     delete process.env.PI_SUBAGENT_RUN_ID;
     const tools = new Map<string, any>();
@@ -3594,6 +4798,8 @@ describe("subagent_done execute: refusal result shape", () => {
     });
     try {
       delete process.env.PI_KANBAN_CARD;
+      process.env.HERDR_PANE_ID = "pane-123";
+      delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
       childDone(pi);
       const filler = ctxFor([
         { message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Compiling." }] } },
@@ -3643,6 +4849,10 @@ describe("subagent_done execute: refusal result shape", () => {
       else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
       if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
       else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+      if (savedHerdrPane === undefined) delete process.env.HERDR_PANE_ID;
+      else process.env.HERDR_PANE_ID = savedHerdrPane;
+      if (savedRootSessionId === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+      else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRootSessionId;
     }
   });
 
@@ -3653,6 +4863,8 @@ describe("subagent_done execute: refusal result shape", () => {
     const savedCard = process.env.PI_KANBAN_CARD;
     const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
     const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+    const savedHerdrPane = process.env.HERDR_PANE_ID;
+    const savedRootSessionId = process.env.PI_SUBAGENT_ROOT_SESSION_ID;
     process.env.PI_SUBAGENT_RUN_DIR = runDir;
     process.env.PI_SUBAGENT_RUN_ID = "sub-9331";
     const tools = new Map<string, any>();
@@ -3668,6 +4880,8 @@ describe("subagent_done execute: refusal result shape", () => {
     } as unknown as ExtensionAPI;
     try {
       delete process.env.PI_KANBAN_CARD;
+      process.env.HERDR_PANE_ID = "pane-123";
+      delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
       childDone(pi);
       const branch = {
         sessionManager: {
@@ -3690,6 +4904,289 @@ describe("subagent_done execute: refusal result shape", () => {
       else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
       if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
       else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+      if (savedHerdrPane === undefined) delete process.env.HERDR_PANE_ID;
+      else process.env.HERDR_PANE_ID = savedHerdrPane;
+      if (savedRootSessionId === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+      else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRootSessionId;
     }
   });
+});
+
+describe("createNodeEffects sendNotice spawn fallback", () => {
+  test("a missing sh falls back to a direct herdr prompt instead of dropping the notice", async () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return {
+          // Real Node/Bun report a missing executable asynchronously, even with
+          // unref; mirror that timing instead of firing during .on().
+          on: (event: string, cb: (...cbArgs: unknown[]) => void) => {
+            if (cmd === "sh" && event === "error") queueMicrotask(() => cb(new Error("spawn sh ENOENT")));
+          },
+          unref: () => {},
+        };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      effects.sendNotice({ pane: "r0", notice: "n0", fallbacks: [{ pane: "p1", notice: "n1" }], allowPaneFallback: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["sh", "herdr"]);
+      expect(spawns[1]![1]).toEqual(["agent", "prompt", "r0", "n0"]);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a healthy sh keeps using the walker only, with no direct spawn", () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      effects.sendNotice({ pane: "r0", notice: "n0", fallbacks: [], allowPaneFallback: true });
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["sh"]);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a NUL in a walker notice is sanitized before argv instead of throwing", () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const route = {
+        pane: "r0",
+        notice: "before\0after",
+        fallbacks: [{ pane: "p1", notice: "ancestor\0notice" }],
+        allowPaneFallback: true,
+      };
+      expect(() => effects.sendNotice(route)).not.toThrow();
+      const walkerArgv = spawns[0]![1] as string[];
+      expect(spawns[0]![0]).toBe("sh");
+      expect(walkerArgv).toContain("before\uFFFDafter");
+      expect(walkerArgv).toContain("ancestor\uFFFDnotice");
+      for (const arg of walkerArgv) expect(arg).not.toContain("\0");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a NUL in a direct notice is sanitized before argv", () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      effects.sendNotice({ pane: "p0", notice: "a\0b", fallbacks: [] });
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["herdr"]);
+      expect(spawns[0]![1]).toEqual(["agent", "prompt", "p0", "a\uFFFDb"]);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a plan-review route with a NUL in the plan still sends a pointer walker", () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const big = `plan\0${"x".repeat(3000)}`;
+      const pointer: PlanPointer = { runId: "sub-9331", nonce: "0123456789abcdef0123456789abcdef", at: 1, hash: planBodyHash(big) };
+      expect(planBodyHash(big)).not.toBe(planBodyHash(big.replaceAll("\0", "\uFFFD")));
+      effects.sendNotice({ pane: "r0", notice: big, fallbacks: [], allowPaneFallback: true, planReview: true, planPointer: pointer });
+      const walkerArgv = spawns[0]![1] as string[];
+      expect(walkerArgv[4]).toBe(`plan\uFFFD${"x".repeat(3000)}`);
+      expect(walkerArgv[6]).toBe(encodePaneNotice(formatPlanPointer(pointer)!));
+      for (const arg of walkerArgv) expect(arg).not.toContain("\0");
+    } finally {
+      mock.restore();
+    }
+  });
+  test("an oversized plan notice is replaced by the encoded pointer so argv stays spawnable", () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const big = `plan\0${"x".repeat(200_000)}`;
+      const pointer: PlanPointer = { runId: "sub-9331", nonce: "0123456789abcdef0123456789abcdef", at: 1, hash: planBodyHash(big) };
+      effects.sendNotice({ pane: "r0", notice: big, fallbacks: [], allowPaneFallback: true, planReview: true, planPointer: pointer });
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["sh"]);
+      const argv = spawns[0]![1] as string[];
+      const pointerNotice = encodePaneNotice(formatPlanPointer(pointer)!);
+      expect(argv[4]).toBe(pointerNotice);
+      expect(argv[6]).toBe(pointerNotice);
+      for (const arg of argv) expect(Buffer.byteLength(arg, "utf8")).toBeLessThanOrEqual(100_000);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("an oversized notice without a pointer fails closed with an explicit error and no spawn", () => {
+    const spawns: Array<[string, unknown]> = [];
+    const errors: unknown[][] = [];
+    const realError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const big = "x".repeat(200_000);
+      expect(() => effects.sendNotice({ pane: "r0", notice: big, fallbacks: [], allowPaneFallback: true })).not.toThrow();
+      expect(spawns).toHaveLength(0);
+      expect(errors.length).toBeGreaterThan(0);
+    } finally {
+      console.error = realError;
+      mock.restore();
+    }
+  });
+
+  test("an oversized ancestor notice degrades to a direct parent delivery when no pointer exists", () => {
+    const spawns: Array<[string, unknown]> = [];
+    const errors: unknown[][] = [];
+    const realError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      effects.sendNotice({ pane: "p0", notice: "small", fallbacks: [{ pane: "r0", notice: "x".repeat(200_000), allowPaneFallback: true }] });
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["herdr"]);
+      expect(spawns[0]![1]).toEqual(["agent", "prompt", "p0", "small"]);
+      expect(errors.length).toBeGreaterThan(0);
+    } finally {
+      console.error = realError;
+      mock.restore();
+    }
+  });
+
+  test("a missing sh with an oversized plan notice still delivers the pointer directly", async () => {
+    const spawns: Array<[string, unknown]> = [];
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        spawns.push([cmd, argv]);
+        return {
+          on: (event: string, cb: (...cbArgs: unknown[]) => void) => {
+            if (cmd === "sh" && event === "error") queueMicrotask(() => cb(new Error("spawn sh ENOENT")));
+          },
+          unref: () => {},
+        };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const big = "x".repeat(200_000);
+      const pointer: PlanPointer = { runId: "sub-9331", nonce: "0123456789abcdef0123456789abcdef", at: 1, hash: planBodyHash(big) };
+      effects.sendNotice({ pane: "r0", notice: big, fallbacks: [], allowPaneFallback: true, planReview: true, planPointer: pointer });
+      await new Promise((resolve) => setImmediate(resolve));
+      const pointerNotice = encodePaneNotice(formatPlanPointer(pointer)!);
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["sh", "herdr"]);
+      expect(spawns[1]![1]).toEqual(["agent", "prompt", "r0", pointerNotice]);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a synchronous walker spawn throw with an oversized plan notice still delivers the pointer directly", () => {
+    const spawns: Array<[string, unknown]> = [];
+    const realError = console.error;
+    console.error = () => {};
+    mock.module("node:child_process", () => ({
+      spawn: (...args: unknown[]) => {
+        const [cmd, argv] = args as [string, unknown];
+        if (cmd === "sh") throw new Error("spawn sh failed");
+        spawns.push([cmd, argv]);
+        return { on: () => {}, unref: () => {} };
+      },
+      execFile: () => {},
+    }));
+    try {
+      const effects = createNodeEffects(() => {}, {});
+      const big = "x".repeat(200_000);
+      const pointer: PlanPointer = { runId: "sub-9331", nonce: "0123456789abcdef0123456789abcdef", at: 1, hash: planBodyHash(big) };
+      expect(() => effects.sendNotice({ pane: "r0", notice: big, fallbacks: [], allowPaneFallback: true, planReview: true, planPointer: pointer })).not.toThrow();
+      expect(spawns.map(([cmd]) => cmd)).toEqual(["herdr"]);
+      expect(spawns[0]![1]).toEqual(["agent", "prompt", "r0", encodePaneNotice(formatPlanPointer(pointer)!)]);
+    } finally {
+      console.error = realError;
+      mock.restore();
+    }
+  });
+
+  test("argvSpawnable budgets Windows quoting expansion and stays permissive on Linux", () => {
+    const quotes = '"'.repeat(20_000);
+    const backslashes = "\\".repeat(20_000);
+    expect(argvSpawnable(["agent", "prompt", "p0", quotes], "win32", "sh")).toBe(false);
+    expect(argvSpawnable(["agent", "prompt", "p0", backslashes], "win32", "sh")).toBe(false);
+    expect(argvSpawnable(["agent", "prompt", "p0", "small"], "win32", "sh")).toBe(true);
+    expect(argvSpawnable(["x".repeat(200_000)], "linux")).toBe(false);
+    expect(argvSpawnable(["small"], "linux")).toBe(true);
+  });
+
+  test("argvSpawnable includes the program, separators, and NUL in the Windows total", () => {
+    const many = Array.from({ length: 1000 }, () => "a");
+    expect(argvSpawnable(many, "win32", "sh")).toBe(true);
+    expect(argvSpawnable(many, "win32", "p".repeat(20_000))).toBe(false);
+    // The program alone can exceed the cap with an empty argv, and the
+    // separator/NUL terms are what push 6,000 one-character arguments over.
+    expect(argvSpawnable([], "win32", "p".repeat(40_000))).toBe(false);
+    const boundary = Array.from({ length: 6000 }, () => "a");
+    expect(argvSpawnable(boundary, "win32", "sh")).toBe(false);
+  });
+
 });

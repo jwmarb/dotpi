@@ -31,6 +31,8 @@ import onHaltDefault, {
 	type HaltEffects,
 	type Watchdog,
 } from "../on-halt.js";
+import { readLiveWatchSnapshot } from "../subagent-herdr/rundir.js";
+import { resetWatchesForTesting } from "./on-halt-watches.js";
 
 test("caps and constants match the spec", () => {
 	expect(MAX_OUTPUT_CHARS).toBe(16_000);
@@ -1016,9 +1018,31 @@ describe("on_halt root-session tagging", () => {
 });
 
 test("the default export registers on_halt", () => {
-	const tools: any[] = [];
-	onHaltDefault({ registerTool: (t: any) => tools.push(t) } as any);
-	expect(tools.map((t) => t.name)).toEqual(["on_halt"]);
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const savedRunId = process.env.PI_SUBAGENT_RUN_ID;
+	const savedRunDir = process.env.PI_SUBAGENT_RUN_DIR;
+	resetWatchesForTesting();
+	const agent = mkdtempSync(join(tmpdir(), "on-halt-default-"));
+	try {
+		process.env.PI_CODING_AGENT_DIR = agent;
+		process.env.PI_SUBAGENT_RUN_ID = "sub-9331";
+		delete process.env.PI_SUBAGENT_RUN_DIR;
+		mkdirSync(join(agent, "subagent-runs", "sub-9331"), { recursive: true });
+		const tools: any[] = [];
+		onHaltDefault({ registerTool: (t: any) => tools.push(t) } as any);
+		expect(tools.map((t) => t.name)).toEqual(["on_halt"]);
+		// Factory creation initializes the durable live-watch snapshot to
+		// the current (empty) set for this run.
+		expect(readLiveWatchSnapshot(join(agent, "subagent-runs", "sub-9331"), "sub-9331")).toEqual([]);
+	} finally {
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		if (savedRunId === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+		else process.env.PI_SUBAGENT_RUN_ID = savedRunId;
+		if (savedRunDir === undefined) delete process.env.PI_SUBAGENT_RUN_DIR;
+		else process.env.PI_SUBAGENT_RUN_DIR = savedRunDir;
+		resetWatchesForTesting();
+	}
 });
 
 // ---------------------------------------------------------------------------

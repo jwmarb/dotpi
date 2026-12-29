@@ -5,6 +5,8 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +65,14 @@ import {
   asRunRecord,
   exitPath,
   formatExitSidecar,
+  encodePaneNotice,
+  PANE_NOTICE_PREFIX,
+  PLAN_POINTER_PREFIX,
+  type PlanPointer,
+  formatPlanPointer,
+  parseIncomingNotice,
+  planBodyHash,
+  readPlanPointerReport,
   formatNotice,
   formatReportLine,
   EVIDENCE_TAIL_BYTES,
@@ -1622,6 +1632,34 @@ describe("buildChildEnv", () => {
     }
   });
 
+  test("the notice walker knobs cross only when explicitly set", () => {
+    const prevTimeout = process.env.PI_SUBAGENT_WALK_TIMEOUT;
+    const prevDelay = process.env.PI_SUBAGENT_WALK_RETRY_DELAY;
+    try {
+      delete process.env.PI_SUBAGENT_WALK_TIMEOUT;
+      delete process.env.PI_SUBAGENT_WALK_RETRY_DELAY;
+      const bare = buildChildEnv({ runId: "sub-9901", agent: "worker" }, "w5:p1", "/runs/sub-9901");
+      expect("PI_SUBAGENT_WALK_TIMEOUT" in bare).toBe(false);
+      expect("PI_SUBAGENT_WALK_RETRY_DELAY" in bare).toBe(false);
+      process.env.PI_SUBAGENT_WALK_TIMEOUT = "";
+      process.env.PI_SUBAGENT_WALK_RETRY_DELAY = "";
+      const empty = buildChildEnv({ runId: "sub-9902", agent: "worker" }, "w5:p1", "/runs/sub-9902");
+      expect("PI_SUBAGENT_WALK_TIMEOUT" in empty).toBe(false);
+      expect("PI_SUBAGENT_WALK_RETRY_DELAY" in empty).toBe(false);
+      process.env.PI_SUBAGENT_WALK_TIMEOUT = "45";
+      process.env.PI_SUBAGENT_WALK_RETRY_DELAY = "0";
+      const tuned = buildChildEnv({ runId: "sub-9903", agent: "worker" }, "w5:p1", "/runs/sub-9903");
+      expect(tuned.PI_SUBAGENT_WALK_TIMEOUT).toBe("45");
+      expect(tuned.PI_SUBAGENT_WALK_RETRY_DELAY).toBe("0");
+    } finally {
+      if (prevTimeout === undefined) delete process.env.PI_SUBAGENT_WALK_TIMEOUT;
+      else process.env.PI_SUBAGENT_WALK_TIMEOUT = prevTimeout;
+      if (prevDelay === undefined) delete process.env.PI_SUBAGENT_WALK_RETRY_DELAY;
+      else process.env.PI_SUBAGENT_WALK_RETRY_DELAY = prevDelay;
+    }
+  });
+
+
   test("omits the parent pane when the orchestrator has none", () => {
     const env = buildChildEnv({ runId: "sub-0009", agent: "worker" }, undefined, "/runs/sub-0009");
     expect(env.PI_SUBAGENT_PARENT_PANE).toBeUndefined();
@@ -2697,6 +2735,300 @@ describe("formatNotice / parseNotice", () => {
 
 });
 
+describe("hex-encoded pane notices", () => {
+  test("encodePaneNotice emits the prefix plus lowercase UTF-8 hex", () => {
+    expect(PANE_NOTICE_PREFIX).toBe(": subagent-hex-v1:");
+    expect(encodePaneNotice("hi")).toBe(": subagent-hex-v1:6869");
+    expect(encodePaneNotice("A")).toBe(": subagent-hex-v1:41");
+    expect(encodePaneNotice("é")).toBe(": subagent-hex-v1:c3a9");
+    expect(encodePaneNotice("")).toBe(PANE_NOTICE_PREFIX);
+    const notice = formatNotice("sub-a3f1", "worker", "report", "found it");
+    expect(encodePaneNotice(notice)).toBe(PANE_NOTICE_PREFIX + Buffer.from(notice, "utf8").toString("hex"));
+    expect(encodePaneNotice(notice).slice(PANE_NOTICE_PREFIX.length)).toMatch(/^[0-9a-f]+$/);
+  });
+
+  test("parseNotice decodes a plain encoded notice exactly as the plain form", () => {
+    const plain = formatNotice("sub-a3f1", "explorer", "report", "found the seam in lib.ts");
+    expect(parseNotice(encodePaneNotice(plain))).toEqual(parseNotice(plain));
+    expect(parseNotice(encodePaneNotice(plain))).toEqual({
+      runId: "sub-a3f1",
+      agent: "explorer",
+      kind: "report",
+      text: "found the seam in lib.ts",
+    });
+    expect(parseNotice(encodePaneNotice(formatNotice("sub-0b2c", "worker", "done")))).toEqual({
+      runId: "sub-0b2c",
+      agent: "worker",
+      kind: "done",
+      text: "",
+    });
+  });
+
+  test("encoded notices round-trip multiline and Unicode bodies", () => {
+    const body = "héllo — 🌍\nsecond line\nthird: $(not a command)";
+    const parsed = parseNotice(encodePaneNotice(formatNotice("sub-1234", "planner", "report", body)));
+    expect(parsed?.text).toBe(body);
+    expect(parsed?.runId).toBe("sub-1234");
+  });
+
+  test("encoded notices round-trip a reroute", () => {
+    const reroute = { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" };
+    const plain = formatNotice("sub-9331", "reviewer", "report", "found X", reroute);
+    expect(parseNotice(encodePaneNotice(plain))).toEqual({
+      runId: "sub-9331",
+      agent: "reviewer",
+      kind: "report",
+      text: "found X",
+      reroute,
+    });
+  });
+
+  test("encoded notices tolerate surrounding whitespace, as plain notices do", () => {
+    const encoded = encodePaneNotice(formatNotice("sub-abcd", "reviewer", "report", "two findings"));
+    const parsed = parseNotice(`\n  ${encoded}  \n`);
+    expect(parsed?.runId).toBe("sub-abcd");
+    expect(parsed?.text).toBe("two findings");
+  });
+
+  test("a large valid notice decodes without truncation", () => {
+    const body = "x".repeat(5000) + "\n" + "y".repeat(5000);
+    const parsed = parseNotice(encodePaneNotice(formatNotice("sub-1234", "worker", "report", body)));
+    expect(parsed?.text).toBe(body);
+    expect(parsed?.text.length).toBe(10001);
+  });
+
+  test("malformed envelopes are rejected", () => {
+    const notice = formatNotice("sub-a3f1", "worker", "done");
+    const hex = Buffer.from(notice, "utf8").toString("hex");
+    for (const bad of [
+      PANE_NOTICE_PREFIX, // empty hex
+      `${PANE_NOTICE_PREFIX}6`, // odd length
+      `${PANE_NOTICE_PREFIX}2F`, // uppercase hex
+      `${PANE_NOTICE_PREFIX}${hex.toUpperCase()}`, // uppercase encoded notice
+      `${PANE_NOTICE_PREFIX}zz`, // non-hex
+      `${PANE_NOTICE_PREFIX}ff`, // invalid UTF-8
+      `${PANE_NOTICE_PREFIX}c3`, // truncated UTF-8 sequence
+      `${PANE_NOTICE_PREFIX}68 69`, // whitespace inside the hex
+      `${PANE_NOTICE_PREFIX}68\n69`, // newline inside the hex
+      `${PANE_NOTICE_PREFIX} ${hex}`, // leading whitespace inside the hex
+      encodePaneNotice("hello human"), // decoded text is not a notice
+      encodePaneNotice(""), // decoded text is empty
+      encodePaneNotice(encodePaneNotice(notice)), // decoded exactly once: still an envelope, not a notice
+    ]) {
+      expect(parseNotice(bad)).toBeUndefined();
+    }
+  });
+});
+
+describe("plan pointer codec", () => {
+  const nonce = "0123456789abcdef0123456789abcdef";
+  const hash = "a".repeat(64);
+  const base: PlanPointer = { runId: "sub-a3f1", nonce, at: 1700000000123, hash };
+  const makeDir = (runId = "sub-a3f1") => {
+    const root = mkdtempSync(join(tmpdir(), "plan-pointer-"));
+    const dir = join(root, runId);
+    mkdirSync(dir, { recursive: true });
+    return { root, dir };
+  };
+  const writeReports = (dir: string, lines: string[]) => writeFileSync(reportsPath(dir), lines.join("\n") + "\n");
+  const reportLine = (at: number, message: string) => JSON.stringify({ at, message });
+
+  const TAIL_BYTES = 1024 * 1024;
+  test("plan pointer: formatPlanPointer round-trips without reroute as strict JSON under the 240-byte cap", () => {
+    const formatted = formatPlanPointer(base);
+    expect(formatted).toBe(`${PLAN_POINTER_PREFIX}${JSON.stringify({ runId: base.runId, nonce: base.nonce, at: base.at, hash: base.hash })}`);
+    expect(Buffer.byteLength(formatted!, "utf8")).toBeLessThanOrEqual(240);
+    expect(parseIncomingNotice(encodePaneNotice(formatted!))).toEqual({ kind: "plan-pointer", pointer: base });
+    expect(parseNotice(encodePaneNotice(formatted!))).toBeUndefined();
+  });
+
+  test("plan pointer: formatPlanPointer refuses a reroute pointer over the 240-byte cap", () => {
+    const pointer: PlanPointer = { ...base, reroute: { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" } };
+    // The reroute JSON pushes the raw pointer past 240 bytes, so the producer refuses it;
+    // parseIncomingNotice still accepts a hand-built one (see the acceptance test below).
+    expect(Buffer.byteLength(PLAN_POINTER_PREFIX + JSON.stringify(pointer), "utf8")).toBeGreaterThan(240);
+    expect(formatPlanPointer(pointer)).toBeUndefined();
+  });
+
+  test("plan pointer: formatPlanPointer rejects bad run id, nonce, at and hash", () => {
+    expect(formatPlanPointer({ ...base, runId: "sub-ZZZZ" })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, nonce: "0123" })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, nonce: nonce.toUpperCase() })).toBeUndefined();
+    for (const at of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1700000000123", Number.NaN] as unknown[]) {
+      expect(formatPlanPointer({ ...base, at: at as number })).toBeUndefined();
+    }
+    expect(formatPlanPointer({ ...base, hash: "A".repeat(64) })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, hash: "a".repeat(63) })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, hash: "g".repeat(64) })).toBeUndefined();
+  });
+
+  test("plan pointer: formatPlanPointer rejects reroute unless deliveredTo is orchestrator with valid parent ids", () => {
+    expect(formatPlanPointer({ ...base, reroute: { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "lead sub-1234" } })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, reroute: { parentAgent: "Worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" } })).toBeUndefined();
+    expect(formatPlanPointer({ ...base, reroute: { parentAgent: "worker", parentRunId: "sub-zzzz", deliveredTo: "orchestrator" } })).toBeUndefined();
+  });
+
+  test("plan pointer: formatPlanPointer enforces the 240-byte raw cap", () => {
+    const reroute: PlanPointer["reroute"] = { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" };
+    // A long run id is impossible (fixed shape), so the cap bites via a reroute
+    // that pushes the strict JSON past 240 bytes: pad via a long parent agent.
+    const long = { ...base, reroute: { ...reroute, parentAgent: "w".repeat(31) } };
+    const formatted = formatPlanPointer(long);
+    expect(formatted).toBeUndefined();
+    // The no-reroute form always fits the smallest (darwin, 512) encoded budget:
+    const plain = formatPlanPointer(base)!;
+    expect(Buffer.byteLength(encodePaneNotice(plain), "utf8")).toBeLessThanOrEqual(512);
+  });
+
+  test("plan pointer: parseIncomingNotice accepts a reroute pointer the producer cap would refuse", () => {
+    // The producer cap keeps emitted pointers darwin-sized; the consumer
+    // accepts a valid reroute pointer that arrived over a larger budget.
+    const pointer: PlanPointer = { ...base, reroute: { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" } };
+    expect(formatPlanPointer(pointer)).toBeUndefined();
+    const manual = `${PLAN_POINTER_PREFIX}${JSON.stringify(pointer)}`;
+    expect(Buffer.byteLength(manual, "utf8")).toBeGreaterThan(240);
+    expect(parseIncomingNotice(encodePaneNotice(manual))).toEqual({ kind: "plan-pointer", pointer });
+  });
+
+  test("plan pointer: parseIncomingNotice distinguishes malformed outer hex from invalid pointer grammar", () => {
+    expect(parseIncomingNotice(`${PANE_NOTICE_PREFIX}zz`)).toEqual({ kind: "not-a-notice" });
+    expect(parseIncomingNotice(`${PANE_NOTICE_PREFIX}ff`)).toEqual({ kind: "not-a-notice" });
+    expect(parseIncomingNotice(encodePaneNotice("hello human"))).toEqual({ kind: "not-a-notice" });
+    expect(parseIncomingNotice(encodePaneNotice(`${PLAN_POINTER_PREFIX}{not json`))).toEqual({ kind: "invalid-plan-pointer" });
+    expect(parseIncomingNotice(encodePaneNotice(`${PLAN_POINTER_PREFIX}${JSON.stringify({ runId: "bad", nonce, at: 1, hash })}`))).toEqual({ kind: "invalid-plan-pointer" });
+    expect(parseIncomingNotice(encodePaneNotice(`${PLAN_POINTER_PREFIX}${JSON.stringify({ ...base, extra: 1 })}`))).toEqual({ kind: "invalid-plan-pointer" });
+    expect(parseIncomingNotice(encodePaneNotice(`${PLAN_POINTER_PREFIX}${JSON.stringify({ ...base, reroute: { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "lead sub-1234" } })}`))).toEqual({ kind: "invalid-plan-pointer" });
+    // A plain (unencoded) pointer is not a notice at all.
+    expect(parseIncomingNotice(`${PLAN_POINTER_PREFIX}${JSON.stringify(base)}`)).toEqual({ kind: "not-a-notice" });
+  });
+
+  test("plan pointer: parseIncomingNotice keeps ordinary notices (plain and encoded) unchanged", () => {
+    const plain = formatNotice("sub-a3f1", "worker", "report", "hello");
+    expect(parseIncomingNotice(plain)).toEqual({ kind: "notice", notice: parseNotice(plain) });
+    expect(parseIncomingNotice(encodePaneNotice(plain))).toEqual({ kind: "notice", notice: parseNotice(plain) });
+    expect(parseIncomingNotice("hello human")).toEqual({ kind: "not-a-notice" });
+  });
+
+  test("plan pointer: planBodyHash hashes exact UTF-8 before trimming, including Unicode", () => {
+    expect(planBodyHash("  héllo 🌍 \n")).toBe(createHash("sha256").update("  héllo 🌍 \n", "utf8").digest("hex"));
+    expect(planBodyHash("héllo")).not.toBe(planBodyHash(" héllo"));
+    expect(planBodyHash("")).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+
+  test("plan pointer: readPlanPointerReport selects the highest-index matching report", () => {
+    const { dir } = makeDir();
+    const at = 1700000000123;
+    const message = "# Plan\nstep one";
+    writeReports(dir, [
+      reportLine(at, "older unrelated"),
+      reportLine(at, message),
+      reportLine(at, message),
+      reportLine(at + 1, message),
+      reportLine(at, "newer unrelated"),
+    ]);
+    const pointer = { runId: "sub-a3f1", nonce, at, hash: planBodyHash(message) };
+    expect(readPlanPointerReport(dir, pointer)).toEqual({ at, message });
+    // A pointer whose hash matches no report at that timestamp finds nothing.
+    expect(readPlanPointerReport(dir, { ...pointer, hash: "b".repeat(64) })).toBeUndefined();
+    // A pointer for a different run id / dir basename finds nothing.
+    expect(readPlanPointerReport(dir, { ...pointer, runId: "sub-9999" })).toBeUndefined();
+  });
+
+  test("plan pointer: readPlanPointerReport keeps a report exactly at the bounded-tail line boundary", () => {
+    const { dir } = makeDir();
+    const at = base.at;
+    const overhead = Buffer.byteLength(reportLine(at, ""));
+    const message = "z".repeat(TAIL_BYTES - 1 - overhead);
+    const target = reportLine(at, message);
+    expect(Buffer.byteLength(target) + 1).toBe(TAIL_BYTES);
+    const prefix = reportLine(at - 1, "f".repeat(100));
+    writeReports(dir, [prefix, target]);
+    const raw = readFileSync(reportsPath(dir));
+    const start = raw.length - TAIL_BYTES;
+    expect(start).toBe(Buffer.byteLength(prefix) + 1);
+    expect(raw[start - 1]).toBe(10);
+    const pointer = { runId: "sub-a3f1", nonce, at, hash: planBodyHash(message) };
+    expect(readPlanPointerReport(dir, pointer)?.message).toBe(message);
+  });
+
+  test("plan pointer: readPlanPointerReport discards a partial UTF-8 line only when the preceding byte is not a newline", () => {
+    const { dir } = makeDir();
+    const at = base.at;
+    const targetMessage = "target";
+    const target = reportLine(at, targetMessage);
+    const targetLen = Buffer.byteLength(target);
+    const overhead = Buffer.byteLength(reportLine(at, ""));
+    const asciiLen = 100;
+    const desiredStart = overhead + asciiLen - 1;
+    const prefixJsonLen = TAIL_BYTES + desiredStart - targetLen - 2;
+    const prefixMessageLen = prefixJsonLen - overhead;
+    const restLen = prefixMessageLen - asciiLen - 2;
+    expect(restLen).toBeGreaterThan(0);
+    const prefixMessage = "a".repeat(asciiLen) + "é" + "b".repeat(restLen);
+    const prefix = reportLine(at - 1, prefixMessage);
+    expect(Buffer.byteLength(prefix)).toBe(prefixJsonLen);
+    writeReports(dir, [prefix, target]);
+    const raw = readFileSync(reportsPath(dir));
+    const start = raw.length - TAIL_BYTES;
+    expect(start).toBe(desiredStart);
+    expect(raw[start - 1]).toBe(0xc3);
+    expect(raw[start]).toBe(0xa9);
+    const pointer = { runId: "sub-a3f1", nonce, at, hash: planBodyHash(targetMessage) };
+    expect(readPlanPointerReport(dir, pointer)?.message).toBe(targetMessage);
+  });
+  test("plan pointer: a NUL in the report message round-trips against the original hash", () => {
+    const { dir } = makeDir();
+    const message = "before\0after";
+    const at = 43;
+    writeReports(dir, [reportLine(at, message)]);
+    const pointer = { runId: "sub-a3f1", nonce, at, hash: planBodyHash(message) };
+    expect(readPlanPointerReport(dir, pointer)?.message).toBe(message);
+    expect(planBodyHash(message)).not.toBe(planBodyHash(message.replaceAll("\0", "\uFFFD")));
+  });
+
+  test("plan pointer: readPlanPointerReport fails closed on missing, corrupt and non-matching files", () => {
+    const { dir } = makeDir();
+    const pointer = { runId: "sub-a3f1", nonce, at: 42, hash: planBodyHash("x") };
+    expect(readPlanPointerReport(dir, pointer)).toBeUndefined(); // missing reports.jsonl
+    writeFileSync(reportsPath(dir), "not json\n{broken\n");
+    expect(readPlanPointerReport(dir, pointer)).toBeUndefined();
+    writeReports(dir, [reportLine(42, "other")]);
+    expect(readPlanPointerReport(dir, pointer)).toBeUndefined();
+    expect(readPlanPointerReport(join(tmpdir(), "no-such-dir-sub-a3f1"), pointer)).toBeUndefined();
+  });
+
+  test("plan pointer: readPlanPointerReport refuses a symlinked run directory", () => {
+    if (!CAN_SYMLINK) return;
+    const { root, dir } = makeDir();
+    const at = 42;
+    writeReports(dir, [reportLine(at, "via link")]);
+    const link = join(root, "sub-a3f1-link-target");
+    symlinkSync(dir, link);
+    // The link's basename does not match the pointer run id either; use a
+    // second link named after the run id to isolate the symlink leg.
+    const linkedDir = join(root, "sub-a3f1");
+    // `dir` already occupies that name under root, so place the link in a fresh root.
+    const root2 = mkdtempSync(join(tmpdir(), "plan-pointer-link-"));
+    symlinkSync(dir, join(root2, "sub-a3f1"));
+    expect(readPlanPointerReport(join(root2, "sub-a3f1"), { runId: "sub-a3f1", nonce, at, hash: planBodyHash("via link") })).toBeUndefined();
+    expect(link).toBeTruthy();
+  });
+
+  test("plan pointer: readPlanPointerReport refuses a symlinked reports file and a FIFO", () => {
+    if (!CAN_SYMLINK) return;
+    const { dir } = makeDir();
+    const at = 42;
+    const real = join(dir, "real.jsonl");
+    writeFileSync(real, reportLine(at, "via link") + "\n");
+    symlinkSync(real, reportsPath(dir));
+    expect(readPlanPointerReport(dir, { runId: "sub-a3f1", nonce, at, hash: planBodyHash("via link") })).toBeUndefined();
+    rmSync(reportsPath(dir));
+    const mkfifo = spawnSync("mkfifo", [reportsPath(dir)]);
+    if (mkfifo.status !== 0) return; // no mkfifo on this platform
+    expect(readPlanPointerReport(dir, { runId: "sub-a3f1", nonce, at, hash: planBodyHash("via link") })).toBeUndefined();
+  });
+});
+
 describe("rerouted notices", () => {
   const reroute = { parentAgent: "worker", parentRunId: "sub-96ba", deliveredTo: "orchestrator" };
 
@@ -3484,6 +3816,27 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
     expect(
       isAgentPromptReady({
         ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true, agent_session: { value: "sess-1" } } },
+      }, "win32"),
+    ).toBe(false);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: { agent: { agent_status: "idle", interactive_ready: true, screen_detection_skipped: true } },
+      }, "win32"),
+    ).toBe(false);
+
+    for (const agent of [
+      { agent_status: "done", interactive_ready: true },
+      { agent_status: "done", interactive_ready: true, agent_session: { value: "sess-1" } },
+      { agent_status: "done", interactive_ready: true, screen_detection_skipped: true },
+    ]) {
+      expect(isAgentPromptReady({ ok: true, result: { agent } }, "win32")).toBe(false);
+    }
+
+    expect(
+      isAgentPromptReady({
+        ok: true,
         result: {
           agent: {
             agent_status: "idle",
@@ -3493,6 +3846,50 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
         },
       }),
     ).toBe(true);
+    expect(
+      isAgentPromptReady({
+        ok: true,
+        result: {
+          agent: {
+            agent_status: "done",
+            screen_detection_skipped: true,
+            agent_session: { value: "sess-linux" },
+          },
+        },
+      }, "linux"),
+    ).toBe(true);
+  });
+
+  test("accepts Linux interactive_ready replies regardless of optional metadata", () => {
+    const agents = [
+      { agent_status: "done", interactive_ready: true },
+      { agent_status: "done", interactive_ready: true, agent_session: { value: "sess-linux" } },
+      { agent_status: "idle", interactive_ready: true },
+      { agent_status: "idle", interactive_ready: true, agent_session: { value: "sess-linux" } },
+      { agent_status: "idle", interactive_ready: true, screen_detection_skipped: true },
+      {
+        agent_status: "idle",
+        interactive_ready: true,
+        screen_detection_skipped: true,
+        agent_session: { value: "sess-linux" },
+      },
+    ];
+
+    for (const agent of agents) {
+      expect(isAgentPromptReady({ ok: true, result: { agent } }, "linux")).toBe(true);
+    }
+  });
+
+  test("rejects Linux done without interactive_ready without the full cue", () => {
+    const agents = [
+      { agent_status: "done" },
+      { agent_status: "done", agent_session: { value: "sess-linux" } },
+      { agent_status: "done", screen_detection_skipped: true },
+    ];
+
+    for (const agent of agents) {
+      expect(isAgentPromptReady({ ok: true, result: { agent } }, "linux")).toBe(false);
+    }
   });
 
   test("resolves on Linux interactive_ready replies without Windows-only fields", async () => {
@@ -3787,6 +4184,34 @@ describe("prompt readiness (isAgentPromptReady / createPromptReadiness)", () => 
     }
   });
 
+  test("synchronous probe throw does not latch a resolved promise", async () => {
+    const fake = makeFakeSocket();
+    const call = fake.socket.call.bind(fake.socket);
+    let probeCount = 0;
+    fake.socket.call = (method, params) => {
+      probeCount += 1;
+      if (probeCount === 1) throw new Error("sync probe exploded");
+      return call(method, params);
+    };
+    const readiness = createPromptReadiness("w9:p1", {
+      env: { HERDR_SOCKET_PATH: "herdr-ctl-test" },
+      platform: "linux",
+      createSocket: () => fake.socket,
+      readinessTimeoutMs: 500,
+    });
+
+    try {
+      expect(await readiness.attach()).toEqual({ ok: true });
+      const waiting = readiness.wait();
+      await new Promise((r) => setTimeout(r, 15));
+      fake.emit({ name: "pane.updated", rawName: "pane.updated", data: { pane: { pane_id: "w9:p1" } } });
+      expect(await waiting).toEqual({ status: "ready" });
+      expect(probeCount).toBe(2);
+    } finally {
+      await readiness.close();
+    }
+  });
+
   test("direct close() during pending wait() resolves wait as aborted promptly", async () => {
     const fake = makeFakeSocket({
       callImpl: async () => ({
@@ -3943,12 +4368,19 @@ describe("launchAttempt approve-flag wiring", () => {
     // back so the test can dispatch the event directly. The stub is complete for
     // registration: the factory only calls pi.on and pi.registerTool at top level.
     const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
-    factory({
-      on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-        handlers.set(event, handler);
-      },
-      registerTool: () => undefined,
-    } as unknown as Parameters<typeof factory>[0]);
+    const savedHerdrEnv = process.env.HERDR_ENV;
+    delete process.env.HERDR_ENV;
+    try {
+      factory({
+        on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+          handlers.set(event, handler);
+        },
+        registerTool: () => undefined,
+      } as unknown as Parameters<typeof factory>[0]);
+    } finally {
+      if (savedHerdrEnv === undefined) delete process.env.HERDR_ENV;
+      else process.env.HERDR_ENV = savedHerdrEnv;
+    }
 
     // A fleet child (PI_SUBAGENT_RUN_ID set) skips the notice: clear it for the
     // dispatch and restore it afterwards.
@@ -3979,12 +4411,19 @@ describe("launchAttempt approve-flag wiring", () => {
 
   test("the session_start notice handler fires for reason 'new', and a fleet child skips it", async () => {
     const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
-    factory({
-      on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
-        handlers.set(event, handler);
-      },
-      registerTool: () => undefined,
-    } as unknown as Parameters<typeof factory>[0]);
+    const savedHerdrEnv = process.env.HERDR_ENV;
+    delete process.env.HERDR_ENV;
+    try {
+      factory({
+        on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+          handlers.set(event, handler);
+        },
+        registerTool: () => undefined,
+      } as unknown as Parameters<typeof factory>[0]);
+    } finally {
+      if (savedHerdrEnv === undefined) delete process.env.HERDR_ENV;
+      else process.env.HERDR_ENV = savedHerdrEnv;
+    }
 
     const runId = process.env.PI_SUBAGENT_RUN_ID;
     delete process.env.PI_SUBAGENT_RUN_ID;

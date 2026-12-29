@@ -234,6 +234,95 @@ describe("cliArgsFor — the verb surface, not `herdr api <method>`", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Agent report/release CLI arms (root reporter)
+// ---------------------------------------------------------------------------
+
+describe("cliArgsFor — pane.report_agent* and pane.release_agent", () => {
+	const reportSession = { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", seq: 3, agent_session_id: "sess-1", agent_session_path: "/sessions/sess-1.jsonl", session_start_source: "startup" };
+	test("report-agent-session maps to the Pi-Bolt CLI shape", () => {
+		expect(cliArgsFor("pane.report_agent_session", reportSession)).toEqual([
+			"pane", "report-agent-session", "w1:p1",
+			"--source", "herdr:pi", "--agent", "pi", "--seq", "3",
+			"--agent-session-id", "sess-1", "--agent-session-path", "/sessions/sess-1.jsonl",
+			"--session-start-source", "startup",
+		]);
+		expect(cliArgsFor("pane.report_agent_session", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi" })).toEqual([
+			"pane", "report-agent-session", "w1:p1", "--source", "herdr:pi", "--agent", "pi",
+		]);
+		expect(cliArgsFor("pane.report_agent_session", { pane_id: "w1:p1", agent: "pi" })).toBeNull();
+	});
+
+	test("report-agent maps state, seq, message, and session fields", () => {
+		expect(cliArgsFor("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "working", seq: 4, message: "busy", agent_session_id: "sess-1" })).toEqual([
+			"pane", "report-agent", "w1:p1",
+			"--source", "herdr:pi", "--agent", "pi", "--state", "working", "--seq", "4",
+			"--message", "busy", "--agent-session-id", "sess-1",
+		]);
+		expect(cliArgsFor("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi" })).toBeNull();
+	});
+
+	test("release-agent maps source, agent, and seq", () => {
+		expect(cliArgsFor("pane.release_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", seq: 9 })).toEqual([
+			"pane", "release-agent", "w1:p1", "--source", "herdr:pi", "--agent", "pi", "--seq", "9",
+		]);
+		expect(cliArgsFor("pane.release_agent", { source: "herdr:pi", agent: "pi" })).toBeNull();
+	});
+
+	test("pane.send_keys keeps the pre-existing agent verb", () => {
+		expect(cliArgsFor("pane.send_keys", { pane_id: "w5:p1", keys: ["enter"] })).toEqual(["agent", "send-keys", "w5:p1", "enter"]);
+	});
+});
+
+describe("defaultCliCall — empty-success report/release replies", () => {
+	test("exit-0 empty stdout is a successful void reply for report and release methods", async () => {
+		const seen: string[][] = [];
+		const fakeHerdr = async (args: string[]) => {
+			seen.push(args);
+			return { ok: true, data: null, stdout: "", error: null, stderr: "", exitOk: true };
+		};
+		expect(await defaultCliCall("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "idle" }, fakeHerdr)).toEqual({ ok: true, result: {} });
+		expect(await defaultCliCall("pane.release_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi" }, fakeHerdr)).toEqual({ ok: true, result: {} });
+		expect(seen[0]![0]).toBe("pane");
+	});
+
+	test("a structured refusal is preserved, not swallowed by the empty-success rule", async () => {
+		const r = await defaultCliCall("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "idle" }, async () => ({
+			ok: false, data: { error: { code: "pane_not_found", message: "gone" }, id: "cli:pane:report_agent" }, stdout: "", error: "pane_not_found", stderr: "", exitOk: false,
+		}));
+		expect(r).toEqual({ ok: false, code: "pane_not_found" });
+	});
+
+	test("exit-0 non-empty stdout without a parsed reply still refuses (not an empty-success void)", async () => {
+		const r = await defaultCliCall("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "idle" }, async () => ({
+			ok: true, data: null, stdout: "not json\n", error: null, stderr: "", exitOk: true,
+		}));
+		expect(r).toEqual({ ok: false, code: "cli_error" });
+	});
+});
+
+describe("defaultCliCall — AbortSignal forwarding", () => {
+	test("forwards the caller's signal to the CLI seam", async () => {
+		const controller = new AbortController();
+		const seen: { args: string[]; timeoutMs: number | undefined; signal: AbortSignal | undefined } = { args: [], timeoutMs: undefined, signal: undefined };
+		const r = await defaultCliCall(
+			"pane.report_agent",
+			{ pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "idle" },
+			async (args, timeoutMs, signal) => {
+				seen.args = args;
+				seen.timeoutMs = timeoutMs;
+				seen.signal = signal;
+				return { ok: true, data: null, stdout: "", error: null, stderr: "", exitOk: true };
+		},
+			controller.signal,
+		);
+		expect(r).toEqual({ ok: true, result: {} });
+		expect(seen.signal).toBe(controller.signal);
+		expect(seen.args[0]).toBe("pane");
+	});
+});
+
+
+// ---------------------------------------------------------------------------
 // Reconnect backoff curve
 // ---------------------------------------------------------------------------
 
@@ -469,6 +558,20 @@ describe("call — RPC is one-shot per connection", () => {
 		expect(reply.ok && reply.result.arm).toBe("cli");
 	});
 
+	test("close before CLI fallback returns closed without a CLI call", async () => {
+		const h = harness();
+		const p = h.hs.call("pane.list", {});
+		h.sockets[0]!.emit("error", Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }));
+		// Close synchronously, before the requestOverOneShot continuation
+		// (a microtask) can decide about the CLI fallback arm.
+		h.hs.close();
+		const reply = await p;
+		expect(reply.ok).toBe(false);
+		expect(!reply.ok && reply.code).toBe("closed");
+		expect(h.cliCalls).toHaveLength(0);
+		expect(h.hs.status().cliFallbacks).toBe(0);
+	});
+
 	test("after close(), calls refuse with a structured code (no silent hang)", async () => {
 		const h = harness();
 		h.hs.close();
@@ -497,6 +600,59 @@ describe("call — RPC is one-shot per connection", () => {
 		expect(!settled.ok && settled.code).toBe("closed");
 		expect(h.cliCalls).toHaveLength(0);
 	});
+
+	test("close() aborts a pending CLI-arm call and settles it as closed, ignoring a late reply", async () => {
+		const signals: AbortSignal[] = [];
+		const sched = scheduler();
+		const hs = createHerdrSocket({ kind: "cli" }, {
+			connect: () => { throw new Error("cli endpoint must not connect"); },
+			cliCall: (_method, _params, signal) => {
+				signals.push(signal as AbortSignal);
+				return new Promise<SocketReply>((resolve) => {
+					signal?.addEventListener("abort", () => resolve({ ok: true, result: { arm: "late-cli" } }));
+				});
+			},
+			setTimer: (cb, ms) => sched.setTimer(cb, ms),
+			clearTimer: (h) => sched.clearTimer(h),
+			log: () => {},
+		});
+		const p = hs.call("pane.report_agent", { pane_id: "w1:p1", source: "herdr:pi", agent: "pi", state: "idle" });
+		expect(signals).toHaveLength(1);
+		hs.close();
+		expect(signals[0]!.aborted).toBe(true);
+		const reply = await Promise.race([p, new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 25))]);
+		expect(reply).not.toBe("pending");
+		if (reply !== "pending") expect(reply).toEqual({ ok: false, code: "closed", message: "herdr-socket is closed" });
+	});
+
+	test("close() aborts a pending CLI fallback after a pre-delivery socket failure", async () => {
+		const signals: AbortSignal[] = [];
+		const sockets: FakeSocket[] = [];
+		const sched = scheduler();
+		const hs = createHerdrSocket(PIPE, {
+			connect: () => { const s = new FakeSocket(); sockets.push(s); return s; },
+			cliCall: (_method, _params, signal) => {
+				signals.push(signal as AbortSignal);
+				return new Promise<SocketReply>((resolve) => {
+					signal?.addEventListener("abort", () => resolve({ ok: true, result: { arm: "late-cli" } }));
+				});
+			},
+			setTimer: (cb, ms) => sched.setTimer(cb, ms),
+			clearTimer: (h) => sched.clearTimer(h),
+			log: () => {},
+		});
+		const p = hs.call("pane.list", {});
+		sockets[0]!.emit("error", Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(signals).toHaveLength(1);
+		hs.close();
+		expect(signals[0]!.aborted).toBe(true);
+		const reply = await Promise.race([p, new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 25))]);
+		expect(reply).not.toBe("pending");
+		if (reply !== "pending") expect(reply.ok).toBe(false);
+	});
+
 });
 
 describe("subscriptions — the persistent push connection", () => {

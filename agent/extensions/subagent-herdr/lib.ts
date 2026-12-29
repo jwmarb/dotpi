@@ -172,6 +172,9 @@ export interface ChildLaunchOptions {
  * non-empty, explicit environment or not: the map names a cwd per host, and
  * a child on a different configured host selects its own entry. Empty
  * published values cross nothing.
+ * `PI_SUBAGENT_WALK_TIMEOUT` and `PI_SUBAGENT_WALK_RETRY_DELAY` cross only when
+ * non-empty: they tune the child's detached notice walker (the probe bound and
+ * the retry delay); unset keeps the walker's production defaults.
  */
 export function buildChildEnv(
   rec: { runId: string; agent: string; rootSessionId?: unknown },
@@ -227,6 +230,14 @@ export function buildChildEnv(
   }
   const remoteCwd = process.env.PI_REMOTE_CWD;
   if (remoteCwd) env.PI_REMOTE_CWD = remoteCwd;
+  // The detached notice walker reads these two knobs; they cross only when the
+  // parent explicitly set them, so an unset var keeps the walker's defaults
+  // (a 30 s bound and a 1 s retry delay) instead of leaking ambient state.
+  for (const name of ["PI_SUBAGENT_WALK_TIMEOUT", "PI_SUBAGENT_WALK_RETRY_DELAY"] as const) {
+    const value = process.env[name];
+    if (value) env[name] = value;
+  }
+
   return env;
 }
 

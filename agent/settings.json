@@ -33,7 +33,7 @@
   ],
   "subagentCategories": {
     "kernels": {
-      "description": "Implementation of low-level code such as kernels that require an in-depth understanding of hardware",
+      "description": "Low-level code such as kernels and firmware that require an in-depth understanding of hardware",
       "chain": [
         {
           "model": "deepseek/deepseek-v4-flash",
@@ -46,6 +46,23 @@
         {
           "model": "mistralai/mistral-5-nano",
           "thinking": "xhigh"
+        }
+      ]
+    },
+    "ui/ux": {
+      "description": "UI/UX design components and layouts in software.",
+      "chain": [
+        {
+          "model": "meta/muse-glimmer-1.5",
+          "thinking": "xhigh"
+        },
+        {
+          "model": "deepseek/deepseek-v4-flash",
+          "thinking": "max"
+        },
+        {
+          "model": "google/gemini-4-neon",
+          "thinking": "low"
         }
       ]
     }

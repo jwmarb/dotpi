@@ -47,9 +47,12 @@ function stubApi(): { api: ExtensionAPI; seen: Registered } {
 }
 
 const saved = process.env.PI_SUBAGENT_RUN_ID;
+const savedRootSessionId = process.env.PI_SUBAGENT_ROOT_SESSION_ID;
 afterEach(() => {
 	if (saved === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
 	else process.env.PI_SUBAGENT_RUN_ID = saved;
+	if (savedRootSessionId === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+	else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRootSessionId;
 });
 
 describe("role gate", () => {
@@ -100,6 +103,7 @@ describe("role gate", () => {
 
 	test("the settle guard holds the turn open while cards are unaccounted", async () => {
 		delete process.env.PI_SUBAGENT_RUN_ID;
+		delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
 		const k = stubApi();
 		kanban(k.api);
 

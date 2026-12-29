@@ -1068,9 +1068,11 @@ async function doSwitchEnvironment(
 }
 
 /**
- * `/remote-env` only: reload the session after an idle wait. A reload
+ * Local `/remote-env` only: reload the session after an idle wait. A reload
  * failure invalidates the snapshot into an error state instead of
- * throwing into the command handler.
+ * throwing into the command handler. Remote `/remote-env` switches never
+ * call this — they prepare and move the target cwd without a session
+ * reload or idle wait.
  */
 export async function reloadAfterRemoteEnvCommand(ctx: {
 	waitForIdle?: () => Promise<void>;
@@ -1194,13 +1196,12 @@ function registerRemoteEnvCommand(pi: ExtensionAPI, config: RemoteConfig): void 
 				return;
 			}
 			// Hand the switch the resolved target; it prepares that cwd, then moves
-			// the tunnel cwd, then reloads after idle.
+			// the tunnel cwd, without a session reload or idle wait.
 			await switchEnvironment(config, resolved.env, pi, setStatus, ctx.ui, {
 				cwd: targetDir,
 				gateTarget: async () => targetDir as string,
 			});
 			ctx.ui.notify(`pi-remote: environment → ${resolved.env} (${remoteCwdOf(resolved.env) ?? dir})`, "info");
-			await reloadAfterRemoteEnvCommand(ctx);
 		},
 	});
 }

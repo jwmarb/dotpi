@@ -2,8 +2,9 @@
  * Task 5 switch lifecycle: `switchEnvironment` is async and serialized,
  * prepares the target snapshot before moving the environment, commits only
  * after invalidating, never calls `ctx.reload()` for tool switches, local
- * switches reload through the bridge hooks, `/remote-env` reloads only
- * after idle, `session_shutdown` invalidates on reload while keeping the
+ * switches reload through the bridge hooks, a remote-target `/remote-env`
+ * switch does not reload (only the local `/remote-env` branch reloads, after
+ * idle), `session_shutdown` invalidates on reload while keeping the
  * provider/tunnel, and `before_agent_start` uses the bridge cwd with no
  * `cfg.localCwd` fallback.
  *
@@ -13,6 +14,7 @@
  */
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import {
 	clearRemoteResourceProvider,
@@ -26,7 +28,7 @@ import {
 import { currentEnv, currentEnvHost, resetEnvForTesting, setEnv } from "../lib/remote-env.js";
 import { createRemoteResourceProvider, resetRemoteResourceViewForTesting } from "./resource-view.js";
 
-const INDEX_TS = "/home/joseph/.pi/.worktrees/remote-resource-view/agent/extensions/pi-remote/index.ts";
+const INDEX_TS = fileURLToPath(new URL("./index.ts", import.meta.url));
 
 type AnyModule = Record<string, any>;
 

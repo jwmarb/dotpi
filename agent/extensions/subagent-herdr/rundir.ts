@@ -9,7 +9,8 @@
  *   meta.json                     the parent's registry record
  *   system-prompt.md              the child's composed system prompt
  *   reports.jsonl                 child → orchestrator messages, appended
- *   <timestamp>_sub-a3f1.jsonl    the child's session transcript (pi mints it)
+ *   run-hold.json                 this run's active holds (see below)
+ *   live-watches.json             this run's live on_halt watch ids (durable)
  *   <timestamp>_sub-a3f1.jsonl.exit   the completion sidecar
  * ```
  *
@@ -45,9 +46,9 @@
  * @module subagent-herdr/rundir
  */
 
-import { createPublicKey, generateKeyPairSync, KeyObject, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash, createPublicKey, generateKeyPairSync, KeyObject, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
+import { closeSync, constants as FS_CONSTANTS, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
@@ -1030,6 +1031,20 @@ const REROUTE_RE =
 	/^\[rerouted: addressed to parent ([a-z][a-z0-9_-]{0,31}) (sub-[0-9a-f]{4}), which has finished; delivered to ancestor (orchestrator|[a-z][a-z0-9_-]{0,31} sub-[0-9a-f]{4})\][ \t]?([\s\S]*)$/;
 
 /**
+ * Prefix of the inert hex-encoded envelope a root-hop `pane run` fallback
+ * carries instead of the bare notice. The hex payload contains no shell
+ * metacharacters, so the notice reaches the pane as inert text; the parent
+ * decodes it exactly once through {@link parseNotice}.
+ */
+export const PANE_NOTICE_PREFIX = ": subagent-hex-v1:";
+
+/** Encode a notice as a {@link PANE_NOTICE_PREFIX} envelope of lowercase UTF-8 hex. */
+export function encodePaneNotice(notice: string): string {
+	return PANE_NOTICE_PREFIX + Buffer.from(notice, "utf8").toString("hex");
+}
+
+
+/**
  * Parse one wake notice, or `undefined` when the text is not one.
  *
  * `undefined` is the safe answer: the caller passes the input through to the
@@ -1037,8 +1052,19 @@ const REROUTE_RE =
  *
  * @param text - Raw input text as it arrived in the orchestrator's session.
  */
-export function parseNotice(text: string): Notice | undefined {
-	const m = NOTICE_RE.exec(text.trim());
+/** Decode the hex envelope once, or report that there is no envelope / a malformed one. */
+function decodePaneEnvelope(trimmed: string): { status: "plain" } | { status: "malformed" } | { status: "decoded"; text: string } {
+	if (!trimmed.startsWith(PANE_NOTICE_PREFIX)) return { status: "plain" };
+	const hex = trimmed.slice(PANE_NOTICE_PREFIX.length);
+	if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(hex)) return { status: "malformed" };
+	const decoded = Buffer.from(hex, "hex").toString("utf8");
+	if (Buffer.from(decoded, "utf8").toString("hex") !== hex) return { status: "malformed" };
+	return { status: "decoded", text: decoded };
+}
+
+/** Parse an ordinary (non-pointer) notice body, or `undefined`. */
+function parseOrdinaryNotice(candidate: string): Notice | undefined {
+	const m = NOTICE_RE.exec(candidate.trim());
 	if (!m) return undefined;
 	const reroute = REROUTE_RE.exec(m[4]);
 	if (reroute) {
@@ -1047,14 +1073,142 @@ export function parseNotice(text: string): Notice | undefined {
 			agent: m[2],
 			kind: m[3] as NoticeKind,
 			text: reroute[4].trim(),
-			reroute: {
-				parentAgent: reroute[1],
-				parentRunId: reroute[2],
-				deliveredTo: reroute[3],
-			},
+			reroute: { parentAgent: reroute[1], parentRunId: reroute[2], deliveredTo: reroute[3] },
 		};
 	}
 	return { runId: m[1], agent: m[2], kind: m[3] as NoticeKind, text: m[4].trim() };
+}
+
+export function parseNotice(text: string): Notice | undefined {
+	const incoming = parseIncomingNotice(text);
+	return incoming.kind === "notice" ? incoming.notice : undefined;
+}
+
+/** Prefix of a disk-backed plan pointer: the compact stand-in for a large plan notice. */
+export const PLAN_POINTER_PREFIX = ": subagent-plan-pointer-v1:";
+
+/** Raw byte cap for a formatted plan pointer, so the no-reroute form fits the smallest (darwin) encoded budget. */
+export const PLAN_POINTER_MAX_BYTES = 240;
+
+/** A disk-backed pointer to one report in a run's `reports.jsonl`. */
+export interface PlanPointer {
+	runId: string;
+	nonce: string;
+	at: number;
+	hash: string;
+	reroute?: NoticeReroute;
+}
+
+function parsePlanPointerValue(value: unknown): PlanPointer | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const keys = Object.keys(value);
+	if (keys.length < 4 || keys.length > 5) return undefined;
+	for (const k of keys) if (k !== "runId" && k !== "nonce" && k !== "at" && k !== "hash" && k !== "reroute") return undefined;
+	const v = value as Record<string, unknown>;
+	if (typeof v.runId !== "string" || !RUN_ID_PATTERN.test(v.runId)) return undefined;
+	if (!isReplyNonce(v.nonce)) return undefined;
+	if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || v.at <= 0) return undefined;
+	if (typeof v.hash !== "string" || !/^[0-9a-f]{64}$/.test(v.hash)) return undefined;
+	if (v.reroute !== undefined) {
+		const r = v.reroute;
+		if (typeof r !== "object" || r === null || Array.isArray(r)) return undefined;
+		const rk = Object.keys(r);
+		if (rk.length !== 3 || !rk.includes("parentAgent") || !rk.includes("parentRunId") || !rk.includes("deliveredTo")) return undefined;
+		const rr = r as Record<string, unknown>;
+		if (typeof rr.parentAgent !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(rr.parentAgent)) return undefined;
+		if (typeof rr.parentRunId !== "string" || !RUN_ID_PATTERN.test(rr.parentRunId)) return undefined;
+		if (rr.deliveredTo !== "orchestrator") return undefined;
+		return { runId: v.runId, nonce: v.nonce, at: v.at, hash: v.hash, reroute: { parentAgent: rr.parentAgent, parentRunId: rr.parentRunId, deliveredTo: "orchestrator" } };
+	}
+	return { runId: v.runId, nonce: v.nonce, at: v.at, hash: v.hash };
+}
+
+function parsePlanPointerBody(body: string): PlanPointer | undefined {
+	let parsed: unknown;
+	try { parsed = JSON.parse(body); } catch { return undefined; }
+	return parsePlanPointerValue(parsed);
+}
+
+/** Format a plan pointer as strict JSON under {@link PLAN_POINTER_PREFIX}, or `undefined` when invalid or over the byte cap. */
+export function formatPlanPointer(pointer: unknown): string | undefined {
+	const validated = parsePlanPointerValue(pointer);
+	if (!validated) return undefined;
+	const text = PLAN_POINTER_PREFIX + JSON.stringify(validated);
+	return Buffer.byteLength(text, "utf8") <= PLAN_POINTER_MAX_BYTES ? text : undefined;
+}
+
+/** SHA-256 over the exact UTF-8 bytes of a report message, before any trimming. */
+export function planBodyHash(message: string): string {
+	return createHash("sha256").update(message, "utf8").digest("hex");
+}
+
+export type IncomingNotice =
+	| { kind: "notice"; notice: Notice }
+	| { kind: "plan-pointer"; pointer: PlanPointer }
+	| { kind: "invalid-plan-pointer" }
+	| { kind: "not-a-notice" };
+
+/** Decode one incoming input text: ordinary notice, plan pointer, invalid pointer, or not a notice. */
+export function parseIncomingNotice(text: string): IncomingNotice {
+	const trimmed = text.trim();
+	const decoded = decodePaneEnvelope(trimmed);
+	if (decoded.status === "malformed") return { kind: "not-a-notice" };
+	const candidate = decoded.status === "decoded" ? decoded.text : trimmed;
+	if (decoded.status === "decoded" && candidate.startsWith(PLAN_POINTER_PREFIX)) {
+		const pointer = parsePlanPointerBody(candidate.slice(PLAN_POINTER_PREFIX.length));
+		return pointer ? { kind: "plan-pointer", pointer } : { kind: "invalid-plan-pointer" };
+	}
+	const notice = parseOrdinaryNotice(candidate);
+	return notice ? { kind: "notice", notice } : { kind: "not-a-notice" };
+}
+
+/** Read the highest-index report matching a plan pointer's `at` and body hash, from a bounded tail. */
+export function readPlanPointerReport(runDirPath: string, pointer: PlanPointer): ChildReport | undefined {
+	const validated = parsePlanPointerValue(pointer);
+	if (!validated) return undefined;
+	if (basename(runDirPath) !== validated.runId || !isRealDirectory(runDirPath)) return undefined;
+	const O_RDONLY = FS_CONSTANTS.O_RDONLY;
+	const O_NOFOLLOW = FS_CONSTANTS.O_NOFOLLOW;
+	const O_NONBLOCK = FS_CONSTANTS.O_NONBLOCK;
+	if (O_RDONLY === undefined || O_NOFOLLOW === undefined || O_NONBLOCK === undefined) return undefined;
+	let fd: number | undefined;
+	try {
+		fd = openSync(reportsPath(runDirPath), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		const st = fstatSync(fd);
+		if (!st.isFile()) return undefined;
+		const TAIL_BYTES = 1024 * 1024;
+		const start = st.size > TAIL_BYTES ? st.size - TAIL_BYTES : 0;
+		const length = st.size - start;
+		if (length <= 0) return undefined;
+		const buf = Buffer.alloc(length);
+		let read = 0;
+		while (read < length) {
+			const n = readSync(fd, buf, read, length - read, start + read);
+			if (n <= 0) break;
+			read += n;
+		}
+		let text = buf.toString("utf8", 0, read);
+		if (start > 0) {
+			const preceding = Buffer.alloc(1);
+			const precedingRead = readSync(fd, preceding, 0, 1, start - 1);
+			if (precedingRead !== 1) return undefined;
+			if (preceding[0] !== 10) {
+				const firstNewline = text.indexOf("\n");
+				if (firstNewline < 0) return undefined;
+				text = text.slice(firstNewline + 1);
+			}
+		}
+		let found: ChildReport | undefined;
+		for (const line of text.split("\n")) {
+			const report = parseReportLine(line);
+			if (report && report.at === validated.at && planBodyHash(report.message) === validated.hash) found = report;
+		}
+		return found;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,7 +1768,7 @@ export function removeEnforcementPauseByPath(
 export const RUN_HOLD_FILE = "run-hold.json";
 
 /** What a hold is waiting on. */
-export type RunHoldKind = "plan-review" | "reply-wait";
+export type RunHoldKind = "plan-review" | "reply-wait" | "async-wait";
 
 /** Whose answer a hold is waiting on. */
 export type RunHoldTarget = "orchestrator" | "parent";
@@ -1631,6 +1785,8 @@ export interface RunHold {
 	targetRunId?: string;
 	/** Per-hold 128-bit nonce (32 hex), required for `reply-wait` only. */
 	nonce?: string;
+	/** Owned `on_halt` watch ids, required for `async-wait` holds only. */
+	watchIds?: readonly string[];
 	/**
 	 * The target's reply-signing public key as stamped from the child's
 	 * launch `PI_SUBAGENT_REPLY_KEYS` env when the `reply-wait` was created.
@@ -1678,7 +1834,7 @@ function isRunIdOrEmpty(v: unknown): boolean {
 function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const h = value as Record<string, unknown>;
-	if (h.kind !== "plan-review" && h.kind !== "reply-wait") return undefined;
+	if (h.kind !== "plan-review" && h.kind !== "reply-wait" && h.kind !== "async-wait") return undefined;
 	if (typeof h.createdAt !== "number" || !Number.isFinite(h.createdAt)) return undefined;
 	if (typeof h.timeoutAt !== "number" || !Number.isFinite(h.timeoutAt)) return undefined;
 	if (h.timeoutAt <= h.createdAt) return undefined;
@@ -1689,6 +1845,10 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (h.targetRunId !== undefined && !isRunIdOrEmpty(h.targetRunId)) return undefined;
 	if (h.nonce !== undefined && !isReplyNonce(h.nonce)) return undefined;
 	if (h.kind === "reply-wait" && !isReplyNonce(h.nonce)) return undefined;
+	if (h.watchIds !== undefined) {
+		if (!Array.isArray(h.watchIds) || h.watchIds.length === 0 || !h.watchIds.every((id) => typeof id === "string" && id.length > 0)) return undefined;
+	}
+	if (h.kind === "async-wait" && !Array.isArray(h.watchIds)) return undefined;
 	if (h.targetPublicKey !== undefined && !isReplyPublicKey(h.targetPublicKey)) return undefined;
 	const hold: RunHold = {
 		kind: h.kind,
@@ -1701,6 +1861,7 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 	if (typeof h.ownerRunId === "string") hold.ownerRunId = h.ownerRunId;
 	if (typeof h.targetRunId === "string") hold.targetRunId = h.targetRunId;
 	if (isReplyNonce(h.nonce)) hold.nonce = h.nonce;
+	if (Array.isArray(h.watchIds) && h.watchIds.every((id) => typeof id === "string" && id.length > 0)) hold.watchIds = [...h.watchIds];
 	if (isReplyPublicKey(h.targetPublicKey)) hold.targetPublicKey = h.targetPublicKey;
 	return hold;
 }
@@ -1737,6 +1898,161 @@ function nextHoldTempPath(path: string): string {
 	return `${path}.${holdTempNonce}.${holdTempSeq}.tmp`;
 }
 
+// ---------------------------------------------------------------------------
+// Run-hold lock: serialise read-modify-write mutations across processes.
+// `readRunHold` stays lock-free (atomic rename gives complete snapshots),
+// but every public mutator runs its read/filter/write inside this lock so
+// two processes can never interleave a stale read with a write. Acquisition
+// is `O_EXCL` on `run-hold.json.lock`; a lock older than the stale threshold
+// with parseable ownership is evictable under a separate `.evict` guard.
+// ---------------------------------------------------------------------------
+
+const RUN_HOLD_LOCK_TIMEOUT_MS = 2_000;
+const RUN_HOLD_LOCK_STALE_MS = 30_000;
+
+function runHoldLockPath(runDirPath: string): string {
+	return `${runHoldPath(runDirPath)}.lock`;
+}
+
+interface RunHoldLockInfo {
+	token: string;
+	pid: number;
+	createdAt: number;
+}
+
+function parseRunHoldLock(raw: string): RunHoldLockInfo | undefined {
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const info = parsed as Record<string, unknown>;
+		if (typeof info.token !== "string" || info.token.length === 0) return undefined;
+		if (typeof info.pid !== "number" || !Number.isFinite(info.pid)) return undefined;
+		if (typeof info.createdAt !== "number" || !Number.isFinite(info.createdAt)) return undefined;
+		return { token: info.token, pid: info.pid, createdAt: info.createdAt };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether the lock at `lockPath` is stale: old by mtime AND parseable. Empty or
+ * unparseable locks are never treated as stale — a just-created lock may not
+ * have been written yet, so evicting it would break mutual exclusion. */
+function staleLockInfo(lockPath: string, now: number): RunHoldLockInfo | undefined {
+	try {
+		if (now - statSync(lockPath).mtimeMs < RUN_HOLD_LOCK_STALE_MS) return undefined;
+	} catch {
+		return undefined;
+	}
+	try {
+		return parseRunHoldLock(readFileSync(lockPath, "utf-8"));
+	} catch {
+		return undefined;
+	}
+}
+
+/** Evict a stale lock, only while holding a fresh `.evict` `O_EXCL` guard and
+ * only after re-checking mtime and token immediately before unlinking. */
+function tryEvictStaleRunHoldLock(lockPath: string, now: number, observed: RunHoldLockInfo): void {
+	const guardPath = `${lockPath}.evict`;
+	let guardFd: number;
+	try {
+		guardFd = openSync(guardPath, "wx");
+	} catch {
+		return; // Another evictor owns the guard, or the guard cannot be made.
+	}
+	try {
+		try {
+			writeSync(guardFd, JSON.stringify({ token: observed.token, pid: process.pid, createdAt: Date.now() }));
+		} catch {
+			// Best-effort provenance; the re-check below is what authorises unlink.
+		}
+		const rechecked = staleLockInfo(lockPath, Date.now());
+		if (rechecked !== undefined && rechecked.token === observed.token) {
+			try {
+				unlinkSync(lockPath);
+			} catch {
+				// Already gone or raced away; the acquire loop re-tries either way.
+			}
+		}
+	} finally {
+		try {
+			closeSync(guardFd);
+		} catch {
+			// Guard fd already closed.
+		}
+		try {
+			unlinkSync(guardPath);
+		} catch {
+			// Guard already removed.
+		}
+	}
+}
+
+function acquireRunHoldLock(lockPath: string): string {
+	const token = `${randomNonce()}:${process.pid}:${Date.now()}`;
+	const deadline = Date.now() + RUN_HOLD_LOCK_TIMEOUT_MS;
+	let backoff = 5;
+	const wait = new Int32Array(new SharedArrayBuffer(4));
+	for (;;) {
+		let fd: number;
+		try {
+			fd = openSync(lockPath, "wx");
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			const observed = staleLockInfo(lockPath, Date.now());
+			if (observed !== undefined) tryEvictStaleRunHoldLock(lockPath, Date.now(), observed);
+			if (Date.now() >= deadline) throw new Error(`run-hold lock timeout: ${lockPath}`);
+			Atomics.wait(wait, 0, 0, backoff);
+			backoff = Math.min(backoff * 2, 50);
+			continue;
+		}
+		try {
+			writeSync(fd, JSON.stringify({ token, pid: process.pid, createdAt: Date.now() }));
+		} catch {
+			try {
+				closeSync(fd);
+			} catch {
+				// Nothing to close.
+			}
+			try {
+				unlinkSync(lockPath);
+			} catch {
+				// Lock already gone.
+			}
+			throw new Error(`run-hold lock write failed: ${lockPath}`);
+		}
+		closeSync(fd);
+		return token;
+	}
+}
+
+function releaseRunHoldLock(lockPath: string, token: string): void {
+	// Only unlink when the file on disk still carries our token: a stale lock
+	// evicted and re-acquired by a peer must not be removed from under it.
+	try {
+		if (parseRunHoldLock(readFileSync(lockPath, "utf-8"))?.token !== token) return;
+	} catch {
+		return;
+	}
+	try {
+		unlinkSync(lockPath);
+	} catch {
+		// Already gone.
+	}
+}
+
+/** Run `fn` holding this run's hold lock; rethrows on lock timeout. */
+function withRunHoldLock<T>(runDirPath: string, fn: () => T): T {
+	const lockPath = runHoldLockPath(runDirPath);
+	const token = acquireRunHoldLock(lockPath);
+	try {
+		return fn();
+	} finally {
+		releaseRunHoldLock(lockPath, token);
+	}
+}
+
+
 /**
  * Write the hold marker atomically (temp file + rename), normalising the
  * state first. An empty list deletes the marker instead of writing
@@ -1744,7 +2060,7 @@ function nextHoldTempPath(path: string): string {
  * best-effort temp cleanup mirror {@link writeEnforcementPaused}; fs
  * errors throw so callers report them loudly.
  */
-export function writeRunHold(runDirPath: string, state: RunHoldState): void {
+function writeRunHoldUnlocked(runDirPath: string, state: RunHoldState): void {
 	const holds: RunHold[] = [];
 	for (const entry of state.holds) {
 		const hold = normalizeRunHold(entry);
@@ -1779,10 +2095,19 @@ export function writeRunHold(runDirPath: string, state: RunHoldState): void {
 	}
 }
 
+/** Write the hold marker under the run-hold lock. Throws on lock timeout. */
+export function writeRunHold(runDirPath: string, state: RunHoldState): void {
+	withRunHoldLock(runDirPath, () => writeRunHoldUnlocked(runDirPath, state));
+}
+
+
 /**
- * Insert or replace a hold, keyed by `kind`: an existing entry of the
- * same kind is replaced in place and every other kind is preserved.
- * Returns the resulting state.
+ * Insert or replace a hold. For other kinds an existing entry of the same
+ * kind is replaced in place and every other kind is preserved. An
+ * `async-wait` replacement removes only the entry with the same owner/target
+ * identity (`ownerPane`, `ownerRunId`, `target`, `targetPane`, `targetRunId`,
+ * with run ids compared exactly, including absence) — a foreign same-kind
+ * hold is never dropped by another owner's sync. Returns the resulting state.
  *
  * The incoming hold is validated and normalised *before* any existing
  * entry is touched: a malformed hold throws and leaves the marker
@@ -1795,18 +2120,36 @@ export function upsertRunHold(runDirPath: string, hold: RunHold): RunHoldState {
 		const kind = typeof hold === "object" && hold !== null ? String((hold as RunHold).kind) : "unknown";
 		throw new Error(`invalid run hold (kind=${kind})`);
 	}
-	const current = readRunHold(runDirPath);
-	const holds = current.holds.filter((h) => h.kind !== normalised.kind);
-	holds.push(normalised);
-	const state: RunHoldState = { holds };
-	writeRunHold(runDirPath, state);
-	return readRunHold(runDirPath);
+	return withRunHoldLock(runDirPath, () => {
+		const current = readRunHold(runDirPath);
+		const holds =
+			normalised.kind === "async-wait"
+				? current.holds.filter(
+					(h) =>
+						h.kind !== "async-wait" ||
+						h.ownerPane !== normalised.ownerPane ||
+						h.ownerRunId !== normalised.ownerRunId ||
+						h.target !== normalised.target ||
+						h.targetPane !== normalised.targetPane ||
+						h.targetRunId !== normalised.targetRunId,
+				)
+				: current.holds.filter((h) => h.kind !== normalised.kind);
+		holds.push(normalised);
+		writeRunHoldUnlocked(runDirPath, { holds });
+		return readRunHold(runDirPath);
+	});
 }
 
 /** The owner a hold removal must match: pane always, run id exactly (including absence). */
 export interface RunHoldOwner {
 	ownerPane: string;
 	ownerRunId?: string;
+}
+
+/** The exact target a hold removal must match: pane always, run id exactly (including absence). */
+export interface RunHoldTargetIdentity {
+	targetPane: string;
+	targetRunId?: string;
 }
 
 /**
@@ -1820,17 +2163,21 @@ export function removeRunHold(
 	kind: RunHoldKind,
 	target?: RunHoldTarget,
 	owner?: RunHoldOwner,
+	targetIdentity?: RunHoldTargetIdentity,
 ): boolean {
-	const current = readRunHold(runDirPath);
-	const remaining = current.holds.filter(
-		(h) =>
-			h.kind !== kind ||
-			(target !== undefined && h.target !== target) ||
-			(owner !== undefined && (h.ownerPane !== owner.ownerPane || h.ownerRunId !== owner.ownerRunId)),
-	);
-	if (remaining.length === current.holds.length) return false;
-	writeRunHold(runDirPath, { holds: remaining });
-	return true;
+	return withRunHoldLock(runDirPath, () => {
+		const current = readRunHold(runDirPath);
+		const remaining = current.holds.filter(
+			(h) =>
+				h.kind !== kind ||
+				(target !== undefined && h.target !== target) ||
+				(owner !== undefined && (h.ownerPane !== owner.ownerPane || h.ownerRunId !== owner.ownerRunId)) ||
+				(targetIdentity !== undefined && (h.targetPane !== targetIdentity.targetPane || h.targetRunId !== targetIdentity.targetRunId)),
+		);
+		if (remaining.length === current.holds.length) return false;
+		writeRunHoldUnlocked(runDirPath, { holds: remaining });
+		return true;
+	});
 }
 
 /** Owner-only removal: `owner` is required. */
@@ -1839,9 +2186,22 @@ export function removeRunHoldOwned(
 	kind: RunHoldKind,
 	target: RunHoldTarget,
 	owner: RunHoldOwner,
+	targetIdentity?: RunHoldTargetIdentity,
 ): boolean {
-	return removeRunHold(runDirPath, kind, target, owner);
+	return removeRunHold(runDirPath, kind, target, owner, targetIdentity);
 }
+/**
+ * Whether an `async-wait` hold's stamped `watchIds` exactly match the
+ * current live watch set, in order. `undefined` live watches (a scan that
+ * could not run) and an empty live set prove no match: a stale hold is
+ * never treated as durable on an unknown or cleared watch set, and a
+ * non-`async-wait` hold or a hold without stamped ids never matches.
+ */
+export function asyncWaitMatchesWatches(hold: RunHold, liveWatches: readonly string[] | undefined): boolean {
+	if (hold.kind !== "async-wait" || hold.watchIds === undefined || liveWatches === undefined || liveWatches.length === 0) return false;
+	return hold.watchIds.length === liveWatches.length && hold.watchIds.every((id, i) => id === liveWatches[i]);
+}
+
 
 /** Holds still in time at `now`; a `NaN` clock fails closed to none. */
 export function activeRunHolds(state: RunHoldState, now: number): RunHold[] {
@@ -1909,9 +2269,115 @@ export function staleReplyWaitFor(
 	);
 }
 
-/** Remove every hold, deleting the marker. */
+// ---------------------------------------------------------------------------
+// The live-watch snapshot: the durable, per-run record of the on_halt
+// watch ids live right now. Unlike `run-hold.json`, a missing, unreadable
+// or malformed snapshot means "live watches unavailable", never "no
+// watches": only a valid snapshot with `watchIds: []` proves the set
+// cleared. The parent reads it to tell a live async-wait hold from a
+// stale one without sharing the child's process-local registry.
+// ---------------------------------------------------------------------------
+
+/** Name of the live-watch snapshot file inside a run directory. */
+export const LIVE_WATCH_SNAPSHOT_FILE = "live-watches.json";
+
+/** Path to the live-watch snapshot inside a run directory. */
+export function liveWatchSnapshotPath(runDirPath: string): string {
+	return join(runDirPath, LIVE_WATCH_SNAPSHOT_FILE);
+}
+
+/** A validated `watchIds` list: an array of non-empty, distinct id strings. */
+function validLiveWatchIds(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	if (!value.every((id) => typeof id === "string" && id.length > 0)) return undefined;
+	if (new Set(value).size !== value.length) return undefined;
+	return [...value];
+}
+
+/** Validate a parsed snapshot document against `runId`, or `undefined`. */
+function parseLiveWatchSnapshot(parsed: unknown, runId: string): string[] | undefined {
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const v = parsed as Record<string, unknown>;
+	if (v.version !== 1 || typeof v.runId !== "string" || !RUN_ID_PATTERN.test(v.runId) || v.runId !== runId) return undefined;
+	return validLiveWatchIds(v.watchIds);
+}
+
+/**
+ * Read the live-watch snapshot. Missing, unreadable, malformed, wrong-
+ * version or wrong-runId state is `undefined` (unavailable, not empty);
+ * only a valid document returns its `watchIds`, `[]` included.
+ */
+export function readLiveWatchSnapshot(runDirPath: string, runId: string): string[] | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(liveWatchSnapshotPath(runDirPath), "utf-8"));
+	} catch {
+		return undefined;
+	}
+	return parseLiveWatchSnapshot(parsed, runId);
+}
+
+let liveWatchTempNonce = randomNonce();
+let liveWatchTempSeq = 0;
+
+function nextLiveWatchTempPath(path: string): string {
+	liveWatchTempSeq += 1;
+	return `${path}.${liveWatchTempNonce}.${liveWatchTempSeq}.tmp`;
+}
+
+/**
+ * Publish `watchIds` as the run's live-watch snapshot, atomically.
+ * The previous snapshot is invalidated before the replacement is
+ * written, so a failed write leaves no stale document behind. Returns
+ * `false` on any invalid input or fs failure, never writing a partial
+ * JSON document.
+ */
+export function writeLiveWatchSnapshot(runDirPath: string, runId: string, watchIds: readonly string[]): boolean {
+	if (!RUN_ID_PATTERN.test(runId)) return false;
+	const ids = validLiveWatchIds(watchIds);
+	if (ids === undefined) return false;
+	const path = liveWatchSnapshotPath(runDirPath);
+	try {
+		rmSync(path, { force: true });
+	} catch {
+		return false;
+	}
+	const tmp = nextLiveWatchTempPath(path);
+	try {
+		writeFileSync(tmp, JSON.stringify({ version: 1, runId, watchIds: ids }));
+		try {
+			renameSync(tmp, path);
+		} catch (err) {
+			if (!isEperm(err)) throw err;
+			try {
+				rmSync(path, { force: true });
+			} catch {
+				// Best-effort; the retry below reports the real failure.
+			}
+			renameSync(tmp, path);
+		}
+		return true;
+	} catch {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {
+			// Best-effort cleanup; preserve the failure result.
+		}
+		return false;
+	}
+}
+
+/** Remove the live-watch snapshot, if present. */
+export function removeLiveWatchSnapshot(runDirPath: string): void {
+	rmSync(liveWatchSnapshotPath(runDirPath), { force: true });
+}
+
+/** Remove every hold, deleting the marker and the live-watch snapshot. */
 export function removeAllRunHolds(runDirPath: string): void {
-	rmSync(runHoldPath(runDirPath), { force: true });
+	withRunHoldLock(runDirPath, () => {
+		rmSync(runHoldPath(runDirPath), { force: true });
+		rmSync(liveWatchSnapshotPath(runDirPath), { force: true });
+	});
 }
 
 /**

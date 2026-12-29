@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import {
 	pendingWatchIds,
 	pendingWatchIdsForSession,
+	pendingUntaggedWatchIds,
 	releaseWatch,
 	resetWatchesForTesting,
 	trackWatch,
@@ -114,4 +115,26 @@ describe("on-halt watch registry", () => {
 		releaseWatch("halt-legacy-1");
 		expect(pendingWatchIds()).toEqual(["halt-legacy-2", "halt-new"]);
 	});
-});
+  });
+
+  test("pendingUntaggedWatchIds returns only untagged ids, in insertion order", () => {
+    trackWatch("halt-1", "root-a");
+    trackWatch("halt-2");
+    trackWatch("halt-3", "root-b");
+    trackWatch("halt-4", "bad id!"); // stored untagged
+    trackWatch("halt-5");
+    expect(pendingUntaggedWatchIds()).toEqual(["halt-2", "halt-4", "halt-5"]);
+    releaseWatch("halt-2");
+    expect(pendingUntaggedWatchIds()).toEqual(["halt-4", "halt-5"]);
+  });
+
+  test("pendingUntaggedWatchIds reads legacy Set entries as untagged", () => {
+    (globalThis as Record<symbol, unknown>)[Symbol.for("dotpi.on-halt.watches")] = new Set([
+      "halt-legacy-1",
+      "halt-legacy-2",
+    ]);
+    expect(pendingUntaggedWatchIds()).toEqual(["halt-legacy-1", "halt-legacy-2"]);
+    trackWatch("halt-new", "root-a");
+    expect(pendingUntaggedWatchIds()).toEqual(["halt-legacy-1", "halt-legacy-2"]);
+    expect(pendingWatchIdsForSession("root-a")).toEqual(["halt-new"]);
+  });

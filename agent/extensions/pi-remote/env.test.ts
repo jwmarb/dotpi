@@ -114,6 +114,8 @@ interface CapturedCommand {
 
 type Handler = (event: unknown, ctx: typeof fakeCtx) => void;
 
+/** One autocomplete factory captured from `ui.addAutocompleteProvider`. */
+type AutocompleteFactory = (current: unknown) => unknown;
 /** The result's text blocks joined — what the model reads. */
 function textOf(result: unknown): string {
 	const r = result as { content: Array<{ type: string; text?: string }> };
@@ -135,6 +137,12 @@ interface Harness {
 	emitted: Array<{ channel: string; data: unknown }>;
 	/** The fake event bus: emit dispatches to the registered listeners (the real pi.events is an EventEmitter). */
 	events: { emit: (channel: string, data: unknown) => void; on: (channel: string, handler: (data: unknown) => void) => () => void };
+	/** Autocomplete factories registered through a UI-capable `session_start` ctx. */
+	autocompleteFactories: AutocompleteFactory[];
+	/** Every `session_start` event dispatched by `reloadForTest` (the reload model). */
+	reloadSessionStartEvents: Array<{ reason?: string }>;
+	/** Model a Pi reload: teardown, fresh factory import, `session_start` re-dispatch. */
+	reloadForTest: () => Promise<void>;
 	serveFor(host: "devhost" | "prodhost"): FakeChild;
 }
 
@@ -161,6 +169,10 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 	writeFileSync(binFile, "FAKE-BIN");
 
 	const serveByTarget = new Map<string, FakeChild[]>();
+	// Per-target fake-agent cwd: stateful (a `cwd` `set` moves it), defaulting
+	// to `/srv/a` so tests that never switch keep the historical fixture.
+	const cwdByTarget = new Map<string, string>();
+	const cwdOf = (target: string): string => cwdByTarget.get(target) ?? "/srv/a";
 	const spawn = (command: string, args: string[], _options: SpawnOptions): FakeChild => {
 		const child = fakeChild();
 		if (command !== "ssh") throw new Error(`fake spawn: unexpected command ${command}`);
@@ -185,12 +197,13 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 					if (frame.op === "ping") {
 						// `pingHome: null` omits `home` from the ping, so no cached
 						// home exists and the `$HOME` exec fallback is exercised.
-						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", ...(opts.pingHome === null ? {} : { home: opts.pingHome ?? "/home/u" }), cwd: "/srv/a", pid: 77 } as Frame);
+						reply(child, { id: frame.id, type: "result", protocol: PROTOCOL_VERSION, version: AGENT_VERSION, user: "u", ...(opts.pingHome === null ? {} : { home: opts.pingHome ?? "/home/u" }), cwd: cwdOf(target), pid: 77 } as Frame);
 					} else if (frame.op === "cwd") {
 						if (frame.set !== undefined) {
+							cwdByTarget.set(target, frame.set);
 							reply(child, { id: frame.id, type: "result", cwd: frame.set } as Frame);
 						} else {
-							reply(child, { id: frame.id, type: "result", cwd: "/srv/a" } as Frame);
+							reply(child, { id: frame.id, type: "result", cwd: cwdOf(target) } as Frame);
 						}
 					} else if (frame.op === "exec" && opts.execHome !== undefined && frame.command === `printf '%s' "$HOME"`) {
 						if (opts.execHome === "fail") {
@@ -259,8 +272,9 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 			};
 		},
 	};
-	const mod = (await import(`./index.js?env=${importCounter++}`)) as { default: (pi: unknown) => void };
-	mod.default({
+	// Reusable across the initial load and `reloadForTest`'s fresh import: both
+	// factories register into the same harness sinks.
+	const fakePi = {
 		registerTool: (tool: CapturedTool) => {
 			tools.push(tool);
 		},
@@ -278,7 +292,24 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		// with the vendored sentinel, or the mode refuses.
 		getAllTools: opts.getAllTools ?? (() => OWNED_NAMES.map((name) => ({ name, description: `${SENTINEL} fake`, sourceInfo: { path: "fake" } }))),
 		events,
-	});
+	};
+	const mod = (await import(`./index.js?env=${importCounter++}`)) as { default: (pi: unknown) => void };
+	mod.default(fakePi);
+	// The UI-capable session ctx: `registerRemoteAutocomplete` only registers
+	// when `hasUI` is set, so the initial `session_start` uses this ctx to
+	// record the real remote autocomplete wrapper for the reload pins.
+	const autocompleteFactories: AutocompleteFactory[] = [];
+	const sessionCtx = {
+		hasUI: true,
+		ui: {
+			notify: () => {},
+			setStatus: () => {},
+			addAutocompleteProvider: (factory: AutocompleteFactory): void => {
+				autocompleteFactories.push(factory);
+			},
+			refreshAutocomplete: () => {},
+		},
+	};
 
 	// The real session's first move: session_start — initEnv (local, decision
 	// 1), the saved active-set capture, the active set — and its `void
@@ -286,7 +317,7 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 	// startAll below JOINS that in-flight install (installHost returns the
 	// in-flight promise while it runs), so the bring-up is deterministic —
 	// one install, no restart race.
-	handlers.get("session_start")?.({}, fakeCtx);
+	handlers.get("session_start")?.({}, sessionCtx as unknown as typeof fakeCtx);
 	await startAll(() => {});
 	await waitReady(opts.deadHost === undefined ? ["devhost", "prodhost"] : ["devhost"]);
 	cleanup = async () => {
@@ -302,6 +333,29 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		else process.env.PI_REMOTE_ENV = savedRemoteEnv;
 		rmSync(root, { recursive: true, force: true });
 	};
+	const reloadSessionStartEvents: Array<{ reason?: string }> = [];
+	/**
+	 * Model a Pi reload against the fake sinks (see
+	 * `reloadInvalidatingRemoteEnvContext` for what this does and does not
+	 * prove): tear down via the old `session_shutdown`, clear the old
+	 * registrations, fresh-import the factory, and re-dispatch
+	 * `session_start`. The active set, environment, and per-target fake
+	 * cwd map survive — only the registration sinks are rebuilt.
+	 */
+	const reloadForTest = async (): Promise<void> => {
+		await handlers.get("session_shutdown")?.({ reason: "reload" }, sessionCtx as unknown as typeof fakeCtx);
+		handlers.clear();
+		tools.length = 0;
+		commands.clear();
+		autocompleteFactories.length = 0;
+		for (const list of listeners.values()) list.length = 0;
+		const fresh = (await import(`./index.js?env=${importCounter++}`)) as { default: (pi: unknown) => void };
+		fresh.default(fakePi);
+		const event = { reason: "reload" };
+		reloadSessionStartEvents.push(event);
+		handlers.get("session_start")?.(event, sessionCtx as unknown as typeof fakeCtx);
+		await waitReady(opts.deadHost === undefined ? ["devhost", "prodhost"] : ["devhost"]);
+	};
 
 	return {
 		tools,
@@ -313,6 +367,9 @@ async function bringUp(opts: { deadHost?: "devhost" | "prodhost"; pingHome?: str
 		statesDir,
 		emitted,
 		events,
+		autocompleteFactories,
+		reloadSessionStartEvents,
+		reloadForTest,
 		serveFor: (host) => {
 			const list = serveByTarget.get(`u@${host}`);
 			const child = list?.at(-1);
@@ -455,21 +512,123 @@ async function setEnvironment(h: Harness, params: Record<string, unknown>): Prom
 function execFramesOn(h: Harness, host: "devhost" | "prodhost"): number {
 	return writtenFrames(h.serveFor(host)).filter((x) => "op" in x && x.op === "exec").length;
 }
+/** The full command context `/remote-env` may see; existing callers pass none. */
+interface RemoteEnvCommandContext {
+	waitForIdle?: () => Promise<void>;
+	reload?: () => Promise<void>;
+	hasUI?: boolean;
+	ui?: {
+		addAutocompleteProvider?: (factory: AutocompleteFactory) => void;
+		refreshAutocomplete?: () => void;
+		setStatus?: (key: string, text: string) => void;
+	};
+}
+
 /** Drive the `/remote-env` command, capturing every `ui.notify` it makes. */
-async function runRemoteEnvCommand(h: Harness, args: string): Promise<Array<{ message: string; level: string }>> {
+async function runRemoteEnvCommand(h: Harness, args: string, fullCtx?: RemoteEnvCommandContext): Promise<Array<{ message: string; level: string }>> {
 	const command = h.commands.get("remote-env");
 	if (!command) throw new Error("the remote-env command was not registered");
 	const notifications: Array<{ message: string; level: string }> = [];
 	const ctx = {
+		...(fullCtx ?? {}),
 		ui: {
+			...(fullCtx?.ui ?? {}),
 			notify: (message: string, level: string): void => {
 				notifications.push({ message, level });
 			},
-			setStatus: (): void => {},
+			setStatus: (key: string, text: string): void => {
+				fullCtx?.ui?.setStatus?.(key, text);
+			},
 		},
 	};
 	await command.handler(args, ctx as unknown);
 	return notifications;
+}
+
+interface ReloadSpyCounts {
+	reloadCalls: number;
+	waitForIdleCalls: number;
+	/** `"waitForIdle"` / `"reload"` in callback order. */
+	order: string[];
+}
+
+/**
+ * A model of Pi's reload, not real Pi. `reload()` delegates to
+ * `h.reloadForTest()`: it awaits the old `session_shutdown` handler with
+ * `{ reason: "reload" }` and the UI session context, clears the old
+ * handlers, tools, commands, autocomplete factories, and event
+ * subscriptions (preserving the active set, the environment, and the fake
+ * cwd map), fresh-imports `./index.js` and invokes its factory against the
+ * same fake registration sinks, then dispatches the new `session_start`
+ * with `{ reason: "reload" }` (recorded in `h.reloadSessionStartEvents`)
+ * and waits for tunnel readiness. The fresh import approximates the real
+ * extension-cache clear on reload. This does NOT execute real Pi resource
+ * loading, `AgentSession.reload()`, or TUI autocomplete teardown/setup —
+ * a reload that re-registers successfully in this model still needs the
+ * live-TUI check. A remote `/remote-env` switch must never reach this spy.
+ */
+function reloadInvalidatingRemoteEnvContext(h: Harness, counts: ReloadSpyCounts): RemoteEnvCommandContext {
+	return {
+		waitForIdle: async (): Promise<void> => {
+			counts.waitForIdleCalls++;
+			counts.order.push("waitForIdle");
+		},
+		reload: async (): Promise<void> => {
+			counts.reloadCalls++;
+			counts.order.push("reload");
+			await h.reloadForTest();
+		},
+	};
+}
+
+interface UserBashOperations {
+	exec: (command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number }) => Promise<{ exitCode: number; cwdNotice?: string }>;
+}
+
+/** Invoke the registered `user_bash` handler and return its operations. */
+function invokeUserBash(h: Harness): UserBashOperations {
+	const handler = h.handlers.get("user_bash");
+	if (!handler) throw new Error("the user_bash handler was not registered");
+	const result = handler(undefined as unknown, fakeCtx) as unknown as { operations?: UserBashOperations } | undefined;
+	if (!result?.operations) throw new Error("the user_bash handler returned no operations");
+	return result.operations;
+}
+
+/** Drive one `!` command through `user_bash`, answering its exec frame on `opts.host`. */
+async function runUserBash(h: Harness, command: string, opts: { host: "devhost" | "prodhost" }): Promise<{ result: { exitCode: number }; execFrame: Extract<Frame, { op: "exec" }> }> {
+	const before = execFramesOn(h, opts.host);
+	const pending = invokeUserBash(h).exec(command, h.projDir, { onData: () => {} });
+	await tick();
+	const frames = writtenFrames(h.serveFor(opts.host)).filter((x): x is Extract<Frame, { op: "exec" }> => "op" in x && x.op === "exec");
+	const execFrame = frames[before];
+	if (!execFrame) throw new Error(`the user_bash exec frame was never written to ${opts.host} (before=${before}, frames=${frames.length})`);
+	reply(h.serveFor(opts.host), { id: execFrame.id, type: "data", stream: "stdout", data: encodeB64("user-bash ok\n") } as Frame);
+	reply(h.serveFor(opts.host), { id: execFrame.id, type: "done", exitCode: 0, signal: null, pid: 9, timedOut: false, stdoutBytes: Buffer.byteLength("user-bash ok\n") } as Frame);
+	return { result: await pending, execFrame };
+}
+
+interface WrappedAutocompleteProvider {
+	getSuggestions: (lines: string[], cursorLine: number, cursorCol: number, options: { signal: AbortSignal }) => Promise<unknown>;
+}
+
+/** Drive the wrapped autocomplete provider, answering its find exec frame on `opts.host`. */
+async function runWrappedAutocomplete(h: Harness, wrapped: WrappedAutocompleteProvider, line: string, opts: { host: "devhost" | "prodhost"; baseDir: string }): Promise<{ result: unknown; execFrame: Extract<Frame, { op: "exec" }> }> {
+	const before = execFramesOn(h, opts.host);
+	const pending = wrapped.getSuggestions([line], 0, line.length, { signal: new AbortController().signal });
+	let execFrame: Extract<Frame, { op: "exec" }> | undefined;
+	for (let i = 0; i < 100; i++) {
+		execFrame = writtenFrames(h.serveFor(opts.host)).filter((x): x is Extract<Frame, { op: "exec" }> => "op" in x && x.op === "exec")[before];
+		if (execFrame) break;
+		await tick();
+	}
+	if (!execFrame) throw new Error(`the autocomplete exec frame was never written to ${opts.host} for ${line}`);
+	const entries = Buffer.concat([
+		Buffer.from("f"), Buffer.from([0]), Buffer.from(`${opts.baseDir}/remote-only.ts`), Buffer.from([0]),
+		Buffer.from("f"), Buffer.from([0]), Buffer.from(`${opts.baseDir}/other.ts`), Buffer.from([0]),
+	]);
+	reply(h.serveFor(opts.host), { id: execFrame.id, type: "data", stream: "stdout", data: encodeB64(entries) } as Frame);
+	reply(h.serveFor(opts.host), { id: execFrame.id, type: "done", exitCode: 0, signal: null, pid: 9, timedOut: false, stdoutBytes: entries.length } as Frame);
+	return { result: await pending, execFrame };
 }
 
 /** The `cwd` `set` values written to a host, in order. */
@@ -643,6 +802,154 @@ describe("the environment axis (step 6)", () => {
 		// Cached home: no $HOME exec was needed.
 		expect(execFramesOn(h, "devhost")).toBe(0);
 		expect(notifications.at(-1)?.message).toContain("environment → devhost (/home/u)");
+	});
+
+	test("a remote /remote-env switch does not reload: the user_bash handler survives and routes ! commands to devhost", async () => {
+		const h = await bringUp();
+		expect(h.handlers.has("user_bash")).toBe(true);
+		const counts: ReloadSpyCounts = { reloadCalls: 0, waitForIdleCalls: 0, order: [] };
+		const notifications = await runRemoteEnvCommand(h, "u@devhost /srv/b", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(counts.reloadCalls).toBe(0);
+		expect(counts.waitForIdleCalls).toBe(0);
+		expect(counts.order).toEqual([]);
+		expect(h.reloadSessionStartEvents).toEqual([]);
+		expect(currentEnv()).toBe("devhost");
+		expect(cwdSetFrames(h, "devhost").at(-1)).toBe("/srv/b");
+		expect(notifications.at(-1)?.message).toContain("environment → devhost (/srv/b)");
+		// No reload is proven by the zero counters, empty order, and empty reloadSessionStartEvents above; registration survival is secondary.
+		expect(h.handlers.has("user_bash")).toBe(true);
+		const { result, execFrame } = await runUserBash(h, "echo user-bash", { host: "devhost" });
+		expect(result.exitCode).toBe(0);
+		// The actual wire frame, not a synthesized expectation.
+		expect(execFrame.command).toBe("echo user-bash");
+		expect(execFrame.cwd).toBe("/srv/b");
+		expect(execFramesOn(h, "prodhost")).toBe(0);
+	});
+
+	test("a remote /remote-env switch does not reload: the remote autocomplete wrapper survives and returns remote-only @ suggestions", async () => {
+		const h = await bringUp();
+		expect(h.autocompleteFactories).toHaveLength(1);
+		const counts: ReloadSpyCounts = { reloadCalls: 0, waitForIdleCalls: 0, order: [] };
+		await runRemoteEnvCommand(h, "u@devhost /srv/b", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(counts.reloadCalls).toBe(0);
+		expect(counts.waitForIdleCalls).toBe(0);
+		expect(counts.order).toEqual([]);
+		expect(h.reloadSessionStartEvents).toEqual([]);
+		expect(currentEnv()).toBe("devhost");
+		// No reload is proven by the zero counters, empty order, and empty reloadSessionStartEvents above; registration survival is secondary.
+		expect(h.autocompleteFactories).toHaveLength(1);
+		let localCalls = 0;
+		const local = {
+			triggerCharacters: ["@", "/"],
+			getSuggestions: async (): Promise<unknown> => {
+				localCalls++;
+				return { items: [{ value: "@LOCAL", label: "LOCAL" }], prefix: "@LOCAL" };
+			},
+			applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({ lines, cursorLine, cursorCol }),
+			shouldTriggerFileCompletion: () => false,
+		};
+		const wrapped = h.autocompleteFactories[0]!(local) as unknown as WrappedAutocompleteProvider;
+		const { result, execFrame } = await runWrappedAutocomplete(h, wrapped, "@remote", { host: "devhost", baseDir: "/srv/b" });
+		const parsed = result as { prefix: string; items: Array<{ value: string }> } | null;
+		expect(parsed?.prefix).toBe("@remote");
+		expect(parsed?.items.map((item) => item.value)).toEqual(["@remote-only.ts"]);
+		expect(localCalls).toBe(0);
+		// `ops.exec` sends cwd "." with the absolute base in the command; the
+		// tunnel gate resolves "." to the live tunnel cwd before the wire.
+		expect(execFrame.cwd).toBe("/srv/b");
+		expect(execFrame.command).toContain("find -L");
+		expect(execFrame.command).toContain("'/srv/b'");
+		expect(execFrame.command).not.toContain("'/srv/a'");
+		expect(execFramesOn(h, "prodhost")).toBe(0);
+	});
+
+	test("remote-to-remote /remote-env uses new host and cwd without retaining old cwd", async () => {
+		const h = await bringUp();
+		const counts: ReloadSpyCounts = { reloadCalls: 0, waitForIdleCalls: 0, order: [] };
+		// Same-host cwd move: devhost /srv/b, then devhost /srv/c.
+		await runRemoteEnvCommand(h, "u@devhost /srv/b", reloadInvalidatingRemoteEnvContext(h, counts));
+		await runRemoteEnvCommand(h, "u@devhost /srv/c", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(counts.reloadCalls).toBe(0);
+		expect(counts.waitForIdleCalls).toBe(0);
+		expect(counts.order).toEqual([]);
+		expect(h.reloadSessionStartEvents).toEqual([]);
+		expect(currentEnv()).toBe("devhost");
+		expect(currentEnvHost()).toBe("devhost");
+		expect(cwdSetFrames(h, "devhost").slice(-2)).toEqual(["/srv/b", "/srv/c"]);
+		let localCalls = 0;
+		const local = {
+			triggerCharacters: ["@", "/"],
+			getSuggestions: async (): Promise<unknown> => {
+				localCalls++;
+				return { items: [{ value: "@LOCAL", label: "LOCAL" }], prefix: "@LOCAL" };
+			},
+			applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({ lines, cursorLine, cursorCol }),
+			shouldTriggerFileCompletion: () => false,
+		};
+		const wrapped = h.autocompleteFactories[0]!(local) as unknown as WrappedAutocompleteProvider;
+		const bash = await runUserBash(h, "echo remote-b", { host: "devhost" });
+		expect(bash.result.exitCode).toBe(0);
+		expect(bash.execFrame.command).toBe("echo remote-b");
+		expect(bash.execFrame.cwd).toBe("/srv/c");
+		const auto = await runWrappedAutocomplete(h, wrapped, "@remote", { host: "devhost", baseDir: "/srv/c" });
+		const parsed = auto.result as { prefix: string; items: Array<{ value: string }> } | null;
+		expect(parsed?.items.map((item) => item.value)).toEqual(["@remote-only.ts"]);
+		expect(auto.execFrame.cwd).toBe("/srv/c");
+		expect(auto.execFrame.command).toContain("find -L");
+		expect(auto.execFrame.command).toContain("'/srv/c'");
+		expect(auto.execFrame.command).not.toContain("'/srv/b'");
+		expect(auto.execFrame.command).not.toContain("'/srv/a'");
+		// Different-host remote-to-remote: devhost -> prodhost /srv/d.
+		await runRemoteEnvCommand(h, "u@prodhost /srv/d", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(counts.reloadCalls).toBe(0);
+		expect(counts.waitForIdleCalls).toBe(0);
+		expect(counts.order).toEqual([]);
+		expect(h.reloadSessionStartEvents).toEqual([]);
+		expect(currentEnv()).toBe("prodhost");
+		expect(currentEnvHost()).toBe("prodhost");
+		expect(cwdSetFrames(h, "prodhost").at(-1)).toBe("/srv/d");
+		const devExecBefore = execFramesOn(h, "devhost");
+		const prodBash = await runUserBash(h, "echo remote-b", { host: "prodhost" });
+		expect(prodBash.result.exitCode).toBe(0);
+		expect(prodBash.execFrame.command).toBe("echo remote-b");
+		expect(prodBash.execFrame.cwd).toBe("/srv/d");
+		const prodAuto = await runWrappedAutocomplete(h, wrapped, "@remote", { host: "prodhost", baseDir: "/srv/d" });
+		const prodParsed = prodAuto.result as { prefix: string; items: Array<{ value: string }> } | null;
+		expect(prodParsed?.items.map((item) => item.value)).toEqual(["@remote-only.ts"]);
+		expect(prodAuto.execFrame.cwd).toBe("/srv/d");
+		expect(prodAuto.execFrame.command).toContain("find -L");
+		expect(prodAuto.execFrame.command).toContain("'/srv/d'");
+		expect(prodAuto.execFrame.command).not.toContain("'/srv/c'");
+		expect(prodAuto.execFrame.command).not.toContain("'/srv/b'");
+		// The prodhost operations wrote nothing to the old host.
+		expect(execFramesOn(h, "devhost")).toBe(devExecBefore);
+		expect(localCalls).toBe(0);
+	});
+
+	test("/remote-env local awaits idle reload and re-registers local handlers", async () => {
+		const h = await bringUp();
+		const counts: ReloadSpyCounts = { reloadCalls: 0, waitForIdleCalls: 0, order: [] };
+		await runRemoteEnvCommand(h, "u@devhost /srv/b", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(currentEnv()).toBe("devhost");
+		expect(counts.reloadCalls).toBe(0);
+		expect(counts.waitForIdleCalls).toBe(0);
+		expect(counts.order).toEqual([]);
+		expect(h.reloadSessionStartEvents).toEqual([]);
+		await runRemoteEnvCommand(h, "local", reloadInvalidatingRemoteEnvContext(h, counts));
+		expect(currentEnv()).toBe("local");
+		expect(currentEnvHost()).toBeUndefined();
+		expect(counts.waitForIdleCalls).toBe(1);
+		expect(counts.reloadCalls).toBe(1);
+		expect(counts.order).toEqual(["waitForIdle", "reload"]);
+		expect(h.reloadSessionStartEvents).toEqual([{ reason: "reload" }]);
+		// Re-registered by the fresh factory import in the reload model.
+		expect(h.handlers.has("user_bash")).toBe(true);
+		expect(h.handlers.has("session_start")).toBe(true);
+		expect(h.autocompleteFactories).toHaveLength(1);
+		expect(h.tools.some((tool) => tool.name === "bash")).toBe(true);
+		// Local mode: the re-registered `user_bash` handler defers to pi.
+		const userBash = h.handlers.get("user_bash") as ((event: unknown, ctx: unknown) => unknown) | undefined;
+		expect(userBash?.(undefined, fakeCtx)).toBeUndefined();
 	});
 
 	test("/remote-env with no path and no cached home uses the successful $HOME exec", async () => {

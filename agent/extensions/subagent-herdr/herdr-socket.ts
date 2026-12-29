@@ -314,6 +314,46 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 			if (extra.length > 0) args.push("--", ...extra);
 			return args;
 		}
+		case "pane.report_agent_session": {
+			const paneId = str(params, "pane_id");
+			const source = str(params, "source");
+			const agent = str(params, "agent");
+			if (!paneId || !source || !agent) return null;
+			const args = ["pane", "report-agent-session", paneId, "--source", source, "--agent", agent];
+			if (typeof params.seq === "number" && Number.isFinite(params.seq)) args.push("--seq", String(params.seq));
+			const sessionId = str(params, "agent_session_id");
+			if (sessionId) args.push("--agent-session-id", sessionId);
+			const sessionPath = str(params, "agent_session_path");
+			if (sessionPath) args.push("--agent-session-path", sessionPath);
+			const startSource = str(params, "session_start_source");
+			if (startSource) args.push("--session-start-source", startSource);
+			return args;
+		}
+		case "pane.report_agent": {
+			const paneId = str(params, "pane_id");
+			const source = str(params, "source");
+			const agent = str(params, "agent");
+			const state = str(params, "state");
+			if (!paneId || !source || !agent || !state) return null;
+			const args = ["pane", "report-agent", paneId, "--source", source, "--agent", agent, "--state", state];
+			if (typeof params.seq === "number" && Number.isFinite(params.seq)) args.push("--seq", String(params.seq));
+			const message = str(params, "message");
+			if (message) args.push("--message", message);
+			const sessionId = str(params, "agent_session_id");
+			if (sessionId) args.push("--agent-session-id", sessionId);
+			const sessionPath = str(params, "agent_session_path");
+			if (sessionPath) args.push("--agent-session-path", sessionPath);
+			return args;
+		}
+		case "pane.release_agent": {
+			const paneId = str(params, "pane_id");
+			const source = str(params, "source");
+			const agent = str(params, "agent");
+			if (!paneId || !source || !agent) return null;
+			const args = ["pane", "release-agent", paneId, "--source", source, "--agent", agent];
+			if (typeof params.seq === "number" && Number.isFinite(params.seq)) args.push("--seq", String(params.seq));
+			return args;
+		}
 		default:
 			return null;
 	}
@@ -321,7 +361,7 @@ export function cliArgsFor(method: string, params: Record<string, unknown>): str
 
 /** Run one method through the CLI verbs via the repo's herdr seam. Never throws. */
 /** The herdr CLI seam `defaultCliCall` runs through (injectable for tests). */
-export type HerdrCallFn = (args: string[], timeoutMs?: number) => Promise<HerdrCall>;
+export type HerdrCallFn = (args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<HerdrCall>;
 
 /**
  * Normalise a `pane read` CLI reply. The measured CLI prints raw terminal
@@ -355,13 +395,24 @@ export function paneReadCliReply(call: HerdrCall, params: Record<string, unknown
 }
 
 /** Run one method through the CLI verbs via the repo's herdr seam. Never throws. */
-export async function defaultCliCall(method: string, params: Record<string, unknown>, herdrCall: HerdrCallFn = herdr): Promise<SocketReply> {
+export async function defaultCliCall(method: string, params: Record<string, unknown>, herdrCall: HerdrCallFn = herdr, signal?: AbortSignal): Promise<SocketReply> {
 	const args = cliArgsFor(method, params);
 	if (!args) return { ok: false, code: "cli_unsupported", message: `no CLI verb for ${method}` };
-	const call = await herdrCall(args);
+	const call = await herdrCall(args, undefined, signal);
 	if (method === "pane.read") {
 		const raw = paneReadCliReply(call, params);
 		if (raw) return raw;
+	}
+	if (
+		(method === "pane.report_agent" || method === "pane.report_agent_session" || method === "pane.release_agent") &&
+		!call.error &&
+		(call.exitOk === true || (call.exitOk === undefined && call.ok)) &&
+		(call.stdout ?? "").trim() === ""
+	) {
+		// Report/release verbs are fire-and-forget: an exit-0 process with no
+		// reply document is a successful void, not a broken reply contract.
+		// A structured error above still falls through to the refusal arm.
+		return { ok: true, result: {} };
 	}
 	if (call.ok && call.data) {
 		const result = asRecord(call.data.result);
@@ -431,7 +482,7 @@ export interface SocketLike {
 /** Injectable effects; the defaults are the real transport and real timers. */
 export interface HerdrEffects {
 	connect(pipeName: string): SocketLike;
-	cliCall(method: string, params: Record<string, unknown>): Promise<SocketReply>;
+	cliCall(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<SocketReply>;
 	setTimer(cb: () => void, ms: number): unknown;
 	clearTimer(handle: unknown): void;
 	/** Names, ids, and codes only — never parameter values (no secret logging). */
@@ -452,7 +503,7 @@ export function reconnectDelayMs(attempt: number, base = RECONNECT_BASE_MS, cap 
 
 const realEffects: HerdrEffects = {
 	connect: (pipeName) => net.connect(pipeName) as unknown as SocketLike,
-	cliCall: defaultCliCall,
+	cliCall: (method, params, signal) => defaultCliCall(method, params, herdr, signal),
 	setTimer: (cb, ms) => setTimeout(cb, ms),
 	clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 	log: (message) => console.error(`[herdr-socket] ${message}`),
@@ -597,14 +648,46 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 			);
 		});
 
+	// CLI fallback processes are not cancelled by socket teardown, so each
+	// one gets its own AbortController (aborted from close()); the race also
+	// settles the caller as closed even if an injected cliCall ignores its
+	// signal, and a late reply after abort is ignored.
+	const cliAbortControllers = new Set<AbortController>();
+	const runCliCall = async (method: string, params: Record<string, unknown>): Promise<SocketReply> => {
+		if (closing) return { ok: false, code: "closed", message: "herdr-socket is closed" };
+		const controller = new AbortController();
+		cliAbortControllers.add(controller);
+		let onAbort: (() => void) | null = null;
+		const aborted = new Promise<SocketReply>((resolve) => {
+			onAbort = () => resolve({ ok: false, code: "closed", message: "herdr-socket is closed" });
+			if (controller.signal.aborted) onAbort();
+			else controller.signal.addEventListener("abort", onAbort, { once: true });
+		});
+		try {
+			let result: SocketReply;
+			try {
+				result = await Promise.race([eff.cliCall(method, params, controller.signal), aborted]);
+			} catch (e) {
+				if (controller.signal.aborted) return { ok: false, code: "closed", message: "herdr-socket is closed" };
+				throw e;
+			}
+			if (controller.signal.aborted) return { ok: false, code: "closed", message: "herdr-socket is closed" };
+			return result;
+		} finally {
+			if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+			cliAbortControllers.delete(controller);
+		}
+	};
+
 	const call = async (method: string, params: Record<string, unknown> = {}): Promise<SocketReply> => {
 		if (closing) return { ok: false, code: "closed", message: "herdr-socket is closed" };
 		requests++;
 		if (endpoint.kind === "cli") {
 			cliFallbacks++;
-			return eff.cliCall(method, params);
+			return runCliCall(method, params);
 		}
 		const reply = await requestOverOneShot(method, params);
+		if (closing) return { ok: false, code: "closed", message: "herdr-socket is closed" };
 		const code = reply.ok ? null : reply.code;
 		if (reply.ok || code === null || !PRE_DELIVERY_FAILURE_CODES.has(code)) {
 			// Herdr answered — success or a structured refusal (`agent_blocked`,
@@ -616,7 +699,7 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 		}
 		cliFallbacks++;
 		eff.log(`call ${method}: socket arm never delivered (${reply.code}), CLI verb arm`);
-		return eff.cliCall(method, params);
+		return runCliCall(method, params);
 	};
 
 	// --- subscription arm --------------------------------------------------
@@ -724,6 +807,7 @@ export function createHerdrSocket(endpoint: HerdrEndpoint, effects: Partial<Herd
 			subscribed = false;
 			for (const cancel of [...inflightRequests]) cancel();
 			inflightRequests.clear();
+			for (const controller of [...cliAbortControllers]) controller.abort();
 		},
 		call,
 		subscribe(specs) {
