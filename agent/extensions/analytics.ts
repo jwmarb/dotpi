@@ -34,6 +34,9 @@ const SUMMARY_OPPORTUNITY_CAP = 3;
 /** The wall-time segments the summary lists, by attributed time; the rest are the gap's own share of the story. */
 const SUMMARY_SEGMENT_CAP = 3;
 
+/** The erroring tools the summary names in the failures line; the rest are left to the report. */
+const SUMMARY_FAILURE_CAP = 3;
+
 /** A millisecond span, humanized — the renderer's `formatMs` shape (its private twin; the extension stays self-contained). */
 const formatDuration = (ms: number): string =>
 	ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${(ms / 60_000).toFixed(1)} min`;
@@ -53,7 +56,9 @@ const segmentTotals = (metrics: Metrics): Segments => {
 
 /**
  * The compact in-session summary: the sample size and cost, the top
- * wall-time segments ({@link SUMMARY_SEGMENT_CAP}), the opportunities (the
+ * wall-time segments ({@link SUMMARY_SEGMENT_CAP}), the failures line (the
+ * root/child tool and assistant error totals, the first {@link SUMMARY_FAILURE_CAP}
+ * erroring tools), the opportunities (the
  * sidecar diff's open/closed/fresh — the first {@link SUMMARY_OPPORTUNITY_CAP}
  * live findings listed, the rest pointed at the report), and
  * the report path. Pure: the strings the command notifies.
@@ -76,6 +81,12 @@ export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, report
 					.slice(0, SUMMARY_SEGMENT_CAP)
 					.map((entry) => `${entry.label} ${formatDuration(entry.ms)}`)
 					.join(" · ");
+	const failureTotals = metrics.failures.totals;
+	const toolErrors = failureTotals.rootToolErrors + failureTotals.childToolErrors;
+	const toolCalls = failureTotals.rootToolCalls + failureTotals.childToolCalls;
+	const assistantErrors = failureTotals.rootAssistantErrors + failureTotals.childAssistantErrors;
+	const topTools = metrics.failures.byTool.filter((row) => row.errors > 0).slice(0, SUMMARY_FAILURE_CAP).map((row) => `${row.tool} ${row.errors}/${row.calls}`);
+	const failures = toolErrors + assistantErrors === 0 ? "Failures: none" : `Failures: ${toolErrors} tool error(s) across ${toolCalls} tool call(s), ${assistantErrors} assistant error(s)${topTools.length > 0 ? ` \u00b7 top: ${topTools.join(", ")}` : ""}`;
 	const live = [...diff.open, ...diff.fresh];
 	const findings =
 		live.length === 0
@@ -89,6 +100,7 @@ export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, report
 	return [
 		`Analytics — ${metrics.samples.tasks} task(s), ${metrics.samples.runs} child run(s), cost $${metrics.totals.total.toFixed(2)}`,
 		`Top segments: ${segments}`,
+		failures,
 		`Opportunities (${diff.open.length + diff.closed.length + diff.fresh.length}: ${diff.open.length} open, ${diff.closed.length} closed, ${diff.fresh.length} fresh): ${findings}`,
 		written ? `Report: ${reportPath}` : `Report (run /analytics --report to write): ${reportPath}`,
 	].join("\n");

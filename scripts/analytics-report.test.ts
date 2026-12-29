@@ -141,6 +141,42 @@ const corpusFixture = (): { root: string; sessionA: string } => {
 					content: [],
 				},
 			}),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(4),
+				message: {
+					role: "toolResult",
+					toolCallId: "c-child-1",
+					toolName: "bash",
+					isError: true,
+					durationMs: 50,
+					content: [
+						{
+							type: "text",
+							text: `command exited with code 1
+api_key=sk-child-secret-12345
+diff --git a/file.txt b/file.txt
+--- a/file.txt
++++ b/file.txt
+@@ -1 +1 @@
+-secret`,
+						},
+					],
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				timestamp: T(5),
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-physical",
+					durationMs: 100,
+					stopReason: "error",
+					errorMessage: "provider error: model unavailable",
+					content: [],
+				},
+			}),
 		].join("\n"),
 	);
 	writeFileSync(exitPath(childFile), formatExitSidecar(Date.parse(T(10))));
@@ -200,6 +236,100 @@ describe("generateReport", () => {
 		// clipped to the task window. 8000 ms, or the lookup read this
 		// process's agent dir.
 		expect(result.metrics.modelRows.find((row) => row.model === "claude-physical")!.ms).toBe(8000);
+	});
+
+	test("child failures land in the failure rollups and the dispatching task", () => {
+		const { root } = corpusFixture();
+
+		const result = generateReport({ corpusDir: root, outDir: join(root, "out") });
+
+		// The child's bash tool error and assistant error are attributed to the
+		// child (sessionKind "subagent", agent "worker"), not to the roots.
+		expect(result.metrics.failures.totals.childToolCalls).toBe(1);
+		expect(result.metrics.failures.totals.childToolErrors).toBe(1);
+		expect(result.metrics.failures.totals.childAssistantErrors).toBe(1);
+		expect(result.metrics.failures.totals.rootToolCalls).toBe(1);
+		expect(result.metrics.failures.totals.rootToolErrors).toBe(0);
+		expect(result.metrics.failures.totals.rootAssistantErrors).toBe(0);
+
+		const bash = result.metrics.failures.byTool.find((row) => row.tool === "bash");
+		expect(bash?.calls).toBe(1);
+		expect(bash?.errors).toBe(1);
+		expect(bash?.rootErrors).toBe(0);
+		expect(bash?.childErrors).toBe(1);
+		expect(bash?.errorRate).toBe(1);
+		expect(bash?.byCategory).toEqual({ command_exit: 1 });
+		const bashExample = bash?.examples.find((example) => example.tool === "bash");
+		expect(bashExample?.sessionId).toBe("sub-0001");
+		expect(bashExample?.sessionKind).toBe("subagent");
+		expect(bashExample?.agent).toBe("worker");
+		// The engine sanitizes the excerpt: no raw secret, no diff body.
+		expect(bashExample?.excerpt).not.toContain("sk-child-secret-12345");
+		expect(bashExample?.excerpt).not.toContain("diff --git");
+		expect(bashExample?.excerpt).toContain("[diff omitted]");
+
+		const worker = result.metrics.failures.byAgent.find((row) => row.agent === "worker");
+		expect(worker?.sessions).toBe(1);
+		expect(worker?.toolCalls).toBe(1);
+		expect(worker?.toolErrors).toBe(1);
+		expect(worker?.assistantErrors).toBe(1);
+
+		const childSession = result.metrics.failures.bySession.find((row) => row.sessionId === "sub-0001");
+		expect(childSession?.sessionKind).toBe("subagent");
+		expect(childSession?.agent).toBe("worker");
+		expect(childSession?.projectId).toBe("/tmp/proj-a");
+		expect(childSession?.toolCalls).toBe(1);
+		expect(childSession?.toolErrors).toBe(1);
+		expect(childSession?.assistantErrors).toBe(1);
+
+		expect(result.metrics.perTask[0]!.failures.childToolCalls).toBe(1);
+		expect(result.metrics.perTask[0]!.failures.childToolErrors).toBe(1);
+		expect(result.metrics.perTask[0]!.failures.childAssistantErrors).toBe(1);
+		expect(result.metrics.perTask[0]!.failures.toolErrors).toBe(0);
+		expect(result.metrics.perTask[0]!.failures.assistantErrors).toBe(0);
+
+		// The model/cost attribution is unchanged by the child's failures:
+		// the error assistant carries the same physical model and no usage.
+		const models = result.metrics.modelRows.map((row) => row.model);
+		expect(models).toContain("claude-physical");
+		expect(models).toContain("claude-parent");
+		expect(models).toContain("claude-b");
+		expect(models).not.toContain("fallback/auto");
+		expect(result.metrics.modelRows.find((row) => row.model === "claude-physical")!.ms).toBe(8000);
+		expect(result.metrics.modelRows.find((row) => row.model === "claude-physical")!.cost.total).toBe(11);
+		expect(result.metrics.perTask[0]!.childCost.total).toBe(11);
+		expect(result.metrics.totals).toEqual({ input: 8, output: 10, cacheRead: 2, cacheWrite: 0, total: 20 });
+		expect(result.metrics.projectRows.find((row) => row.projectId === "/tmp/proj-a")?.cost.total).toBe(18);
+		expect(result.metrics.projectRows.find((row) => row.projectId === "/tmp/proj-b")?.cost.total).toBe(2);
+		expect(result.metrics.stopReasons).toEqual({ messages: 3, errorAborted: 0 });
+	});
+
+
+	test("corrupt run metadata falls back to safe agent and project fields", () => {
+		const { root } = corpusFixture();
+		const dir = join(root, "subagent-runs", "sub-0003");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "meta.json"), JSON.stringify({ runId: "sub-0003", agent: 42, cwd: { bad: true }, task: "bad", startedAt: Date.parse(T(20)) }));
+		const childFile = join(dir, "2026-12-01T00-00-20-000Z_sub-0003.jsonl");
+		writeFileSync(
+			childFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "sub-0003", timestamp: T(20), cwd: "/tmp" }),
+				JSON.stringify({
+					type: "message",
+					timestamp: T(21),
+					message: { role: "toolResult", toolCallId: "c-bad-1", toolName: "read", isError: true, content: [{ type: "text", text: "not found: /missing" }] },
+				}),
+			].join("\n"),
+		);
+		const result = generateReport({ corpusDir: root, outDir: join(root, "out") });
+		const row = result.metrics.failures.byAgent.find((r) => r.agent === "unknown");
+		expect(row?.toolErrors).toBe(1);
+		const session = result.metrics.failures.bySession.find((s) => s.sessionId === "sub-0003");
+		expect(session?.agent).toBe("unknown");
+		expect(session?.projectId).toBeUndefined();
+		const html = readFileSync(result.reportPath, "utf8");
+		expect(html).toContain("Failures &amp; errors");
 	});
 
 	test("notes the remote-tagged sessions and the crashes", () => {

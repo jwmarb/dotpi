@@ -16,22 +16,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	classifyFailure,
 	COMPACTIONS_PER_TASK_MAX,
 	computeMetrics,
 	diffOpportunities,
+	ERROR_TEXT_MAX_CHARS,
+	ERROR_TEXT_PRE_SLICE_CHARS,
+	FAILURE_EXAMPLES_MAX,
+	FAILURE_EXAMPLES_PER_TOOL,
 	GAP_SHARE_MAX,
 	isWake,
 	opportunities,
 	parseTranscript,
 	PROJECT_COST_OUTLIER_MAX,
 	readPriorSidecar,
+	sanitizeErrorText,
 	segmentTasks,
 	segmentTime,
 	STOP_REASON_ERROR_MAX,
+	summarizeEntriesFailures,
 	TOOL_SHARE_MAX,
+	type FailureExample,
+	type FailureMetrics,
 	type Metrics,
 	type Opportunity,
 	type PriorReport,
+	type SessionFailureSummary,
 	type SubagentRun,
 	type Task,
 	type TranscriptEntry,
@@ -178,6 +188,7 @@ describe("parseTranscript", () => {
 			parentId: "a49036b9",
 			durationMs: 33,
 			toolCallId: "call_67cd67bb2d9b4f4fb05906e1",
+			toolName: "bash",
 		});
 		expect(entries[4]).toEqual({
 			kind: "compaction",
@@ -282,6 +293,9 @@ describe("parseTranscript", () => {
 			parentId: "s1",
 			durationMs: 42,
 			toolCallId: "call_1",
+			toolName: "edit",
+			isError: true,
+			errorText: "edited 2 files",
 			runId: "sub-ab12",
 		});
 	});
@@ -310,6 +324,7 @@ describe("parseTranscript", () => {
 			id: "t2",
 			parentId: "s1",
 			toolCallId: "call_2",
+			toolName: "read",
 		});
 	});
 
@@ -592,6 +607,367 @@ describe("parseTranscript tree link", () => {
 		// No id on a line that never parsed: the walk sees a dead end, not a node.
 		expect(entries[1]!.id).toBeUndefined();
 		expect(entries[2]!.id).toBe("after");
+	});
+});
+
+
+// ---------------------------------------------------------------------------
+// Failure engine: sanitizeErrorText, classifyFailure, failed-entry parsing
+// ---------------------------------------------------------------------------
+
+describe("sanitizeErrorText", () => {
+	test("pins the cap constants", () => {
+		expect(ERROR_TEXT_PRE_SLICE_CHARS).toBe(4096);
+		expect(ERROR_TEXT_MAX_CHARS).toBe(240);
+		expect(FAILURE_EXAMPLES_MAX).toBe(50);
+		expect(FAILURE_EXAMPLES_PER_TOOL).toBe(3);
+	});
+
+	test("strips ANSI escapes and collapses whitespace; empty becomes undefined", () => {
+		expect(sanitizeErrorText("\x1b[31m  boom \x1b[0m\n\t  happened  ")).toBe("boom happened");
+		expect(sanitizeErrorText("")).toBeUndefined();
+		expect(sanitizeErrorText("   \n\t ")).toBeUndefined();
+		expect(sanitizeErrorText("\x1b[1m\x1b[0m")).toBeUndefined();
+	});
+
+	test("caps at 240 chars with an ellipsis and pre-slices very long input", () => {
+		const capped = sanitizeErrorText("x".repeat(300));
+		expect(capped).toHaveLength(240);
+		expect(capped!.endsWith("…")).toBe(true);
+		expect(capped!.slice(0, 239)).toBe("x".repeat(239));
+		expect(sanitizeErrorText("y".repeat(5000))).toHaveLength(240);
+	});
+
+	test("cuts at the first diff marker and appends [diff omitted]", () => {
+		expect(sanitizeErrorText("before diff --git a/x b/x\n+secret-line")).toBe("before [diff omitted]");
+		expect(sanitizeErrorText("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-secret")).toBe("[diff omitted]");
+		expect(sanitizeErrorText("boom\n@@ -1,2 +1,2 @@\n-secret")).toBe("boom [diff omitted]");
+		expect(sanitizeErrorText("boom\n--- a/f\n+++ b/f\n-secret")).toBe("boom [diff omitted]");
+	});
+
+	test("redacts Authorization/Bearer/Basic and known token shapes", () => {
+		const cases: Array<[string, string]> = [
+			["Authorization: Bearer abc123token", "abc123token"],
+			["Bearer abc123token", "abc123token"],
+			["Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+			["key sk-abc123XYZ", "sk-abc123XYZ"],
+			["key ghp_abcdefghij", "ghp_abcdefghij"],
+			["key gho_abcdefghij", "gho_abcdefghij"],
+			["key github_pat_abc123", "github_pat_abc123"],
+			["key xoxb-12345-abc", "xoxb-12345-abc"],
+			["key xoxp-12345-abc", "xoxp-12345-abc"],
+			["key AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"],
+			["key AIzaSyD1234567890abcdef", "AIzaSyD1234567890abcdef"],
+		];
+		for (const [input, secret] of cases) {
+			const out = sanitizeErrorText(input)!;
+			expect(out).not.toContain(secret);
+			expect(out).toContain("[redacted]");
+		}
+		const jwt = sanitizeErrorText("token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.signature123")!;
+		expect(jwt).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+		expect(jwt).toContain("[redacted]");
+	});
+
+	test("redacts generic credential assignments and URL userinfo", () => {
+		expect(sanitizeErrorText("api_key=supersecret")).not.toContain("supersecret");
+		expect(sanitizeErrorText("password: hunter2")).not.toContain("hunter2");
+		expect(sanitizeErrorText('"token": "abc123"')).not.toContain("abc123");
+		expect(sanitizeErrorText("secret = 'shh'")).not.toContain("shh");
+		expect(sanitizeErrorText("cookie: session=abc123")).not.toContain("abc123");
+		expect(sanitizeErrorText("https://user:secretpw@host.example/path")).toBe("https://[redacted]@host.example/path");
+		expect(sanitizeErrorText("https://user@host.example/path")).toBe("https://[redacted]@host.example/path");
+	});
+
+	test("redacts private-key blocks", () => {
+		const out = sanitizeErrorText("-----BEGIN PRIVATE KEY-----\nMIIsecretline\n-----END PRIVATE KEY-----\nafter");
+		expect(out).not.toContain("MIIsecretline");
+		expect(out).toContain("[redacted]");
+		expect(out).toContain("after");
+	});
+
+	test("redacts unterminated private-key blocks and every Authorization scheme", () => {
+		const unterminated = sanitizeErrorText("-----BEGIN PRIVATE KEY-----\nMIIsecretline\nmore")!;
+		expect(unterminated).not.toContain("MIIsecretline");
+
+		expect(unterminated).not.toContain("more");
+		expect(unterminated).toContain("[redacted]");
+		const headers = [
+			["Authorization: Token abc123token", "abc123token"],
+			["authorization: DPoP dpop-secret", "dpop-secret"],
+			["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+		];
+		for (const [input, secret] of headers) {
+			const out = sanitizeErrorText(input)!;
+			expect(out).not.toContain(secret);
+			expect(out).toContain("[redacted]");
+		}
+	});
+
+	test("never throws on non-string input", () => {
+		expect(() => sanitizeErrorText(null as never)).not.toThrow();
+		expect(() => sanitizeErrorText(undefined as never)).not.toThrow();
+		expect(sanitizeErrorText(null as never)).toBeUndefined();
+		expect(sanitizeErrorText(undefined as never)).toBeUndefined();
+	});
+});
+
+
+describe("parseTranscript finite numbers", () => {
+	test("rejects non-finite durationMs and usage fields", () => {
+		const raw =
+			'{"type":"message","id":"m1","timestamp":"2026-12-01T00:00:00.000Z","message":{"role":"assistant","content":[],"provider":"p","model":"m","durationMs":1e999,"usage":{"input":1e999,"output":1,"cacheRead":0,"cost":{"input":1e999,"output":0,"cacheRead":0,"cacheWrite":0,"total":1e999,"totalFromProvider":false}}}}';
+		const entries = parseTranscript(fixture("non-finite-numbers", [raw]));
+		expect(entries).toHaveLength(1);
+		const entry = entries[0]!;
+		expect(entry.kind).toBe("message");
+		if (entry.kind !== "message") return;
+		expect(entry.durationMs).toBeUndefined();
+		expect(entry.usage).toBeUndefined();
+	});
+});
+
+describe("classifyFailure", () => {
+	test("aborted outranks every other signal", () => {
+		expect(classifyFailure({ stopReason: "aborted", errorText: "timeout permission denied" })).toBe("aborted");
+		expect(classifyFailure({ rawStopReason: "aborted" })).toBe("aborted");
+		expect(classifyFailure({ errorText: "operation aborted by user" })).toBe("aborted");
+		expect(classifyFailure({ errorText: "cancelled by user" })).toBe("aborted");
+	});
+
+	test("timeout outranks permission and not_found", () => {
+		expect(classifyFailure({ errorText: "request timeout after 30s" })).toBe("timeout");
+		expect(classifyFailure({ errorText: "timed out: permission denied" })).toBe("timeout");
+		expect(classifyFailure({ rawStopReason: "timeout", errorText: "deadline exceeded" })).toBe("timeout");
+	});
+
+	test("permission outranks not_found", () => {
+		expect(classifyFailure({ errorText: "Permission denied (EACCES)" })).toBe("permission");
+		expect(classifyFailure({ errorText: "access denied: file not found" })).toBe("permission");
+		expect(classifyFailure({ errorText: "EPERM: operation not permitted" })).toBe("permission");
+	});
+
+	test("not_found outranks edit_mismatch", () => {
+		expect(classifyFailure({ errorText: "Path not found: /missing" })).toBe("not_found");
+		expect(classifyFailure({ errorText: "ENOENT: no such file or directory" })).toBe("not_found");
+		expect(classifyFailure({ toolName: "edit", errorText: "file not found: anchor mismatch" })).toBe("not_found");
+	});
+
+	test("edit_mismatch only for the edit tool, on mismatch tokens", () => {
+		expect(classifyFailure({ toolName: "edit", errorText: "anchor hash mismatch: expected abc, actual def" })).toBe("edit_mismatch");
+		expect(classifyFailure({ toolName: "edit", errorText: "stale content" })).toBe("edit_mismatch");
+		expect(classifyFailure({ toolName: "read", errorText: "anchor hash mismatch: expected abc, actual def" })).toBe("other");
+		expect(classifyFailure({ toolName: "edit", errorText: "something failed" })).toBe("other");
+		expect(classifyFailure({ errorText: "anchor hash mismatch: expected abc, actual def" })).toBe("other");
+	});
+
+	test("validation outranks network_api", () => {
+		expect(classifyFailure({ errorText: "invalid argument: missing required field" })).toBe("validation");
+		expect(classifyFailure({ errorText: "validation failed: schema mismatch" })).toBe("validation");
+		expect(classifyFailure({ errorText: "invalid request to api" })).toBe("validation");
+	});
+
+	test("network_api on connection, rate-limit and gateway signals", () => {
+		expect(classifyFailure({ errorText: "fetch failed: ECONNREFUSED" })).toBe("network_api");
+		expect(classifyFailure({ errorText: "connection reset by peer" })).toBe("network_api");
+		expect(classifyFailure({ errorText: "rate limit exceeded (429)" })).toBe("network_api");
+		expect(classifyFailure({ errorText: "502 Bad Gateway from upstream" })).toBe("network_api");
+		expect(classifyFailure({ errorText: "DNS lookup failed" })).toBe("network_api");
+	});
+
+	test("command_exit only for shell tools with exit-code text", () => {
+		expect(classifyFailure({ toolName: "bash", errorText: "Command exited with code 1" })).toBe("command_exit");
+		expect(classifyFailure({ toolName: "bash", errorText: "exit code 128" })).toBe("command_exit");
+		expect(classifyFailure({ toolName: "shell", errorText: "process exited with non-zero status" })).toBe("command_exit");
+		expect(classifyFailure({ toolName: "read", errorText: "Command exited with code 1" })).toBe("other");
+		expect(classifyFailure({ toolName: "bash", errorText: "hello world" })).toBe("other");
+		expect(classifyFailure({ toolName: "bash", errorText: "Path not found" })).toBe("not_found");
+	});
+
+	test("HTTP status codes require word boundaries", () => {
+		expect(classifyFailure({ errorText: "request took 500ms before failing" })).not.toBe("network_api");
+		expect(classifyFailure({ toolName: "bash", errorText: "exit code 1500" })).toBe("command_exit");
+		expect(classifyFailure({ errorText: "HTTP 404" })).toBe("not_found");
+		expect(classifyFailure({ errorText: "rate limit exceeded (429)" })).toBe("network_api");
+	});
+
+	test("model_error on error stop reasons and model signals", () => {
+		expect(classifyFailure({ stopReason: "error", errorText: "boom" })).toBe("model_error");
+		expect(classifyFailure({ rawStopReason: "error" })).toBe("model_error");
+		expect(classifyFailure({ errorText: "model unavailable" })).toBe("model_error");
+		expect(classifyFailure({ errorText: "model failed" })).toBe("model_error");
+	});
+
+	test("falls back to other", () => {
+		expect(classifyFailure({})).toBe("other");
+		expect(classifyFailure({ errorText: "mystery failure" })).toBe("other");
+	});
+});
+
+describe("failed toolResult parsing", () => {
+	test("a failed toolResult keeps toolName, isError and sanitized errorText, drops content and diff", () => {
+		const path = fixture("failed-tool-result", [
+			JSON.stringify({
+				type: "message",
+				id: "t1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "call_1",
+					toolName: "bash",
+					content: [{ type: "text", text: "boom sk-abc123secret\n--- a/x\n+++ b/x\n+diff-secret" }],
+					details: { task: "sub-99", diff: "--- a\n+++ b\n+detail-diff-secret", error: "detail error" },
+					isError: true,
+					durationMs: 42,
+				},
+			}),
+		]);
+		const entries = parseTranscript(path);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toStrictEqual({
+			kind: "tool_result",
+			ts: "2026-12-01T00:00:01.000Z",
+			id: "t1",
+			parentId: "s1",
+			durationMs: 42,
+			toolCallId: "call_1",
+			toolName: "bash",
+			isError: true,
+			errorText: "boom sk-[redacted] [diff omitted]",
+			runId: "sub-99",
+		});
+		const raw = JSON.stringify(entries[0]);
+		expect(raw).not.toContain("sk-abc123secret");
+		expect(raw).not.toContain("diff-secret");
+		expect(raw).not.toContain("detail-diff-secret");
+	});
+
+	test("a failed toolResult falls back to details.error when content has no text", () => {
+		const path = fixture("failed-tool-result-details", [
+			JSON.stringify({
+				type: "message",
+				id: "t1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "call_1",
+					toolName: "ls",
+					content: [],
+					details: { error: "details boom" },
+					isError: true,
+				},
+			}),
+		]);
+		expect(parseTranscript(path)[0]).toStrictEqual({
+			kind: "tool_result",
+			ts: "2026-12-01T00:00:01.000Z",
+			id: "t1",
+			parentId: "s1",
+			toolCallId: "call_1",
+			toolName: "ls",
+			isError: true,
+			errorText: "details boom",
+		});
+	});
+
+	test("a successful toolResult keeps toolName but no isError or errorText", () => {
+		const path = fixture("ok-tool-result", [
+			JSON.stringify({
+				type: "message",
+				id: "t1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: { role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false },
+			}),
+		]);
+		expect(parseTranscript(path)[0]).toStrictEqual({
+			kind: "tool_result",
+			ts: "2026-12-01T00:00:01.000Z",
+			id: "t1",
+			parentId: "s1",
+			toolCallId: "call_1",
+			toolName: "read",
+		});
+	});
+
+	test("malformed error content and details never throw and keep only safe fields", () => {
+		const path = fixture("malformed-error", [
+			JSON.stringify({
+				type: "message",
+				id: "t1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [42, null, { type: "text" }], details: "not-an-object", isError: true },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "t2",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:02.000Z",
+				message: { role: "toolResult", toolCallId: "call_2", content: [], details: { error: 123, task: 42 }, isError: "yes" },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "t3",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:03.000Z",
+				message: { role: "toolResult", toolCallId: "call_3", content: "plain text", details: [], isError: true },
+			}),
+		]);
+		let entries: TranscriptEntry[];
+		expect(() => { entries = parseTranscript(path); }).not.toThrow();
+		expect(entries![0]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:01.000Z", id: "t1", parentId: "s1", toolCallId: "call_1", toolName: "bash", isError: true });
+		expect(entries![1]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:02.000Z", id: "t2", parentId: "s1", toolCallId: "call_2" });
+		expect(entries![2]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:03.000Z", id: "t3", parentId: "s1", toolCallId: "call_3", isError: true, errorText: "plain text" });
+	});
+});
+
+describe("assistant rawStopReason and errorMessage parsing", () => {
+	test("keeps rawStopReason separately and sanitizes errorMessage without touching stopReason", () => {
+		const path = fixture("raw-stop-reason", [
+			JSON.stringify({
+				type: "message",
+				id: "a1",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:01.000Z",
+				message: { role: "assistant", content: [], stopReason: "error", rawStopReason: "tool_calls", errorMessage: "model failed sk-abc123secret  " },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "a2",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:02.000Z",
+				message: { role: "assistant", content: [], stopReason: "error", error: "fallback boom" },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "a3",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:03.000Z",
+				message: { role: "assistant", content: [], stopReason: "stop", rawStopReason: "stop", errorMessage: "errorMessage wins", error: "error loses" },
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "a4",
+				parentId: "s1",
+				timestamp: "2026-12-01T00:00:04.000Z",
+				message: { role: "assistant", content: [], stopReason: "toolUse", rawStopReason: "tool_calls" },
+			}),
+		]);
+		const entries = parseTranscript(path);
+		expect(entries[0]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:01.000Z", id: "a1", parentId: "s1", role: "assistant", stopReason: "error", rawStopReason: "tool_calls", errorMessage: "model failed sk-[redacted]" });
+		expect(entries[1]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:02.000Z", id: "a2", parentId: "s1", role: "assistant", stopReason: "error", errorMessage: "fallback boom" });
+		expect(entries[2]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:03.000Z", id: "a3", parentId: "s1", role: "assistant", stopReason: "stop", rawStopReason: "stop", errorMessage: "errorMessage wins" });
+		expect(entries[3]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:04.000Z", id: "a4", parentId: "s1", role: "assistant", stopReason: "toolUse", rawStopReason: "tool_calls" });
+	});
+
+	test("a malformed errorMessage never throws and leaves no errorMessage key", () => {
+		const path = fixture("malformed-error-message", [
+			JSON.stringify({ type: "message", id: "a1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: 42, error: { message: "nested" }, rawStopReason: 7 } }),
+		]);
+		expect(parseTranscript(path)[0]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:01.000Z", id: "a1", parentId: "s1", role: "assistant", stopReason: "error" });
 	});
 });
 
@@ -949,6 +1325,7 @@ describe("computeMetrics", () => {
 			compactions: 0,
 			cost: { input: 11, output: 5.5, cacheRead: 0, cacheWrite: 0, total: 16.5 },
 			childCost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 },
+			failures: { toolCalls: 1, toolErrors: 0, assistantErrors: 0, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: {} },
 		});
 		const task1 = metrics.perTask[1]!;
 		expect(task1.taskId).toBe(task1Id);
@@ -1000,6 +1377,7 @@ describe("computeMetrics", () => {
 			cacheReadShare: 0,
 			residualEntries: [],
 			stopReasons: { messages: 0, errorAborted: 0 },
+			failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byTool: [], byAgent: [], bySession: [], examples: [] },
 		});
 		expect(opportunities(metrics)).toEqual([]);
 		// With the transcript given, every entry is residual when nothing is in a task.
@@ -1007,6 +1385,244 @@ describe("computeMetrics", () => {
 		expect(computeMetrics([], [], { entries: fx.entries }).residualEntries).toHaveLength(fx.entries.length);
 	});
 });
+
+// ---------------------------------------------------------------------------
+// Failure rollups: summarizeEntriesFailures and computeMetrics failures
+// ---------------------------------------------------------------------------
+
+/** A parsed assistant entry carrying toolCall refs, for summarize fixtures. */
+const assistantCalls = (ts: string, calls: { id: string; name: string }[]): TranscriptEntry => ({
+	kind: "message",
+	ts,
+	role: "assistant",
+	toolCalls: calls,
+});
+
+/** A parsed tool_result entry, for summarize fixtures. */
+const toolResultEntry = (ts: string, extra: { toolCallId?: string; toolName?: string; isError?: true; errorText?: string }): TranscriptEntry => ({
+	kind: "tool_result",
+	ts,
+	...(extra.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
+	...(extra.toolName !== undefined ? { toolName: extra.toolName } : {}),
+	...(extra.isError !== undefined ? { isError: extra.isError } : {}),
+	...(extra.errorText !== undefined ? { errorText: extra.errorText } : {}),
+});
+
+/** A child-run failure summary, as a driver would attach it to a SubagentRun. */
+const childFailureSummary = (examples: FailureExample[]): SessionFailureSummary => ({
+	sessionId: "child-s1",
+	sessionKind: "subagent",
+	agent: "worker",
+	projectId: "/home/joseph/market",
+	toolCalls: 3,
+	toolErrors: 2,
+	assistantErrors: 1,
+	byCategory: { permission: 1, validation: 1, model_error: 1 },
+	tools: [
+		{ tool: "edit", calls: 2, errors: 1, byCategory: { validation: 1 } },
+		{ tool: "bash", calls: 1, errors: 1, byCategory: { permission: 1 } },
+	],
+	examples,
+});
+
+const childExamples: FailureExample[] = [
+	{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "edit", category: "validation", ts: T(6), excerpt: "invalid argument: missing required field" },
+	{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "permission", ts: T(7), excerpt: "Permission denied (EACCES)" },
+	{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", category: "model_error", ts: T(8), excerpt: "model exploded" },
+];
+
+describe("summarizeEntriesFailures", () => {
+	test("resolves tools by call id, counts calls/errors, and orders byCategory in the fixed order", () => {
+		const summary = summarizeEntriesFailures(
+			[
+				assistantCalls(T(1), [{ id: "c1", name: "bash" }, { id: "c2", name: "read" }]),
+				toolResultEntry(T(2), { toolCallId: "c1", isError: true, errorText: "Command exited with code 1" }),
+				toolResultEntry(T(3), { toolCallId: "c2", toolName: "read", isError: true, errorText: "Path not found: /missing" }),
+				toolResultEntry(T(4), { toolCallId: "nope" }),
+				{ kind: "message", ts: T(5), role: "assistant", stopReason: "error", errorMessage: "timeout fetching model" },
+			],
+			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", projectId: "/home/joseph/market" },
+		);
+		expect(summary).toStrictEqual({
+			sessionId: "s1",
+			sessionKind: "root",
+			agent: "orchestrator",
+			projectId: "/home/joseph/market",
+			toolCalls: 3,
+			toolErrors: 2,
+			assistantErrors: 1,
+			byCategory: { timeout: 1, not_found: 1, command_exit: 1 },
+			tools: [
+				{ tool: "bash", calls: 1, errors: 1, byCategory: { command_exit: 1 } },
+				{ tool: "read", calls: 1, errors: 1, byCategory: { not_found: 1 } },
+				{ tool: "unknown", calls: 1, errors: 0, byCategory: {} },
+			],
+			examples: [
+				{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "bash", category: "command_exit", ts: T(2), excerpt: "Command exited with code 1" },
+				{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "read", category: "not_found", ts: T(3), excerpt: "Path not found: /missing" },
+				{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", category: "timeout", ts: T(5), excerpt: "timeout fetching model" },
+			],
+		});
+	});
+
+	test("counts assistant errors from rawStopReason or errorMessage alone, and sorts tools by errors, calls, then name", () => {
+		const summary = summarizeEntriesFailures(
+			[
+				assistantCalls(T(1), [{ id: "c1", name: "bash" }, { id: "c2", name: "bash" }, { id: "c3", name: "edit" }]),
+				toolResultEntry(T(2), { toolCallId: "c1", isError: true, errorText: "Command exited with code 1" }),
+				toolResultEntry(T(3), { toolCallId: "c2", isError: true, errorText: "Command exited with code 2" }),
+				toolResultEntry(T(4), { toolCallId: "c3", isError: true, errorText: "anchor hash mismatch: expected a, actual b" }),
+				{ kind: "message", ts: T(5), role: "assistant", rawStopReason: "error", errorMessage: "model exploded" },
+				{ kind: "message", ts: T(6), role: "assistant", stopReason: "toolUse" },
+				{ kind: "message", ts: T(7), role: "assistant", errorMessage: "second failure" },
+			],
+			{ sessionId: "s2", sessionKind: "subagent", agent: "worker" },
+		);
+		expect(summary.toolCalls).toBe(3);
+		expect(summary.toolErrors).toBe(3);
+		expect(summary.assistantErrors).toBe(2);
+		expect(summary.byCategory).toEqual({ edit_mismatch: 1, command_exit: 2, model_error: 1, other: 1 });
+		expect(summary.tools).toEqual([
+			{ tool: "bash", calls: 2, errors: 2, byCategory: { command_exit: 2 } },
+			{ tool: "edit", calls: 1, errors: 1, byCategory: { edit_mismatch: 1 } },
+		]);
+		expect(summary.projectId).toBeUndefined();
+		expect(summary.examples).toHaveLength(5);
+		expect(summary.examples[3]).toMatchObject({ category: "model_error", ts: T(5) });
+		expect(summary.examples[4]).toMatchObject({ category: "other", ts: T(7) });
+		// Assistant examples carry no tool.
+		expect("tool" in summary.examples[3]!).toBe(false);
+	});
+
+	test("a clean session yields zero counts and no examples", () => {
+		const summary = summarizeEntriesFailures([assistantCalls(T(1), [{ id: "c1", name: "bash" }]), toolResultEntry(T(2), { toolCallId: "c1" })], { sessionId: "s3", sessionKind: "root", agent: "orchestrator" });
+		expect(summary).toStrictEqual({
+			sessionId: "s3",
+			sessionKind: "root",
+			agent: "orchestrator",
+			toolCalls: 1,
+			toolErrors: 0,
+			assistantErrors: 0,
+			byCategory: {},
+			tools: [{ tool: "bash", calls: 1, errors: 0, byCategory: {} }],
+			examples: [],
+		});
+	});
+});
+
+/** A two-task transcript with two failed toolResults and one assistant error in the first task. */
+const failureFixture = (): { tasks: Task[]; entries: TranscriptEntry[]; agentDir: string } => {
+	const entries = parseTranscript(fixture("failures", [
+		sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+		userMsg(T(1), "do X"),
+		JSON.stringify({ type: "message", id: `a-${T(2)}`, parentId: "s1", timestamp: T(2), message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }, { type: "toolCall", id: "c2", name: "read", arguments: {} }] } }),
+		JSON.stringify({ type: "message", id: `t-${T(3)}`, parentId: "s1", timestamp: T(3), message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "Command exited with code 1" }], isError: true, durationMs: 10 } }),
+		JSON.stringify({ type: "message", id: `t-${T(4)}`, parentId: "s1", timestamp: T(4), message: { role: "toolResult", toolCallId: "c2", content: [{ type: "text", text: "Path not found: /missing" }], isError: true, durationMs: 10 } }),
+		JSON.stringify({ type: "message", id: `a-${T(5)}`, parentId: "s1", timestamp: T(5), message: { role: "assistant", content: [], stopReason: "error", errorMessage: "model exploded" } }),
+		userMsg(T(12), "do Y"),
+		assistantMsg(T(13)),
+	]));
+	return { tasks: segmentTasks(entries), entries, agentDir: agentDirFixture("sub-unused", undefined) };
+};
+
+describe("computeMetrics failure rollups", () => {
+	test("rolls root failures into totals, byTool, byAgent and bySession", () => {
+		const fx = failureFixture();
+		const metrics = computeMetrics(fx.tasks, [], { agentDirPath: fx.agentDir, entries: fx.entries });
+		expect(metrics.failures.totals).toEqual({ rootToolCalls: 2, rootToolErrors: 2, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 1, childAssistantErrors: 0 });
+		expect(metrics.failures.byTool).toEqual([
+			{ tool: "bash", calls: 1, errors: 1, errorRate: 1, rootErrors: 1, childErrors: 0, byCategory: { command_exit: 1 }, examples: [{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "bash", category: "command_exit", ts: T(3), excerpt: "Command exited with code 1" }] },
+			{ tool: "read", calls: 1, errors: 1, errorRate: 1, rootErrors: 1, childErrors: 0, byCategory: { not_found: 1 }, examples: [{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "read", category: "not_found", ts: T(4), excerpt: "Path not found: /missing" }] },
+		]);
+		expect(metrics.failures.byAgent).toEqual([
+			{ agent: "orchestrator", sessions: 1, toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
+		]);
+		expect(metrics.failures.bySession).toEqual([
+			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", projectId: "/home/joseph/market", toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
+		]);
+		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5)]);
+		expect(metrics.perTask[0]!.failures).toEqual({ toolCalls: 2, toolErrors: 2, assistantErrors: 1, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } });
+		expect(metrics.perTask[1]!.failures).toEqual({ toolCalls: 0, toolErrors: 0, assistantErrors: 0, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: {} });
+	});
+
+	test("a clean fixture reports zero-error tools and agents but no bySession rows", () => {
+		const fx = metricsFixture();
+		const metrics = metricsOf(fx);
+		expect(metrics.failures.totals).toEqual({ rootToolCalls: 1, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 });
+		expect(metrics.failures.byTool).toEqual([{ tool: "subagent", calls: 1, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] }]);
+		expect(metrics.failures.byAgent).toEqual([{ agent: "orchestrator", sessions: 1, toolCalls: 1, toolErrors: 0, assistantErrors: 0, byCategory: {} }]);
+		expect(metrics.failures.bySession).toEqual([]);
+		expect(metrics.failures.examples).toEqual([]);
+	});
+
+	test("child failures count once globally and merge into byTool and byAgent", () => {
+		const fx = failureFixture();
+		const run: SubagentRun = { runId: "sub-child", agent: "worker", failures: childFailureSummary(childExamples) };
+		const metrics = computeMetrics(fx.tasks, [run], { agentDirPath: fx.agentDir, entries: fx.entries });
+		expect(metrics.failures.totals).toEqual({ rootToolCalls: 2, rootToolErrors: 2, childToolCalls: 3, childToolErrors: 2, rootAssistantErrors: 1, childAssistantErrors: 1 });
+		const byTool = new Map(metrics.failures.byTool.map((row) => [row.tool, row]));
+		expect(byTool.get("bash")).toEqual({ tool: "bash", calls: 2, errors: 2, errorRate: 1, rootErrors: 1, childErrors: 1, byCategory: { permission: 1, command_exit: 1 }, examples: [
+			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "bash", category: "command_exit", ts: T(3), excerpt: "Command exited with code 1" },
+			{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "permission", ts: T(7), excerpt: "Permission denied (EACCES)" },
+		] });
+		expect(byTool.get("edit")).toEqual({ tool: "edit", calls: 2, errors: 1, errorRate: 0.5, rootErrors: 0, childErrors: 1, byCategory: { validation: 1 }, examples: [childExamples[0]] });
+		expect(byTool.get("read")!.rootErrors).toBe(1);
+		expect(metrics.failures.byAgent).toEqual([
+			{ agent: "orchestrator", sessions: 1, toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
+			{ agent: "worker", sessions: 1, toolCalls: 3, toolErrors: 2, assistantErrors: 1, byCategory: { permission: 1, validation: 1, model_error: 1 } },
+		]);
+		expect(metrics.failures.bySession.map((row) => row.sessionId)).toEqual(["s1", "child-s1"]);
+		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5), T(6), T(7), T(8)]);
+		// The run is not dispatched by any task, so no per-task row merges it.
+		expect(metrics.perTask[0]!.failures.childToolCalls).toBe(0);
+	});
+
+	test("per-task failures merge only dispatched children", () => {
+		const entries = parseTranscript(fixture("dispatched-child", [
+			sessionRecord("2026-12-01T00:00:00.000Z", "/home/joseph/market"),
+			userMsg(T(1), "do X"),
+			subagentCallMsg(T(2), "c1"),
+			JSON.stringify({ type: "message", id: `t-${T(3)}`, parentId: "s1", timestamp: T(3), message: { role: "toolResult", toolCallId: "c1", toolName: "subagent", content: [], isError: false, durationMs: 5, details: { task: "sub-child" } } }),
+			assistantMsg(T(4)),
+		]));
+		const run: SubagentRun = { runId: "sub-child", agent: "worker", failures: childFailureSummary(childExamples) };
+		const metrics = computeMetrics(segmentTasks(entries), [run], { agentDirPath: agentDirFixture("sub-child", Date.parse(T(4))), entries });
+		expect(metrics.perTask[0]!.childRunIds).toEqual(["sub-child"]);
+		expect(metrics.perTask[0]!.failures).toEqual({ toolCalls: 1, toolErrors: 0, assistantErrors: 0, childToolCalls: 3, childToolErrors: 2, childAssistantErrors: 1, byCategory: { permission: 1, validation: 1, model_error: 1 } });
+	});
+
+	test("caps examples per tool at 3 and globally at 50, sorting the global list by valid timestamp", () => {
+		const many: FailureExample[] = Array.from({ length: 55 }, (_, i) => ({ sessionId: "child-s1", sessionKind: "subagent" as const, agent: "worker", tool: "bash", category: "command_exit" as const, ts: T(100 + i), excerpt: `boom ${i}` }));
+		const run: SubagentRun = { runId: "sub-many", agent: "worker", failures: { ...childFailureSummary(many), toolCalls: 55, toolErrors: 55, byCategory: { command_exit: 55 }, tools: [{ tool: "bash", calls: 55, errors: 55, byCategory: { command_exit: 55 } }] } };
+		const metrics = computeMetrics([], [run], {});
+		expect(metrics.failures.examples).toHaveLength(50);
+		expect(metrics.failures.examples[0]!.excerpt).toBe("boom 0");
+		expect(metrics.failures.examples[49]!.excerpt).toBe("boom 49");
+		expect(metrics.failures.byTool[0]!.examples).toHaveLength(3);
+		expect(metrics.failures.byTool[0]!.examples.map((e) => e.excerpt)).toEqual(["boom 0", "boom 1", "boom 2"]);
+		const shuffled: FailureExample[] = [
+			{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "other", ts: "not-a-date", excerpt: "invalid" },
+			{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "other", ts: T(30), excerpt: "later" },
+			{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "other", ts: T(20), excerpt: "earlier" },
+		];
+		const run2: SubagentRun = { runId: "sub-shuffled", agent: "worker", failures: { ...childFailureSummary(shuffled), toolCalls: 3, toolErrors: 3, byCategory: { other: 3 }, tools: [{ tool: "bash", calls: 3, errors: 3, byCategory: { other: 3 } }] } };
+		expect(computeMetrics([], [run2], {}).failures.examples.map((e) => e.excerpt)).toEqual(["earlier", "later", "invalid"]);
+	});
+
+	test("groups root entries by session header id, falling back to ts then unknown", () => {
+		const entries: TranscriptEntry[] = [
+			{ kind: "session", ts: "2026-12-01T00:00:00.000Z", cwd: "/proj" },
+			toolResultEntry(T(1), { toolName: "bash", isError: true, errorText: "Command exited with code 1" }),
+			{ kind: "session", ts: "2026-12-01T00:00:10.000Z", id: "s9", cwd: "/proj9" },
+			toolResultEntry(T(2), { toolName: "read", isError: true, errorText: "Path not found" }),
+		];
+		const metrics = computeMetrics([], [], { entries });
+		expect(metrics.failures.bySession.map((row) => [row.sessionId, row.projectId])).toEqual([["2026-12-01T00:00:00.000Z", "/proj"], ["s9", "/proj9"]]);
+		const noHeader = computeMetrics([], [], { entries: [toolResultEntry(T(1), { toolName: "bash", isError: true, errorText: "Command exited with code 1" })] });
+		expect(noHeader.failures.bySession.map((row) => row.sessionId)).toEqual(["unknown"]);
+	});
+});
+
 
 describe("opportunities", () => {
 	test("fires the named-threshold rules with stable ids, stable across identical input", () => {
@@ -1205,6 +1821,7 @@ describe("/analytics", () => {
 		cacheReadShare: 0,
 		residualEntries: [],
 	stopReasons: { messages: 0, errorAborted: 0 },
+	failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byTool: [], byAgent: [], bySession: [], examples: [] },
 	};
 
 	/** The handler body's seams: the captured notifies and driver options, the fake ctx, and the fake run — the driver, not the corpus, is what the test reads. */
@@ -1250,6 +1867,37 @@ describe("/analytics", () => {
 		const quiet = analyticsSummary(metrics, { open: [], closed: [closed], fresh: [] }, "/tmp/analytics/report.html", true);
 		expect(quiet).toContain("Opportunities (1: 0 open, 1 closed, 0 fresh)");
 		expect(quiet).toContain("1 closed since the prior run");
+	});
+
+	test("analyticsSummary failures line reads none when tool and assistant errors are both zero", () => {
+		const summary = analyticsSummary(fakeSummaryMetrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).toContain("Failures: none");
+		expect(summary.indexOf("Top segments:")).toBeLessThan(summary.indexOf("Failures: none"));
+		expect(summary.indexOf("Failures: none")).toBeLessThan(summary.indexOf("Opportunities"));
+	});
+
+	test("analyticsSummary failures line totals root and child errors, with the top tools capped at 3", () => {
+		const metrics: Metrics = {
+			...fakeSummaryMetrics,
+			failures: {
+				totals: { rootToolCalls: 10, rootToolErrors: 2, childToolCalls: 6, childToolErrors: 1, rootAssistantErrors: 1, childAssistantErrors: 2 },
+				byTool: [
+					{ tool: "clean", calls: 4, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
+					{ tool: "bash", calls: 5, errors: 2, errorRate: 0.4, rootErrors: 2, childErrors: 0, byCategory: { other: 2 }, examples: [] },
+					{ tool: "read", calls: 4, errors: 1, errorRate: 0.25, rootErrors: 0, childErrors: 1, byCategory: { not_found: 1 }, examples: [] },
+					{ tool: "edit", calls: 7, errors: 3, errorRate: 3 / 7, rootErrors: 1, childErrors: 2, byCategory: { edit_mismatch: 3 }, examples: [] },
+					{ tool: "grep", calls: 3, errors: 1, errorRate: 1 / 3, rootErrors: 0, childErrors: 1, byCategory: { other: 1 }, examples: [] },
+				],
+				byAgent: [],
+				bySession: [],
+				examples: [],
+			},
+		};
+		const summary = analyticsSummary(metrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).toContain("Failures: 3 tool error(s) across 16 tool call(s), 3 assistant error(s) \u00b7 top: bash 2/5, read 1/4, edit 3/7");
+		expect(summary).not.toContain("grep 1/3");
+		expect(summary.indexOf("Top segments:")).toBeLessThan(summary.indexOf("Failures:"));
+		expect(summary.indexOf("Failures:")).toBeLessThan(summary.indexOf("Opportunities"));
 	});
 
 	test("a child context (PI_SUBAGENT_RUN_ID) registers nothing", () => {

@@ -36,6 +36,7 @@ import {
 	parseTranscript,
 	readPriorSidecar,
 	segmentTasks,
+	summarizeEntriesFailures,
 	writeSidecar,
 	type Metrics,
 	type OpportunityDiff,
@@ -334,7 +335,9 @@ function sortedEntries(dir: string): string[] {
 function runsOf(corpusDir: string, log: (line: string) => void): SubagentRun[] {
 	const candidates = listRunCandidates([runsDir(corpusDir)]).sort((a, b) => a.rec.runId.localeCompare(b.rec.runId));
 	return candidates.map(({ rec, dir }) => {
-		const run: SubagentRun = { runId: rec.runId };
+		const agent = typeof rec.agent === "string" && rec.agent.trim() !== "" ? rec.agent : "unknown";
+		const projectId = typeof rec.cwd === "string" && rec.cwd.trim() !== "" ? rec.cwd : undefined;
+		const run: SubagentRun = { runId: rec.runId, agent };
 		const sessionFile = sessionFileOfRun(dir, rec.runId);
 		if (sessionFile !== undefined) {
 			try {
@@ -343,6 +346,7 @@ function runsOf(corpusDir: string, log: (line: string) => void): SubagentRun[] {
 				if (model !== undefined) run.model = model;
 				const cost = childCostOf(childEntries);
 				if (cost !== undefined) run.cost = cost;
+				run.failures = summarizeEntriesFailures(childEntries, { sessionId: rec.runId, sessionKind: "subagent", agent, ...(projectId !== undefined ? { projectId } : {}) });
 			} catch (err) {
 				log(`note: run ${rec.runId} — child transcript unreadable, no model or cost: ${String(err)}`);
 			}

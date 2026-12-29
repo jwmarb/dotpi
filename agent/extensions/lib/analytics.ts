@@ -54,6 +54,123 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { readExitSidecarAt, runDir } from "../subagent-herdr/rundir.js";
 import { agentDir } from "./layout.js";
 
+
+// ---------------------------------------------------------------------------
+// Failure engine: sanitize, classify
+// ---------------------------------------------------------------------------
+
+/** The raw error text is pre-sliced to this many chars before sanitizing, so a multi-megabyte tool output never reaches the redactors. */
+export const ERROR_TEXT_PRE_SLICE_CHARS = 4096;
+
+/** Sanitized error text is capped at this many chars, ending in `…`. */
+export const ERROR_TEXT_MAX_CHARS = 240;
+
+/** The global failure-example cap for `FailureMetrics.examples`. */
+export const FAILURE_EXAMPLES_MAX = 50;
+
+/** The per-tool example cap for `FailureMetrics.byTool` rows. */
+export const FAILURE_EXAMPLES_PER_TOOL = 3;
+
+/** Why a failure failed, in the fixed order `byCategory` objects are built. */
+export type FailureCategory =
+	| "aborted"
+	| "timeout"
+	| "permission"
+	| "not_found"
+	| "edit_mismatch"
+	| "validation"
+	| "network_api"
+	| "command_exit"
+	| "model_error"
+	| "other";
+
+/** The category order: `byCategory` objects list nonzero categories in this order. */
+const FAILURE_CATEGORY_ORDER: readonly FailureCategory[] = [
+	"aborted",
+	"timeout",
+	"permission",
+	"not_found",
+	"edit_mismatch",
+	"validation",
+	"network_api",
+	"command_exit",
+	"model_error",
+	"other",
+];
+
+/**
+ * Sanitizes raw error text for retention as a failure example: pre-slices it,
+ * strips ANSI escapes, cuts at the first diff marker, redacts credentials,
+ * collapses whitespace, and caps the result. Never throws; empty input (or a
+ * non-string at runtime) yields `undefined`.
+ */
+export function sanitizeErrorText(raw: string): string | undefined {
+	try {
+		if (typeof raw !== "string") return undefined;
+		let text = raw.slice(0, ERROR_TEXT_PRE_SLICE_CHARS);
+		text = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g, "");
+		const kept: string[] = [];
+		let cutAtDiff = false;
+		for (const line of text.split("\n")) {
+			const diffIndex = line.indexOf("diff --git");
+			if (diffIndex !== -1) {
+				const prefix = line.slice(0, diffIndex).trimEnd();
+				if (prefix !== "") kept.push(prefix);
+				cutAtDiff = true;
+				break;
+			}
+			const trimmed = line.trimStart();
+			if (trimmed === "---" || trimmed.startsWith("--- ") || trimmed === "+++" || trimmed.startsWith("+++ ") || trimmed.startsWith("@@")) {
+				cutAtDiff = true;
+				break;
+			}
+			kept.push(line);
+		}
+		const before = kept.join("\n").trimEnd();
+		text = cutAtDiff ? (before === "" ? "[diff omitted]" : `${before} [diff omitted]`) : before;
+		text = text.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted]");
+		text = text.replace(/(\bAuthorization\s*:\s*)[^\r\n]+/gi, "$1[redacted]");
+		text = text.replace(/\b(Bearer|Basic)\s+\S+/g, "$1 [redacted]");
+		text = text.replace(/\bsk-[A-Za-z0-9_-]+/g, "sk-[redacted]");
+		text = text.replace(/github_pat_[A-Za-z0-9_-]+/g, "[redacted]");
+		text = text.replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[redacted]");
+		text = text.replace(/xox[baprs]-[A-Za-z0-9-]+/g, "[redacted]");
+		text = text.replace(/AKIA[0-9A-Z]{16}/g, "[redacted]");
+		text = text.replace(/AIza[0-9A-Za-z_-]+/g, "[redacted]");
+		text = text.replace(/eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]");
+		text = text.replace(/(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|key|token|secret|password|passwd|auth|cookie|credential|credentials)[A-Za-z0-9_-]*\s*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi, "$1[redacted]");
+		text = text.replace(/(https?|ftp|wss?|ssh):\/\/[^\s/@]+@/gi, "$1://[redacted]@");
+		text = text.replace(/\s+/g, " ").trim();
+		if (text === "") return undefined;
+		return text.length > ERROR_TEXT_MAX_CHARS ? `${text.slice(0, ERROR_TEXT_MAX_CHARS - 1)}…` : text;
+	} catch {
+		return undefined;
+	}
+}
+
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "shell", "sh", "exec", "run", "command", "terminal"]);
+
+/**
+ * Classifies a failure, in precedence order: aborted, timeout, permission,
+ * not_found, edit_mismatch (edit tool only), validation, network_api,
+ * command_exit (shell tool with exit-code text), model_error, other.
+ */
+export function classifyFailure(input: { toolName?: string; stopReason?: string; rawStopReason?: string; errorText?: string }): FailureCategory {
+	const stop = `${input.stopReason ?? ""} ${input.rawStopReason ?? ""}`.toLowerCase();
+	const text = (input.errorText ?? "").toLowerCase();
+	const haystack = `${stop} ${text}`;
+	const has = (...needles: string[]): boolean => needles.some((needle) => haystack.includes(needle));
+	if (has("abort", "cancel")) return "aborted";
+	if (has("timeout", "timed out", "deadline exceeded")) return "timeout";
+	if (has("permission", "eacces", "eperm", "access denied", "not permitted", "forbidden", " 403", "(403)")) return "permission";
+	if (has("not found", "enoent", "no such file", "no such", "does not exist", "doesn't exist") || /\b404\b/.test(text)) return "not_found";
+	if (input.toolName === "edit" && has("mismatch", "stale", "anchor", "hash", "expected", "actual", "did not match", "does not match", "out of date")) return "edit_mismatch";
+	if (has("validation", "invalid", "required", "missing", "schema", "malformed", "parse error", "unexpected", "bad request", "invalid argument")) return "validation";
+	if (has("network", "econnrefused", "econnreset", "enotfound", "dns", "connection", "socket", "rate limit", "gateway", "upstream", "server error", "fetch failed", "http ") || /\b(?:429|500|502|503|504)\b/.test(text)) return "network_api";
+	if (input.toolName !== undefined && SHELL_TOOLS.has(input.toolName) && /(?:command\s+exited|process\s+exited|exited\s+with|exit\s+code|exit\s*=\s*\d|exit\s+status|non-?zero)/.test(text)) return "command_exit";
+	if (input.stopReason?.toLowerCase() === "error" || input.rawStopReason?.toLowerCase() === "error" || text.includes("model") || text.includes("provider error") || text.includes("context length")) return "model_error";
+	return "other";
+}
 /** The cost block an assistant message records: kept only when every field here is present and of its declared type (see `costOf`). */
 export interface UsageCost {
 	input: number;
@@ -109,9 +226,11 @@ export type TranscriptEntry =
 			usage?: Usage;
 			durationMs?: number;
 			stopReason?: string;
+			rawStopReason?: string;
+			errorMessage?: string;
 			toolCalls?: readonly ToolCallRef[];
 	  }
-	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; runId?: string }
+	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; toolName?: string; isError?: true; errorText?: string; runId?: string }
 	| { kind: "compaction"; ts: string; id?: string; parentId?: string }
 	| { kind: "custom"; ts: string; id?: string; parentId?: string; customType: string }
 	| { kind: "unknown"; line: string; id?: string; parentId?: string };
@@ -200,13 +319,20 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 	if (role === "toolResult") {
 		const durationMs = num(message["durationMs"]);
 		const toolCallId = str(message["toolCallId"]);
+		const toolName = str(message["toolName"]);
 		const runId = runIdOf(message["details"]);
+		const isError = bool(message["isError"]) === true;
+		const rawErrorText = textOf(message["content"]) ?? detailsError(message["details"]);
+		const errorText = isError && rawErrorText !== undefined ? sanitizeErrorText(rawErrorText) : undefined;
 		return {
 			kind: "tool_result",
 			ts,
 			...link,
 			...(durationMs !== undefined ? { durationMs } : {}),
 			...(toolCallId !== undefined ? { toolCallId } : {}),
+			...(toolName !== undefined ? { toolName } : {}),
+			...(isError ? { isError: true as const } : {}),
+			...(errorText !== undefined ? { errorText } : {}),
 			...(runId !== undefined ? { runId } : {}),
 		};
 	}
@@ -214,6 +340,9 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 	const model = str(message["model"]);
 	const durationMs = num(message["durationMs"]);
 	const stopReason = str(message["stopReason"]);
+	const rawStopReason = role === "assistant" ? str(message["rawStopReason"]) : undefined;
+	const rawErrorMessage = role === "assistant" ? str(message["errorMessage"]) ?? str(message["error"]) : undefined;
+	const errorMessage = rawErrorMessage !== undefined ? sanitizeErrorText(rawErrorMessage) : undefined;
 	const usage = usageOf(message);
 	const toolCalls = toolCallsOf(message["content"]);
 	return {
@@ -227,6 +356,8 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 		...(usage !== undefined ? { usage } : {}),
 		...(durationMs !== undefined ? { durationMs } : {}),
 		...(stopReason !== undefined ? { stopReason } : {}),
+		...(rawStopReason !== undefined ? { rawStopReason } : {}),
+		...(errorMessage !== undefined ? { errorMessage } : {}),
 		...(toolCalls !== undefined ? { toolCalls } : {}),
 	};
 }
@@ -307,12 +438,25 @@ function runIdOf(raw: unknown): string | undefined {
 	return str((raw as Record<string, unknown>)["task"]);
 }
 
+/** A toolResult's error text from its `details`, when the content carried none: `details.error` (a string, or an Error-shaped block's `message`), then `details.message`/`details.text`. Never throws on malformed details. */
+function detailsError(raw: unknown): string | undefined {
+	if (typeof raw !== "object" || raw === null) return undefined;
+	const details = raw as Record<string, unknown>;
+	const error = details["error"];
+	if (typeof error === "string") return error;
+	if (typeof error === "object" && error !== null) {
+		const message = str((error as Record<string, unknown>)["message"]);
+		if (message !== undefined) return message;
+	}
+	return str(details["message"]) ?? str(details["text"]);
+}
+
 
 const str = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : undefined;
 
 const num = (value: unknown): number | undefined =>
-	typeof value === "number" ? value : undefined;
+	typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
 const bool = (value: unknown): boolean | undefined =>
 	typeof value === "boolean" ? value : undefined;
@@ -352,6 +496,8 @@ export interface Task {
 	/** The session's `cwd`: the project directory. `""` when the transcript
 	 * carries no session header with `cwd`. */
 	projectId: string;
+	/** The session header's id, when the transcript carries one; absent when it does not. */
+	sessionId?: string;
 	/** `Date.parse` of the task's first entry's ts; NaN if it is unparseable. */
 	startTs: number;
 	/** `Date.parse` of the task's last timestamped entry's ts — a crash-tail
@@ -430,6 +576,7 @@ function makeTask(slice: TranscriptEntry[], projectId: string, sessionId: string
 		endTs: Date.parse(lastTsOf(slice)),
 		thinkTimeMs: 0,
 		entries: slice,
+		...(sessionId !== undefined ? { sessionId } : {}),
 	};
 }
 
@@ -594,6 +741,103 @@ function unionByRank(intervals: readonly Interval[]): { byRank: number[]; total:
 // computeMetrics
 // ---------------------------------------------------------------------------
 
+/** One capped failure example: a tool or assistant failure, reduced to a sanitized excerpt. */
+export interface FailureExample {
+	sessionId: string;
+	sessionKind: "root" | "subagent";
+	agent: string;
+	tool?: string;
+	category: FailureCategory;
+	ts: string;
+	excerpt?: string;
+}
+
+/** One tool's failure counts within a session. */
+export interface ToolFailureSummary {
+	tool: string;
+	calls: number;
+	errors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+}
+
+/** One session's failure summary, as {@link summarizeEntriesFailures} produces it. */
+export interface SessionFailureSummary {
+	sessionId: string;
+	sessionKind: "root" | "subagent";
+	agent: string;
+	projectId?: string;
+	toolCalls: number;
+	toolErrors: number;
+	assistantErrors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+	tools: ToolFailureSummary[];
+	examples: FailureExample[];
+}
+
+/** One task's failure counts: its own root failures, its dispatched children's, and the combined categories. */
+export interface TaskFailureMetrics {
+	toolCalls: number;
+	toolErrors: number;
+	assistantErrors: number;
+	childToolCalls: number;
+	childToolErrors: number;
+	childAssistantErrors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+}
+
+/** The failure totals: root and child calls/errors, root and child assistant errors. */
+export interface FailureTotals {
+	rootToolCalls: number;
+	rootToolErrors: number;
+	childToolCalls: number;
+	childToolErrors: number;
+	rootAssistantErrors: number;
+	childAssistantErrors: number;
+}
+
+/** One tool's failure row across the whole sample. */
+export interface ToolFailureRow {
+	tool: string;
+	calls: number;
+	errors: number;
+	errorRate: number;
+	rootErrors: number;
+	childErrors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+	examples: FailureExample[];
+}
+
+/** One agent's failure row across the whole sample. */
+export interface AgentFailureRow {
+	agent: string;
+	sessions: number;
+	toolCalls: number;
+	toolErrors: number;
+	assistantErrors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+}
+
+/** One session's failure row (sessions with errors only), across the whole sample. */
+export interface SessionFailureRow {
+	sessionId: string;
+	sessionKind: "root" | "subagent";
+	agent: string;
+	projectId?: string;
+	toolCalls: number;
+	toolErrors: number;
+	assistantErrors: number;
+	byCategory: Partial<Record<FailureCategory, number>>;
+}
+
+/** The sample's failure rollup: totals, per-tool/per-agent/per-session rows, and capped examples. */
+export interface FailureMetrics {
+	totals: FailureTotals;
+	byTool: ToolFailureRow[];
+	byAgent: AgentFailureRow[];
+	bySession: SessionFailureRow[];
+	examples: FailureExample[];
+}
+
 /**
  * One delegated child run, as the metrics consume it: the identity, plus the
  * model and cost the driver derived from the child's own transcript (the same
@@ -613,7 +857,12 @@ export interface SubagentRun {
 	 */
 	model?: string;
 	/** The child's cost totals, rolled into the parent task that dispatched it. */
+	/** The child's cost totals, rolled into the parent task that dispatched it. */
 	cost?: UsageCost;
+	/** The agent (role) the child ran as, when the driver knows it. */
+	agent?: string;
+	/** The child's failure summary, derived from the child's own transcript by the driver. */
+	failures?: SessionFailureSummary;
 }
 
 /** A cost block's numeric fields, summed: the rollup shape — `totalFromProvider` is a per-message flag, and a sum of flags is not a flag. */
@@ -644,7 +893,9 @@ export interface TaskMetrics {
 	/** The task's own usage totals: its assistant messages' `usage` blocks, summed. */
 	cost: CostTotals;
 	/** The dispatched children's cost, rolled into the parent. */
+	/** The dispatched children's cost, rolled into the parent. */
 	childCost: CostTotals;
+	failures: TaskFailureMetrics;
 }
 
 /** A model-comparison row: the wall ms attributed to a model and the cost it spent, in the tasks it answered in. */
@@ -681,7 +932,9 @@ export interface Metrics {
 	/** The transcript's entries in no task (the session header, wakes before the first request) — surfaced, not dropped, when the caller passes `entries`. */
 	residualEntries: TranscriptEntry[];
 	/** The reliability axis: the messages carrying a `stopReason`, and how many of those ended in `error`/`aborted` — the rate the `stop-reason-error-rate` rule reads. */
+	/** The reliability axis: the messages carrying a `stopReason`, and how many of those ended in `error`/`aborted` — the rate the `stop-reason-error-rate` rule reads. */
 	stopReasons: { messages: number; errorAborted: number };
+	failures: FailureMetrics;
 }
 
 /** `computeMetrics`'s optional inputs. */
@@ -703,6 +956,223 @@ export interface MetricsOptions {
  * task) are surfaced when `options.entries` is given, dropped otherwise — the
  * segmenter's output alone cannot see them.
  */
+
+// ---------------------------------------------------------------------------
+// Failure rollups
+// ---------------------------------------------------------------------------
+
+/** Category counts as a mutable map, re-emitted in {@link FAILURE_CATEGORY_ORDER} by {@link orderedByCategory}. */
+type CategoryCounts = Map<FailureCategory, number>;
+
+function bumpCounts(counts: CategoryCounts, category: FailureCategory, by = 1): void {
+	counts.set(category, (counts.get(category) ?? 0) + by);
+}
+
+function mergeCountsInto(target: CategoryCounts, source: Partial<Record<FailureCategory, number>>): void {
+	for (const [category, count] of Object.entries(source) as [FailureCategory, number][]) {
+		if (count !== undefined && count > 0) bumpCounts(target, category, count);
+	}
+}
+
+function countsOf(source: Partial<Record<FailureCategory, number>>): CategoryCounts {
+	const counts: CategoryCounts = new Map();
+	mergeCountsInto(counts, source);
+	return counts;
+}
+
+/** The nonzero categories of `counts`, in the fixed {@link FAILURE_CATEGORY_ORDER}. */
+function orderedByCategory(counts: CategoryCounts): Partial<Record<FailureCategory, number>> {
+	const out: Partial<Record<FailureCategory, number>> = {};
+	for (const category of FAILURE_CATEGORY_ORDER) {
+		const count = counts.get(category);
+		if (count !== undefined && count > 0) out[category] = count;
+	}
+	return out;
+}
+
+const isAssistantError = (entry: { stopReason?: string; rawStopReason?: string; errorMessage?: string }): boolean =>
+	entry.stopReason?.toLowerCase() === "error" || entry.stopReason?.toLowerCase() === "aborted" || entry.rawStopReason?.toLowerCase() === "error" || entry.rawStopReason?.toLowerCase() === "aborted" || entry.errorMessage !== undefined;
+
+/**
+ * Summarizes one session's entries as failures: tool calls by `tool_result`
+ * (the tool name resolved from the entry, then the issuing assistant call by
+ * id, then `"unknown"`), assistant errors from an `error`/`aborted`
+ * stop/rawStop reason or an `errorMessage`. Examples carry only the
+ * (already sanitized, re-sanitized here) excerpt, never raw text.
+ */
+export function summarizeEntriesFailures(
+	entries: readonly TranscriptEntry[],
+	meta: { sessionId: string; sessionKind: "root" | "subagent"; agent: string; projectId?: string },
+): SessionFailureSummary {
+	const callNameById = new Map<string, string>();
+	const counts: CategoryCounts = new Map();
+	const toolMap = new Map<string, { calls: number; errors: number; byCategory: CategoryCounts }>();
+	let toolCalls = 0;
+	let toolErrors = 0;
+	let assistantErrors = 0;
+	const examples: FailureExample[] = [];
+	for (const entry of entries) {
+		if (entry.kind === "message" && entry.role === "assistant") {
+			for (const call of entry.toolCalls ?? []) callNameById.set(call.id, call.name);
+			if (!isAssistantError(entry)) continue;
+			assistantErrors++;
+			const category = classifyFailure({ stopReason: entry.stopReason, rawStopReason: entry.rawStopReason, errorText: entry.errorMessage });
+			bumpCounts(counts, category);
+			const excerpt = entry.errorMessage !== undefined ? sanitizeErrorText(entry.errorMessage) : undefined;
+			examples.push({ sessionId: meta.sessionId, sessionKind: meta.sessionKind, agent: meta.agent, category, ts: entry.ts, ...(excerpt !== undefined ? { excerpt } : {}) });
+		} else if (entry.kind === "tool_result") {
+			toolCalls++;
+			const tool = entry.toolName ?? (entry.toolCallId !== undefined ? callNameById.get(entry.toolCallId) : undefined) ?? "unknown";
+			let row = toolMap.get(tool);
+			if (row === undefined) {
+				row = { calls: 0, errors: 0, byCategory: new Map() };
+				toolMap.set(tool, row);
+			}
+			row.calls++;
+			if (!entry.isError) continue;
+			toolErrors++;
+			row.errors++;
+			const category = classifyFailure({ toolName: tool, errorText: entry.errorText });
+			bumpCounts(counts, category);
+			bumpCounts(row.byCategory, category);
+			const excerpt = entry.errorText !== undefined ? sanitizeErrorText(entry.errorText) : undefined;
+			examples.push({ sessionId: meta.sessionId, sessionKind: meta.sessionKind, agent: meta.agent, tool, category, ts: entry.ts, ...(excerpt !== undefined ? { excerpt } : {}) });
+		}
+	}
+	const tools: ToolFailureSummary[] = [...toolMap.entries()]
+		.map(([tool, row]) => ({ tool, calls: row.calls, errors: row.errors, byCategory: orderedByCategory(row.byCategory) }))
+		.sort((a, b) => b.errors - a.errors || b.calls - a.calls || a.tool.localeCompare(b.tool));
+	return {
+		sessionId: meta.sessionId,
+		sessionKind: meta.sessionKind,
+		agent: meta.agent,
+		...(meta.projectId !== undefined ? { projectId: meta.projectId } : {}),
+		toolCalls,
+		toolErrors,
+		assistantErrors,
+		byCategory: orderedByCategory(counts),
+		tools,
+		examples,
+	};
+}
+
+/** The root session summaries: `options.entries` grouped by session header id (fallback ts, else `"unknown"`), or task entries grouped by `task.sessionId ?? "unknown"`. */
+function rootFailureSummaries(tasks: readonly Task[], entries: readonly TranscriptEntry[] | undefined): SessionFailureSummary[] {
+	interface Group {
+		sessionId: string;
+		projectId?: string;
+		entries: TranscriptEntry[];
+	}
+	if (entries !== undefined) {
+		const groups = new Map<string, Group>();
+		let currentId = "unknown";
+		let currentProjectId: string | undefined;
+		for (const entry of entries) {
+			if (entry.kind === "session") {
+				currentId = entry.id ?? entry.ts;
+				currentProjectId = entry.cwd;
+			}
+			let group = groups.get(currentId);
+			if (group === undefined) {
+				group = { sessionId: currentId, ...(currentProjectId !== undefined ? { projectId: currentProjectId } : {}), entries: [] };
+				groups.set(currentId, group);
+			}
+			group.entries.push(entry);
+		}
+		return [...groups.values()].map((group) => summarizeEntriesFailures(group.entries, { sessionId: group.sessionId, sessionKind: "root", agent: "orchestrator", ...(group.projectId !== undefined ? { projectId: group.projectId } : {}) }));
+	}
+	const groups = new Map<string, Group>();
+	for (const task of tasks) {
+		const sessionId = task.sessionId ?? "unknown";
+		let group = groups.get(sessionId);
+		if (group === undefined) {
+			group = { sessionId, ...(task.projectId !== "" ? { projectId: task.projectId } : {}), entries: [] };
+			groups.set(sessionId, group);
+		}
+		if (group.projectId === undefined && task.projectId !== "") group.projectId = task.projectId;
+		group.entries.push(...task.entries);
+	}
+	return [...groups.values()].map((group) => summarizeEntriesFailures(group.entries, { sessionId: group.sessionId, sessionKind: "root", agent: "orchestrator", ...(group.projectId !== undefined ? { projectId: group.projectId } : {}) }));
+}
+
+/** The child failure summaries: each run in `runBy` once, runs without `failures` skipped. */
+function childFailureSummaries(runBy: Map<string, SubagentRun>): SessionFailureSummary[] {
+	const out: SessionFailureSummary[] = [];
+	for (const run of [...runBy.values()]) if (run.failures !== undefined) out.push(run.failures);
+	return out;
+}
+
+/** Merges root and child session summaries into the sample's {@link FailureMetrics}. */
+function failureMetricsOf(rootSummaries: readonly SessionFailureSummary[], childSummaries: readonly SessionFailureSummary[]): FailureMetrics {
+	const sum = (summaries: readonly SessionFailureSummary[], pick: (summary: SessionFailureSummary) => number): number => summaries.reduce((acc, summary) => acc + pick(summary), 0);
+	const totals: FailureTotals = {
+		rootToolCalls: sum(rootSummaries, (s) => s.toolCalls),
+		rootToolErrors: sum(rootSummaries, (s) => s.toolErrors),
+		childToolCalls: sum(childSummaries, (s) => s.toolCalls),
+		childToolErrors: sum(childSummaries, (s) => s.toolErrors),
+		rootAssistantErrors: sum(rootSummaries, (s) => s.assistantErrors),
+		childAssistantErrors: sum(childSummaries, (s) => s.assistantErrors),
+	};
+	interface ToolAcc {
+		tool: string;
+		calls: number;
+		errors: number;
+		rootErrors: number;
+		childErrors: number;
+		byCategory: CategoryCounts;
+		examples: FailureExample[];
+	}
+	const toolMap = new Map<string, ToolAcc>();
+	const toolAcc = (tool: string): ToolAcc => {
+		let acc = toolMap.get(tool);
+		if (acc === undefined) {
+			acc = { tool, calls: 0, errors: 0, rootErrors: 0, childErrors: 0, byCategory: new Map(), examples: [] };
+			toolMap.set(tool, acc);
+		}
+		return acc;
+	};
+	const addSummary = (summary: SessionFailureSummary, isRoot: boolean): void => {
+		for (const row of summary.tools) {
+			const acc = toolAcc(row.tool);
+			acc.calls += row.calls;
+			acc.errors += row.errors;
+			if (isRoot) acc.rootErrors += row.errors;
+			else acc.childErrors += row.errors;
+			mergeCountsInto(acc.byCategory, row.byCategory);
+		}
+		for (const example of summary.examples) if (example.tool !== undefined) toolAcc(example.tool).examples.push(example);
+	};
+	for (const summary of rootSummaries) addSummary(summary, true);
+	for (const summary of childSummaries) addSummary(summary, false);
+	const byTool: ToolFailureRow[] = [...toolMap.values()]
+		.map((acc) => ({ tool: acc.tool, calls: acc.calls, errors: acc.errors, errorRate: acc.calls > 0 ? acc.errors / acc.calls : 0, rootErrors: acc.rootErrors, childErrors: acc.childErrors, byCategory: orderedByCategory(acc.byCategory), examples: acc.examples.slice(0, FAILURE_EXAMPLES_PER_TOOL) }))
+		.sort((a, b) => b.errors - a.errors || b.calls - a.calls || a.tool.localeCompare(b.tool));
+	const agentMap = new Map<string, { sessions: number; toolCalls: number; toolErrors: number; assistantErrors: number; byCategory: CategoryCounts }>();
+	for (const summary of [...rootSummaries, ...childSummaries]) {
+		let row = agentMap.get(summary.agent);
+		if (row === undefined) {
+			row = { sessions: 0, toolCalls: 0, toolErrors: 0, assistantErrors: 0, byCategory: new Map() };
+			agentMap.set(summary.agent, row);
+		}
+		row.sessions++;
+		row.toolCalls += summary.toolCalls;
+		row.toolErrors += summary.toolErrors;
+		row.assistantErrors += summary.assistantErrors;
+		mergeCountsInto(row.byCategory, summary.byCategory);
+	}
+	const byAgent: AgentFailureRow[] = [...agentMap.entries()]
+		.map(([agent, row]) => ({ agent, sessions: row.sessions, toolCalls: row.toolCalls, toolErrors: row.toolErrors, assistantErrors: row.assistantErrors, byCategory: orderedByCategory(row.byCategory) }))
+		.sort((a, b) => b.toolErrors + b.assistantErrors - (a.toolErrors + a.assistantErrors) || b.toolErrors - a.toolErrors || a.agent.localeCompare(b.agent));
+	const bySession: SessionFailureRow[] = [...rootSummaries, ...childSummaries]
+		.filter((summary) => summary.toolErrors + summary.assistantErrors > 0)
+		.map((summary) => ({ sessionId: summary.sessionId, sessionKind: summary.sessionKind, agent: summary.agent, ...(summary.projectId !== undefined ? { projectId: summary.projectId } : {}), toolCalls: summary.toolCalls, toolErrors: summary.toolErrors, assistantErrors: summary.assistantErrors, byCategory: orderedByCategory(countsOf(summary.byCategory)) }));
+	const indexed = [...rootSummaries, ...childSummaries].flatMap((summary) => summary.examples).map((example, index) => ({ example, index, ts: Date.parse(example.ts) }));
+	const examples = indexed
+		.sort((a, b) => (Number.isFinite(a.ts) && Number.isFinite(b.ts) ? a.ts - b.ts || a.index - b.index : Number.isFinite(a.ts) ? -1 : Number.isFinite(b.ts) ? 1 : a.index - b.index))
+		.slice(0, FAILURE_EXAMPLES_MAX)
+		.map((entry) => entry.example);
+	return { totals, byTool, byAgent, bySession, examples };
+}
 export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: MetricsOptions = {}): Metrics {
 	const agentDirPath = options.agentDirPath ?? agentDir();
 	const runBy = new Map<string, SubagentRun>();
@@ -804,6 +1274,7 @@ export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: Metr
 		cacheReadShare: totals.cacheRead + totals.input > 0 ? totals.cacheRead / (totals.cacheRead + totals.input) : 0,
 		residualEntries: options.entries !== undefined ? options.entries.filter((entry) => !inTask.has(entry)) : [],
 		stopReasons: { messages: stopMessages, errorAborted: stopErrorAborted },
+		failures: failureMetricsOf(rootFailureSummaries(tasks, options.entries), childFailureSummaries(runBy)),
 	};
 }
 
@@ -827,6 +1298,19 @@ function taskMetricsOf(task: Task, runBy: Map<string, SubagentRun>, agentDirPath
 		const run = runBy.get(id);
 		return run?.cost !== undefined ? addCost(acc, costTotalsOf(run.cost)) : acc;
 	}, emptyCost());
+	const rootSummary = summarizeEntriesFailures(task.entries, { sessionId: task.sessionId ?? "unknown", sessionKind: "root", agent: "orchestrator", ...(task.projectId !== "" ? { projectId: task.projectId } : {}) });
+	const failuresByCategory = countsOf(rootSummary.byCategory);
+	let childToolCalls = 0;
+	let childToolErrors = 0;
+	let childAssistantErrors = 0;
+	for (const id of childRunIds) {
+		const childFailures = runBy.get(id)?.failures;
+		if (childFailures === undefined) continue;
+		childToolCalls += childFailures.toolCalls;
+		childToolErrors += childFailures.toolErrors;
+		childAssistantErrors += childFailures.assistantErrors;
+		mergeCountsInto(failuresByCategory, childFailures.byCategory);
+	}
 	const duration = task.endTs - task.startTs;
 	return {
 		taskId: task.id,
@@ -841,6 +1325,7 @@ function taskMetricsOf(task: Task, runBy: Map<string, SubagentRun>, agentDirPath
 		compactions,
 		cost,
 		childCost,
+		failures: { toolCalls: rootSummary.toolCalls, toolErrors: rootSummary.toolErrors, assistantErrors: rootSummary.assistantErrors, childToolCalls, childToolErrors, childAssistantErrors, byCategory: orderedByCategory(failuresByCategory) },
 	};
 }
 

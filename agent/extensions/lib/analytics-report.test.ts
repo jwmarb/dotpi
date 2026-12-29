@@ -14,8 +14,27 @@
  */
 import { describe, expect, test } from "bun:test";
 
-import type { Metrics, Opportunity, OpportunityDiff } from "./analytics.js";
+import type { FailureMetrics, Metrics, Opportunity, OpportunityDiff } from "./analytics.js";
 import { renderReport } from "./analytics-report.js";
+
+/** Zero-failure values for the hand-built fixtures (the engine's zero rollup). */
+const zeroTaskFailures = {
+	toolCalls: 0,
+	toolErrors: 0,
+	assistantErrors: 0,
+	childToolCalls: 0,
+	childToolErrors: 0,
+	childAssistantErrors: 0,
+	byCategory: {},
+};
+
+const zeroFailures: FailureMetrics = {
+	totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 },
+	byTool: [],
+	byAgent: [],
+	bySession: [],
+	examples: [],
+};
 
 /** The renderer's fixture: the engine's 2-task, 1-child sample, hand-built. */
 const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: OpportunityDiff } => {
@@ -40,6 +59,7 @@ const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: Oppo
 				compactions: 0,
 				cost: { input: 11, output: 5.5, cacheRead: 0, cacheWrite: 0, total: 16.5 },
 				childCost: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, total: 6 },
+				failures: zeroTaskFailures,
 			},
 			{
 				taskId: "s1/1764554412000",
@@ -54,6 +74,7 @@ const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: Oppo
 				compactions: 0,
 				cost: { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, total: 3 },
 				childCost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				failures: zeroTaskFailures,
 			},
 		],
 		modelRows: [
@@ -65,6 +86,7 @@ const fixture = (): { metrics: Metrics; opportunities: Opportunity[]; diff: Oppo
 		cacheReadShare: 0,
 		residualEntries: [],
 		stopReasons: { messages: 0, errorAborted: 0 },
+		failures: zeroFailures,
 	};
 	return { metrics, opportunities: [open, fresh], diff: { open: [open], closed: [closed], fresh: [fresh] } };
 };
@@ -114,6 +136,7 @@ describe("renderReport", () => {
 			cacheReadShare: 0,
 			residualEntries: [],
 			stopReasons: { messages: 0, errorAborted: 0 },
+		failures: zeroFailures,
 		};
 		const html = renderReport(empty, [], { open: [], closed: [], fresh: [] });
 
@@ -222,6 +245,79 @@ describe("renderReport", () => {
 		const html = renderReport(metrics, opportunities, diff);
 		expect(html).toContain("litellm.lan ×1 (self-hosted, co-resides with the agent), genai ×1 (queues behind its gateway)");
 		expect(html).not.toMatch(/no host/);
+	});
+
+	test("a zero-failure sample renders the Failures & errors heading and a no-failures sentence, between Cost and Opportunities", () => {
+		const { metrics, opportunities, diff } = fixture();
+		const html = renderReport(metrics, opportunities, diff);
+		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		expect(section).toContain("<h2>Failures &amp; errors</h2>");
+		expect(section).toContain("No failures");
+		expect(html.indexOf("<h2>Cost</h2>")).toBeLessThan(html.indexOf("<h2>Failures &amp; errors</h2>"));
+		expect(html.indexOf("<h2>Failures &amp; errors</h2>")).toBeLessThan(html.indexOf("<h2>Opportunities</h2>"));
+	});
+
+	test("the failures section renders totals, error-only capped tables, and examples, escaping hostile text and invalid timestamps", () => {
+		const { metrics, opportunities, diff } = fixture();
+		metrics.failures = {
+			totals: { rootToolCalls: 12, rootToolErrors: 3, childToolCalls: 8, childToolErrors: 2, rootAssistantErrors: 1, childAssistantErrors: 1 },
+			byTool: [
+				{ tool: "clean-tool", calls: 5, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
+				...Array.from({ length: 12 }, (_, i) => ({ tool: `tool-${i}`, calls: 10 + i, errors: i + 1, errorRate: (i + 1) / (10 + i), rootErrors: i + 1, childErrors: 0, byCategory: { other: i + 1 }, examples: [] as never[] })),
+			],
+			byAgent: [
+				{ agent: "clean-agent", sessions: 1, toolCalls: 5, toolErrors: 0, assistantErrors: 0, byCategory: {} },
+				...Array.from({ length: 22 }, (_, i) => ({ agent: `agent-${i}`, sessions: 1, toolCalls: 5, toolErrors: 1, assistantErrors: 0, byCategory: { other: 1 } })),
+			],
+			bySession: [
+				{ sessionId: "clean-session", sessionKind: "root" as const, agent: "orchestrator", toolCalls: 5, toolErrors: 0, assistantErrors: 0, byCategory: {} },
+				...Array.from({ length: 22 }, (_, i) => ({ sessionId: `sess-${i}`, sessionKind: (i % 2 === 0 ? "root" : "subagent") as "root" | "subagent", agent: "worker", toolCalls: 5, toolErrors: 1, assistantErrors: 0, byCategory: { other: 1 } })),
+			],
+			examples: [
+				{ sessionId: "s<1>", sessionKind: "root" as const, agent: "agent<evil>&", tool: "bash<script>", category: "other" as const, ts: "2026-12-01T00:00:01.000Z", excerpt: '<script>alert("x")</script> & boom' },
+				{ sessionId: "s2", sessionKind: "subagent" as const, agent: "worker", tool: "read", category: "not_found" as const, ts: "not-a-date<script>", excerpt: "missing <file>" },
+				...Array.from({ length: 10 }, (_, i) => ({ sessionId: `s${i + 2}`, sessionKind: "root" as const, agent: "orchestrator", tool: "read", category: "other" as const, ts: "2026-12-01T00:00:02.000Z", excerpt: `boom ${i + 2}` })),
+			],
+		};
+		let html = "";
+		expect(() => { html = renderReport(metrics, opportunities, diff); }).not.toThrow();
+		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		expect(section).toContain("Root tool calls: 12");
+		expect(section).toContain("Root tool errors: 3");
+		expect(section).toContain("Child tool calls: 8");
+		expect(section).toContain("Child tool errors: 2");
+		expect(section).toContain("Root assistant errors: 1");
+		expect(section).toContain("Child assistant errors: 1");
+		// Error-only, top-10 by tool.
+		expect(section).not.toContain("clean-tool");
+		expect(section).toContain("tool-0");
+		expect(section).toContain("tool-9");
+		expect(section).not.toContain("tool-10");
+		expect(section).not.toContain("tool-11");
+		expect(section).toContain("\u2026and 2 more tools with errors.");
+		// Error-only, capped at 20 by agent and by session.
+		expect(section).not.toContain("clean-agent");
+		expect(section).toContain("agent-19");
+		expect(section).not.toContain("agent-20");
+		expect(section).not.toContain("agent-21");
+		expect(section).toContain("\u2026and 2 more agents with errors.");
+		expect(section).not.toContain("clean-session");
+		expect(section).toContain("sess-19");
+		expect(section).not.toContain("sess-20");
+		expect(section).not.toContain("sess-21");
+		expect(section).toContain("\u2026and 2 more sessions with failures.");
+		// Up to 10 examples; valid timestamps as ISO dates, invalid ones escaped raw.
+		expect(section).toContain("boom 9");
+		expect(section).not.toContain("boom 10");
+		expect(section).not.toContain("boom 11");
+		expect(section).toContain("2026-12-01");
+		expect(section).toContain("not-a-date&lt;script&gt;");
+		// Hostile text is escaped everywhere; no script is emitted.
+		expect(section).toContain("bash&lt;script&gt;");
+		expect(section).toContain("agent&lt;evil&gt;&amp;");
+		expect(section).toContain("s&lt;1&gt;");
+		expect(section).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; boom");
+		expect(html).not.toContain("<script");
 	});
 
 });
