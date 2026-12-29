@@ -86,6 +86,10 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
   const pausedRuns = new Set<string>();
   /** Run ids with an active `run-hold.json` entry (foreign `done` verdict input). */
   const heldRuns = new Set<string>();
+  /** Running run ids held for plan review (briefing-tail input). */
+  const planReviewHeld = new Set<string>();
+  /** How many times the hold predicate was asked about each run id. */
+  const planReviewHeldChecks = new Map<string, number>();
   const sweeps: string[][] = [];
   const sweepOpts: { exclude?: ReadonlySet<string>; sidecarOnly?: boolean }[] = [];
   let now = NOW;
@@ -217,6 +221,10 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     hasPendingSpawns: (r) => pendingSpawns.has(r.runId),
     isEnforcementPaused: (r) => pausedRuns.has(r.runId),
     isHeld: (r) => heldRuns.has(r.runId),
+    isPlanReviewHeld: (r) => {
+      planReviewHeldChecks.set(r.runId, (planReviewHeldChecks.get(r.runId) ?? 0) + 1);
+      return planReviewHeld.has(r.runId);
+    },
     inferredFromClause: (from) =>
       from === "sidecar"
         ? "the .exit sidecar is on disk, not settled by this pane"
@@ -238,6 +246,8 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     pendingSpawns,
     pausedRuns,
     heldRuns,
+    planReviewHeld,
+    planReviewHeldChecks,
     extractThrows,
     sweeps,
     sweepOpts,
@@ -300,6 +310,32 @@ describe("release ledger: coalescing", () => {
     expect(text).toContain("Still running: sub-0a03 (worker).");
     // The batch was consumed: a second flush says nothing.
     expect(await w.ledger.flush(d2! + 10_000)).toBeUndefined();
+  });
+  test("a plan-review-held run is reported as waiting for feedback, not still running", async () => {
+    const w = world([
+      rec({ runId: "sub-0a01", status: "done" }),
+      rec({ runId: "sub-0a02" }),
+      rec({ runId: "sub-0b11", agent: "planner" }),
+    ]);
+    w.planReviewHeld.add("sub-0b11");
+    w.results.set("sub-0a01", answer("A"));
+    const text = await w.deliver(done("sub-0a01"));
+    expect(text).toContain("Still running: sub-0a02 (worker).");
+    expect(text).toContain("Waiting for plan-review feedback: sub-0b11 (planner).");
+    expect(text).not.toContain("Still running: sub-0a02 (worker), sub-0b11 (planner)");
+  });
+
+  test("the plan-review tail evaluates the hold predicate once per record", async () => {
+    const w = world([
+      rec({ runId: "sub-0a01", status: "done" }),
+      rec({ runId: "sub-0b11", agent: "planner" }),
+    ]);
+    w.planReviewHeld.add("sub-0b11");
+    w.results.set("sub-0a01", answer("A"));
+    const text = await w.deliver(done("sub-0a01"));
+    expect(w.planReviewHeldChecks.get("sub-0b11")).toBe(1);
+    expect(text).toContain("Waiting for plan-review feedback: sub-0b11 (planner).");
+    expect(text).not.toContain("themselves");
   });
 
   test("a sole done notice flushes immediately when no other owned run is running", async () => {

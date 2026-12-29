@@ -1648,6 +1648,7 @@ export default function (pi: ExtensionAPI): void {
     hasPendingSpawns: (rec) => pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0,
     isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
     isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
+    isPlanReviewHeld: (rec) => activeRunHolds(readRunHold(dirFor(rec.runId)), Date.now()).some((h) => h.kind === "plan-review"),
     inferredFromClause: evidence.inferredFromClause,
     renderer: briefing,
   });

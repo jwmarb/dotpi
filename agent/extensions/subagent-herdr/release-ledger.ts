@@ -498,6 +498,8 @@ export interface ReleaseLedgerDeps {
   hasPendingSpawns(rec: RunRecord): boolean;
   isEnforcementPaused(rec: RunRecord): boolean;
   isHeld(rec: RunRecord): boolean;
+  /** Whether a running record is held for plan review. Optional: absent means none are held. */
+  isPlanReviewHeld?: (rec: RunRecord) => boolean;
   /** The display clause naming the evidence a completed verdict rested on. */
   inferredFromClause(from: "sidecar" | "answer"): string;
   /** This process's herdr pane; `undefined` owns nothing. */
@@ -1005,13 +1007,26 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
 
     // Ownership bounds the tail: a foreign session's running children are not
     // this orchestrator's to report on.
-    const stillRunning = deps.records().filter((r) => r.status === "running" && isOwned(r));
-    const tail =
+    const running = deps.records().filter((r) => r.status === "running" && isOwned(r));
+    const stillRunning: RunRecord[] = [];
+    const waitingForPlanReview: RunRecord[] = [];
+    for (const r of running) {
+      if (deps.isPlanReviewHeld?.(r) === true) waitingForPlanReview.push(r);
+      else stillRunning.push(r);
+    }
+    const stillRunningTail =
       stillRunning.length > 0
         ? `\n\nStill running: ${stillRunning
             .map((r) => `${r.runId} (${r.agent})`)
             .join(", ")}. Do not wait or poll for them — carry on with what you can do now, then end your turn; they will wake you the same way.`
-        : "\n\nNo subagent tasks are still running.";
+        : "";
+    const planReviewTail =
+      waitingForPlanReview.length > 0
+        ? `\n\nWaiting for plan-review feedback: ${waitingForPlanReview
+            .map((r) => `${r.runId} (${r.agent})`)
+            .join(", ")}.`
+        : "";
+    const tail = stillRunningTail + planReviewTail || "\n\nNo subagent tasks are still running.";
     const text = blocks.length > 0 ? `${BRIEFING_PREFIX}\n\n${blocks.join("\n\n")}${tail}` : "";
     return { text, briefedRunIds: composedBriefed, degradedRunIds: degraded };
   };
