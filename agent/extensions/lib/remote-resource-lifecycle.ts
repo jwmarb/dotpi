@@ -234,7 +234,7 @@ export function createRemoteSnapshotLifecycle(
 		reason: string,
 		target: RemoteSnapshotTarget | undefined,
 	): RemoteResourceSnapshot => {
-		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, target?.host);
+		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, target?.host ?? (effects.remoteEnvHost() || undefined));
 		return current;
 	};
 
@@ -257,6 +257,16 @@ export function createRemoteSnapshotLifecycle(
 		storeErrorSnapshot(reason, lastTarget ?? parseRemoteResourceSnapshotTarget(current));
 	};
 
+	// `refresh` must fail closed even when an injected effect throws while
+	// invalidating (e.g. `remoteEnvHost` throwing again via `storeErrorSnapshot`).
+	const safeLifecycleInvalidate = (reason: string): void => {
+		try {
+			invalidate(reason);
+		} catch {
+			// Invalidation failure must not mask the fail-closed error snapshot.
+		}
+	};
+
 	const currentCwd = (): string | undefined => {
 		if (!liveTarget) return undefined;
 		const envHost = effects.remoteEnvHost();
@@ -276,21 +286,23 @@ export function createRemoteSnapshotLifecycle(
 		input: RemoteResourcePrepareInput,
 	): Promise<RemoteResourceSnapshot | undefined> => {
 		if (!effects.isRemoteMode() && !input.target) return undefined;
-		const expectedHost = input.target?.host ?? effects.remoteEnvHost() ?? "";
-		const expectedCwd = input.target?.cwd ?? currentCwd();
+		let expectedHost = "";
+		let expectedCwd: string | undefined;
 		let snapshot: RemoteResourceSnapshot;
 		try {
+			expectedHost = input.target?.host ?? effects.remoteEnvHost() ?? "";
+			expectedCwd = input.target?.cwd ?? currentCwd();
 			snapshot = await prepareRaw(input);
 			if (!isValidRemoteResourceSnapshot(snapshot)) {
 				throw new Error("invalid remote resource snapshot");
 			}
 		} catch (error) {
 			const message = errorMessage(error);
-			invalidate(message);
+			safeLifecycleInvalidate(message);
 			return createRemoteResourceErrorSnapshot(expectedCwd ?? "", message, expectedHost);
 		}
 		if (!snapshot.error && isStaleRemoteResourceSnapshot(snapshot, expectedHost, expectedCwd)) {
-			invalidate("stale remote resource snapshot");
+			safeLifecycleInvalidate("stale remote resource snapshot");
 			return createRemoteResourceErrorSnapshot(
 				expectedCwd ?? snapshot.cwd,
 				"stale remote resource snapshot",

@@ -256,6 +256,62 @@ test("reset clears current, lastTarget, and liveTarget", () => {
 	expect(lifecycle.getLiveTarget()).toBeUndefined();
 });
 
+test("prepareRaw pre-resolution error uses effects.remoteEnvHost, not process.env", async () => {
+	const previous = process.env.PI_REMOTE_ENV;
+	process.env.PI_REMOTE_ENV = "envhost";
+	try {
+		const lifecycle = createRemoteSnapshotLifecycle(
+			fakeEffects({
+				remoteEnvHost: () => "effecthost",
+				discover: async () => { throw new Error("host lookup boom"); },
+			}),
+		);
+		const snapshot = await lifecycle.prepareRaw({ reason: "startup", ...callbacks });
+		expect(snapshot.error).toBe("host lookup boom");
+		expect(snapshot.cwd).toBe("");
+		expect(snapshot.key).toBe("remote\u0000effecthost\u0000");
+	} finally {
+		if (previous === undefined) delete process.env.PI_REMOTE_ENV;
+		else process.env.PI_REMOTE_ENV = previous;
+	}
+});
+
+test("refresh fail-closes when effects.remoteEnvHost throws", async () => {
+	const lifecycle = createRemoteSnapshotLifecycle(
+		fakeEffects({
+			remoteEnvHost: () => { throw new Error("env host boom"); },
+			discover: async () => snapshotFor("devhost", "/srv/a"),
+		}),
+	);
+	const refreshed = await lifecycle.refresh({ reason: "reload", ...callbacks });
+	expect(refreshed?.error).toBe("env host boom");
+	expect(refreshed?.cwd).toBe("");
+	expect(refreshed?.skills).toEqual([]);
+});
+
+test("currentCwd follows liveTarget when remoteEnvHost is undefined or local", () => {
+	for (const envHost of [undefined, "local"]) {
+		const lifecycle = createRemoteSnapshotLifecycle(fakeEffects({ remoteEnvHost: () => envHost }));
+		lifecycle.setLiveTarget({ host: "devhost", cwd: "/srv/a" });
+		expect(lifecycle.currentCwd()).toBe("/srv/a");
+	}
+});
+
+test("refreshProviderSnapshot fail-closes on a stale provider snapshot", async () => {
+	const invalidations: string[] = [];
+	const provider = fakeProvider({
+		prepare: async () => snapshotFor("otherhost", "/srv/a"),
+		invalidate: (reason) => { invalidations.push(reason); },
+	});
+	const input: RemoteResourcePrepareInput = { reason: "reload", ...callbacks, target: { host: "devhost", cwd: "/srv/a" } };
+	const refreshed = await refreshProviderSnapshot(provider, input, refreshEnv);
+	expect(refreshed?.error).toBe("stale remote resource snapshot");
+	expect(refreshed?.cwd).toBe("/srv/a");
+	expect(refreshed?.key).toBe("remote\u0000devhost\u0000/srv/a");
+	expect(refreshed?.skills).toEqual([]);
+	expect(invalidations).toEqual(["stale remote resource snapshot"]);
+});
+
 describe("snapshot helpers", () => {
 	test("createRemoteResourceErrorSnapshot defaults the host from PI_REMOTE_ENV", () => {
 		const previous = process.env.PI_REMOTE_ENV;

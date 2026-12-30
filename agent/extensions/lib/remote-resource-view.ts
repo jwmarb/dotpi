@@ -163,15 +163,15 @@ export function commitRemoteResourceSnapshot(snapshot: RemoteResourceSnapshot): 
 }
 
 export function invalidateRemoteResourceSnapshot(reason: string): void {
-	const lifecycle = getRemoteResourceLifecycle();
-	if (lifecycle) {
-		lifecycle.invalidate(reason);
-		return;
-	}
 	try {
+		const lifecycle = getRemoteResourceLifecycle();
+		if (lifecycle) {
+			lifecycle.invalidate(reason);
+			return;
+		}
 		getRemoteResourceProvider()?.invalidate(reason);
 	} catch {
-		// A throwing provider must not escape invalidation: callers fail closed on the error snapshot instead.
+		// A throwing lifecycle or provider must not escape invalidation: callers fail closed on the error snapshot instead.
 	}
 }
 

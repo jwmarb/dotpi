@@ -190,11 +190,13 @@ describe("lib lifecycle binding", () => {
 	test("lib lifecycle binding is unbound by a K or S raw provider registration", async () => {
 		clearAllRegistries();
 		const lifecycleCalls: string[] = [];
+		const boundSnapshot = makeSnapshot("/srv/bound", "devhost");
+		const refreshedSnapshot = makeSnapshot("/srv/refreshed", "devhost");
 		const lifecycle = {
-			current: () => undefined,
+			current: () => boundSnapshot,
 			commit: (snapshot: unknown) => { lifecycleCalls.push(`commit:${(snapshot as { cwd: string }).cwd}`); },
 			invalidate: (reason: string) => { lifecycleCalls.push(`invalidate:${reason}`); },
-			isValid: () => false,
+			isValid: () => true,
 			currentCwd: () => undefined,
 			observeLiveCwd: () => {},
 			getLastTarget: () => undefined,
@@ -203,12 +205,26 @@ describe("lib lifecycle binding", () => {
 			setLiveTarget: () => {},
 			skillContent: () => undefined,
 			reset: () => {},
-			refresh: async () => undefined,
+			refresh: async (input: { reason: string }) => { lifecycleCalls.push(`refresh:${input.reason}`); return refreshedSnapshot; },
 			prepareRaw: async () => { throw new Error("unused"); },
 		} as unknown as AnyModule;
 		const boundProvider = makeFakeProvider();
 		libBridge.registerRemoteResourceLifecycle(boundProvider, lifecycle);
 		expect(libBridge.getRemoteResourceLifecycle()).toBe(lifecycle);
+
+		// While bound, every accessor delegates to the lifecycle, not the raw provider.
+		expect(libBridge.getRemoteResourceSnapshot()).toBe(boundSnapshot);
+		expect(libBridge.currentRemoteResourceSnapshotIsValid()).toBe(true);
+		libBridge.commitRemoteResourceSnapshot(makeSnapshot("/srv/commit", "devhost"));
+		libBridge.invalidateRemoteResourceSnapshot("bound invalidate");
+		await expect(
+			libBridge.refreshRemoteResourceSnapshot({
+				reason: "reload",
+				...dummyCallbacks,
+				target: { host: "devhost", cwd: "/srv/a" },
+			}),
+		).resolves.toBe(refreshedSnapshot);
+		expect(lifecycleCalls).toEqual(["commit:/srv/commit", "invalidate:bound invalidate", "refresh:reload"]);
 
 		const rawProvider = makeFakeProvider();
 		kBridge.registerRemoteResourceProvider(rawProvider);
@@ -216,7 +232,7 @@ describe("lib lifecycle binding", () => {
 		expect(libBridge.getRemoteResourceLifecycle()).toBeUndefined();
 		libBridge.invalidateRemoteResourceSnapshot("raw only");
 		expect(rawProvider.calls.invalidate).toEqual(["raw only"]);
-		expect(lifecycleCalls).toEqual([]);
+		expect(lifecycleCalls).toEqual(["commit:/srv/commit", "invalidate:bound invalidate", "refresh:reload"]);
 
 		sBridge.clearRemoteResourceProvider();
 		expect(libBridge.getRemoteResourceLifecycle()).toBeUndefined();
