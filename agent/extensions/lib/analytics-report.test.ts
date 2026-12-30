@@ -30,6 +30,7 @@ const zeroTaskFailures = {
 
 const zeroFailures: FailureMetrics = {
 	totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 },
+	byCategory: {},
 	byTool: [],
 	byAgent: [],
 	bySession: [],

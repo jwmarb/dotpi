@@ -1444,7 +1444,7 @@ describe("computeMetrics", () => {
 			cacheReadShare: 0,
 			residualEntries: [],
 			stopReasons: { messages: 0, errorAborted: 0 },
-			failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byTool: [], byAgent: [], bySession: [], examples: [] },
+			failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byCategory: {}, byTool: [], byAgent: [], bySession: [], examples: [] },
 		});
 		expect(opportunities(metrics)).toEqual([]);
 		// With the transcript given, every entry is residual when nothing is in a task.
@@ -1608,6 +1608,9 @@ describe("computeMetrics failure rollups", () => {
 			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", projectId: "/home/joseph/market", toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
 		]);
 		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5)]);
+		expect(metrics.failures.byCategory).toEqual({
+			not_found: 1, command_exit: 1, model_error: 1,
+		});
 		expect(metrics.perTask[0]!.failures).toEqual({ toolCalls: 2, toolErrors: 2, assistantErrors: 1, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } });
 		expect(metrics.perTask[1]!.failures).toEqual({ toolCalls: 0, toolErrors: 0, assistantErrors: 0, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: {} });
 	});
@@ -1620,6 +1623,7 @@ describe("computeMetrics failure rollups", () => {
 		expect(metrics.failures.byAgent).toEqual([{ agent: "orchestrator", sessions: 1, toolCalls: 1, toolErrors: 0, assistantErrors: 0, byCategory: {} }]);
 		expect(metrics.failures.bySession).toEqual([]);
 		expect(metrics.failures.examples).toEqual([]);
+		expect(metrics.failures.byCategory).toEqual({});
 	});
 
 	test("child failures count once globally and merge into byTool and byAgent", () => {
@@ -1639,6 +1643,10 @@ describe("computeMetrics failure rollups", () => {
 			{ agent: "worker", sessions: 1, toolCalls: 3, toolErrors: 2, assistantErrors: 1, byCategory: { permission: 1, validation: 1, model_error: 1 } },
 		]);
 		expect(metrics.failures.bySession.map((row) => row.sessionId)).toEqual(["s1", "child-s1"]);
+		expect(metrics.failures.byCategory).toEqual({
+			permission: 1, not_found: 1, validation: 1,
+			command_exit: 1, model_error: 2,
+		});
 		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5), T(6), T(7), T(8)]);
 		// The run is not dispatched by any task, so no per-task row merges it.
 		expect(metrics.perTask[0]!.failures.childToolCalls).toBe(0);
@@ -1888,7 +1896,7 @@ describe("/analytics", () => {
 		cacheReadShare: 0,
 		residualEntries: [],
 	stopReasons: { messages: 0, errorAborted: 0 },
-	failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byTool: [], byAgent: [], bySession: [], examples: [] },
+	failures: { totals: { rootToolCalls: 0, rootToolErrors: 0, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 }, byCategory: {}, byTool: [], byAgent: [], bySession: [], examples: [] },
 	};
 
 	/** The handler body's seams: the captured notifies and driver options, the fake ctx, and the fake run — the driver, not the corpus, is what the test reads. */
@@ -1948,6 +1956,7 @@ describe("/analytics", () => {
 			...fakeSummaryMetrics,
 			failures: {
 				totals: { rootToolCalls: 10, rootToolErrors: 2, childToolCalls: 6, childToolErrors: 1, rootAssistantErrors: 1, childAssistantErrors: 2 },
+				byCategory: {},
 				byTool: [
 					{ tool: "clean", calls: 4, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
 					{ tool: "bash", calls: 5, errors: 2, errorRate: 0.4, rootErrors: 2, childErrors: 0, byCategory: { other: 2 }, examples: [] },

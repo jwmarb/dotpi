@@ -862,6 +862,7 @@ export interface SessionFailureRow {
 /** The sample's failure rollup: totals, per-tool/per-agent/per-session rows, and capped examples. */
 export interface FailureMetrics {
 	totals: FailureTotals;
+	byCategory: Partial<Record<FailureCategory, number>>;
 	byTool: ToolFailureRow[];
 	byAgent: AgentFailureRow[];
 	bySession: SessionFailureRow[];
@@ -1139,6 +1140,8 @@ function failureMetricsOf(rootSummaries: readonly SessionFailureSummary[], child
 		rootAssistantErrors: sum(rootSummaries, (s) => s.assistantErrors),
 		childAssistantErrors: sum(childSummaries, (s) => s.assistantErrors),
 	};
+	const allByCategory: CategoryCounts = new Map();
+	for (const summary of [...rootSummaries, ...childSummaries]) mergeCountsInto(allByCategory, summary.byCategory);
 	interface ToolAcc {
 		tool: string;
 		calls: number;
@@ -1197,7 +1200,7 @@ function failureMetricsOf(rootSummaries: readonly SessionFailureSummary[], child
 		.sort((a, b) => (Number.isFinite(a.ts) && Number.isFinite(b.ts) ? a.ts - b.ts || a.index - b.index : Number.isFinite(a.ts) ? -1 : Number.isFinite(b.ts) ? 1 : a.index - b.index))
 		.slice(0, FAILURE_EXAMPLES_MAX)
 		.map((entry) => entry.example);
-	return { totals, byTool, byAgent, bySession, examples };
+	return { totals, byCategory: orderedByCategory(allByCategory), byTool, byAgent, bySession, examples };
 }
 export function computeMetrics(tasks: Task[], runs: SubagentRun[], options: MetricsOptions = {}): Metrics {
 	const agentDirPath = options.agentDirPath ?? agentDir();
