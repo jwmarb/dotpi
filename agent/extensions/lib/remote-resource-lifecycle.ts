@@ -230,11 +230,20 @@ export function createRemoteSnapshotLifecycle(
 	let lastTarget: RemoteSnapshotTarget | undefined;
 	let liveTarget: RemoteSnapshotTarget | undefined;
 
+	const errorSnapshotHost = (target: RemoteSnapshotTarget | undefined): string => {
+		if (target) return target.host;
+		try {
+			return effects.remoteEnvHost() || "";
+		} catch {
+			return "";
+		}
+	};
+
 	const storeErrorSnapshot = (
 		reason: string,
 		target: RemoteSnapshotTarget | undefined,
 	): RemoteResourceSnapshot => {
-		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, target?.host ?? (effects.remoteEnvHost() || undefined));
+		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, errorSnapshotHost(target));
 		return current;
 	};
 

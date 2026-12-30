@@ -276,6 +276,40 @@ test("prepareRaw pre-resolution error uses effects.remoteEnvHost, not process.en
 	}
 });
 
+test("prepareRaw pre-resolution error does not fall back to process.env when effect host is undefined", async () => {
+	const previous = process.env.PI_REMOTE_ENV;
+	process.env.PI_REMOTE_ENV = "envhost";
+	try {
+		const lifecycle = createRemoteSnapshotLifecycle(
+			fakeEffects({
+				remoteEnvHost: () => undefined,
+				discover: async () => { throw new Error("host lookup boom"); },
+			}),
+		);
+		const snapshot = await lifecycle.prepareRaw({ reason: "startup", ...callbacks });
+		expect(snapshot.error).toBe("host lookup boom");
+		expect(snapshot.cwd).toBe("");
+		expect(snapshot.key).toBe("remote\u0000\u0000");
+	} finally {
+		if (previous === undefined) delete process.env.PI_REMOTE_ENV;
+		else process.env.PI_REMOTE_ENV = previous;
+	}
+});
+
+test("prepareRaw fail-closes when discover and remoteEnvHost both throw", async () => {
+	const lifecycle = createRemoteSnapshotLifecycle(
+		fakeEffects({
+			remoteEnvHost: () => { throw new Error("env host boom"); },
+			discover: async () => { throw new Error("discover boom"); },
+		}),
+	);
+	const snapshot = await lifecycle.prepareRaw({ reason: "startup", ...callbacks });
+	expect(snapshot.error).toBe("discover boom");
+	expect(snapshot.cwd).toBe("");
+	expect(snapshot.key).toBe("remote\u0000\u0000");
+	expect(lifecycle.current()).toBe(snapshot);
+});
+
 test("refresh fail-closes when effects.remoteEnvHost throws", async () => {
 	const lifecycle = createRemoteSnapshotLifecycle(
 		fakeEffects({
