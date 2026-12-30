@@ -2129,3 +2129,83 @@ export function describeUpstreamHop(from: ChainEntry | undefined, to: ChainEntry
 export function describeUpstreamExhausted(cycles: number): string {
 	return `model-fallback: gateway-upstream failures exhausted the chain after ${spellNumber(cycles)} cycle(s); stopping.`;
 }
+
+
+/** Conservative reviewer-fit margin, approved with the byte estimator. */
+export const REVIEWER_CONTEXT_FIT_SAFETY_MARGIN = 4096;
+
+/**
+ * Estimate a reviewer request as one token per UTF-8 byte of its canonical
+ * request JSON. Serialization failure is terminal: an estimate is never
+ * guessed from a partial or cyclic request.
+ */
+export function estimateReviewerRequestTokens(input: {
+	systemPrompt: string;
+	messages: unknown;
+	tools: unknown;
+}): number {
+	if (typeof input.systemPrompt !== "string") throw new TypeError("reviewer system prompt must be a string");
+	let canonical: string | undefined;
+	try {
+		canonical = JSON.stringify({
+			systemPrompt: input.systemPrompt,
+			messages: input.messages,
+			tools: input.tools,
+		});
+	} catch (error) {
+		throw new Error("model-fallback: reviewer request could not be estimated", { cause: error });
+	}
+	if (typeof canonical !== "string") {
+		throw new Error("model-fallback: reviewer request could not be estimated");
+	}
+	return Buffer.byteLength(canonical, "utf8");
+}
+
+/**
+ * Walk forward from `startIndex` and return the first usable entry whose
+ * physical context window verifies the complete request plus the margin.
+ * Unknown windows and unusable entries are skipped; no verified fit returns
+ * `undefined` rather than treating an unknown window as unlimited capacity.
+ */
+export function firstFittingIndex(input: {
+	startIndex: number;
+	chainLength: number;
+	isUsable: (index: number) => boolean;
+	contextWindowOf: (index: number) => number | undefined;
+	estimatedTokens: number;
+	safetyMargin: number;
+}): number | undefined {
+	if (!Number.isInteger(input.chainLength) || input.chainLength < 1) {
+		throw new TypeError("firstFittingIndex needs a positive chain length");
+	}
+	if (!Number.isInteger(input.startIndex)) throw new TypeError("startIndex must be an integer");
+	if (!Number.isFinite(input.estimatedTokens) || input.estimatedTokens < 0) {
+		throw new TypeError("estimatedTokens must be a non-negative number");
+	}
+	if (!Number.isFinite(input.safetyMargin) || input.safetyMargin < 0) {
+		throw new TypeError("safetyMargin must be a non-negative number");
+	}
+	const n = input.chainLength;
+	const start = ((input.startIndex % n) + n) % n;
+	for (let offset = 0; offset < n; offset++) {
+		const index = (start + offset) % n;
+		if (!input.isUsable(index)) continue;
+		const contextWindow = input.contextWindowOf(index);
+		if (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) || contextWindow <= 0) continue;
+		if (contextWindow >= input.estimatedTokens + input.safetyMargin) return index;
+	}
+	return undefined;
+}
+
+/** Terminal, non-retryable error when no chain entry can verifiably fit. */
+export function describeReviewerContextFitExhausted(
+	chain: readonly ChainEntry[],
+	estimatedTokens: number,
+): string {
+	const listed = chain.map((entry) => `  - ${sanitizeModelRef(formatEntry(entry))}`).join("\n");
+	return (
+		`model-fallback: reviewer context fit exhausted; no model can fit the complete request ` +
+		`(${spellNumber(estimatedTokens)} estimated tokens plus ${spellNumber(REVIEWER_CONTEXT_FIT_SAFETY_MARGIN)} token safety margin). ` +
+		`The request was not sent.\n${listed}`
+	);
+}

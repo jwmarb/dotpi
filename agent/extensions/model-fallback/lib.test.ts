@@ -28,6 +28,7 @@ import {
 	type ReserveEffects,
 	type RouteReason,
 	CHAIN_ENV,
+	REVIEWER_CONTEXT_FIT_SAFETY_MARGIN,
 	GATEWAY_UPSTREAM_FAILURE_PATTERN,
 	MAX_UPSTREAM_DELAY_MS,
 	advance,
@@ -42,11 +43,14 @@ import {
 	describeExhaustion,
 	describeHop,
 	describeNoneAvailable,
+	describeReviewerContextFitExhausted,
 	describeUpstreamExhausted,
 	describeUpstreamHop,
 	formatChainItem,
 	formatEntry,
 	formatModelRef,
+	estimateReviewerRequestTokens,
+	firstFittingIndex,
 	groupInUse,
 	groupsForModel,
 	initialState,
@@ -3240,5 +3244,82 @@ describe("index.ts name sync", () => {
 		handlers.get("model_select")!({}, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 400));
 		expect(names).toHaveLength(before);
+	});
+});
+
+
+describe("reviewer context fit routing", () => {
+	test("estimates the exact canonical request JSON in UTF-8 bytes", () => {
+		const input = {
+			systemPrompt: "system é",
+			messages: [{ role: "user", content: "diff ✓" }],
+			tools: [{ name: "read" }],
+		};
+		const canonical = JSON.stringify(input);
+		expect(estimateReviewerRequestTokens(input)).toBe(Buffer.byteLength(canonical, "utf8"));
+		expect(estimateReviewerRequestTokens(input)).toBeGreaterThan(canonical.length);
+	});
+
+	test("fails closed when the canonical request cannot be serialized", () => {
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		expect(() => estimateReviewerRequestTokens({ systemPrompt: "s", messages: cyclic, tools: [] })).toThrow();
+		expect(() => estimateReviewerRequestTokens({ systemPrompt: "s", messages: [1n], tools: [] })).toThrow();
+	});
+
+	test("uses the exact safety margin and the first verified fitting index", () => {
+		expect(REVIEWER_CONTEXT_FIT_SAFETY_MARGIN).toBe(4096);
+		const windows = [100, 200, 300];
+		const fitting = firstFittingIndex({
+			startIndex: 0,
+			chainLength: 3,
+			isUsable: () => true,
+			contextWindowOf: (index) => windows[index],
+			estimatedTokens: 91,
+			safetyMargin: 10,
+		});
+		expect(fitting).toBe(1);
+		const boundary = firstFittingIndex({
+			startIndex: 0,
+			chainLength: 1,
+			isUsable: () => true,
+			contextWindowOf: () => 101,
+			estimatedTokens: 91,
+			safetyMargin: 10,
+		});
+		expect(boundary).toBe(0);
+	});
+
+	test("skips unknown windows and unusable entries, and reports no verified fit", () => {
+		const chain: ChainEntry[] = [{ ref: "a/1" }, { ref: "b/2" }, { ref: "c/3" }];
+		const windows = [undefined, 150, 0, 200];
+		const fitting = firstFittingIndex({
+			startIndex: 0,
+			chainLength: 4,
+			isUsable: (index) => index !== 1,
+			contextWindowOf: (index) => windows[index],
+			estimatedTokens: 91,
+			safetyMargin: 10,
+		});
+		expect(fitting).toBe(3);
+		const none = firstFittingIndex({
+			startIndex: 0,
+			chainLength: 3,
+			isUsable: () => true,
+			contextWindowOf: (index) => windows[index],
+			estimatedTokens: 1_000,
+			safetyMargin: 10,
+		});
+		expect(none).toBeUndefined();
+		const message = describeReviewerContextFitExhausted(chain, 1_000);
+		expect(message).toContain("reviewer context fit exhausted");
+		expect(message).toContain("a/1");
+		expect(
+			isRetryableAssistantError({
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: message,
+			} as never),
+		).toBe(false);
 	});
 });

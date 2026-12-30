@@ -58,6 +58,7 @@
  */
 
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -102,6 +103,10 @@ import {
 	upstreamRecovery,
 	VIRTUAL_MODEL_API,
 	VIRTUAL_MODEL_STATE_CUSTOM_TYPE,
+	REVIEWER_CONTEXT_FIT_SAFETY_MARGIN,
+	describeReviewerContextFitExhausted,
+	estimateReviewerRequestTokens,
+	firstFittingIndex,
 } from "./lib.js";
 import {
 	acquireLease,
@@ -221,6 +226,33 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
+}
+
+const REVIEWER_BUNDLE_MARKER = /worker-reviewer-task:sub-[0-9a-f]{4}(?![0-9a-f])/;
+
+function containsReviewerBundleMarker(value: unknown, seen = new WeakSet<object>()): boolean {
+	if (typeof value === "string") return REVIEWER_BUNDLE_MARKER.test(value);
+	if (typeof value !== "object" || value === null || seen.has(value)) return false;
+	seen.add(value);
+	if (Array.isArray(value)) return value.some((entry) => containsReviewerBundleMarker(entry, seen));
+	for (const key of Object.keys(value)) {
+		if (containsReviewerBundleMarker((value as Record<string, unknown>)[key], seen)) return true;
+	}
+	return false;
+}
+
+function hasReviewerBundleMarker(messages: unknown): boolean {
+	if (!Array.isArray(messages)) return false;
+	try {
+		if (REVIEWER_BUNDLE_MARKER.test(getCurrentSystemPrompt(messages as never))) return true;
+	} catch {
+		// A malformed system message must not hide an inline bundle marker.
+	}
+	try {
+		return containsReviewerBundleMarker(messages);
+	} catch {
+		return false;
+	}
 }
 
 export default function (pi: ExtensionAPI) {
@@ -600,6 +632,27 @@ export default function (pi: ExtensionAPI) {
 			// walk, the cap walk's `isUsable`, and the reservation walk all ask the
 			// same questions, and the catalogue does not move inside one route().
 			const resolved = chain.map((e) => resolve(ctx, e));
+			const requestMessages = Array.isArray(request.messages) ? request.messages : [];
+			let reviewerEstimatedTokens: number | undefined;
+			if (hasReviewerBundleMarker(requestMessages)) {
+				try {
+					reviewerEstimatedTokens = estimateReviewerRequestTokens({
+						systemPrompt: getCurrentSystemPrompt(requestMessages as never),
+						messages: requestMessages,
+						tools: getCurrentTools(requestMessages as never),
+					});
+				} catch (error) {
+					throw new Error("model-fallback: reviewer request could not be estimated", { cause: error });
+				}
+			}
+			const reviewerFits = (index: number): boolean => {
+				if (reviewerEstimatedTokens === undefined) return true;
+				const contextWindow = resolved[index]?.contextWindow;
+				return (
+					typeof contextWindow === "number" && Number.isInteger(contextWindow) && contextWindow > 0 &&
+					contextWindow >= reviewerEstimatedTokens + REVIEWER_CONTEXT_FIT_SAFETY_MARGIN
+				);
+			};
 			const result = advance({
 				reason: request.reason,
 				chainLength: chain.length,
@@ -650,6 +703,21 @@ export default function (pi: ExtensionAPI) {
 				// retryable for 6 of 7 hostile model names).
 				throw new Error(describeNoneAvailable(chain));
 			}
+			if (reviewerEstimatedTokens !== undefined) {
+				const fittingIndex = firstFittingIndex({
+					startIndex: index,
+					chainLength: chain.length,
+					isUsable: (i) => resolved[i] !== undefined,
+					contextWindowOf: (i) => resolved[i]?.contextWindow,
+					estimatedTokens: reviewerEstimatedTokens,
+					safetyMargin: REVIEWER_CONTEXT_FIT_SAFETY_MARGIN,
+				});
+				if (fittingIndex === undefined) {
+					throw new Error(describeReviewerContextFitExhausted(chain, reviewerEstimatedTokens));
+				}
+				index = fittingIndex;
+				model = resolved[index]!;
+			}
 
 			// Reserve the slot only now: no path below this throws, so the lease
 			// cannot outlive the request it guards.
@@ -672,7 +740,7 @@ export default function (pi: ExtensionAPI) {
 					start: index,
 					concurrency,
 					inUse,
-					isUsable: (i) => resolved[i] !== undefined,
+					isUsable: (i) => resolved[i] !== undefined && reviewerFits(i),
 					effects: {
 						snapshot: () => snapshotLeases(leaseDirPath, leaseRefs),
 						acquire: (ref, limit) => acquireLease(leaseDirPath, ref, limit),
