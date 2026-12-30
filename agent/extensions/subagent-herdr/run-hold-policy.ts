@@ -68,6 +68,15 @@ export interface RunHoldPolicyEffects {
 	removeAllHolds(runDir: string): void;
 	isOwned(rec: RunRecord): boolean;
 	now(): number;
+	// Defaults to the imported `wrapReplyForHold`. The return type is widened
+	// to include `null` so a nullish wrap result is treated as plain.
+	wrapReply?: (
+		privateKey: KeyObject,
+		hold: RunHold,
+		waitingRunId: string,
+		text: string,
+		sender: ReplySender,
+	) => string | null | undefined;
 }
 
 export interface ParentRunHoldPolicy {
@@ -197,8 +206,9 @@ export function createRunHoldPolicy(effects: RunHoldPolicyEffects): RunHoldPolic
 					now,
 				});
 				if (!hold) continue;
-				const wrapped = wrapReplyForHold(keys.privateKey, hold, rec.runId, text, sender);
-				return wrapped === undefined ? { kind: "plain" } : { kind: "signed", text: wrapped };
+				const wrapReply = effects.wrapReply ?? wrapReplyForHold;
+				const wrapped = wrapReply(keys.privateKey, hold, rec.runId, text, sender);
+				return wrapped == null ? { kind: "plain" } : { kind: "signed", text: wrapped };
 			}
 			return { kind: "plain" };
 		},

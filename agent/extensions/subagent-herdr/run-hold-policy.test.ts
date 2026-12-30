@@ -225,6 +225,13 @@ describe("createRunHoldPolicy", () => {
       }
     });
 
+    test("returns plain when wrapReply returns null for an active reply-wait", () => {
+      const policy = policyWith([replyWaitHold({ targetPublicKey: keyPair.publicKey })], {
+        wrapReply: () => null,
+      });
+      expect(policy.prepareReplyMessage(rec("sub-0001"), sender, keys, "hello", 2_000)).toEqual({ kind: "plain" });
+    });
+
     test("returns key-rotated with soleLiveReplyWait for a stale reply-wait", () => {
       const stale = replyWaitHold({ targetPublicKey: OLD_KEY });
       expect(policyWith([stale]).prepareReplyMessage(rec("sub-0001"), sender, keys, "hello", 2_000)).toEqual({
