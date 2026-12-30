@@ -1604,14 +1604,18 @@ describe("computeMetrics failure rollups", () => {
 		expect(metrics.failures.byAgent).toEqual([
 			{ agent: "orchestrator", sessions: 1, toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
 		]);
+		expect(Object.keys(metrics.failures.byAgent[0]!.byCategory)).toEqual(["not_found", "command_exit", "model_error"]);
 		expect(metrics.failures.bySession).toEqual([
 			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", projectId: "/home/joseph/market", toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
 		]);
+		expect(Object.keys(metrics.failures.bySession[0]!.byCategory)).toEqual(["not_found", "command_exit", "model_error"]);
 		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5)]);
 		expect(metrics.failures.byCategory).toEqual({
 			not_found: 1, command_exit: 1, model_error: 1,
 		});
+		expect(Object.keys(metrics.failures.byCategory)).toEqual(["not_found", "command_exit", "model_error"]);
 		expect(metrics.perTask[0]!.failures).toEqual({ toolCalls: 2, toolErrors: 2, assistantErrors: 1, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } });
+		expect(Object.keys(metrics.perTask[0]!.failures.byCategory)).toEqual(["not_found", "command_exit", "model_error"]);
 		expect(metrics.perTask[1]!.failures).toEqual({ toolCalls: 0, toolErrors: 0, assistantErrors: 0, childToolCalls: 0, childToolErrors: 0, childAssistantErrors: 0, byCategory: {} });
 	});
 
@@ -1636,17 +1640,21 @@ describe("computeMetrics failure rollups", () => {
 			{ sessionId: "s1", sessionKind: "root", agent: "orchestrator", tool: "bash", category: "command_exit", ts: T(3), excerpt: "Command exited with code 1" },
 			{ sessionId: "child-s1", sessionKind: "subagent", agent: "worker", tool: "bash", category: "permission", ts: T(7), excerpt: "Permission denied (EACCES)" },
 		] });
+		expect(Object.keys(byTool.get("bash")!.byCategory)).toEqual(["permission", "command_exit"]);
 		expect(byTool.get("edit")).toEqual({ tool: "edit", calls: 2, errors: 1, errorRate: 0.5, rootErrors: 0, childErrors: 1, byCategory: { validation: 1 }, examples: [childExamples[0]] });
 		expect(byTool.get("read")!.rootErrors).toBe(1);
 		expect(metrics.failures.byAgent).toEqual([
 			{ agent: "orchestrator", sessions: 1, toolCalls: 2, toolErrors: 2, assistantErrors: 1, byCategory: { not_found: 1, command_exit: 1, model_error: 1 } },
 			{ agent: "worker", sessions: 1, toolCalls: 3, toolErrors: 2, assistantErrors: 1, byCategory: { permission: 1, validation: 1, model_error: 1 } },
 		]);
+		expect(Object.keys(metrics.failures.byAgent[0]!.byCategory)).toEqual(["not_found", "command_exit", "model_error"]);
+		expect(Object.keys(metrics.failures.byAgent[1]!.byCategory)).toEqual(["permission", "validation", "model_error"]);
 		expect(metrics.failures.bySession.map((row) => row.sessionId)).toEqual(["s1", "child-s1"]);
 		expect(metrics.failures.byCategory).toEqual({
 			permission: 1, not_found: 1, validation: 1,
 			command_exit: 1, model_error: 2,
 		});
+		expect(Object.keys(metrics.failures.byCategory)).toEqual(["permission", "not_found", "validation", "command_exit", "model_error"]);
 		expect(metrics.failures.examples.map((e) => e.ts)).toEqual([T(3), T(4), T(5), T(6), T(7), T(8)]);
 		// The run is not dispatched by any task, so no per-task row merges it.
 		expect(metrics.perTask[0]!.failures.childToolCalls).toBe(0);
@@ -1957,7 +1965,9 @@ describe("/analytics", () => {
 			...fakeSummaryMetrics,
 			failures: {
 				totals: { rootToolCalls: 10, rootToolErrors: 2, childToolCalls: 6, childToolErrors: 1, rootAssistantErrors: 1, childAssistantErrors: 2 },
-				byCategory: { not_found: 1, edit_mismatch: 3, other: 3 },
+				// The tied pair is inserted anti-canonically (`other` before `edit_mismatch`):
+				// only the canonical tie-breaker puts `edit_mismatch` first in the summary.
+				byCategory: { not_found: 1, other: 3, edit_mismatch: 3 },
 				byTool: [
 					{ tool: "clean", calls: 4, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
 					{ tool: "bash", calls: 5, errors: 2, errorRate: 0.4, rootErrors: 2, childErrors: 0, byCategory: { other: 2 }, examples: [] },
@@ -1983,7 +1993,9 @@ describe("/analytics", () => {
 			...fakeSummaryMetrics,
 			failures: {
 				totals: { rootToolCalls: 10, rootToolErrors: 3, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 2, childAssistantErrors: 0 },
-				byCategory: { other: 2, timeout: 3, permission: 1, not_found: 3, edit_mismatch: 1 },
+				// The tied pair is inserted anti-canonically (`not_found` before `timeout`),
+				// and `validation` is a zero count that must be filtered out.
+				byCategory: { other: 2, not_found: 3, timeout: 3, permission: 1, edit_mismatch: 1, validation: 0 },
 				byTool: [],
 				byAgent: [],
 				bySession: [],
@@ -1995,6 +2007,25 @@ describe("/analytics", () => {
 		expect(summary).toContain("categories: timeout 3, not_found 3, other 2");
 		expect(summary).not.toContain("permission 1");
 		expect(summary).not.toContain("edit_mismatch 1");
+		expect(summary).not.toContain("validation 0");
+	});
+
+	test("analyticsSummary failures line drops zero-count categories", () => {
+		const metrics: Metrics = {
+			...fakeSummaryMetrics,
+			failures: {
+				totals: { rootToolCalls: 5, rootToolErrors: 1, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 },
+				// Only one positive category, so a zero count would land inside the cap if not filtered.
+				byCategory: { validation: 0, timeout: 1 },
+				byTool: [],
+				byAgent: [],
+				bySession: [],
+				examples: [],
+			},
+		};
+		const summary = analyticsSummary(metrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).toContain("categories: timeout 1");
+		expect(summary).not.toContain("validation 0");
 	});
 
 	test("analyticsSummary failures line omits categories when byCategory is empty", () => {
