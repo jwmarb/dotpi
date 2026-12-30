@@ -15,8 +15,7 @@
  *
  * This module is **one environment rule, not a git wrapper.** It wraps no git
  * call and imposes no error policy — the rejected `lib/git.ts` wrapper (see
- * `agent/extensions/AGENTS.md` ANTI-PATTERNS: four call sites, four error
- * contracts) stays rejected. Each caller keeps its own `execFileSync` and its own
+ * `agent/extensions/lib/AGENTS.md` ANTI-PATTERNS) stays rejected. Each caller keeps its own `execFileSync` and its own
  * error handling and only passes `env: gitEnv()`.
  *
  * Callers: `init.ts` (`git()`), `changed-files.ts` (`execSyncGit`, `runGitDiff`)

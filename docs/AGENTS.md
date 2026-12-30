@@ -5,6 +5,7 @@
 design (`superpowers/specs/`), execution plans (`superpowers/plans/`) and measured probes
 (`superpowers/notes/`). Nothing here is loaded by pi at runtime — the code and its tests are
 the authority; these documents record intent and history and are snapshots of their date.
+Tracked status is live-tree state: verify it with `git ls-files docs/` and `git status --porcelain -- docs/`.
 
 ## WHERE TO LOOK
 
@@ -16,7 +17,8 @@ the authority; these documents record intent and history and are snapshots of th
 | `superpowers/plans/YYYY-MM-DD-<feature-name>.md` | Implementation plans from `writing-plans`: the full template has a "For agentic workers" callout, `**Goal:**`, `### Task N:` with `- [ ]` steps — template drift is common, so do not assume every plan has all three |
 | `superpowers/notes/YYYY-MM-DD-<topic>.md` | Measured probe findings, cited by plan task numbers (one file today) |
 
-Untracked `2026-12-26-*` plans/specs are drafts in progress; check `git status` before citing them as committed records.
+If a file is untracked, treat it as a draft and check `git status` / `git ls-files` before citing it as committed.
+
 ## CONVENTIONS
 
 - Only `model-configuration.md` is **living**; every `architecture-review-*.md` and

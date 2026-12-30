@@ -853,7 +853,7 @@ export default function kanban(pi: ExtensionAPI) {
 	 * for. Same contract as the todo guard it replaces — `custom_message` draft +
 	 * `continue: true`, once per board state, only on a completed run, and never
 	 * gated on `context.canContinue` (it reads false at handler time; see
-	 * agent/extensions/AGENTS.md).
+	 * agent/extensions/kanban/AGENTS.md).
 	 */
 	pi.on("agent_before_settle", async (event, ctx) => {
 		// This root session still owns pending async work: suppress the reminder

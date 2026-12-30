@@ -621,7 +621,7 @@ describe("settle guard", () => {
 
 	test("review is accounted for only while something else is waiting", () => {
 		// `dynamic-prompt.ts`'s `## Kanban Board` lists the accounted dispositions and omits
-		// `review` on purpose, and extensions/AGENTS.md requires that list to stay a subset of
+		// `review` on purpose, and agent/extensions/kanban/AGENTS.md requires that list to stay a subset of
 		// `actionableCards`' exemptions. This is the source of that claim: a `review` card is
 		// counted while nothing is waiting, so moving a card to `review` does not settle the
 		// turn — it is the one disposition `nudgeFor`'s own text offers that this guard does

@@ -6,7 +6,7 @@ GitHub HEAD: the tarball pins one upstream revision so the seam hunks below are 
 delta to diff on upgrade. `src/remote-ops.test.ts` is local, not upstream (and is discovered by
 `scripts/check.sh`). This directory replaced the former `npm:pi-better-edit` package (removed
 from `agent/settings.json`'s loaded packages in the same deployment; only a
-`extensionChangelogVersions` bookkeeping string survives at `agent/settings.json:107`, still
+`extensionChangelogVersions` bookkeeping string survives at `agent/settings.json:124`, still
 naming `2.21.2` while `package.json:3` says `2.22.3`): the ownership probe measured that
 co-registering a package-owned name (`read`/`edit`/`undo_last_edit`) locally is a **fatal**
 load error (pi exits 1 machine-wide, before `session_start`), so the two copies must never
@@ -57,8 +57,6 @@ whose tunnel is not ready is a loud error naming the host — never a silent loc
 1. `npm pack pi-better-edit@<new>` and unpack it outside every load path (e.g. `/tmp`).
 2. Diff the unpacked tree against this one; the seam hunks above are the only expected deltas.
 3. Re-apply the seam hunks, and re-check `package.json`/`tsconfig.json` against the new tree.
-4. Re-run this directory's checks: `cd agent/extensions/pi-better-edit &&
-   ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json`, then
-   `bun test agent/extensions/lib/module-graph.test.ts` and `./scripts/check.sh` from the repo root.
+4. Re-run this directory's checks via the root `AGENTS.md` > COMMANDS for the generic typecheck/check, and the seam suite below for the local focused check.
    The seam's own suite: `TMPDIR=$HOME/.cache/remote-resource-view-task7/tmp PI_CODING_AGENT_DIR="$PWD/agent" bun test agent/extensions/pi-better-edit/src/remote-ops.test.ts` (`src/remote-ops.test.ts:10-12`).
    `tsconfig.json:13` excludes `src/**/*.test.ts`, so `tsc` never typechecks that suite.

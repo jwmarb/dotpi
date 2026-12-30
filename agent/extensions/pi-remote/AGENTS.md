@@ -3,21 +3,17 @@
 The extension half of pi-remote: `index.ts` re-registers the built-in `bash`, `write`, `grep`, `find` and `ls`
 with an optional `host` parameter and routes every call by the CURRENT ENVIRONMENT (`../lib/remote-env.ts`) —
 a remote environment through the per-host tunnels (`../lib/remote-tunnel.ts`, the single policy gate, no silent
-local fallback), a local environment through pi's built-in local ops. The shared library (`remote-env.ts`,
-`remote-tunnel.ts`, `remote-config.ts`, `remote-protocol.ts`, `tunnel-states.ts`, `session-env.ts`,
-`footer-cwd.ts`) lives in `../lib/` (`agent/extensions/lib/`, owned by the extensions tier — imported as
-`../lib/*.js`, never restated here). `rust/` is the agent crate; its built musl binary is committed at
-`bin/pi-remote-agent`. The extension is inert without `remoteAgent.hosts`.
+local fallback), a local environment through pi's built-in local ops. The shared library (`remote-env.ts`, `remote-tunnel.ts`, `remote-config.ts`, `remote-protocol.ts`, `tunnel-states.ts`, `session-env.ts`, `footer-cwd.ts`) is owned by `agent/extensions/lib/AGENTS.md` (imported as `../lib/*.js`, never restated here). `rust/` is the agent crate; its built musl binary lands at `bin/pi-remote-agent` and is ignored by `.gitignore:131`. The extension is inert without `remoteAgent.hosts`.
 
 ## WHERE TO LOOK
 
 | Question | Answer |
 |---|---|
-| Extension entry + lifecycle | `index.ts:1225` factory; config read once at import (`:162`); inert path `:1238` (malformed-config report-only `session_start` `:1230-1236`); tools registered `:1258-1264` (including `ls`); handlers `session_start` `:1266`, `before_agent_start` `:1320`, `user_bash` `:1361`, `session_shutdown` `:1367` |
+| Extension entry + lifecycle | `index.ts:1226` factory; config read once at import (`:162`); inert path `:1239` (malformed-config report-only `session_start` `:1230-1239`, handler `:1235-1237`); tools registered `:1259-1265` (including `ls`); handlers `session_start` `:1267`, `before_agent_start` `:1321`, `user_bash` `:1362`, `session_shutdown` `:1368` |
 | Tool registrars | `registerBash` `index.ts:554`, `registerWrite` `:588`, `registerGrep` `:613`, `registerFind` `:705`, `registerLs` `:777` — pure `ls.ts` formatter `formatLsEntries` (`:36`, no I/O, no ops adapter; entry cap floors the requested limit and clamps to at least one, pi 1.10/1.11) |
-| Env switch + self-check | `switchEnvironment` `index.ts:951`, `applyActiveSet` `:351`, `runSelfCheck` `:538`; `registerSetEnvironment` `:1096` / `registerRemoteEnvCommand` `:1152`; `OWNED_HERE` `:323`, `OWNED_SEARCH_NAMES` `:326` |
+| Env switch + self-check | `switchEnvironment` `index.ts:951`, `applyActiveSet` `:351`, `runSelfCheck` `:538`; `registerSetEnvironment` `:1098` / `registerRemoteEnvCommand` `:1154`; `OWNED_HERE` `:323`, `OWNED_SEARCH_NAMES` `:326` |
 | Local helpers | `remote-exec.ts` (`execRemoteHome`, `remoteExecCwd` — home validity via shared `isValidRemoteHome` in `../lib/remote-config.ts`), `autocomplete.ts` (`wrapRemoteAutocompleteProvider`, `hasAtPrefix`); `envLine` (`index.ts:368`) stamps `[env …]` on routed results |
-| Remote resource view | `resource-view.ts` — `registerRemoteResourceViewProvider` (`:561`), `createRemoteResourceProvider` (`:567`), remote-B resource discovery/merge; registered at `index.ts:1253` before the routed tools. Suites: `resource-view.test.ts`, `resource-view-lifecycle.test.ts`, `remote-resource-policy.test.ts`, `resource-read.test.ts`, `e2e/resource-view.test.ts` |
+| Remote resource view | `resource-view.ts` — `registerRemoteResourceViewProvider` (`:561`), `createRemoteResourceProvider` (`:567`), remote-B resource discovery/merge; registered at `index.ts:1255` before the routed tools. Suites: `resource-view.test.ts`, `resource-view-lifecycle.test.ts`, `remote-resource-policy.test.ts`, `resource-read.test.ts`, `e2e/resource-view.test.ts` |
 | Rust agent | `rust/src/` — `main.rs:18` `main`, `serve` `:116`; modules `codec.rs`, `cwd.rs`, `dispatch.rs`, `exec.rs`, `fs.rs`, `search.rs`. `PROTOCOL_VERSION` 4 (`codec.rs:27`), `AGENT_VERSION` `"0.4.0"` (`:35`), `KNOWN_OPS` 12 ops (`:58`, including `readdir`), mirrored in `../lib/remote-protocol.ts` |
 | e2e harness | `e2e/run.sh` (five Docker sshd hosts on ports 2222–2226, last a password host), `e2e/*.test.ts`, `e2e/sshd.Dockerfile`, `e2e/README.md` — including `ls` over real tunnels (`e2e/env.test.ts`: remote-absolute/local-display/`ctx.cwd`, empty/missing/file, limit/truncation incl. `limit: 0` and `limit: 2.9`), classified `readdir` metadata, oversized-response tunnel survival with a fresh `RemoteOps.ping()`, the present-foreign-`ls` self-check refusal (`e2e/serve.test.ts`), and remote `.pi`/`agent` classification driven through the registered `ls` tool with local-A/remote-B and file-URL cases (`e2e/policy.test.ts`) |
 
@@ -33,20 +29,19 @@ local fallback), a local environment through pi's built-in local ops. The shared
 - **Lazy install.** The musl binary is built only when the version probe mismatches (a matching remote is adopted); a host that cannot build gets the remedy message, never a raw `spawn cargo ENOENT`. Windows OpenSSH mux noise (`mux_client_request_session: read from master failed`) is confirmed with `ssh -O check`.
 - **Payloads + blocking work.** A file over the single-frame cap rides `data` frames (C1); blocking fs/search runs on `spawn_blocking` (W10); `opFrame` defaults a 120 s op timeout and `grep`/`find` send a wire `cancel` frame on abort (W11); `write_file` writes atomically via a `create_new` temp. `readdir` is the bounded-response exception: `respond_bounded` serializes the actual frame and sends it only when the complete encoded buffer fits `MAX_FRAME_BYTES` (1 MiB); an over-cap result or error is replaced by one fixed-size `bad_request` frame (`readdir response exceeds the 1048576-byte frame cap`) — never a partial or oversized frame — and the tunnel survives it.
 - **Subagent policy.** Children are separate pi processes that hold their own tunnels (machine-scoped ControlMaster, hashed on the ssh target) and inherit the orchestrator's environment through the explicit herdr handoff of `PI_REMOTE_ENV` and `PI_REMOTE_CWD` (each entry as an explicit `--env` argument; `PI_REMOTE_CWD` is the per-host cwd map the child seeds from, not a single cwd). `subagent.environment` can select a different `local`/configured-host environment for one launch without moving the parent — omitted, the child inherits the parent's environment. `set_environment` and `/remote-env` are the parent movers; neither `subagent.environment` nor routed per-call `host` overrides move the parent. `remoteAgent` belongs per project (`.pi/settings.json`) — a global key would drag local-only sessions into remote mode. Agents needing local execution (Docker `verifier`, `git-hooks`, `changed-files`) belong in local-mode sessions.
-- **Visible env.** The `[env …]` line (`envLine`, `index.ts:368`; `stampEnvLine` belongs to `pi-better-edit`) rides every routed result; the footer carries the `env:` token; `dynamic-prompt.ts` renders the `## Environment` section (pi-remote writes `remote_agents` only for a plain pi install). `user_bash` rides the current environment (local returns `undefined`, `:1361-1365`).
+- **Visible env.** The `[env …]` line (`envLine`, `index.ts:368`; `stampEnvLine` belongs to `pi-better-edit`) rides every routed result; the footer carries the `env:` token; `dynamic-prompt.ts` renders the `## Environment` section (pi-remote writes `remote_agents` only for a plain pi install). `user_bash` rides the current environment (local returns `undefined`, `:1362-1366`).
 
 ## COMMANDS
 
 ```sh
-bash agent/extensions/pi-remote/e2e/run.sh                    # five-container Docker sshd harness (ports 2222-2226); self-skips without Docker
+bash agent/extensions/pi-remote/e2e/run.sh                    # five-container Docker sshd harness (ports 2222-2226); requires Docker and exits 1 when the daemon is unreachable (`e2e/run.sh:91-93`), it does not self-skip
 PI_REMOTE_E2E=1 bun test agent/extensions/pi-remote/e2e/      # e2e suites
 cd agent/extensions/pi-remote/rust && cargo test              # codec/exec/fs/dispatch/search unit tests
 PATH="$HOME/.cargo/bin:$PATH" cargo build --release --target x86_64-unknown-linux-musl   # rustup is --no-modify-path here
-cd agent/extensions/pi-remote && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json
 ```
 
 - `rust/Cargo.toml` says `version = "0.1.0"` while the wire `AGENT_VERSION` is `"0.4.0"` (`codec.rs:35`) — the wire constant is the source of truth.
-- `tsconfig.json` has `include: ["index.ts"]` and `typeRoots: ["../subagent-herdr/node_modules/@types"]`: `remote-exec.ts`, `autocomplete.ts`, `ls.ts`, `resource-view.ts` and all tests are not typechecked by this scope.
+- `tsconfig.json` has `include: ["index.ts"]` only (plus `typeRoots: ["../subagent-herdr/node_modules/@types"]`): `remote-exec.ts`, `autocomplete.ts`, `ls.ts`, `resource-view.ts` and tests are not include entries, but imported files may still enter the program — use `--listFilesOnly` before calling anything unchecked.
 - `e2e/run.sh` is POSIX-only (pgrep/pkill, socket cleanup); it does not run on Windows.
 
 ## ANTI-PATTERNS

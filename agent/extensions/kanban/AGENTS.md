@@ -1,7 +1,7 @@
 # kanban — the orchestrator's board: single-writer state, settle guard, read-only side-pane viewer
 
-The inventory row is in the repo-root `AGENTS.md` (`:60`, the `kanban/` row of WHERE TO LOOK). This file covers what you need to change the module itself.
-Line refs were checked on 2026-12-26. The files change often, so grep for the exported name if a ref misses.
+The inventory row is in the repo-root `AGENTS.md` (`:58`, the `kanban/` row of WHERE TO LOOK). This file covers what you need to change the module itself.
+Line refs are re-anchored by exported symbol: grep for the exported name if a ref misses.
 
 ## WHERE TO LOOK
 
@@ -32,6 +32,7 @@ Line refs were checked on 2026-12-26. The files change often, so grep for the ex
 - **Orchestrator only.** The factory returns immediately when `PI_SUBAGENT_RUN_ID` is set, and `gate.test.ts`
   pins this. That gate is also what keeps `dynamic-prompt.ts`'s board section out of a child's prompt.
 - **No WIP limit.** Several cards may be `in_progress` (unlike `lib/todo.ts`).
+- **`dynamic-prompt.ts`'s board disposition list must remain a subset of `actionableCards`' exemptions**; `review` is intentionally omitted while nothing else is waiting.
 - **Refuse, don't repair.** `add` cannot target `blocked`, and a blank `column` refuses on `add` as
   well as on `move` rather than falling through to the backlog default. `move` to blocked requires a
   note. A blank note on `move` keeps the existing note, and leaving `blocked` drops the blocker
@@ -55,18 +56,9 @@ Line refs were checked on 2026-12-26. The files change often, so grep for the ex
   names, because they are drawn into a raw terminal.
 - `lib.ts` imports `@earendil-works/pi-tui` width helpers, the two id patterns from `../lib/run-identity.js`, a *type* from `../subagent-herdr/rundir.js`, a *type* from `../lib/remote-config.js` (the default host whose `remoteCwd` the board shows as the session cwd), and `TUNNEL_STATE_NAMES` + `type TunnelStateName` from `../lib/tunnel-states.js` (the merge's rank table and the projection's state field) — nothing else.
 
-## COMMANDS
-
-```sh
-bun test agent/extensions/kanban/lib.test.ts agent/extensions/kanban/gate.test.ts agent/extensions/kanban/async-suppression.test.ts
-bun test agent/extensions/kanban/publish.test.ts   # alone: mock.module("node:fs") is process-wide; check.sh §3 isolates it
-cd agent/extensions/kanban && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json   # tests not in include
-```
-
-`async-suppression.test.ts` calls `mock.module("./lib.js", …)`, so it snapshots `realLibExports` before mocking (`:22-25`) — a later snapshot would recurse.
-
 ## ANTI-PATTERNS
 
+- **Do not snapshot `realLibExports` after `mock.module`.** `async-suppression.test.ts` snapshots at `:23` and mocks at `:29` — a later snapshot would recurse.
 - Giving `board.ts` any write path (inbox, marker, lock). That second writer is why the old `plan` extension was deleted.
 - File-watching `projection.json`. An atomic rename replaces the inode, so the viewer watches the **directory** and also polls every 1 s.
 - Replacing `replaceSync` with a bare `rename`. On Windows, `rename` throws EPERM while the target exists.

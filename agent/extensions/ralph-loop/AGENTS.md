@@ -1,7 +1,7 @@
 # ralph-loop — settle-driven completion loop, plus the advisor/verifier `--verify` gates and their Docker images
 
 The command surface, the completion tag and the `--verify` modes are in the root `AGENTS.md`. This file covers
-the internals. Line refs were checked on 2026-12-27.
+the internals.
 
 ## WHERE TO LOOK
 
@@ -16,7 +16,7 @@ the internals. Line refs were checked on 2026-12-27.
 | `image.ts` | `ensureImage` (`:513`): project profile and digest, web detection, Dockerfile synthesis, base-image build. Docker is used only for `image inspect`/`version`/`build` |
 | `lib.test.ts` | Pure-logic suite (it also imports `index.js` for `GATE_FALLBACK_MODEL`); `reconciliation.test.ts` covers the reconciler with a fake clock, `index.test.ts` drives both loop commands through a stub `ExtensionAPI` against the real probe |
 
-## THE SETTLE HANDLER (`evaluateSettle`, `index.ts:411-507`), in order
+## THE SETTLE HANDLER (`evaluateSettle`, `index.ts:411-506`), in order
 
 The handler mirrors the queued-message, aborted/error, and pending-pause guards inline before delegating the remaining decision to the pure `settlePlan` in `lib.ts` — the remaining order below is its contract,
 and it is unit-tested; `index.ts` keeps only the side effects of the remaining plan.
@@ -35,7 +35,7 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
 ## THE GATES
 
 - Static runs first and short-circuits on any non-approve. Runtime runs only for `runtime|both`. `DEFAULT_MAX_VERIFICATIONS` = 3 (`lib.ts:348`). The static timeout is 180 s (`lib.ts:351`).
-- `inconclusive` is a first-class verdict. It **stops the loop** and never approves. The causes include no Docker daemon (`image.ts:517-522`), no manifest (`:546-554`), and a failed image build (`:587`).
+- `inconclusive` also arises from image-specific causes: no manifest (`image.ts:546-554`) and a failed image build (`:587`). The general rule — every inconclusive verdict stops the loop and never approves — is in the root `AGENTS.md`.
 - The gate children are headless `piExecutable() -p --no-session --model fallback/auto --tools …`, with the chain set as `PI_FALLBACK_CHAIN` by `withChainEnv`. Never pass `--provider` or `--no-extensions`, because the serving provider is `litellm.ts`, which is an extension. If an agent file has no `model`, the fallbacks are `advisor` → `openai/gpt-5.6-sol` and `verifier` → `anthropic/claude-opus-5`.
 - Images: the base is `ralph-verify/base:latest` (`image.ts:89`), built on demand from `agentDir()/docker/verify-base.Dockerfile`. The project image is `ralph-verify/<slug>:<16-hex sha256>` over manifests, lockfiles, the shipped Dockerfile and the web flag. Synthesized Dockerfiles go to `agentDir()/verify-images/<slug>/` and never into the verified tree. A project that ships its own Dockerfile never pulls the browser base.
 - Both gate fallback models (`GATE_FALLBACK_MODEL`, `index.ts:103`; `RUNTIME_FALLBACK_MODEL`, `runtime-gate.ts:50`) are inert with the current fleet: `advisor.md:7` and `verifier.md:7` each declare `model`.
@@ -43,20 +43,12 @@ Continuations go through `setTimeout(…, 0)` inside a `try/catch` (a throw in a
 ## CONVENTIONS (local)
 
 - This is the only extension that spawns pi children **directly** (`pi.exec`), not through `subagent-herdr`. It imports `childFallbackChain` from that extension's `lib.js` (`gate-agent.ts:32`) and `NOTICE_COALESCE_MS` from its `release-ledger.js` (`reconciliation.ts:31`, for `RESUME_GRACE_MS`). The chain grammar, `CHAIN_ENV` and `FALLBACK_MODEL_REF` come from `../model-fallback/lib.js`.
-- The loop reads session-owned async activity from the shared probe `../lib/session-async.ts` (`probeSessionAsync`), keyed by `rootSessionIdForProcess` from `../lib/session-identity.ts` — a nested process uses only its inherited root id. It pauses (and marks the footer `⏸ async×N`) on any pending count, including work already pending at loop start; `reconciliation.ts` polls the probe and resumes after the grace period, so a dropped wake cannot wedge the loop.
 - **Cancellation and epochs.** One loop epoch (`loopEpoch`) guards every resume and dispatch: `agent_start` calls `reconciler.agentStart` and drops any queued continuation; stop, `session_shutdown`, `session_start` (session replacement) and replacing a running loop all call `reconciler.cancel(loopEpoch)` and increment the epoch, so a stale timer callback or a queued continuation from a dead loop cannot dispatch. The reconciler's `resume` re-checks the epoch, queued messages and the probe before delegating to reconciler-mode `evaluateSettle`, and `dispatchPrompt` re-checks epoch, session identity and queued messages immediately before `pi.sendUserMessage`. There is exactly one reconciliation timer at any instant (every handle `unref()`'d, at most one successor scheduled).
 - **Reload tears the loop down; it does not restore it.** `session_shutdown` drops loop state and cancels reconciliation, and the fresh closure's `session_start` cancels again and stops any carried state — no loop-state persistence across `/reload` or process restart. A subsequently started same-session loop rediscovers durable pending work through the shared probe and pauses again; the reload tests assert the old closure cannot resume or dispatch after poll + grace.
 - `withChainEnv` mutates `process.env` and **restores the previous value** rather than deleting it, because a loop running inside a delegated child inherits that child's chain. It is not reentrant, so gates must run one at a time.
 - The `verifying` latch is cleared in `finally` (`index.ts:682-684`; `finish` clears it too at `:541-542`). Else the loop wedges.
 - Gate agents come from `agentsDir()`. They never come from a repo's `.pi/agents/` (by design, `gate-agent.ts`): a repo that could rewrite its own gate could make it approve everything.
 - A gate agent's tool allowlist is the agent file's `tools:` when it declares one (`gate-agent.ts:85`), so `DEFAULT_GATE_TOOLS`/`DEFAULT_RUNTIME_TOOLS` are inert with the current fleet — and `advisor.md`/`verifier.md` declare `subagent`/`subagent_tasks` (`verifier.md` also `on_halt`), wider than the read-only-advisor framing. The runtime artifacts dir is created world-writable (`mkdtemp` + `chmod 0o777`, `index.ts:636-639`) so a project Dockerfile's own `USER` can write.
-
-## COMMANDS
-
-```sh
-bun test agent/extensions/ralph-loop/            # lib, index, reconciliation
-cd agent/extensions/ralph-loop && ../subagent-herdr/node_modules/.bin/tsc -p tsconfig.json   # tests not in include
-```
 
 ## ANTI-PATTERNS
 

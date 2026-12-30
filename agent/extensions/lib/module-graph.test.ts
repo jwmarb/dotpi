@@ -1,5 +1,5 @@
 /**
- * Live-tree invariants for the `lib/` module table in `agent/extensions/AGENTS.md`.
+ * Live-tree invariants for the `lib/` module table in `agent/extensions/lib/AGENTS.md`.
  *
  * The precedent is `skill-catalogue.test.ts`: no fixtures, walk `agent/extensions/`
  * as it is on disk. That choice is the point, not a shortcut — the thing under test
@@ -39,7 +39,7 @@ const EXT_ROOT = join(agentDir(), "extensions");
 /** The same directory reached from this file's own URL, for the checkout pin below. */
 const CHECKOUT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LIB_DIR = join(EXT_ROOT, "lib");
-const AGENTS_MD = join(EXT_ROOT, "AGENTS.md");
+const AGENTS_MD = join(LIB_DIR, "AGENTS.md");
 
 /** Quote a name the way the table does, so a message reads like the row it wants. */
 const code = (s: string): string => "`" + s + "`";
@@ -153,7 +153,7 @@ interface Row {
   cellNames: string[];
   /** Consumer names after the last `·`. */
   consumers: string[];
-  /** 1-based line in `AGENTS.md`, so the message points at the row to edit. */
+  /** 1-based line in `lib/AGENTS.md`, so the message points at the row to edit. */
   line: number;
 }
 
@@ -241,7 +241,7 @@ function findCycle(edges: Map<string, Set<string>>): string[] | null {
   return null;
 }
 
-describe("the lib/ table in agent/extensions/AGENTS.md", () => {
+describe("the lib/ table in agent/extensions/lib/AGENTS.md", () => {
   test("is this checkout's table: the walk root is the directory this file lives in", () => {
     // `agentDir()` follows HOME and PI_CODING_AGENT_DIR, so on a machine where
     // those point at another valid tree the rest of this file would compare that
@@ -350,7 +350,7 @@ describe("the lib/ table in agent/extensions/AGENTS.md", () => {
 
     expect(
       problems,
-      `the ${code("## lib/")} table and ${LIB_DIR} disagree (row numbers are ${code("AGENTS.md")} lines).`,
+      `the ${code("## lib/")} table and ${LIB_DIR} disagree (row numbers are ${code("lib/AGENTS.md")} lines).`,
     ).toEqual([]);
   });
 
@@ -392,7 +392,7 @@ describe("the lib/ table in agent/extensions/AGENTS.md", () => {
       [
         `lib/ modules import one another one way only. A cycle means one module's export cannot be`,
         `imported without running another's module initialisation, which is exactly the startup`,
-        `surface ${code("AGENTS.md")} warns about, and it makes either module's behaviour depend on`,
+        `surface ${code("lib/AGENTS.md")} warns about, and it makes either module's behaviour depend on`,
         `which one was loaded first. The path above is the cycle, in order.`,
         ...reDerive(),
       ].join("\n"),
