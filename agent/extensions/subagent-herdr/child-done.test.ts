@@ -10,7 +10,7 @@
  * tool phases, nested/parallel tool-call isolation, and the tick wiring.
  */
 import { describe, expect, mock, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -169,6 +169,12 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
       return overrides.clearHold?.(runDir, kind, target, owner, targetIdentity) ?? true;
     },
   };
+  if (overrides.finalizeWorkerDiff) {
+    effects.finalizeWorkerDiff = () => {
+      calls.push({ name: "finalizeWorkerDiff", args: [] });
+      overrides.finalizeWorkerDiff();
+    };
+  }
 
   return { effects, calls };
 }
@@ -5188,5 +5194,106 @@ describe("createNodeEffects sendNotice spawn fallback", () => {
     const boundary = Array.from({ length: 6000 }, () => "a");
     expect(argvSpawnable(boundary, "win32", "sh")).toBe(false);
   });
+
+describe("worker diff finalization", () => {
+  test("worker diff: complete finalizes before writing the sidecar", () => {
+    const { effects, calls } = makeRecordingEffects({ finalizeWorkerDiff: () => {} });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, {
+      messages: [withText("<result>done</result>", "toolUse")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("completed");
+    expect(calls.map((c) => c.name).slice(0, 2)).toEqual(["finalizeWorkerDiff", "writeExitSidecar"]);
+  });
+
+  test("worker diff: a finalizer failure does not block the sidecar", () => {
+    const { effects, calls } = makeRecordingEffects({
+      finalizeWorkerDiff: () => {
+        throw new Error("capture unavailable");
+      },
+    });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    const outcome = handshake.complete("/tmp/s.jsonl", () => {}, {
+      messages: [withText("<result>done</result>", "toolUse")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("completed");
+    expect(calls.some((c) => c.name === "writeExitSidecar")).toBe(true);
+  });
+
+  test("worker diff: agent_end finish finalizes before writing the sidecar", () => {
+    const { effects, calls } = makeRecordingEffects({ finalizeWorkerDiff: () => {} });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    handshake.onAgentEnd([withText("<result>done</result>")], "/tmp/s.jsonl", () => {}, RESULT_PROMPT);
+    expect(calls.map((c) => c.name).slice(0, 2)).toEqual(["finalizeWorkerDiff", "writeExitSidecar"]);
+  });
+
+  test("worker diff: default export registers capture handlers only for workers", () => {
+    const runDir = mkdtempSync(join(tmpdir(), "child-done-worker-diff-"));
+    const saved = {
+      runDir: process.env.PI_SUBAGENT_RUN_DIR,
+      runId: process.env.PI_SUBAGENT_RUN_ID,
+      agent: process.env.PI_SUBAGENT_AGENT,
+      parentPane: process.env.PI_SUBAGENT_PARENT_PANE,
+      herdrPane: process.env.HERDR_PANE_ID,
+      herdrEnv: process.env.HERDR_ENV,
+      card: process.env.PI_KANBAN_CARD,
+      replyKeys: process.env[REPLY_KEYS_ENV],
+    };
+    const makePi = () => {
+      const handlers = new Map<string, Array<(...args: any[]) => any>>();
+      const tools = new Map<string, any>();
+      return {
+        handlers,
+        pi: {
+          registerTool: (tool: any) => tools.set(tool.name, tool),
+          on(event: string, handler: (...args: any[]) => any) {
+            const list = handlers.get(event) ?? [];
+            list.push(handler);
+            handlers.set(event, list);
+          },
+          sendUserMessage: () => {},
+        } as unknown as ExtensionAPI,
+      };
+    };
+    try {
+      process.env.PI_SUBAGENT_RUN_DIR = runDir;
+      process.env.PI_SUBAGENT_RUN_ID = "sub-ab12";
+      process.env.PI_SUBAGENT_AGENT = "worker";
+      process.env.PI_SUBAGENT_PARENT_PANE = "parent-pane-456";
+      process.env.HERDR_PANE_ID = "pane-123";
+      process.env.HERDR_ENV = "1";
+      delete process.env.PI_KANBAN_CARD;
+      delete process.env[REPLY_KEYS_ENV];
+      const worker = makePi();
+      childDone(worker.pi);
+      expect(worker.handlers.get("tool_call")?.length).toBe(1);
+      expect(worker.handlers.get("tool_result")?.length).toBe(1);
+      for (const h of worker.handlers.get("session_shutdown") ?? []) h();
+
+      process.env.PI_SUBAGENT_AGENT = "reviewer";
+      const reviewer = makePi();
+      childDone(reviewer.pi);
+      expect(reviewer.handlers.get("tool_call") ?? []).toHaveLength(0);
+      expect(reviewer.handlers.get("tool_result") ?? []).toHaveLength(0);
+      for (const h of reviewer.handlers.get("session_shutdown") ?? []) h();
+    } finally {
+      const restore = (key: string, value: string | undefined) => {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      };
+      restore("PI_SUBAGENT_RUN_DIR", saved.runDir);
+      restore("PI_SUBAGENT_RUN_ID", saved.runId);
+      restore("PI_SUBAGENT_AGENT", saved.agent);
+      restore("PI_SUBAGENT_PARENT_PANE", saved.parentPane);
+      restore("HERDR_PANE_ID", saved.herdrPane);
+      restore("HERDR_ENV", saved.herdrEnv);
+      restore("PI_KANBAN_CARD", saved.card);
+      restore(REPLY_KEYS_ENV, saved.replyKeys);
+      rmSync(runDir, { recursive: true, force: true });
+    }
+  });
+});
 
 });

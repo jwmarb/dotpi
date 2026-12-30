@@ -135,6 +135,9 @@ import {
   type RunHoldTargetIdentity,
 } from "./rundir.js";
 import { publishLiveWatchSnapshot } from "./live-watches.js";
+import { registerWorkerDiffHooks } from "./worker-capture.js";
+import { finalizeWorkerDiff } from "./worker-diff.js";
+import type { WorkerDiffHookAPI, WorkerJournalWriter, WorkerToolEndEvent, WorkerToolStartEvent } from "./worker-artifacts.js";
 import {
   childAsyncWaitIdentity,
   hasActiveChildReplyWait,
@@ -271,6 +274,11 @@ export interface ChildDoneEffects {
    * later read looks clear.
    */
   clearHold?(runDir: string, kind: RunHoldKind, target: RunHoldTarget, owner?: RunHoldOwner, targetIdentity?: RunHoldTargetIdentity): boolean;
+  /**
+   * Finalize a worker's run-local diff artifacts before the sidecar is written.
+   * Optional and best-effort: a capture failure must never block completion.
+   */
+  finalizeWorkerDiff?: () => void;
 }
 
 /** Outcome of the `complete` operation. */
@@ -1243,6 +1251,13 @@ export function createChildDoneHandshake(
    */
   const deliveredReplyWaits = new Set<string>();
   const nowFn = options?.now ?? Date.now;
+  function finalizeWorkerDiffBestEffort(): void {
+    try {
+      effects.finalizeWorkerDiff?.();
+    } catch {
+      // Capture is diagnostic; completion never depends on it.
+    }
+  }
 
   function emitNudge(message: string): void {
     if (nudgeBuffer) nudgeBuffer.push(message);
@@ -1616,6 +1631,8 @@ export function createChildDoneHandshake(
       };
     }
 
+    if (!signalled) finalizeWorkerDiffBestEffort();
+
     const written = signalled || effects.writeExitSidecar(
       exitPath(sessionFile),
       formatExitSidecar(),
@@ -1926,6 +1943,8 @@ export function createChildDoneHandshake(
    */
   function finishRun(sessionFile: string, shutdown: () => void): void {
     deferredEnd = undefined;
+    finalizeWorkerDiffBestEffort();
+
     signalled = effects.writeExitSidecar(
       exitPath(sessionFile),
       formatExitSidecar(),
@@ -2484,6 +2503,73 @@ export default function (pi: ExtensionAPI) {
 
   const effects = createNodeEffects(sendNudge, process.env);
   const handshake = createChildDoneHandshake(effects, process.env);
+  const workerDiffApi: WorkerDiffHookAPI = {
+    on(event, handler) {
+      if (event === "tool_execution_start") {
+        pi.on("tool_execution_start", (e) =>
+          (handler as (event: WorkerToolStartEvent) => void)({
+            toolCallId: e.toolCallId,
+            toolName: e.toolName,
+            input: e.args && typeof e.args === "object" ? (e.args as Record<string, unknown>) : undefined,
+            parentToolCallId: e.parentToolCallId,
+          }),
+        );
+      } else if (event === "tool_call") {
+        pi.on("tool_call", async (e) =>
+          (handler as (event: WorkerToolStartEvent) => Promise<void>)({
+            toolCallId: e.toolCallId,
+            toolName: e.toolName,
+            input: e.input as Record<string, unknown>,
+            parentToolCallId: e.parentToolCallId,
+          }),
+        );
+      } else if (event === "tool_result") {
+        pi.on("tool_result", async (e) =>
+          (handler as (event: WorkerToolStartEvent & { isError?: boolean }) => Promise<void>)({
+            toolCallId: e.toolCallId,
+            toolName: e.toolName,
+            input: e.input as Record<string, unknown>,
+            parentToolCallId: e.parentToolCallId,
+            isError: e.isError,
+          }),
+        );
+      } else if (event === "tool_execution_end") {
+        pi.on("tool_execution_end", (e) =>
+          (handler as (event: WorkerToolEndEvent) => void)({
+            toolCallId: e.toolCallId,
+            isError: e.isError,
+            durationMs: e.durationMs,
+          }),
+        );
+      } else if (event === "agent_end") {
+        pi.on("agent_end", () => (handler as () => void)());
+      } else {
+        pi.on("session_shutdown", () => (handler as () => void)());
+      }
+    },
+  };
+  let workerDiffWriter: WorkerJournalWriter | undefined;
+  try {
+    workerDiffWriter = registerWorkerDiffHooks(workerDiffApi, process.env);
+  } catch {
+    workerDiffWriter = undefined;
+  }
+  effects.finalizeWorkerDiff = () => {
+    try {
+      workerDiffWriter?.close();
+    } catch {
+      // Closing the journal is best-effort; finalization still runs.
+    }
+    const runDir = process.env.PI_SUBAGENT_RUN_DIR;
+    const runId = process.env.PI_SUBAGENT_RUN_ID;
+    if (workerDiffWriter && runDir && runId) {
+      try {
+        finalizeWorkerDiff({ runDir, runId });
+      } catch {
+        // Capture failure must never block completion.
+      }
+    }
+  };
 
   // Broken-rule alerts from the enforcements extension reuse the handshake's
   // report path (including its directToRoot routing for grandchildren).
