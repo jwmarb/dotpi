@@ -220,10 +220,12 @@ function world(initial: RunRecord[] = [], disk: RunRecord[] = []) {
     hasExitSidecar: (r) => sidecars.has(r.runId),
     hasPendingSpawns: (r) => pendingSpawns.has(r.runId),
     isEnforcementPaused: (r) => pausedRuns.has(r.runId),
-    isHeld: (r) => heldRuns.has(r.runId),
-    isPlanReviewHeld: (r) => {
-      planReviewHeldChecks.set(r.runId, (planReviewHeldChecks.get(r.runId) ?? 0) + 1);
-      return planReviewHeld.has(r.runId);
+    holdPolicy: {
+      isHeld: (r) => heldRuns.has(r.runId),
+      isPlanReviewHeld: (r) => {
+        planReviewHeldChecks.set(r.runId, (planReviewHeldChecks.get(r.runId) ?? 0) + 1);
+        return planReviewHeld.has(r.runId);
+      },
     },
     inferredFromClause: (from) =>
       from === "sidecar"

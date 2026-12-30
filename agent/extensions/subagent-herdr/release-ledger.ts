@@ -66,6 +66,7 @@ import {
 } from "./rundir.js";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { completionSignal, type RunLifecycle, type RunObservation } from "./run-lifecycle.js";
+import type { ParentRunHoldPolicy } from "./run-hold-policy.js";
 
 /**
  * The reroute note a briefing carries for a notice that was delivered to
@@ -497,9 +498,12 @@ export interface ReleaseLedgerDeps {
   hasExitSidecar(rec: RunRecord): boolean;
   hasPendingSpawns(rec: RunRecord): boolean;
   isEnforcementPaused(rec: RunRecord): boolean;
-  isHeld(rec: RunRecord): boolean;
-  /** Whether a running record is held for plan review. Optional: absent means none are held. */
-  isPlanReviewHeld?: (rec: RunRecord) => boolean;
+  /**
+   * The hold reads for the foreign stale-running `done` verdict (`isHeld`, the
+   * fifth `completionSignal` input) and the briefing tail (`isPlanReviewHeld`).
+   * `isHeld` is required; `isPlanReviewHeld` is optional: absent means none are held.
+   */
+  holdPolicy: Pick<ParentRunHoldPolicy, "isHeld"> & Partial<Pick<ParentRunHoldPolicy, "isPlanReviewHeld">>;
   /** The display clause naming the evidence a completed verdict rested on. */
   inferredFromClause(from: "sidecar" | "answer"): string;
   /** This process's herdr pane; `undefined` owns nothing. */
@@ -932,7 +936,7 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
               result,
               deps.hasPendingSpawns(rec),
               deps.isEnforcementPaused(rec),
-              deps.isHeld(rec),
+              deps.holdPolicy.isHeld(rec),
             );
             const note = finished
               ? `completed (${deps.inferredFromClause(sidecar ? "sidecar" : "answer")})`
@@ -1011,7 +1015,7 @@ export function createReleaseLedger(deps: ReleaseLedgerDeps): ReleaseLedger {
     const stillRunning: RunRecord[] = [];
     const waitingForPlanReview: RunRecord[] = [];
     for (const r of running) {
-      if (deps.isPlanReviewHeld?.(r) === true) waitingForPlanReview.push(r);
+      if (deps.holdPolicy.isPlanReviewHeld?.(r) === true) waitingForPlanReview.push(r);
       else stillRunning.push(r);
     }
     const stillRunningTail =
