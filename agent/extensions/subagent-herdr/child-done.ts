@@ -123,7 +123,6 @@ import {
   type RunHoldTarget,
   type ReplyDirective,
   REPLY_KEYS_ENV,
-  asyncWaitMatchesWatches,
   activeRunHolds,
   findReplyKey,
   makeReplyNonce,
@@ -136,6 +135,14 @@ import {
   type RunHoldTargetIdentity,
 } from "./rundir.js";
 import { publishLiveWatchSnapshot } from "./live-watches.js";
+import {
+  childAsyncWaitIdentity,
+  hasActiveChildReplyWait,
+  hasDurableChildHold,
+  isOwnedPlanReviewHold,
+  replyWaitKey,
+  syncChildAsyncWaitHold,
+} from "./run-hold-policy.js";
 import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { registerEnforcementReportHook } from "../lib/enforcements.js";
@@ -1251,14 +1258,6 @@ export function createChildDoneHandshake(
     };
   }
 
-  /**
-   * Identity of a reply-wait hold for the delivered memo: nonce plus target
-   * and ownership, so two holds that share a nonce but wait on different
-   * senders (or owners) never mask each other.
-   */
-  function replyWaitKey(hold: RunHold): string {
-    return [hold.kind, hold.nonce ?? "", hold.target, hold.targetPane, hold.targetRunId ?? "", hold.ownerPane, hold.ownerRunId ?? ""].join("\u0000");
-  }
 
   /**
    * Whether this run is waiting on a reply. Re-checked against the injected
@@ -1272,15 +1271,7 @@ export function createChildDoneHandshake(
    * on-disk clear failed, for the reason in `deliveredReplyWaits`.
    */
   function hasActiveReplyWait(): boolean {
-    const runDir = env.PI_SUBAGENT_RUN_DIR;
-    const readHolds = effects.readHolds;
-    if (!runDir || !readHolds) return false;
-  const now = nowFn();
-  try {
-    return readHolds(runDir).some((h) => h.kind === "reply-wait" && now < h.timeoutAt && !deliveredReplyWaits.has(replyWaitKey(h)));
-  } catch {
-    return false;
-  }
+    return hasActiveChildReplyWait(effects, env.PI_SUBAGENT_RUN_DIR, nowFn(), deliveredReplyWaits);
   }
 
   /** This run's owned pending `on_halt` watch ids, at the moment of the call.
@@ -1301,17 +1292,20 @@ export function createChildDoneHandshake(
     return runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
   }
 
-  /** Whether `h` is this run's exact plan-review hold: full tuple, including exact run-id absence. */
-  function isOwnedPlanReviewHold(h: RunHold, routePane: string, now: number): boolean {
-    return h.kind === "plan-review" && now < h.timeoutAt && h.ownerPane === env.HERDR_PANE_ID && h.ownerRunId === stampedOwnerRunId() && h.target === "orchestrator" && h.targetPane === routePane && h.targetRunId === rootTargetRunId(env);
-  }
-
   /** Whether an in-time plan-review hold with the complete exact identity exists. Read errors prove no duplicate. */
   function hasActiveOwnedPlanReviewHold(routePane: string): boolean {
     const runDir = env.PI_SUBAGENT_RUN_DIR;
     if (!runDir || !effects.readHolds) return false;
     try {
-      return effects.readHolds(runDir).some((h) => isOwnedPlanReviewHold(h, routePane, nowFn()));
+      return effects.readHolds(runDir).some((h) =>
+        isOwnedPlanReviewHold(h, {
+          ownerPane: env.HERDR_PANE_ID,
+          ownerRunId: stampedOwnerRunId(),
+          routePane,
+          targetRunId: rootTargetRunId(env),
+          now: nowFn(),
+        }),
+      );
     } catch {
       return false;
     }
@@ -1335,148 +1329,50 @@ export function createChildDoneHandshake(
   }
 
   /**
-   * The exact owner/target identity `buildHold` stamps for this run's
-   * async-wait hold, or `undefined` when no owner pane exists. Run ids are
-   * compared exactly, including absence, mirroring `removeRunHold`'s owner
-   * semantics; a non-run-id env value is never stamped, so it is never
-   * demanded either.
-   */
-  function asyncWaitIdentity():
-    | { ownerPane: string; ownerRunId?: string; target: "parent"; targetPane: string; targetRunId?: string }
-    | undefined {
-    const ownerPane = env.HERDR_PANE_ID;
-    if (!ownerPane) return undefined;
-    const runId = env.PI_SUBAGENT_RUN_ID;
-    const stamped = runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
-    // `ownerRunId` follows buildHold's pattern rule; `targetRunId` mirrors
-    // buildHold's verbatim pass of the env run id (undefined when unset).
-    return { ownerPane, ...(stamped !== undefined ? { ownerRunId: stamped } : {}), target: "parent", targetPane: ownerPane, ...(runId !== undefined ? { targetRunId: runId } : {}) };
-  }
-
-  function isOwnedAsyncWait(h: RunHold, identity: NonNullable<ReturnType<typeof asyncWaitIdentity>>): boolean {
-    return (
-      h.kind === "async-wait" &&
-      h.ownerPane === identity.ownerPane &&
-      h.ownerRunId === identity.ownerRunId &&
-      h.target === identity.target &&
-      h.targetPane === identity.targetPane &&
-      h.targetRunId === identity.targetRunId
-    );
-  }
-
-  /**
-   * Whether a durable (in-time) owned async-wait or plan-review hold exists on disk.
-   * An async-wait hold is durable only when its stamped `watchIds` exactly
-   * match the current live watch set: a stale hold whose watches cleared or
-   * changed, or whose live set is unknown (`undefined`), must not mask an
-   * undurable sync. The plan-review disjunct is unchanged.
+   * Whether a durable (in-time) owned async-wait or plan-review hold exists on disk,
+   * delegated to `hasDurableChildHold`. An async-wait hold is durable only when
+   * its stamped `watchIds` exactly match the current live watch set: a stale
+   * hold whose watches cleared or changed, or whose live set is unknown
+   * (`undefined`), must not mask an undurable sync.
    */
   function hasDurableOwnedHold(watches: readonly string[] | undefined): boolean {
-    const runDir = env.PI_SUBAGENT_RUN_DIR;
-    const identity = asyncWaitIdentity();
-    if (!runDir || !effects.readHolds || !identity) return false;
-    try {
-      const now = nowFn();
-      const rootPane = verifiedRootEntry(env)?.pane;
-      return effects.readHolds(runDir).some(
-        (h) =>
-          now < h.timeoutAt &&
-          ((h.kind === "async-wait" && isOwnedAsyncWait(h, identity) && asyncWaitMatchesWatches(h, watches)) ||
-            (rootPane !== undefined && isOwnedPlanReviewHold(h, rootPane, now))),
-      );
-    } catch {
-      return false;
-    }
+    return hasDurableChildHold(effects, {
+      runDir: env.PI_SUBAGENT_RUN_DIR,
+      identity: childAsyncWaitIdentity(env),
+      watches,
+      rootPane: verifiedRootEntry(env)?.pane,
+      ownerPane: env.HERDR_PANE_ID,
+      ownerRunId: stampedOwnerRunId(),
+      rootTargetRunId: rootTargetRunId(env),
+      now: nowFn(),
+    });
   }
+
   /**
-   * Keep the durable async-wait marker in step with the live watch set.
-   * While watches are pending, the owned hold must carry the exact current
-   * `watchIds`; when they clear, only this owner's hold comes down. Present
-   * effects are fail-closed: a throwing read, a `false`/throwing write or
-   * clear, or a post-write/post-clear state that does not match is `retry`,
-   * never a presumed success — and a `false` clear is a retry even when a
-   * later read looks clear. Absent effects fail open only on the legacy
-   * zero-watch clear: with no `readHolds` there is no marker to sync, and
-   * with no `clearHold` there is no clear to prove, so the clear is
-   * `cleared`; a missing `writeHold` with real pending watches stays
-   * `retry`. Foreign same-kind holds are never read as ours and never
-   * rewritten or cleared.
+   * Keep the durable async-wait marker in step with the live watch set,
+   * delegated to `syncChildAsyncWaitHold`. While watches are pending, the
+   * owned hold must carry the exact current `watchIds`; when they clear,
+   * only this owner's hold comes down. Present effects are fail-closed: a
+   * throwing read, a `false`/throwing write or clear, or a post-write/
+   * post-clear state that does not match is `retry`, never a presumed
+   * success — and a `false` clear is a retry even when a later read looks
+   * clear. Absent effects fail open only on the legacy zero-watch clear.
+   * The continuation budget resets only when the sync is not a `retry`.
    */
   function syncAsyncWaitHold(watches: readonly string[]): "held" | "cleared" | "retry" {
-    const runDir = env.PI_SUBAGENT_RUN_DIR;
-    const identity = asyncWaitIdentity();
-    if (!runDir || !identity) return watches.length > 0 ? "retry" : "cleared";
-    if (watches.length > 0) {
-      if (effects.readHolds) {
-        let existing: RunHold | undefined;
-        try {
-          existing = effects.readHolds(runDir).find((h) => isOwnedAsyncWait(h, identity));
-        } catch {
-          return "retry";
-        }
-        if (existing && nowFn() < existing.timeoutAt && existing.watchIds !== undefined && existing.watchIds.length === watches.length && existing.watchIds.every((id, i) => id === watches[i])) {
-          asyncWaitContinuations = 0;
-          return "held";
-        }
-      }
-      if (!effects.writeHold) return "retry";
-      const hold = buildHold(env, "async-wait", "parent", identity.targetPane, env.PI_SUBAGENT_RUN_ID, nowFn(), watches);
-      if (!hold) return "retry";
-      let written = false;
-      try {
-        written = effects.writeHold(runDir, hold);
-      } catch {
-        written = false;
-      }
-      if (!written) return "retry";
-      if (!effects.readHolds) {
-        asyncWaitContinuations = 0;
-        return "held";
-      }
-      try {
-        const verified = effects.readHolds(runDir).find((h) => isOwnedAsyncWait(h, identity));
-        if (verified && nowFn() < verified.timeoutAt && verified.watchIds !== undefined && verified.watchIds.length === watches.length && verified.watchIds.every((id, i) => id === watches[i])) {
-          asyncWaitContinuations = 0;
-          return "held";
-        }
-      } catch {
-        return "retry";
-      }
-      return "retry";
-    }
-    if (!effects.readHolds) {
-      asyncWaitContinuations = 0;
-      return "cleared";
-    }
-    let hasOwned = false;
-    try {
-      hasOwned = effects.readHolds(runDir).some((h) => isOwnedAsyncWait(h, identity));
-    } catch {
-      return "retry";
-    }
-    if (!hasOwned) {
-      asyncWaitContinuations = 0;
-      return "cleared";
-    }
-    if (!effects.clearHold) {
-      asyncWaitContinuations = 0;
-      return "cleared";
-    }
-    const owner: RunHoldOwner = { ownerPane: identity.ownerPane, ...(identity.ownerRunId !== undefined ? { ownerRunId: identity.ownerRunId } : {}) };
-    let clearedHold = false;
-    try {
-      clearedHold = effects.clearHold(runDir, "async-wait", "parent", owner, { targetPane: identity.targetPane, ...(identity.targetRunId !== undefined ? { targetRunId: identity.targetRunId } : {}) });
-    } catch {
-      return "retry";
-    }
-    if (!clearedHold) return "retry";
-    try {
-      if (effects.readHolds(runDir).some((h) => isOwnedAsyncWait(h, identity))) return "retry";
-    } catch {
-      return "retry";
-    }
-    asyncWaitContinuations = 0;
-    return "cleared";
+    const identity = childAsyncWaitIdentity(env);
+    const result = syncChildAsyncWaitHold(effects, {
+      runDir: env.PI_SUBAGENT_RUN_DIR,
+      identity,
+      watches,
+      buildHold: (now, nextWatches) =>
+        identity
+          ? buildHold(env, "async-wait", "parent", identity.targetPane, env.PI_SUBAGENT_RUN_ID, now, nextWatches)
+          : undefined,
+      now: nowFn,
+    });
+    if (result !== "retry") asyncWaitContinuations = 0;
+    return result;
   }
 
   function replyWaitHeldOutcome(): Extract<ChildDoneOutcome, { kind: "held" }> {
