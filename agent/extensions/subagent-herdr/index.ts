@@ -252,6 +252,9 @@ import { createEvidenceReader, evidenceStamp } from "./run-evidence.js";
 import { createPromptReadiness, type PromptReadinessFactory } from "./prompt-readiness.js";
 import { createRootHerdrReporter, type RootReporterHost } from "./root-reporter.js";
 import { finalizeWorkerDiff } from "./worker-diff.js";
+import { reviewerTaskPath } from "./rundir.js";
+import type { AuthorizedWorkerBundle } from "./worker-artifacts.js";
+import { authorizeWorkerRunIds, planReviewerDelivery, renderReviewerTask } from "./worker-review.js";
 
 // The terminal result cache moved to the release ledger; re-exported so its
 // importers keep their path.
@@ -686,6 +689,12 @@ interface SpawnParams {
    */
   environment?: string;
   /**
+   * Completed worker run ids whose diff bundles a reviewer quality pass should
+   * review. Valid only for agent `reviewer`; omitted keeps the legacy file-list
+   * fallback. Process-stamped caller identity authorizes the bundles.
+   */
+  workerRunIds?: readonly string[];
+  /**
    * Who is asking: a model's tool delegation, or the extension's own health
    * check of `targetRunId`. Internal — it is not part of the public `subagent`
    * schema, and only the system origin relaxes `callable_by`.
@@ -974,6 +983,22 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   // this run from the moment the launch begins. The overlay is retired
   // in the finally below, on every exit — admission refusals included.
   const rootSessionId = rootSessionIdForProcess(process.env, fallbackSessionId);
+  // Authorize reviewer bundle requests before allocating a run id or opening
+  // the session-async launch overlay: an invalid or unauthorized workerRunIds
+  // request spends no launch state at all.
+  const callerRunId =
+    typeof process.env.PI_SUBAGENT_RUN_ID === "string" && RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
+      ? process.env.PI_SUBAGENT_RUN_ID
+      : undefined;
+  const workerAuthorization = authorizeWorkerRunIds({
+    agent: params.agent,
+    ...(params.workerRunIds === undefined ? {} : { workerRunIds: params.workerRunIds }),
+    callerRootSessionId: rootSessionId ?? "",
+    ...(callerRunId === undefined ? {} : { callerRunId }),
+    runDirBases: params.workerRunIds === undefined ? [] : runDirBases(),
+  });
+  if (!workerAuthorization.ok) return { ok: false, error: workerAuthorization.error };
+  const reviewerBundles = workerAuthorization.mode === "bundles" ? workerAuthorization.bundles : undefined;
   const runId = makeRunId();
   const startedAt = Date.now();
   const sessionAsyncLaunch = beginSessionAsyncLaunch({
@@ -1097,7 +1122,7 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
     runs.set(rec.runId, rec);
     writeLaunchMarker(rec, dir);
     try {
-      return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal, rootSessionId);
+      return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal, rootSessionId, reviewerBundles);
     } finally {
       launchingRunIds.delete(rec.runId);
       launchingAbortControllers.delete(rec.runId);
@@ -1127,6 +1152,7 @@ async function launchRegisteredRun(
   chain: readonly string[],
   signal?: AbortSignal,
   rootSessionId?: string,
+  workerBundles?: readonly AuthorizedWorkerBundle[],
 ): Promise<SpawnOutcome> {
   // A closure, not an inline comparison: TypeScript keeps `rec.status`
   // narrowed across awaits, and the cancel that changes it happens elsewhere.
@@ -1189,14 +1215,28 @@ async function launchRegisteredRun(
   // prompt promising a card the child's env never carries (inert gate).
   const cardId = typeof rec.card === "string" && CARD_ID_PATTERN.test(rec.card) ? rec.card : undefined;
   if (cardId) promptBody = appendCardBrief(promptBody, cardId);
+  let deliveryTask = task;
+  let reviewerSystemPromptAppend: Buffer | undefined;
+  if (workerBundles && workerBundles.length > 0) {
+    const rendered = renderReviewerTask({ task, reviewerRunId: rec.runId, bundles: workerBundles });
+    const plan = planReviewerDelivery({ renderedTask: rendered });
+    deliveryTask = plan.task;
+    if (plan.mode === "system-prompt") reviewerSystemPromptAppend = plan.systemPromptAppend;
+  }
   if (superseded()) return abandon(undefined);
   try {
-    writeFileSync(promptPath, promptBody);
+    if (reviewerSystemPromptAppend) writeFileSync(reviewerTaskPath(dir), reviewerSystemPromptAppend);
+    writeFileSync(
+      promptPath,
+      reviewerSystemPromptAppend
+        ? Buffer.concat([Buffer.from(promptBody, "utf8"), Buffer.from("\n\n", "utf8"), reviewerSystemPromptAppend])
+        : promptBody,
+    );
   } catch {
     // A launch failure like any other, recorded through the lifecycle: left
     // `running` with no pane, the next sweep would fail it as `no-pane` and
     // health-check a run that never started. Synchronous since the check above.
-    const error = `Could not write the child's system prompt to ${promptPath}.`;
+    const error = `Could not write the child's system prompt or reviewer task for ${promptPath}.`;
     lifecycle.launchFailed(rec, { model: FALLBACK_MODEL_REF, error });
     return { ok: false, error };
   }
@@ -1246,7 +1286,7 @@ async function launchRegisteredRun(
 
   // Deliver the task and verify the turn actually started (see promptAgent in
   // herdr.ts for why the plain form is not enough).
-  const prompted = await promptAgent(attempt.paneId!, task);
+  const prompted = await promptAgent(attempt.paneId!, deliveryTask);
   let turnStarted = prompted.ok;
   if (!turnStarted) {
     // herdr typed the text but the turn never started — the submitting Enter
@@ -1505,7 +1545,8 @@ export default function (pi: ExtensionAPI): void {
       "Do not poll, spin, or stall after delegating — and do not ask the user to wait. Ending your turn is how you wait.",
       "You can spawn several subagents in one turn; they run concurrently in their own tabs and their completions are batched into one wake-up.",
       "Pass `card` on every delegation that answers to a board card (the `k`-id from `/kanban`), then `link` the returned run id to that card — the child sees the card, builds its todo list from it, and the board shows that list live.",
-      "Pass `environment` (`local` or a configured host name) only when the child should run in a different environment than yours: it is per-launch only and never moves your environment. Omit it to inherit yours. A health check inherits its target's environment."
+      "Pass `environment` (`local` or a configured host name) only when the child should run in a different environment than yours: it is per-launch only and never moves your environment. Omit it to inherit yours. A health check inherits its target's environment.",
+      "Pass `workerRunIds` on a `reviewer` quality pass to attach the complete diff bundles of those completed worker runs; it is valid only for `reviewer`, and omitting it keeps the legacy file-list fallback."
     ],
     parameters: Type.Object({
       agent: Type.String({ description: "Name of the agent to delegate to (see Available Agents)" }),
@@ -1516,14 +1557,15 @@ export default function (pi: ExtensionAPI): void {
       cwd: Type.Optional(Type.String({ description: "Working directory for the child (default: the orchestrator's cwd)" })),
       model: Type.Optional(Type.String({ description: "Model override for the child: `provider/id` or `provider/id|level` (level: off|minimal|low|medium|high|xhigh|max; a pi-style `ref:level` is translated when the ref is plain). `fallback/auto` is not accepted — the router cannot route to itself. Default: the agent's declared model." })),
       card: Type.Optional(Type.String({ description: "Kanban card id (`k3`) this delegation does. Advisory: the shape is validated only — a card the board lacks yields a run the board cannot match — and `card` does NOT link the run to the card; the delegator must also `kanban op link` it. The child is told the id and must build its todo list from the card before any work; the board shows that list live. Refused if not a well-formed card id." })),
-      environment: Type.Optional(Type.String({ description: "Per-launch remote environment for the child: `local` or a configured host name. Omitted, the child inherits this process's current environment. An explicit value applies to this launch only and never moves this process's environment." }))
+      environment: Type.Optional(Type.String({ description: "Per-launch remote environment for the child: `local` or a configured host name. Omitted, the child inherits this process's current environment. An explicit value applies to this launch only and never moves this process's environment." })),
+      workerRunIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Completed worker run ids whose diff bundles a reviewer quality pass should review. Valid only for agent `reviewer`; omitted keeps the legacy file-list fallback." }))
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       // Only the public schema's fields cross: `origin` is internal and a system
       // origin relaxes the `callable_by` guard, so a model must not be able to
       // smuggle one in as an extra property. Never spread `params`.
-      const { agent, task, cwd, model, card, environment } = params;
+      const { agent, task, cwd, model, card, environment, workerRunIds } = params;
       if (card !== undefined && !CARD_ID_PATTERN.test(card)) {
         return {
           content: [
@@ -1543,7 +1585,7 @@ export default function (pi: ExtensionAPI): void {
         fallbackSessionId = undefined;
       }
       const out = await spawnRun(
-        { agent, task, cwd, model, card, environment, origin: { kind: "tool-delegation" } },
+        { agent, task, cwd, model, card, environment, workerRunIds, origin: { kind: "tool-delegation" } },
         ctx.cwd,
         projectRoots({
           profileDir: agentDir(),

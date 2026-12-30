@@ -14,7 +14,10 @@ import { dirname, join } from "node:path";
 import { finalizeWorkerDiff } from "./worker-diff.js";
 import { openWorkerJournal } from "./worker-journal.js";
 import {
+  MAX_INLINE_REVIEWER_TASK_BYTES,
+  REVIEWER_SYSTEM_PROMPT_POINTER,
   authorizeWorkerRunIds,
+  planReviewerDelivery,
   renderReviewerTask,
 } from "./worker-review.js";
 import {
@@ -278,5 +281,24 @@ describe("worker diff reviewer rendering", () => {
         bundles: [{ runId: "sub-f222", manifest: worker.manifest!, diff: Buffer.from("x") }],
       }),
     ).toThrow();
+  });
+});
+
+
+describe("workerRunIds reviewer delivery", () => {
+  test("workerRunIds: planReviewerDelivery inlines at or below 120000 bytes and counts UTF-8 bytes", () => {
+    expect(planReviewerDelivery({ renderedTask: Buffer.alloc(MAX_INLINE_REVIEWER_TASK_BYTES) })).toMatchObject({ mode: "inline" });
+    const multibyte = Buffer.from("é".repeat(60_000), "utf8");
+    expect(multibyte.byteLength).toBe(120_000);
+    expect(planReviewerDelivery({ renderedTask: multibyte })).toMatchObject({ mode: "inline", task: "é".repeat(60_000) });
+    expect(planReviewerDelivery({ renderedTask: Buffer.from("é".repeat(60_001), "utf8") })).toMatchObject({ mode: "system-prompt" });
+  });
+
+  test("workerRunIds: planReviewerDelivery preserves the original Buffer above the limit", () => {
+    const padded = Buffer.concat([Buffer.from("task\n\n"), Buffer.from([0xff, 0xfe]), Buffer.from("\n"), Buffer.alloc(120_000, 0x61)]);
+    const plan = planReviewerDelivery({ renderedTask: padded });
+    expect(plan).toMatchObject({ mode: "system-prompt", task: REVIEWER_SYSTEM_PROMPT_POINTER });
+    if (plan.mode !== "system-prompt") throw new Error("expected system-prompt mode");
+    expect(plan.systemPromptAppend).toBe(padded);
   });
 });

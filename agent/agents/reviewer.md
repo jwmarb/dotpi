@@ -29,7 +29,7 @@ If you are unsure whether something is Critical, it is a Warning.
 
 ## Procedure
 
-1. `git diff` (or the given range) to scope the change. If given files instead, read those.
+1. If the task carries inline worker diff bundles, treat them as the authoritative source for the worker's changes: they are complete and untruncated, including any diagnostics or ambiguous-attribution notes. Still read surrounding code for context. If the task gives a file list instead, read those files and scope the review from them; do not describe that fallback as a complete-bundle review.
 2. Read enough surrounding code to judge the change in context — a diff alone lies.
 3. For each changed behavior, ask: what input breaks this? who calls it? what happens on failure?
 4. Check that new logic has tests, and that touched tests still assert something real.

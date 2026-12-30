@@ -1993,3 +1993,30 @@ describe("the tool_call handler", () => {
     expect(calls[0]).toContain("trade_journal");
   });
 });
+
+
+describe("the quality pass delegates worker diff bundles to the reviewer", () => {
+  const agent = (name: string) =>
+    ({ name, description: "d", model: "m", tools: [], source: "global" }) as never;
+  const qualityPass = (names: string[]) => {
+    const p = build({ agentInventory: [agent("worker"), ...names.map(agent)] });
+    return section(p, "## Quality Pass");
+  };
+
+  test("worker diff: reviewer passes carry workerRunIds, complete bundles, and the legacy fallback warning", () => {
+    const s = qualityPass(["reviewer"]);
+    expect(s).toContain("workerRunIds");
+    expect(s).toContain("valid only for `reviewer`");
+    expect(s).toContain("complete");
+    expect(s).toContain("not truncated");
+    expect(s).toContain("legacy file-list fallback");
+    expect(s).toContain("must not be described as a complete-bundle review");
+    expect(s).toContain("your own edits and glue");
+  });
+
+  test("worker diff: the workerRunIds guidance is absent without a reviewer or without workers", () => {
+    expect(qualityPass(["verifier"])).not.toContain("workerRunIds");
+    const noWorker = build({ agentInventory: [agent("reviewer")] });
+    expect(section(noWorker, "## Quality Pass")).not.toContain("workerRunIds");
+  });
+});

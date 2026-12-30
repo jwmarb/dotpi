@@ -259,3 +259,37 @@ export function renderReviewerTask(input: {
   }
   return Buffer.concat(chunks);
 }
+
+/** The largest rendered reviewer task sent inline through herdr's prompt path. */
+export const MAX_INLINE_REVIEWER_TASK_BYTES = 120_000;
+
+/**
+ * Sent through the same promptAgent path when the rendered task is too large to
+ * inline: the complete task was already written to reviewerTaskPath and the
+ * system prompt. The pointer is the only new text the child receives.
+ */
+export const REVIEWER_SYSTEM_PROMPT_POINTER =
+  "The complete reviewer task (including every worker diff bundle) is in this child's system prompt; continue with it now. Do not ask for it to be repeated.";
+
+export type ReviewerDeliveryPlan =
+  | { mode: "inline"; task: string }
+  | { mode: "system-prompt"; task: string; systemPromptAppend: Buffer };
+
+/**
+ * Splits a rendered reviewer task by its UTF-8 byte length. The guard counts
+ * bytes, not JavaScript characters, because herdr's prompt path can reject
+ * oversized text; conversion to a string happens only after the guard, so the
+ * complete multibyte content is preserved. Above the limit the original Buffer
+ * is returned unchanged for byte-exact system-prompt delivery.
+ */
+export function planReviewerDelivery(input: { renderedTask: Buffer }): ReviewerDeliveryPlan {
+  if (!Buffer.isBuffer(input.renderedTask)) throw new TypeError("rendered reviewer task must be a Buffer");
+  if (input.renderedTask.byteLength <= MAX_INLINE_REVIEWER_TASK_BYTES) {
+    return { mode: "inline", task: input.renderedTask.toString("utf8") };
+  }
+  return {
+    mode: "system-prompt",
+    task: REVIEWER_SYSTEM_PROMPT_POINTER,
+    systemPromptAppend: input.renderedTask,
+  };
+}
