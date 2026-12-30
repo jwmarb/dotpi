@@ -115,6 +115,7 @@ test("refresh rejects invalid and stale prepareRaw results", async () => {
 	const invalidRefreshed = await invalid.refresh({ reason: "reload", ...callbacks, target: { host: "devhost", cwd: "/srv/a" } });
 	expect(invalidRefreshed?.error).toBe("invalid remote resource snapshot");
 	expect(invalid.current()?.skills).toEqual([]);
+	expect(invalid.current()?.error).toBe("invalid remote resource snapshot");
 
 	const stale = createRemoteSnapshotLifecycle(
 		fakeEffects({ discover: async (_input, onTargetResolved) => { onTargetResolved({ host: "devhost", cwd: "/srv/a" }); return snapshotFor("otherhost", "/srv/a"); } }),
@@ -147,6 +148,11 @@ test("currentCwd gates by remoteEnvHost and skillContent is error-gated", () => 
 	expect(lifecycle.skillContent("./srv/a/SKILL.md")).toBe("# Skill");
 	lifecycle.invalidate("boom");
 	expect(lifecycle.skillContent("/srv/a/SKILL.md")).toBeUndefined();
+
+	// A different env host does not expose the live target's cwd.
+	const otherHostLifecycle = createRemoteSnapshotLifecycle(fakeEffects({ remoteEnvHost: () => "otherhost" }));
+	otherHostLifecycle.setLiveTarget({ host: "devhost", cwd: "/srv/a" });
+	expect(otherHostLifecycle.currentCwd()).toBeUndefined();
 });
 
 test("refresh returns undefined in local mode without a target", async () => {
@@ -177,6 +183,26 @@ test("refreshProviderSnapshot fail-closes when provider.prepare throws", async (
 	expect(refreshed?.error).toBe("provider boom");
 	expect(refreshed?.cwd).toBe("/srv/a");
 	expect(invalidations).toEqual(["provider boom"]);
+});
+
+test("refreshProviderSnapshot fail-closes when provider.currentCwd throws", async () => {
+	const invalidations: string[] = [];
+	let prepareCalls = 0;
+	const provider = fakeProvider({
+		prepare: async () => {
+			prepareCalls += 1;
+			return snapshotFor("devhost", "/srv/a");
+		},
+		currentCwd: () => { throw new Error("cwd boom"); },
+		invalidate: (reason) => { invalidations.push(reason); },
+	});
+	const input: RemoteResourcePrepareInput = { reason: "reload", ...callbacks };
+	const refreshed = await refreshProviderSnapshot(provider, input, refreshEnv);
+	expect(refreshed?.error).toBe("cwd boom");
+	expect(refreshed?.cwd).toBe("");
+	expect(refreshed?.skills).toEqual([]);
+	expect(prepareCalls).toBe(0);
+	expect(invalidations).toEqual(["cwd boom"]);
 });
 
 test("refreshProviderSnapshot fail-closes when provider.prepare returns an invalid shape", async () => {

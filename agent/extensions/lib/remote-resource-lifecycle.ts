@@ -349,9 +349,10 @@ export async function refreshProviderSnapshot(
 ): Promise<RemoteResourceSnapshot | undefined> {
 	if (!env.isRemoteMode() && !input.target) return undefined;
 	const expectedHost = input.target?.host ?? env.remoteEnvHost() ?? "";
-	const expectedCwd = input.target?.cwd ?? provider.currentCwd();
+	let expectedCwd: string | undefined;
 	let snapshot: RemoteResourceSnapshot;
 	try {
+		expectedCwd = input.target?.cwd ?? provider.currentCwd();
 		snapshot = await provider.prepare(input);
 		if (!isValidRemoteResourceSnapshot(snapshot)) {
 			throw new Error("invalid remote resource snapshot");
