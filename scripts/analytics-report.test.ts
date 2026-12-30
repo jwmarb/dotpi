@@ -259,6 +259,15 @@ describe("generateReport", () => {
 		expect(bash?.childErrors).toBe(1);
 		expect(bash?.errorRate).toBe(1);
 		expect(bash?.byCategory).toEqual({ command_exit: 1 });
+		expect(result.metrics.failures.byCategory).toEqual({
+			command_exit: 1, model_error: 1,
+		});
+		const html = readFileSync(result.reportPath, "utf8");
+		expect(html).toContain("<h3>By category</h3>");
+		expect(html).toContain("<tr><td>command_exit</td><td>1</td></tr>");
+		expect(html).toContain("<tr><td>model_error</td><td>1</td></tr>");
+		expect(html.indexOf("<tr><td>command_exit</td><td>1</td></tr>"))
+			.toBeLessThan(html.indexOf("<tr><td>model_error</td><td>1</td></tr>"));
 		const bashExample = bash?.examples.find((example) => example.tool === "bash");
 		expect(bashExample?.sessionId).toBe("sub-0001");
 		expect(bashExample?.sessionKind).toBe("subagent");

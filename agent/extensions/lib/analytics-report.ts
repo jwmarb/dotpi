@@ -19,7 +19,7 @@
  *
  * @module lib/analytics-report
  */
-import type { Metrics, ModelRow, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
+import type { FailureCategory, Metrics, ModelRow, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
 
 /** The chart colour — the template's primary bar fill; the neutrals (#1a1a1a text, #666 notes, #f4f4f4 fills) are the rest of the palette. */
 const BAR = "#4472b8";
@@ -241,6 +241,13 @@ function failuresSection(metrics: Metrics): string {
 	const allZero = t.rootToolCalls === 0 && t.rootToolErrors === 0 && t.childToolCalls === 0 && t.childToolErrors === 0 && t.rootAssistantErrors === 0 && t.childAssistantErrors === 0;
 	if (allZero) return `<h2>Failures &amp; errors</h2>\n<p>No failures or errors recorded in this sample.</p>`;
 	const overflowNote = (count: number, noun: string): string => (count > 0 ? `\n<p>\u2026and ${count} more ${noun}.</p>` : "");
+	// `byCategory` is built in FAILURE_CATEGORY_ORDER by the engine
+	// (orderedByCategory), so Object.entries preserves that row order; the
+	// positive-count filter keeps a zero entry out of the table.
+	const categoryRows = Object.entries(metrics.failures.byCategory).filter((entry): entry is [FailureCategory, number] => entry[1] !== undefined && entry[1] > 0);
+	const categorySection = categoryRows.length === 0
+		? `<h3>By category</h3>\n<p>No failure categories recorded.</p>`
+		: `<h3>By category</h3>\n<table>\n  <tr><th>Category</th><th>Count</th></tr>\n${categoryRows.map(([category, count]) => `  <tr><td>${escapeHtml(category)}</td><td>${count}</td></tr>`).join("\n")}\n</table>`;
 	const errorToolRows = metrics.failures.byTool.filter((row) => row.errors > 0);
 	const toolRows = errorToolRows.slice(0, 10);
 	const toolTable = toolRows.length === 0 ? `<p>No tool errors recorded.</p>` : `<table>\n  <tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Error rate</th><th>Root errors</th><th>Child errors</th></tr>\n${toolRows.map((row) => `  <tr><td>${escapeHtml(row.tool)}</td><td>${row.calls}</td><td>${row.errors}</td><td>${Number.isFinite(row.errorRate) ? formatNumber(row.errorRate) : "0"}</td><td>${row.rootErrors}</td><td>${row.childErrors}</td></tr>`).join("\n")}\n</table>`;
@@ -252,7 +259,7 @@ function failuresSection(metrics: Metrics): string {
 	const sessionTable = sessionRows.length === 0 ? `<p>No sessions with failures recorded.</p>` : `<table>\n  <tr><th>Session</th><th>Kind</th><th>Agent</th><th>Project</th><th>Tool calls</th><th>Tool errors</th><th>Assistant errors</th></tr>\n${sessionRows.map((row) => `  <tr><td>${escapeHtml(row.sessionId)}</td><td>${escapeHtml(row.sessionKind)}</td><td>${escapeHtml(row.agent)}</td><td>${row.projectId === undefined ? "\u2014" : escapeHtml(row.projectId)}</td><td>${row.toolCalls}</td><td>${row.toolErrors}</td><td>${row.assistantErrors}</td></tr>`).join("\n")}\n</table>`;
 	const examples = metrics.failures.examples.slice(0, 10);
 	const exampleList = examples.length === 0 ? `<p>No failure examples recorded.</p>` : `<ul>\n${examples.map((example) => { const parts = [formatFailureTs(example.ts), escapeHtml(example.sessionId), escapeHtml(example.sessionKind), escapeHtml(example.agent)]; if (example.tool !== undefined) parts.push(escapeHtml(example.tool)); parts.push(escapeHtml(example.category)); return `  <li>${parts.join(" \u00b7 ")}${example.excerpt !== undefined ? `: ${escapeHtml(example.excerpt)}` : ""}</li>`; }).join("\n")}\n</ul>`;
-	return `<h2>Failures &amp; errors</h2>\n<p>Root tool calls: ${t.rootToolCalls} \u00b7 Root tool errors: ${t.rootToolErrors} \u00b7 Child tool calls: ${t.childToolCalls} \u00b7 Child tool errors: ${t.childToolErrors} \u00b7 Root assistant errors: ${t.rootAssistantErrors} \u00b7 Child assistant errors: ${t.childAssistantErrors}.</p>\n<h3>By tool</h3>\n${toolTable}${overflowNote(errorToolRows.length - toolRows.length, "tools with errors")}\n<h3>By agent</h3>\n${agentTable}${overflowNote(errorAgentRows.length - agentRows.length, "agents with errors")}\n<h3>By session</h3>\n${sessionTable}${overflowNote(failureSessionRows.length - sessionRows.length, "sessions with failures")}\n<h3>Examples</h3>\n${exampleList}`;
+	return `<h2>Failures &amp; errors</h2>\n<p>Root tool calls: ${t.rootToolCalls} \u00b7 Root tool errors: ${t.rootToolErrors} \u00b7 Child tool calls: ${t.childToolCalls} \u00b7 Child tool errors: ${t.childToolErrors} \u00b7 Root assistant errors: ${t.rootAssistantErrors} \u00b7 Child assistant errors: ${t.childAssistantErrors}.</p>\n${categorySection}\n<h3>By tool</h3>\n${toolTable}${overflowNote(errorToolRows.length - toolRows.length, "tools with errors")}\n<h3>By agent</h3>\n${agentTable}${overflowNote(errorAgentRows.length - agentRows.length, "agents with errors")}\n<h3>By session</h3>\n${sessionTable}${overflowNote(failureSessionRows.length - sessionRows.length, "sessions with failures")}\n<h3>Examples</h3>\n${exampleList}`;
 }
 
 /** The opportunities section: the diff's three lists, each under its heading, the two-run caveat stated. */

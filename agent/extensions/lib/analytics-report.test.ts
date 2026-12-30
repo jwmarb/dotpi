@@ -262,6 +262,7 @@ describe("renderReport", () => {
 		const { metrics, opportunities, diff } = fixture();
 		metrics.failures = {
 			totals: { rootToolCalls: 12, rootToolErrors: 3, childToolCalls: 8, childToolErrors: 2, rootAssistantErrors: 1, childAssistantErrors: 1 },
+			byCategory: {},
 			byTool: [
 				{ tool: "clean-tool", calls: 5, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
 				...Array.from({ length: 12 }, (_, i) => ({ tool: `tool-${i}`, calls: 10 + i, errors: i + 1, errorRate: (i + 1) / (10 + i), rootErrors: i + 1, childErrors: 0, byCategory: { other: i + 1 }, examples: [] as never[] })),
@@ -319,6 +320,50 @@ describe("renderReport", () => {
 		expect(section).toContain("s&lt;1&gt;");
 		expect(section).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; boom");
 		expect(html).not.toContain("<script");
+	});
+
+	test("the failures section renders By category in FAILURE_CATEGORY_ORDER between the totals and By tool", () => {
+		const { metrics, opportunities, diff } = fixture();
+		metrics.failures.totals = { rootToolCalls: 9, rootToolErrors: 9, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 };
+		metrics.failures.byCategory = {
+			timeout: 2, not_found: 1, command_exit: 1, model_error: 1, other: 4,
+		};
+		const html = renderReport(metrics, opportunities, diff);
+		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		expect(section).toContain("<h3>By category</h3>");
+		expect(section.indexOf("<h3>By category</h3>"))
+			.toBeLessThan(section.indexOf("<h3>By tool</h3>"));
+		// Immediately after the totals paragraph.
+		expect(section).toContain("Child assistant errors: 0.</p>\n<h3>By category</h3>");
+		expect(section).toContain("<tr><th>Category</th><th>Count</th></tr>");
+		expect(section).toContain("<tr><td>timeout</td><td>2</td></tr>");
+		expect(section).toContain("<tr><td>not_found</td><td>1</td></tr>");
+		expect(section).toContain("<tr><td>command_exit</td><td>1</td></tr>");
+		expect(section).toContain("<tr><td>model_error</td><td>1</td></tr>");
+		expect(section).toContain("<tr><td>other</td><td>4</td></tr>");
+		// Rows follow FAILURE_CATEGORY_ORDER, the order byCategory is built in.
+		const rowIndex = (category: string): number => section.indexOf(`<tr><td>${category}</td>`);
+		expect(rowIndex("timeout")).toBeLessThan(rowIndex("not_found"));
+		expect(rowIndex("not_found")).toBeLessThan(rowIndex("command_exit"));
+		expect(rowIndex("command_exit")).toBeLessThan(rowIndex("model_error"));
+		expect(rowIndex("model_error")).toBeLessThan(rowIndex("other"));
+	});
+
+	test("a nonzero-call, zero-error sample with no positive categories says No failure categories recorded.", () => {
+		const { metrics, opportunities, diff } = fixture();
+		metrics.failures.totals = { rootToolCalls: 4, rootToolErrors: 0, childToolCalls: 2, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 };
+		metrics.failures.byCategory = { timeout: 0, other: 0 };
+		const html = renderReport(metrics, opportunities, diff);
+		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		// Not the all-zero early return: the totals paragraph is present.
+		expect(section).toContain("Root tool calls: 4");
+		expect(section).not.toContain("No failures or errors recorded in this sample.");
+		expect(section).toContain("<h3>By category</h3>\n<p>No failure categories recorded.</p>");
+		expect(section.indexOf("<h3>By category</h3>"))
+			.toBeLessThan(section.indexOf("<h3>By tool</h3>"));
+		// Zero counts are filtered, not rendered as rows.
+		expect(section).not.toContain("<tr><td>timeout</td>");
+		expect(section).not.toContain("<tr><td>other</td>");
 	});
 
 });
