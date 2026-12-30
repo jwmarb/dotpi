@@ -61,6 +61,8 @@ function world() {
   const paused = new Set<string>();
   /** Run ids with an active hold (default: none). */
   const held = new Set<string>();
+  let clearThrows = false;
+  let clearRejects = false;
 
   const next = <T>(m: Map<string, T[]>, key: string, fallback: T): T => {
     const q = m.get(key);
@@ -101,9 +103,13 @@ function world() {
     isLaunching: (runId) => launching.has(runId),
     hasPendingSpawns: (rec) => pending.has(rec.runId),
     isEnforcementPaused: (rec) => paused.has(rec.runId),
-    isHeld: (rec) => held.has(rec.runId),
-    clearHold: (rec) => {
-      log.push(`clear ${rec.runId}`);
+    holdPolicy: {
+      isHeld: (rec) => held.has(rec.runId),
+      clearOnTerminal: (rec) => {
+        log.push(`clear ${rec.runId}`);
+        if (clearThrows) throw new Error("clear failed");
+        if (clearRejects) return Promise.reject(new Error("clear failed"));
+      },
     },
   };
 
@@ -1234,13 +1240,13 @@ describe("run lifecycle: a held run holds itself open", () => {
     const w = world();
     w.stamps.set("sub-0001", "s1");
     w.results.set("sub-0001", [CLEAN]);
-    // Sequence of isHeld reads: unheld for the pre-extraction key, held
+    // Sequence of holdPolicy.isHeld reads: unheld for the pre-extraction key, held
     // for the post-extraction decision, then unheld for the old second
     // memo read. The single-snapshot fix consumes only the first two;
     // the third value exists solely to poison the old memo. The fourth
     // unheld read serves the next sweep's pre-extraction key.
     const sequence: boolean[] = [false, true, false, false];
-    w.effects.isHeld = () => sequence.shift() ?? false;
+    w.effects.holdPolicy!.isHeld = () => sequence.shift() ?? false;
     const r = rec({ status: "failed", finishedAt: NOW - 60_000 });
 
     expect((await w.lifecycle.sweep([r])).transitions).toEqual([]);
@@ -1284,9 +1290,9 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.log).toEqual([]);
   });
 
-  test("a failing clearHold cannot alter a durable approval", async () => {
+  test("a failing clearOnTerminal cannot alter a durable approval", async () => {
     const w = world();
-    w.effects.clearHold = () => {
+    w.effects.holdPolicy!.clearOnTerminal = () => {
       throw new Error("hold cleanup failed");
     };
     const r = rec();
@@ -1297,9 +1303,9 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(w.count("close")).toBe(1);
   });
 
-  test("a rejecting async clearHold cannot alter a durable approval", async () => {
+  test("a rejecting async clearOnTerminal cannot alter a durable approval", async () => {
     const w = world();
-    w.effects.clearHold = () => Promise.reject(new Error("hold cleanup failed"));
+    w.effects.holdPolicy!.clearOnTerminal = () => Promise.reject(new Error("hold cleanup failed"));
     const r = rec();
     const o = await w.lifecycle.approve(r);
     expect(o.transition).toMatchObject({ from: "running", to: "done", cause: "plan-approved" });
@@ -1325,11 +1331,10 @@ describe("run lifecycle: a held run holds itself open", () => {
     expect(plainRec.diagnostic).toBeUndefined();
   });
 
-  test("effects without isHeld or clearHold keep the unheld behaviour", async () => {
+  test("effects without holdPolicy keep the unheld behaviour", async () => {
     const w = world();
     const effects: RunLifecycleEffects = { ...w.effects };
-    delete effects.isHeld;
-    delete effects.clearHold;
+    delete effects.holdPolicy;
     const lifecycle = createRunLifecycle(effects);
     w.setProbe(() => live("done"));
     w.results.set("sub-0001", [CLEAN]);

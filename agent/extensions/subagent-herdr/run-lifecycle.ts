@@ -41,6 +41,7 @@ import type { AgentProbe } from "./herdr.js";
 import type { RunResult } from "./lib.js";
 import type { FailedAttempt, RunRecord, RunStatus } from "./rundir.js";
 import { REVIVAL_WINDOW_MS } from "./rundir.js";
+import type { ParentRunHoldPolicy } from "./run-hold-policy.js";
 
 export { REVIVAL_WINDOW_MS };
 
@@ -113,19 +114,17 @@ export interface RunLifecycleEffects {
    */
   isEnforcementPaused?(rec: RunRecord): boolean;
   /**
-   * Is this run held (a `run-hold.json` entry active)? The fifth input to
+   * The run-hold policy slice. `isHeld` is the fifth input to
    * {@link completionSignal} for live-pane reads and revival: a held run is
    * waiting on a plan review or a reply, so a clean answer is not completion
    * yet. The sidecar still wins over it, and the gone-pane arm pins it off
    * exactly as it pins off the third and fourth inputs. Absent means "no".
+   * `clearOnTerminal` drops this run's hold marker(s) after a terminal
+   * transition. Best-effort: a failure must not alter the durable transition.
+   * The policy's type is `void`, but a synchronous throw or a rejected
+   * Promise is swallowed by the caller.
    */
-  isHeld?(rec: RunRecord): boolean;
-  /**
-   * Drop this run's hold marker(s) after a terminal transition. Best-effort:
-   * a failure must not alter the durable transition. May return a Promise;
-   * a synchronous throw or a rejected Promise is swallowed by the caller.
-   */
-  clearHold?(rec: RunRecord): void | Promise<unknown>;
+  holdPolicy?: Pick<ParentRunHoldPolicy, "isHeld" | "clearOnTerminal">;
 }
 
 /**
@@ -350,7 +349,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       result,
       pending ?? (effects.hasPendingSpawns?.(rec) ?? false),
       paused ?? (effects.isEnforcementPaused?.(rec) ?? false),
-      held ?? (effects.isHeld?.(rec) ?? false),
+      held ?? (effects.holdPolicy?.isHeld(rec) ?? false),
     );
 
   /**
@@ -422,7 +421,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   /** Drop a terminal run's hold marker; a cleanup failure never alters the transition. */
   const clearHoldQuietly = (rec: RunRecord): void => {
     try {
-      const result = effects.clearHold?.(rec);
+      const result = effects.holdPolicy?.clearOnTerminal(rec);
       if (result !== undefined) {
         // Attach the handler synchronously: a rejected Promise must never
         // surface as an unhandled rejection after the transition is durable.
@@ -542,7 +541,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     // of skipping a clean run inside the revival window.
     const key = JSON.stringify([
       stamp ?? null,
-      effects.isHeld?.(rec) ?? false,
+      effects.holdPolicy?.isHeld(rec) ?? false,
       effects.hasPendingSpawns?.(rec) ?? false,
       effects.isEnforcementPaused?.(rec) ?? false,
     ]);
@@ -553,7 +552,7 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
     // decision and the memo: re-reading any of them for the memo could see
     // a release between the two reads and store an unblocked key, which the
     // next sweep would match and skip a clean run.
-    const held = effects.isHeld?.(rec) ?? false;
+    const held = effects.holdPolicy?.isHeld(rec) ?? false;
     const pending = effects.hasPendingSpawns?.(rec) ?? false;
     const paused = effects.isEnforcementPaused?.(rec) ?? false;
     if (!completed(rec, result, held, pending, paused)) {
