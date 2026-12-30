@@ -125,6 +125,11 @@ export interface RunLifecycleEffects {
    * Promise is swallowed by the caller.
    */
   holdPolicy?: Pick<ParentRunHoldPolicy, "isHeld" | "clearOnTerminal">;
+  /**
+   * Finalize run-local worker-diff artifacts before the terminal `done` record
+   * is persisted. Called only on successful done transitions; best-effort.
+   */
+  finalizeWorkerDiff?(rec: RunRecord): void;
 }
 
 /**
@@ -448,6 +453,12 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
   ): Promise<LifecycleTransition | undefined> => {
     const t = transition(rec, "done", cause, at);
     if (!t) return undefined;
+    try {
+      effects.finalizeWorkerDiff?.(rec);
+    } catch {
+      // Recovery is best-effort; it never blocks the durable transition.
+    }
+
     effects.saveMeta(rec);
     if (close) await closeQuietly(rec.paneId);
     clearHoldQuietly(rec);
@@ -707,6 +718,12 @@ export function createRunLifecycle(effects: RunLifecycleEffects): RunLifecycle {
       if (rec.status !== "running" || !Number.isFinite(at)) return undefined;
       const t = transition(rec, "done", "sidecar-settle", at);
       if (t) {
+        try {
+          effects.finalizeWorkerDiff?.(rec);
+        } catch {
+          // Recovery is best-effort; it never blocks the durable transition.
+        }
+
         effects.saveMeta(rec);
         clearHoldQuietly(rec);
       }

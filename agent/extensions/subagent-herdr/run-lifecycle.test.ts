@@ -1498,3 +1498,64 @@ describe("run lifecycle: a held run holds itself open", () => {
   });
 
 });
+
+describe("worker diff finalization", () => {
+  test("worker diff: finishDone finalizes before saveMeta and preserves save then close", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.results.set("sub-0001", [CLEAN]);
+    w.effects.finalizeWorkerDiff = (r) => w.log.push(`finalize ${r.runId}`);
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(o.transition).toMatchObject({ to: "done" });
+    const finalize = w.log.indexOf("finalize sub-0001");
+    const save = w.log.indexOf("save sub-0001 done");
+    const close = w.log.indexOf("close w1:p1");
+    expect(finalize).toBeGreaterThanOrEqual(0);
+    expect(finalize).toBeLessThan(save);
+    expect(save).toBeLessThan(close);
+  });
+
+  test("worker diff: a throwing finalizer never blocks persistence or pane close", async () => {
+    const w = world();
+    w.probes.set("w1:p1", [live("done")]);
+    w.results.set("sub-0001", [CLEAN]);
+    let called = 0;
+    w.effects.finalizeWorkerDiff = () => {
+      called++;
+      throw new Error("capture unavailable");
+    };
+    const r = rec();
+    const o = await w.lifecycle.read(r);
+    expect(called).toBe(1);
+    expect(o.transition).toMatchObject({ to: "done" });
+    expect(w.count("save")).toBe(1);
+    expect(w.count("close")).toBe(1);
+  });
+
+  test("worker diff: settleFromSidecar finalizes before saveMeta and never closes the pane", async () => {
+    const w = world();
+    w.effects.finalizeWorkerDiff = (r) => w.log.push(`finalize ${r.runId}`);
+    const r = rec();
+    const t = await w.lifecycle.settleFromSidecar(r, SIDECAR_AT);
+    expect(t).toMatchObject({ to: "done", cause: "sidecar-settle" });
+    const finalize = w.log.indexOf("finalize sub-0001");
+    const save = w.log.indexOf("save sub-0001 done");
+    expect(finalize).toBeGreaterThanOrEqual(0);
+    expect(finalize).toBeLessThan(save);
+    expect(w.count("close")).toBe(0);
+  });
+
+  test("worker diff: failed and cancelled transitions never invoke finalization", async () => {
+    const w = world();
+    let called = 0;
+    w.effects.finalizeWorkerDiff = () => called++;
+    const failed = rec({ runId: "sub-0001" });
+    await w.lifecycle.read(failed);
+    expect(failed.status).toBe("failed");
+    const cancelled = rec({ runId: "sub-0002" });
+    await w.lifecycle.cancel(cancelled);
+    expect(cancelled.status).toBe("cancelled");
+    expect(called).toBe(0);
+  });
+});

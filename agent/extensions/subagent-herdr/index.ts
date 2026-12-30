@@ -251,6 +251,7 @@ import { createBriefing, formatResultHeader, startedAtOf } from "./briefing.js";
 import { createEvidenceReader, evidenceStamp } from "./run-evidence.js";
 import { createPromptReadiness, type PromptReadinessFactory } from "./prompt-readiness.js";
 import { createRootHerdrReporter, type RootReporterHost } from "./root-reporter.js";
+import { finalizeWorkerDiff } from "./worker-diff.js";
 
 // The terminal result cache moved to the release ledger; re-exported so its
 // importers keep their path.
@@ -521,6 +522,16 @@ loadRegistry();
  */
 const runDirBases = (): string[] => runDirBasesOf(RUNS_DIR);
 
+/** Parent-side recovery is journal-only: it never takes a fresh cwd diff. */
+function recoverWorkerDiff(rec: RunRecord): void {
+  if (rec.agent !== "worker" || rec.status !== "done") return;
+  try {
+    finalizeWorkerDiff({ runDir: dirFor(rec.runId), runId: rec.runId, runDirBases: runDirBases() });
+  } catch {
+    // Recovery is best-effort and must never block the terminal transition.
+  }
+}
+
 /**
  * Every run record on disk under {@link runDirBases}, with its directory,
  * plus this process's in-flight launches, which have no `meta.json` yet.
@@ -594,7 +605,10 @@ const findRunRecordInAnyBase = (runId: string): { rec: RunRecord; dir: string } 
  */
 function adoptRunFromDisk(runId: string): RunRecord | undefined {
   const existing = runs.get(runId);
-  if (existing) return existing;
+  if (existing) {
+    recoverWorkerDiff(existing);
+    return existing;
+  }
   for (const base of runDirBases()) {
     const rec = readRunRecordFromDisk(base, runId);
     if (!rec) continue;
@@ -606,6 +620,8 @@ function adoptRunFromDisk(runId: string): RunRecord | undefined {
       // rather than patch one entry.
       invalidateRunScan();
     }
+    recoverWorkerDiff(rec);
+
     return rec;
   }
   return undefined;
@@ -625,6 +641,7 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   sidecarAt: readExitSidecarAt,
   evidenceStamp,
   saveMeta,
+  finalizeWorkerDiff: recoverWorkerDiff,
   runDirOf: dirFor,
   now: Date.now,
   delay: sleep,
@@ -2026,6 +2043,9 @@ export default function (pi: ExtensionAPI): void {
     const stuck = listRunCandidates([runsDir(agentDir())]);
     for (const { rec, dir } of stuck) {
       if (dir !== dirFor(rec.runId) && !adoptedRunDirs.has(rec.runId)) adoptedRunDirs.set(rec.runId, dir);
+    }
+    for (const { rec } of stuck) {
+      if (rec.agent === "worker" && rec.status === "done") recoverWorkerDiff(rec);
     }
     void settleStuckRecords(stuck, {
       lifecycle,

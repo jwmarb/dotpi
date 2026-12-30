@@ -31,6 +31,7 @@ import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createHash } from "node:crypto";
 // `loadExtensionInDir` repoints PI_CODING_AGENT_DIR at a fresh temp dir per
 // test and leaves it set; capture the pre-suite value now and restore it once
 // the file's tests are done, so sibling suites in the same process see their
@@ -80,6 +81,8 @@ import * as realRemoteTunnel from "../lib/remote-tunnel.js";
 import * as realRunLifecycle from "./run-lifecycle.js";
 import type { RunLifecycle, RunLifecycleEffects } from "./run-lifecycle.js";
 import { encodePaneNotice, PANE_NOTICE_PREFIX, PLAN_POINTER_PREFIX, formatExitSidecar, formatNotice, formatReportLine, formatPlanPointer, generateReplyKeyPair, makeReplyNonce, makeRunHold, parseReplyDirective, planBodyHash, PROCESS_REPLY_KEYPAIR_KEY, processReplyKeyPair, systemPromptPath, requiresResultBlock, enforcementPausedPath, readEnforcementPaused, resetEnforcementPausedTemp, upsertRunHold, writeEnforcementPaused, writeLiveWatchSnapshot, writeRunHold, readRunRecordFromDisk, runsDir, type PlanPointer, type RunHold, type RunRecord } from "./rundir.js";
+import { workerDiffBundlePath, workerDiffManifestPath, workerDiffSnapshotIndexPath, workerDiffSnapshotObjectPath } from "./rundir.js";
+import { openWorkerJournal } from "./worker-journal.js";
 import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
 import * as realSessionAsync from "../lib/session-async.js";
 import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
@@ -399,6 +402,33 @@ function writeMetaAfterLoad(dir: string, meta: Record<string, unknown>): void {
   const runDir = join(dir, "subagent-runs", meta.runId as string);
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, "meta.json"), JSON.stringify(meta, null, 2));
+}
+function writeWorkerDiffFixture(runDir: string, runId: string): string {
+  const path = join(runDir, "changed.txt");
+  const before = Buffer.from("before\n");
+  const after = Buffer.from("after\n");
+  const sha = (value: Buffer) => createHash("sha256").update(value).digest("hex");
+  for (const [id, content] of [["before", before], ["after", after]] as const) {
+    const objectPath = workerDiffSnapshotObjectPath(runDir, id, sha(content));
+    mkdirSync(join(runDir, "worker-diff", "snapshots", id, "objects"), { recursive: true });
+    writeFileSync(objectPath, content);
+    writeFileSync(
+      workerDiffSnapshotIndexPath(runDir, id),
+      JSON.stringify({ version: 1, files: [{ path, sha256: sha(content) }] }),
+    );
+  }
+  const writer = openWorkerJournal({
+    runDir,
+    runId,
+    writerId: createHash("sha256").update(runId).digest("hex").slice(0, 32),
+  });
+  const event = { toolCallId: "call-1", toolName: "edit", input: { path } };
+  writer.startTool(event);
+  writer.beforeTool(event, "before");
+  writer.afterTool(event, "after");
+  writer.endTool({ toolCallId: "call-1", isError: false, durationMs: 1 });
+  writer.close();
+  return path;
 }
 /** Minimal pi ExtensionAPI stub. */
 function stubPi() {
@@ -6993,4 +7023,65 @@ describe("run-hold parent orchestration (Task 4)", () => {
     }
   });
 
+});
+
+describe("worker diff recovery (factory start and adoption)", () => {
+  test("worker diff: factory start recovers a done worker after a fresh module restart", async () => {
+    const { dir } = await freshExtensionWithDir([
+      { runId: "sub-b001", agent: "worker", hasSession: true, hasSidecar: true, status: "done" },
+    ]);
+    const runDir = join(dir, "subagent-runs", "sub-b001");
+    writeWorkerDiffFixture(runDir, "sub-b001");
+
+    const restarted = await loadExtensionInDir(dir);
+    const stub = stubPi();
+    try {
+      restarted(stub.pi);
+      await drain();
+      const manifest = JSON.parse(readFileSync(workerDiffManifestPath(runDir), "utf8"));
+      expect(manifest.status).toBe("complete");
+      expect(existsSync(workerDiffBundlePath(runDir))).toBe(true);
+    } finally {
+      stub.getShutdownHandler()();
+    }
+  });
+
+  test("worker diff: adoption recovers a done worker in its adopted directory", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    const other = mkdtempSync(join(tmpdir(), "herdr-wake-other-"));
+    const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      factory(stub.pi);
+      process.env.PI_CODING_AGENT_DIR = other;
+      const runId = "sub-b002";
+      const runDir = join(dir, "subagent-runs", runId);
+      writeMetaAfterLoad(dir, {
+        runId,
+        agent: "worker",
+        task: "test task",
+        cwd: "/",
+        status: "done",
+        startedAt: Date.now(),
+        ownerPane: TEST_OWN_PANE,
+      });
+      writeWorkerDiffFixture(runDir, runId);
+
+      const out = (await stub.getTool("subagent_tasks").execute(
+        "t1",
+        { action: "status", ids: [runId] },
+        undefined,
+        () => {},
+        {},
+      )) as { content: { text: string }[]; details: Record<string, unknown> };
+      expect(out.content[0]!.text).toContain(runId);
+      expect(JSON.parse(readFileSync(workerDiffManifestPath(runDir), "utf8")).status).toBe("complete");
+      expect(existsSync(workerDiffManifestPath(join(other, "subagent-runs", runId)))).toBe(false);
+    } finally {
+      if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+      stub.getShutdownHandler()();
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
 });

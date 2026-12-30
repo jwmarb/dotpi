@@ -56,13 +56,15 @@ function corpus(entries: readonly { rec: RunRecord; sidecarAt?: unknown }[]): { 
 }
 
 /** The real lifecycle over the corpus, recording closes and saves. */
-function lifecycleOver(base: string) {
+function lifecycleOver(base: string, onFinalize?: (rec: RunRecord, order: string[]) => void) {
   const closes: string[] = [];
   const saves: string[] = [];
+  const order: string[] = [];
   const effects: RunLifecycleEffects = {
     probe: async () => GONE,
     close: async (paneId) => {
       closes.push(paneId);
+      order.push("close");
       return true;
     },
     extract: async () => ({ found: false, answered: false, text: "" }),
@@ -71,6 +73,7 @@ function lifecycleOver(base: string) {
     evidenceStamp: () => undefined,
     saveMeta: (rec) => {
       saves.push(rec.runId);
+      order.push("save");
       writeFileSync(metaPath(join(base, rec.runId)), JSON.stringify(rec, null, 2));
     },
     runDirOf: (runId) => join(base, runId),
@@ -78,7 +81,8 @@ function lifecycleOver(base: string) {
     delay: async () => {},
     isLaunching: () => false,
   };
-  return { lifecycle: createRunLifecycle(effects), closes, saves };
+  if (onFinalize) effects.finalizeWorkerDiff = (rec) => { order.push("finalize"); onFinalize(rec, order); };
+  return { lifecycle: createRunLifecycle(effects), closes, saves, order };
 }
 
 const onDisk = (base: string, runId: string): RunRecord =>
@@ -108,6 +112,16 @@ describe("settleFromSidecar: the lifecycle's sidecar-only settle", () => {
     expect(await lifecycle.settleFromSidecar(running, Number.NaN)).toBeUndefined();
     expect(running.status).toBe("running");
     expect(saves).toEqual([]);
+  });
+
+  test("worker diff: settleFromSidecar invokes recovery before save and never closes", async () => {
+    const { base } = corpus([{ rec: record({ runId: "sub-0003", agent: "worker" }) }]);
+    const { lifecycle, closes, order } = lifecycleOver(base, () => {});
+    const rec = onDisk(base, "sub-0003");
+    const t = await lifecycle.settleFromSidecar(rec, 123);
+    expect(t).toMatchObject({ to: "done" });
+    expect(order).toEqual(["finalize", "save"]);
+    expect(closes).toEqual([]);
   });
 });
 
