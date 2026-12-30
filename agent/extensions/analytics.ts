@@ -23,7 +23,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { buildModelHostsBounded, generateReport, parseDriverArgs, type DriverOptions, type DriverResult } from "../../scripts/analytics-report.js";
-import { type Metrics, type OpportunityDiff, type Segments } from "./lib/analytics.js";
+import { type FailureCategory, type Metrics, type OpportunityDiff, type Segments } from "./lib/analytics.js";
 
 /** The segment labels in the engine's segment order — the summary's top-segment ranking walks them. */
 const SEGMENT_LABELS = ["model", "tool", "subagent", "compaction", "gap"] as const;
@@ -34,8 +34,27 @@ const SUMMARY_OPPORTUNITY_CAP = 3;
 /** The wall-time segments the summary lists, by attributed time; the rest are the gap's own share of the story. */
 const SUMMARY_SEGMENT_CAP = 3;
 
-/** The erroring tools the summary names in the failures line; the rest are left to the report. */
+/** The erroring tools and failure categories the summary names in the failures line; the rest are left to the report. */
 const SUMMARY_FAILURE_CAP = 3;
+
+/**
+ * The summary's canonical failure-category rank, exhaustive over
+ * `FailureCategory`. The extension imports only types from `analytics.ts`,
+ * so this local rank mirrors the engine's `FAILURE_CATEGORY_ORDER` instead
+ * of importing it as a runtime value; it breaks count ties in that order.
+ */
+const FAILURE_CATEGORY_ORDER: Record<FailureCategory, number> = {
+	aborted: 0,
+	timeout: 1,
+	permission: 2,
+	not_found: 3,
+	edit_mismatch: 4,
+	validation: 5,
+	network_api: 6,
+	command_exit: 7,
+	model_error: 8,
+	other: 9,
+};
 
 /** A millisecond span, humanized — the renderer's `formatMs` shape (its private twin; the extension stays self-contained). */
 const formatDuration = (ms: number): string =>
@@ -58,7 +77,9 @@ const segmentTotals = (metrics: Metrics): Segments => {
  * The compact in-session summary: the sample size and cost, the top
  * wall-time segments ({@link SUMMARY_SEGMENT_CAP}), the failures line (the
  * root/child tool and assistant error totals, the first {@link SUMMARY_FAILURE_CAP}
- * erroring tools), the opportunities (the
+ * erroring tools and, when any are recorded, the first {@link SUMMARY_FAILURE_CAP}
+ * failure categories by count descending — ties in `FAILURE_CATEGORY_ORDER` —
+ * as a ` · categories: …` suffix), the opportunities (the
  * sidecar diff's open/closed/fresh — the first {@link SUMMARY_OPPORTUNITY_CAP}
  * live findings listed, the rest pointed at the report), and
  * the report path. Pure: the strings the command notifies.
@@ -86,7 +107,12 @@ export function analyticsSummary(metrics: Metrics, diff: OpportunityDiff, report
 	const toolCalls = failureTotals.rootToolCalls + failureTotals.childToolCalls;
 	const assistantErrors = failureTotals.rootAssistantErrors + failureTotals.childAssistantErrors;
 	const topTools = metrics.failures.byTool.filter((row) => row.errors > 0).slice(0, SUMMARY_FAILURE_CAP).map((row) => `${row.tool} ${row.errors}/${row.calls}`);
-	const failures = toolErrors + assistantErrors === 0 ? "Failures: none" : `Failures: ${toolErrors} tool error(s) across ${toolCalls} tool call(s), ${assistantErrors} assistant error(s)${topTools.length > 0 ? ` \u00b7 top: ${topTools.join(", ")}` : ""}`;
+	const categories = Object.entries(metrics.failures.byCategory)
+		.filter((entry): entry is [FailureCategory, number] => entry[1] !== undefined && entry[1] > 0)
+		.sort((a, b) => b[1] - a[1] || FAILURE_CATEGORY_ORDER[a[0]] - FAILURE_CATEGORY_ORDER[b[0]])
+		.slice(0, SUMMARY_FAILURE_CAP)
+		.map(([category, count]) => `${category} ${count}`);
+	const failures = toolErrors + assistantErrors === 0 ? "Failures: none" : `Failures: ${toolErrors} tool error(s) across ${toolCalls} tool call(s), ${assistantErrors} assistant error(s)${topTools.length > 0 ? ` \u00b7 top: ${topTools.join(", ")}` : ""}${categories.length > 0 ? ` \u00b7 categories: ${categories.join(", ")}` : ""}`;
 	const live = [...diff.open, ...diff.fresh];
 	const findings =
 		live.length === 0

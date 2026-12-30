@@ -1946,6 +1946,7 @@ describe("/analytics", () => {
 
 	test("analyticsSummary failures line reads none when tool and assistant errors are both zero", () => {
 		const summary = analyticsSummary(fakeSummaryMetrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).not.toContain("categories:");
 		expect(summary).toContain("Failures: none");
 		expect(summary.indexOf("Top segments:")).toBeLessThan(summary.indexOf("Failures: none"));
 		expect(summary.indexOf("Failures: none")).toBeLessThan(summary.indexOf("Opportunities"));
@@ -1956,7 +1957,7 @@ describe("/analytics", () => {
 			...fakeSummaryMetrics,
 			failures: {
 				totals: { rootToolCalls: 10, rootToolErrors: 2, childToolCalls: 6, childToolErrors: 1, rootAssistantErrors: 1, childAssistantErrors: 2 },
-				byCategory: {},
+				byCategory: { not_found: 1, edit_mismatch: 3, other: 3 },
 				byTool: [
 					{ tool: "clean", calls: 4, errors: 0, errorRate: 0, rootErrors: 0, childErrors: 0, byCategory: {}, examples: [] },
 					{ tool: "bash", calls: 5, errors: 2, errorRate: 0.4, rootErrors: 2, childErrors: 0, byCategory: { other: 2 }, examples: [] },
@@ -1971,9 +1972,46 @@ describe("/analytics", () => {
 		};
 		const summary = analyticsSummary(metrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
 		expect(summary).toContain("Failures: 3 tool error(s) across 16 tool call(s), 3 assistant error(s) \u00b7 top: bash 2/5, read 1/4, edit 3/7");
+		expect(summary).toContain("categories: edit_mismatch 3, other 3, not_found 1");
 		expect(summary).not.toContain("grep 1/3");
 		expect(summary.indexOf("Top segments:")).toBeLessThan(summary.indexOf("Failures:"));
 		expect(summary.indexOf("Failures:")).toBeLessThan(summary.indexOf("Opportunities"));
+	});
+
+	test("analyticsSummary categories are capped at three", () => {
+		const metrics: Metrics = {
+			...fakeSummaryMetrics,
+			failures: {
+				totals: { rootToolCalls: 10, rootToolErrors: 3, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 2, childAssistantErrors: 0 },
+				byCategory: { other: 2, timeout: 3, permission: 1, not_found: 3, edit_mismatch: 1 },
+				byTool: [],
+				byAgent: [],
+				bySession: [],
+				examples: [],
+			},
+		};
+		const summary = analyticsSummary(metrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).toContain("Failures: 3 tool error(s) across 10 tool call(s), 2 assistant error(s) \u00b7 categories: timeout 3, not_found 3, other 2");
+		expect(summary).toContain("categories: timeout 3, not_found 3, other 2");
+		expect(summary).not.toContain("permission 1");
+		expect(summary).not.toContain("edit_mismatch 1");
+	});
+
+	test("analyticsSummary failures line omits categories when byCategory is empty", () => {
+		const metrics: Metrics = {
+			...fakeSummaryMetrics,
+			failures: {
+				totals: { rootToolCalls: 5, rootToolErrors: 1, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 1, childAssistantErrors: 0 },
+				byCategory: {},
+				byTool: [{ tool: "bash", calls: 5, errors: 1, errorRate: 0.2, rootErrors: 1, childErrors: 0, byCategory: {}, examples: [] }],
+				byAgent: [],
+				bySession: [],
+				examples: [],
+			},
+		};
+		const summary = analyticsSummary(metrics, { open: [], closed: [], fresh: [] }, "/tmp/analytics/report.html", true);
+		expect(summary).toContain("Failures: 1 tool error(s) across 5 tool call(s), 1 assistant error(s) \u00b7 top: bash 1/5");
+		expect(summary).not.toContain("categories:");
 	});
 
 	test("a child context (PI_SUBAGENT_RUN_ID) registers nothing", () => {
