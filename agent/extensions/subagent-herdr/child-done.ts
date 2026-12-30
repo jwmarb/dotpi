@@ -1271,7 +1271,9 @@ export function createChildDoneHandshake(
    * on-disk clear failed, for the reason in `deliveredReplyWaits`.
    */
   function hasActiveReplyWait(): boolean {
-    return hasActiveChildReplyWait(effects, env.PI_SUBAGENT_RUN_DIR, nowFn(), deliveredReplyWaits);
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    if (!runDir || !effects.readHolds) return false;
+    return hasActiveChildReplyWait(effects, runDir, nowFn(), deliveredReplyWaits);
   }
 
   /** This run's owned pending `on_halt` watch ids, at the moment of the call.
@@ -1336,16 +1338,25 @@ export function createChildDoneHandshake(
    * (`undefined`), must not mask an undurable sync.
    */
   function hasDurableOwnedHold(watches: readonly string[] | undefined): boolean {
-    return hasDurableChildHold(effects, {
-      runDir: env.PI_SUBAGENT_RUN_DIR,
-      identity: childAsyncWaitIdentity(env),
-      watches,
-      rootPane: verifiedRootEntry(env)?.pane,
-      ownerPane: env.HERDR_PANE_ID,
-      ownerRunId: stampedOwnerRunId(),
-      rootTargetRunId: rootTargetRunId(env),
-      now: nowFn(),
-    });
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
+    const identity = childAsyncWaitIdentity(env);
+    if (!runDir || !effects.readHolds || !identity) return false;
+    try {
+      const now = nowFn();
+      const rootPane = verifiedRootEntry(env)?.pane;
+      return hasDurableChildHold(effects, {
+        runDir,
+        identity,
+        watches,
+        rootPane,
+        ownerPane: env.HERDR_PANE_ID,
+        ownerRunId: stampedOwnerRunId(),
+        rootTargetRunId: rootTargetRunId(env),
+        now,
+      });
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1360,9 +1371,11 @@ export function createChildDoneHandshake(
    * The continuation budget resets only when the sync is not a `retry`.
    */
   function syncAsyncWaitHold(watches: readonly string[]): "held" | "cleared" | "retry" {
+    const runDir = env.PI_SUBAGENT_RUN_DIR;
     const identity = childAsyncWaitIdentity(env);
+    if (!runDir || !identity) return watches.length > 0 ? "retry" : "cleared";
     const result = syncChildAsyncWaitHold(effects, {
-      runDir: env.PI_SUBAGENT_RUN_DIR,
+      runDir,
       identity,
       watches,
       buildHold: (now, nextWatches) =>
