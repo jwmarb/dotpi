@@ -61,8 +61,6 @@ function world() {
   const paused = new Set<string>();
   /** Run ids with an active hold (default: none). */
   const held = new Set<string>();
-  let clearThrows = false;
-  let clearRejects = false;
 
   const next = <T>(m: Map<string, T[]>, key: string, fallback: T): T => {
     const q = m.get(key);
@@ -107,8 +105,6 @@ function world() {
       isHeld: (rec) => held.has(rec.runId),
       clearOnTerminal: (rec) => {
         log.push(`clear ${rec.runId}`);
-        if (clearThrows) throw new Error("clear failed");
-        if (clearRejects) return Promise.reject(new Error("clear failed"));
       },
     },
   };

@@ -433,7 +433,7 @@ describe("syncChildAsyncWaitHold", () => {
     });
     const result = syncChildAsyncWaitHold(
       { readHolds: () => [ownedAsyncWait], clearHold: () => false },
-      { runDir: "/runs/sub-0001", identity: identityIn, watches: [], now: () => 2_000 },
+      { runDir: "/runs/sub-0001", identity: identityIn, watches: [], buildHold, now: () => 2_000 },
     );
     expect(result).toBe("retry");
   });
@@ -508,7 +508,7 @@ describe("syncChildAsyncWaitHold", () => {
             return true;
           },
         },
-        { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 },
+        { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 },
       ),
     ).toBe("cleared");
     expect(clears).toBe(0);
@@ -532,9 +532,9 @@ describe("syncChildAsyncWaitHold", () => {
 
   test("fails open on a zero-watch clear only when clearHold is absent", () => {
     expect(
-      syncChildAsyncWaitHold({ readHolds: () => [asyncWaitHold()] }, { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 }),
+      syncChildAsyncWaitHold({ readHolds: () => [asyncWaitHold()] }, { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 }),
     ).toBe("cleared");
-    expect(syncChildAsyncWaitHold({}, { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 })).toBe("cleared");
+    expect(syncChildAsyncWaitHold({}, { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 })).toBe("cleared");
     expect(
       syncChildAsyncWaitHold({ readHolds: () => [] }, { runDir: "/runs/sub-0001", identity, watches: ["halt-1"], buildHold, now: () => 2_000 }),
     ).toBe("retry");
@@ -548,7 +548,7 @@ describe("syncChildAsyncWaitHold", () => {
             throw new Error("unreadable");
           },
         },
-        { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 },
+        { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 },
       ),
     ).toBe("retry");
     expect(
@@ -559,20 +559,20 @@ describe("syncChildAsyncWaitHold", () => {
             throw new Error("disk");
           },
         },
-        { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 },
+        { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 },
       ),
     ).toBe("retry");
     expect(
       syncChildAsyncWaitHold(
         { readHolds: () => [asyncWaitHold()], clearHold: () => true },
-        { runDir: "/runs/sub-0001", identity, watches: [], now: () => 2_000 },
+        { runDir: "/runs/sub-0001", identity, watches: [], buildHold, now: () => 2_000 },
       ),
     ).toBe("retry");
   });
 
   test("missing runDir or identity fails closed with pending watches and open with none", () => {
     expect(syncChildAsyncWaitHold({}, { runDir: undefined, identity, watches: ["halt-1"], buildHold, now: () => 2_000 })).toBe("retry");
-    expect(syncChildAsyncWaitHold({}, { runDir: undefined, identity, watches: [], now: () => 2_000 })).toBe("cleared");
+    expect(syncChildAsyncWaitHold({}, { runDir: undefined, identity, watches: [], buildHold, now: () => 2_000 })).toBe("cleared");
     expect(syncChildAsyncWaitHold({}, { runDir: "/runs/sub-0001", identity: undefined, watches: ["halt-1"], buildHold, now: () => 2_000 })).toBe("retry");
   });
 });

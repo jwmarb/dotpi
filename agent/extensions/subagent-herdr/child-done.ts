@@ -1378,10 +1378,7 @@ export function createChildDoneHandshake(
       runDir,
       identity,
       watches,
-      buildHold: (now, nextWatches) =>
-        identity
-          ? buildHold(env, "async-wait", "parent", identity.targetPane, env.PI_SUBAGENT_RUN_ID, now, nextWatches)
-          : undefined,
+      buildHold: (now, nextWatches) => buildHold(env, "async-wait", "parent", identity.targetPane, env.PI_SUBAGENT_RUN_ID, now, nextWatches),
       now: nowFn,
     });
     if (result !== "retry") asyncWaitContinuations = 0;

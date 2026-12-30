@@ -11,11 +11,12 @@
  *
  * Behaviour is deliberately unchanged from the sites this consolidates:
  * `isHeld`/`hasAnyHold` count any present hold, including one past its
- * `timeoutAt`; `isPlanReviewHeld` and the expiry/reply/approve guards use
- * in-time (`activeRunHolds`) holds; a key-rotated reply-wait cancels only
- * when it is the run's sole live reply-wait; and an async-wait hold is
- * durable only when its stamped `watchIds` exactly match the live set, in
- * order.
+ * `timeoutAt`; `isPlanReviewHeld` and the reply/approve guards use in-time
+ * (`activeRunHolds`) holds, as does `evaluateExpiry`'s key-rotation leg;
+ * its timeout leg cancels only expired holds (`expiredRunHold`, `now >=
+ * timeoutAt`); a key-rotated reply-wait cancels only when it is the run's
+ * sole live reply-wait; and an async-wait hold is durable only when its
+ * stamped `watchIds` exactly match the live set, in order.
  *
  * @module subagent-herdr/run-hold-policy
  */
