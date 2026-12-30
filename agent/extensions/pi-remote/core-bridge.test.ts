@@ -186,6 +186,43 @@ describe("provider registration through the shared global symbol", () => {
 	});
 });
 
+describe("lib lifecycle binding", () => {
+	test("lib lifecycle binding is unbound by a K or S raw provider registration", async () => {
+		clearAllRegistries();
+		const lifecycleCalls: string[] = [];
+		const lifecycle = {
+			current: () => undefined,
+			commit: (snapshot: unknown) => { lifecycleCalls.push(`commit:${(snapshot as { cwd: string }).cwd}`); },
+			invalidate: (reason: string) => { lifecycleCalls.push(`invalidate:${reason}`); },
+			isValid: () => false,
+			currentCwd: () => undefined,
+			observeLiveCwd: () => {},
+			getLastTarget: () => undefined,
+			setLastTarget: () => {},
+			getLiveTarget: () => undefined,
+			setLiveTarget: () => {},
+			skillContent: () => undefined,
+			reset: () => {},
+			refresh: async () => undefined,
+			prepareRaw: async () => { throw new Error("unused"); },
+		} as unknown as AnyModule;
+		const boundProvider = makeFakeProvider();
+		libBridge.registerRemoteResourceLifecycle(boundProvider, lifecycle);
+		expect(libBridge.getRemoteResourceLifecycle()).toBe(lifecycle);
+
+		const rawProvider = makeFakeProvider();
+		kBridge.registerRemoteResourceProvider(rawProvider);
+		expect(libBridge.getRemoteResourceProvider()).toBe(rawProvider);
+		expect(libBridge.getRemoteResourceLifecycle()).toBeUndefined();
+		libBridge.invalidateRemoteResourceSnapshot("raw only");
+		expect(rawProvider.calls.invalidate).toEqual(["raw only"]);
+		expect(lifecycleCalls).toEqual([]);
+
+		sBridge.clearRemoteResourceProvider();
+		expect(libBridge.getRemoteResourceLifecycle()).toBeUndefined();
+	});
+});
+
 describe("prepareRemoteResourceSnapshot / refreshRemoteResourceSnapshot", () => {
 	test("missing provider with non-local PI_REMOTE_ENV rejects with 'remote resource view not bootstrapped'", async () => {
 		withEnv("devhost");
