@@ -296,6 +296,7 @@ describe("parseTranscript", () => {
 			toolName: "edit",
 			isError: true,
 			errorText: "edited 2 files",
+			failureCategory: "other",
 			runId: "sub-ab12",
 		});
 	});
@@ -835,6 +836,7 @@ describe("failed toolResult parsing", () => {
 			toolName: "bash",
 			isError: true,
 			errorText: "boom sk-[redacted] [diff omitted]",
+			failureCategory: "other",
 			runId: "sub-99",
 		});
 		const raw = JSON.stringify(entries[0]);
@@ -869,6 +871,7 @@ describe("failed toolResult parsing", () => {
 			toolName: "ls",
 			isError: true,
 			errorText: "details boom",
+			failureCategory: "other",
 		});
 	});
 
@@ -920,7 +923,7 @@ describe("failed toolResult parsing", () => {
 		expect(() => { entries = parseTranscript(path); }).not.toThrow();
 		expect(entries![0]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:01.000Z", id: "t1", parentId: "s1", toolCallId: "call_1", toolName: "bash", isError: true });
 		expect(entries![1]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:02.000Z", id: "t2", parentId: "s1", toolCallId: "call_2" });
-		expect(entries![2]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:03.000Z", id: "t3", parentId: "s1", toolCallId: "call_3", isError: true, errorText: "plain text" });
+		expect(entries![2]).toStrictEqual({ kind: "tool_result", ts: "2026-12-01T00:00:03.000Z", id: "t3", parentId: "s1", toolCallId: "call_3", isError: true, errorText: "plain text", failureCategory: "other" });
 	});
 });
 
@@ -957,9 +960,9 @@ describe("assistant rawStopReason and errorMessage parsing", () => {
 			}),
 		]);
 		const entries = parseTranscript(path);
-		expect(entries[0]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:01.000Z", id: "a1", parentId: "s1", role: "assistant", stopReason: "error", rawStopReason: "tool_calls", errorMessage: "model failed sk-[redacted]" });
-		expect(entries[1]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:02.000Z", id: "a2", parentId: "s1", role: "assistant", stopReason: "error", errorMessage: "fallback boom" });
-		expect(entries[2]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:03.000Z", id: "a3", parentId: "s1", role: "assistant", stopReason: "stop", rawStopReason: "stop", errorMessage: "errorMessage wins" });
+		expect(entries[0]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:01.000Z", id: "a1", parentId: "s1", role: "assistant", stopReason: "error", rawStopReason: "tool_calls", errorMessage: "model failed sk-[redacted]", failureCategory: "model_error" });
+		expect(entries[1]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:02.000Z", id: "a2", parentId: "s1", role: "assistant", stopReason: "error", errorMessage: "fallback boom", failureCategory: "model_error" });
+		expect(entries[2]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:03.000Z", id: "a3", parentId: "s1", role: "assistant", stopReason: "stop", rawStopReason: "stop", errorMessage: "errorMessage wins", failureCategory: "other" });
 		expect(entries[3]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:04.000Z", id: "a4", parentId: "s1", role: "assistant", stopReason: "toolUse", rawStopReason: "tool_calls" });
 	});
 
@@ -968,6 +971,70 @@ describe("assistant rawStopReason and errorMessage parsing", () => {
 			JSON.stringify({ type: "message", id: "a1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: 42, error: { message: "nested" }, rawStopReason: 7 } }),
 		]);
 		expect(parseTranscript(path)[0]).toStrictEqual({ kind: "message", ts: "2026-12-01T00:00:01.000Z", id: "a1", parentId: "s1", role: "assistant", stopReason: "error" });
+	});
+});
+describe("parse-time failureCategory", () => {
+	test("a late timeout signal past the 240-char cap classifies from the pre-capped cleaned text", () => {
+		const raw = "x".repeat(250) + " timeout\ndiff --git a/f b/f\n+timeout";
+		const path = fixture("late-timeout-tool-result", [
+			JSON.stringify({ type: "message", id: "t1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "toolResult", toolCallId: "call_1", toolName: "bash", content: [{ type: "text", text: raw }], isError: true } }),
+			JSON.stringify({ type: "message", id: "t2", parentId: "s1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "toolResult", toolCallId: "call_2", toolName: "read", content: [{ type: "text", text: "boom\ndiff --git a/f b/f\n+timeout" }], isError: true } }),
+		]);
+		const entries = parseTranscript(path);
+		expect(entries).toHaveLength(2);
+		const entry = entries[0]!;
+		expect(entry.kind).toBe("tool_result");
+		if (entry.kind !== "tool_result") return;
+		expect(entry.failureCategory).toBe("timeout");
+		expect(entry.errorText).toHaveLength(240);
+		expect(entry.errorText?.endsWith("…")).toBe(true);
+		expect(JSON.stringify(entry)).not.toContain("diff --git");
+		expect(summarizeEntriesFailures([entry], { sessionId: "s1", sessionKind: "root", agent: "orchestrator" }).byCategory).toEqual({ timeout: 1 });
+		const diffOnly = entries[1]!;
+		expect(diffOnly.kind).toBe("tool_result");
+		if (diffOnly.kind !== "tool_result") return;
+		expect(diffOnly.failureCategory).toBe("other");
+		expect(diffOnly.errorText).toBe("boom [diff omitted]");
+	});
+
+	test("a late timeout signal past the 240-char cap classifies an assistant errorMessage", () => {
+		const path = fixture("late-timeout-assistant", [
+			JSON.stringify({ type: "message", id: "a1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "x".repeat(250) + " timeout" } }),
+		]);
+		const entry = parseTranscript(path)[0]!;
+		expect(entry.kind).toBe("message");
+		if (entry.kind !== "message") return;
+		expect(entry.failureCategory).toBe("timeout");
+		expect(entry.errorMessage).toHaveLength(240);
+		expect(summarizeEntriesFailures([entry], { sessionId: "s1", sessionKind: "root", agent: "orchestrator" }).byCategory).toEqual({ timeout: 1 });
+	});
+
+	test("resolves the issuing call for classification when a tool_result has no toolName", () => {
+		const path = fixture("issuing-call-classification", [
+			JSON.stringify({ type: "message", id: "a1", parentId: "s1", timestamp: "2026-12-01T00:00:01.000Z", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }, { type: "toolCall", id: "c2", name: "edit", arguments: {} }], stopReason: "toolUse" } }),
+			JSON.stringify({ type: "message", id: "t1", parentId: "s1", timestamp: "2026-12-01T00:00:02.000Z", message: { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "Command exited with code 1" }], isError: true } }),
+			JSON.stringify({ type: "message", id: "t2", parentId: "s1", timestamp: "2026-12-01T00:00:03.000Z", message: { role: "toolResult", toolCallId: "c2", content: [{ type: "text", text: "anchor hash mismatch: expected abc, actual def" }], isError: true } }),
+		]);
+		const entries = parseTranscript(path);
+		expect(entries).toHaveLength(3);
+		const bashEntry = entries[1]!;
+		expect(bashEntry.kind).toBe("tool_result");
+		if (bashEntry.kind !== "tool_result") return;
+		expect(bashEntry).not.toHaveProperty("toolName");
+		expect(bashEntry.failureCategory).toBe("command_exit");
+		const editEntry = entries[2]!;
+		expect(editEntry.kind).toBe("tool_result");
+		if (editEntry.kind !== "tool_result") return;
+		expect(editEntry).not.toHaveProperty("toolName");
+		expect(editEntry.failureCategory).toBe("edit_mismatch");
+	});
+
+	test("prefers a stored failureCategory over classification from sanitized text", () => {
+		const meta = { sessionId: "s1", sessionKind: "root" as const, agent: "orchestrator" };
+		const stored: TranscriptEntry = { kind: "message", ts: T(5), role: "assistant", stopReason: "error", errorMessage: "model exploded", failureCategory: "timeout" };
+		expect(summarizeEntriesFailures([stored], meta).byCategory).toEqual({ timeout: 1 });
+		const fallback: TranscriptEntry = { kind: "tool_result", ts: T(2), toolName: "read", isError: true, errorText: "Path not found: /missing" };
+		expect(summarizeEntriesFailures([fallback], meta).byCategory).toEqual({ not_found: 1 });
 	});
 });
 

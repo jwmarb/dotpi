@@ -99,12 +99,12 @@ const FAILURE_CATEGORY_ORDER: readonly FailureCategory[] = [
 ];
 
 /**
- * Sanitizes raw error text for retention as a failure example: pre-slices it,
- * strips ANSI escapes, cuts at the first diff marker, redacts credentials,
- * collapses whitespace, and caps the result. Never throws; empty input (or a
- * non-string at runtime) yields `undefined`.
+ * Cleans raw error text without the display cap: pre-slices it, strips ANSI
+ * escapes, cuts at the first diff marker, redacts credentials, and collapses
+ * whitespace. Never throws; empty input (or a non-string at runtime) yields
+ * `undefined`. Classification runs on this uncapped text, before `capErrorText`.
  */
-export function sanitizeErrorText(raw: string): string | undefined {
+function cleanErrorText(raw: string): string | undefined {
 	try {
 		if (typeof raw !== "string") return undefined;
 		let text = raw.slice(0, ERROR_TEXT_PRE_SLICE_CHARS);
@@ -142,10 +142,25 @@ export function sanitizeErrorText(raw: string): string | undefined {
 		text = text.replace(/(https?|ftp|wss?|ssh):\/\/[^\s/@]+@/gi, "$1://[redacted]@");
 		text = text.replace(/\s+/g, " ").trim();
 		if (text === "") return undefined;
-		return text.length > ERROR_TEXT_MAX_CHARS ? `${text.slice(0, ERROR_TEXT_MAX_CHARS - 1)}…` : text;
+		return text;
 	} catch {
 		return undefined;
 	}
+}
+
+/** Caps cleaned error text at `ERROR_TEXT_MAX_CHARS`, ending in `…`. */
+function capErrorText(clean: string): string {
+	return clean.length > ERROR_TEXT_MAX_CHARS ? `${clean.slice(0, ERROR_TEXT_MAX_CHARS - 1)}…` : clean;
+}
+
+/**
+ * Sanitizes raw error text for retention as a failure example: cleans it with
+ * `cleanErrorText`, then applies the `capErrorText` display cap. Never throws;
+ * empty input (or a non-string at runtime) yields `undefined`.
+ */
+export function sanitizeErrorText(raw: string): string | undefined {
+	const clean = cleanErrorText(raw);
+	return clean === undefined ? undefined : capErrorText(clean);
 }
 
 const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "shell", "sh", "exec", "run", "command", "terminal"]);
@@ -228,9 +243,10 @@ export type TranscriptEntry =
 			stopReason?: string;
 			rawStopReason?: string;
 			errorMessage?: string;
+			failureCategory?: FailureCategory;
 			toolCalls?: readonly ToolCallRef[];
 	  }
-	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; toolName?: string; isError?: true; errorText?: string; runId?: string }
+	| { kind: "tool_result"; ts: string; id?: string; parentId?: string; durationMs?: number; toolCallId?: string; toolName?: string; isError?: true; errorText?: string; failureCategory?: FailureCategory; runId?: string }
 	| { kind: "compaction"; ts: string; id?: string; parentId?: string }
 	| { kind: "custom"; ts: string; id?: string; parentId?: string; customType: string }
 	| { kind: "unknown"; line: string; id?: string; parentId?: string };
@@ -243,6 +259,7 @@ export type TranscriptEntry =
  */
 export function parseTranscript(path: string): TranscriptEntry[] {
 	const entries: TranscriptEntry[] = [];
+	const callNameById = new Map<string, string>();
 	for (const line of readFileSync(path, "utf8").split("\n")) {
 		const trimmed = line.trim();
 		if (trimmed === "") continue;
@@ -253,13 +270,13 @@ export function parseTranscript(path: string): TranscriptEntry[] {
 			entries.push({ kind: "unknown", line: trimmed });
 			continue;
 		}
-		entries.push(mapEntry(record, trimmed));
+		entries.push(mapEntry(record, trimmed, callNameById));
 	}
 	return entries;
 }
 
 /** Maps one parsed record to its union variant; anything unrecognised is unknown. */
-function mapEntry(record: unknown, line: string): TranscriptEntry {
+function mapEntry(record: unknown, line: string, callNameById: Map<string, string>): TranscriptEntry {
 	if (typeof record !== "object" || record === null) return { kind: "unknown", line };
 	const rec = record as Record<string, unknown>;
 	const ts = str(rec["timestamp"]);
@@ -277,7 +294,7 @@ function mapEntry(record: unknown, line: string): TranscriptEntry {
 			return { kind: "model_change", ts, ...link, provider, modelId };
 		}
 		case "message":
-			return mapMessage(rec, line, ts, link);
+			return mapMessage(rec, line, ts, link, callNameById);
 		case "compaction":
 			return { kind: "compaction", ts, ...link };
 		case "custom":
@@ -309,7 +326,10 @@ function treeLinkOf(rec: Record<string, unknown>): TreeLink {
  * Maps a `message` entry: `toolResult` becomes `tool_result`, the rest stay
  * `message`. `link` is the record's tree link, carried through from `mapEntry`.
  */
-function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link: TreeLink): TranscriptEntry {
+const isAssistantError = (entry: { stopReason?: string; rawStopReason?: string; errorMessage?: string }): boolean =>
+	entry.stopReason?.toLowerCase() === "error" || entry.stopReason?.toLowerCase() === "aborted" || entry.rawStopReason?.toLowerCase() === "error" || entry.rawStopReason?.toLowerCase() === "aborted" || entry.errorMessage !== undefined;
+
+function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link: TreeLink, callNameById: Map<string, string>): TranscriptEntry {
 	const raw = rec["message"];
 	if (typeof raw !== "object" || raw === null) return { kind: "unknown", line, ...link };
 	const message = raw as Record<string, unknown>;
@@ -323,7 +343,10 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 		const runId = runIdOf(message["details"]);
 		const isError = bool(message["isError"]) === true;
 		const rawErrorText = textOf(message["content"]) ?? detailsError(message["details"]);
-		const errorText = isError && rawErrorText !== undefined ? sanitizeErrorText(rawErrorText) : undefined;
+		const clean = isError && rawErrorText !== undefined ? cleanErrorText(rawErrorText) : undefined;
+		const errorText = clean !== undefined ? capErrorText(clean) : undefined;
+		const effectiveToolName = toolName ?? (toolCallId !== undefined ? callNameById.get(toolCallId) : undefined);
+		const failureCategory = clean !== undefined ? classifyFailure({ toolName: effectiveToolName, errorText: clean }) : undefined;
 		return {
 			kind: "tool_result",
 			ts,
@@ -333,6 +356,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 			...(toolName !== undefined ? { toolName } : {}),
 			...(isError ? { isError: true as const } : {}),
 			...(errorText !== undefined ? { errorText } : {}),
+			...(failureCategory !== undefined ? { failureCategory } : {}),
 			...(runId !== undefined ? { runId } : {}),
 		};
 	}
@@ -342,9 +366,14 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 	const stopReason = str(message["stopReason"]);
 	const rawStopReason = role === "assistant" ? str(message["rawStopReason"]) : undefined;
 	const rawErrorMessage = role === "assistant" ? str(message["errorMessage"]) ?? str(message["error"]) : undefined;
-	const errorMessage = rawErrorMessage !== undefined ? sanitizeErrorText(rawErrorMessage) : undefined;
+	const cleanErrorMessage = rawErrorMessage !== undefined ? cleanErrorText(rawErrorMessage) : undefined;
+	const errorMessage = cleanErrorMessage !== undefined ? capErrorText(cleanErrorMessage) : undefined;
+	const failureCategory = cleanErrorMessage !== undefined && isAssistantError({ stopReason, rawStopReason, errorMessage }) ? classifyFailure({ stopReason, rawStopReason, errorText: cleanErrorMessage }) : undefined;
 	const usage = usageOf(message);
 	const toolCalls = toolCallsOf(message["content"]);
+	if (role === "assistant") {
+		for (const call of toolCalls ?? []) callNameById.set(call.id, call.name);
+	}
 	return {
 		kind: "message",
 		ts,
@@ -358,6 +387,7 @@ function mapMessage(rec: Record<string, unknown>, line: string, ts: string, link
 		...(stopReason !== undefined ? { stopReason } : {}),
 		...(rawStopReason !== undefined ? { rawStopReason } : {}),
 		...(errorMessage !== undefined ? { errorMessage } : {}),
+		...(failureCategory !== undefined ? { failureCategory } : {}),
 		...(toolCalls !== undefined ? { toolCalls } : {}),
 	};
 }
@@ -989,10 +1019,6 @@ function orderedByCategory(counts: CategoryCounts): Partial<Record<FailureCatego
 	}
 	return out;
 }
-
-const isAssistantError = (entry: { stopReason?: string; rawStopReason?: string; errorMessage?: string }): boolean =>
-	entry.stopReason?.toLowerCase() === "error" || entry.stopReason?.toLowerCase() === "aborted" || entry.rawStopReason?.toLowerCase() === "error" || entry.rawStopReason?.toLowerCase() === "aborted" || entry.errorMessage !== undefined;
-
 /**
  * Summarizes one session's entries as failures: tool calls by `tool_result`
  * (the tool name resolved from the entry, then the issuing assistant call by
@@ -1016,7 +1042,7 @@ export function summarizeEntriesFailures(
 			for (const call of entry.toolCalls ?? []) callNameById.set(call.id, call.name);
 			if (!isAssistantError(entry)) continue;
 			assistantErrors++;
-			const category = classifyFailure({ stopReason: entry.stopReason, rawStopReason: entry.rawStopReason, errorText: entry.errorMessage });
+			const category = entry.failureCategory ?? classifyFailure({ stopReason: entry.stopReason, rawStopReason: entry.rawStopReason, errorText: entry.errorMessage });
 			bumpCounts(counts, category);
 			const excerpt = entry.errorMessage !== undefined ? sanitizeErrorText(entry.errorMessage) : undefined;
 			examples.push({ sessionId: meta.sessionId, sessionKind: meta.sessionKind, agent: meta.agent, category, ts: entry.ts, ...(excerpt !== undefined ? { excerpt } : {}) });
@@ -1032,7 +1058,7 @@ export function summarizeEntriesFailures(
 			if (!entry.isError) continue;
 			toolErrors++;
 			row.errors++;
-			const category = classifyFailure({ toolName: tool, errorText: entry.errorText });
+			const category = entry.failureCategory ?? classifyFailure({ toolName: tool, errorText: entry.errorText });
 			bumpCounts(counts, category);
 			bumpCounts(row.byCategory, category);
 			const excerpt = entry.errorText !== undefined ? sanitizeErrorText(entry.errorText) : undefined;
