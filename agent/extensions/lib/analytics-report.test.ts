@@ -352,13 +352,21 @@ describe("renderReport", () => {
 	test("an unordered byCategory still renders in FAILURE_CATEGORY_ORDER", () => {
 		const { metrics, opportunities, diff } = fixture();
 		metrics.failures.totals = { rootToolCalls: 6, rootToolErrors: 6, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 };
-		metrics.failures.byCategory = { other: 4, timeout: 2 };
+		// Every category, in reverse canonical order.
+		metrics.failures.byCategory = {
+			other: 4, model_error: 1, command_exit: 1, network_api: 1, validation: 1,
+			edit_mismatch: 1, not_found: 1, permission: 1, timeout: 2, aborted: 1,
+		};
 		const html = renderReport(metrics, opportunities, diff);
 		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		const rowIndex = (category: string): number => section.indexOf(`<tr><td>${category}</td>`);
+		const canonical = ["aborted", "timeout", "permission", "not_found", "edit_mismatch", "validation", "network_api", "command_exit", "model_error", "other"];
+		for (const category of canonical) expect(rowIndex(category)).toBeGreaterThanOrEqual(0);
+		for (let i = 1; i < canonical.length; i += 1) {
+			expect(rowIndex(canonical[i - 1]!)).toBeLessThan(rowIndex(canonical[i]!));
+		}
 		expect(section).toContain("<tr><td>timeout</td><td>2</td></tr>");
 		expect(section).toContain("<tr><td>other</td><td>4</td></tr>");
-		expect(section.indexOf("<tr><td>timeout</td>"))
-			.toBeLessThan(section.indexOf("<tr><td>other</td>"));
 	});
 
 	test("a nonzero-call, zero-error sample with no positive categories says No failure categories recorded.", () => {

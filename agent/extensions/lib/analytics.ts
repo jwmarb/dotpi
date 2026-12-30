@@ -85,7 +85,7 @@ export type FailureCategory =
 	| "other";
 
 /** The category order: `byCategory` objects list nonzero categories in this order. */
-export const FAILURE_CATEGORY_ORDER: readonly FailureCategory[] = [
+const FAILURE_CATEGORY_ORDER: readonly FailureCategory[] = [
 	"aborted",
 	"timeout",
 	"permission",

@@ -19,10 +19,29 @@
  *
  * @module lib/analytics-report
  */
-import { FAILURE_CATEGORY_ORDER, type FailureCategory, type Metrics, type ModelRow, type Opportunity, type OpportunityDiff, type Segments } from "./analytics.js";
+import type { FailureCategory, Metrics, ModelRow, Opportunity, OpportunityDiff, Segments } from "./analytics.js";
 
 /** The chart colour — the template's primary bar fill; the neutrals (#1a1a1a text, #666 notes, #f4f4f4 fills) are the rest of the palette. */
 const BAR = "#4472b8";
+
+/**
+ * The renderer's canonical failure-category rank, exhaustive over
+ * `FailureCategory`. The renderer imports only types from `analytics.ts`,
+ * so this local rank mirrors the engine's `FAILURE_CATEGORY_ORDER` instead
+ * of importing it as a runtime value.
+ */
+const FAILURE_CATEGORY_ORDER: Record<FailureCategory, number> = {
+	aborted: 0,
+	timeout: 1,
+	permission: 2,
+	not_found: 3,
+	edit_mismatch: 4,
+	validation: 5,
+	network_api: 6,
+	command_exit: 7,
+	model_error: 8,
+	other: 9,
+};
 
 /**
  * Renders the report: header with the sample sizes, key findings, one section
@@ -241,14 +260,14 @@ function failuresSection(metrics: Metrics): string {
 	const allZero = t.rootToolCalls === 0 && t.rootToolErrors === 0 && t.childToolCalls === 0 && t.childToolErrors === 0 && t.rootAssistantErrors === 0 && t.childAssistantErrors === 0;
 	if (allZero) return `<h2>Failures &amp; errors</h2>\n<p>No failures or errors recorded in this sample.</p>`;
 	const overflowNote = (count: number, noun: string): string => (count > 0 ? `\n<p>\u2026and ${count} more ${noun}.</p>` : "");
-	// Sort by FAILURE_CATEGORY_ORDER rather than property insertion order:
-	// renderReport is exported and a type-valid byCategory need not be built
-	// in canonical order (the engine's orderedByCategory only covers
-	// engine-produced metrics). The positive-count filter keeps a zero
-	// entry out of the table.
+	// Sort by the local FAILURE_CATEGORY_ORDER rank rather than property
+	// insertion order: renderReport is exported and a type-valid byCategory
+	// need not be built in canonical order (the engine's orderedByCategory
+	// only covers engine-produced metrics). The positive-count filter keeps
+	// a zero entry out of the table.
 	const categoryRows = Object.entries(metrics.failures.byCategory)
 		.filter((entry): entry is [FailureCategory, number] => entry[1] !== undefined && entry[1] > 0)
-		.sort((a, b) => FAILURE_CATEGORY_ORDER.indexOf(a[0]) - FAILURE_CATEGORY_ORDER.indexOf(b[0]));
+		.sort((a, b) => FAILURE_CATEGORY_ORDER[a[0]] - FAILURE_CATEGORY_ORDER[b[0]]);
 	const categorySection = categoryRows.length === 0
 		? `<h3>By category</h3>\n<p>No failure categories recorded.</p>`
 		: `<h3>By category</h3>\n<table>\n  <tr><th>Category</th><th>Count</th></tr>\n${categoryRows.map(([category, count]) => `  <tr><td>${escapeHtml(category)}</td><td>${count}</td></tr>`).join("\n")}\n</table>`;
