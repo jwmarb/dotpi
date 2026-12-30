@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["lib.ts", "rundir.ts", "herdr.ts", "endpoint.ts", "herdr-socket.ts", "child-done.ts", "run-lifecycle.ts", "release-ledger.ts", "parent-proof.ts", "settle-stuck.ts", "briefing.ts", "run-evidence.ts", "prompt-readiness.ts", "live-watches.ts", "root-reporter.ts", "index.ts"]
+  "include": ["lib.ts", "rundir.ts", "herdr.ts", "endpoint.ts", "herdr-socket.ts", "child-done.ts", "run-lifecycle.ts", "release-ledger.ts", "parent-proof.ts", "settle-stuck.ts", "briefing.ts", "run-evidence.ts", "prompt-readiness.ts", "live-watches.ts", "root-reporter.ts", "index.ts", "worker-artifacts.ts", "worker-journal.ts", "worker-diff.ts"]
 }

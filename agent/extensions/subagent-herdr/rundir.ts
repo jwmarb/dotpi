@@ -48,7 +48,7 @@
 
 import { createHash, createPublicKey, generateKeyPairSync, KeyObject, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import { closeSync, constants as FS_CONSTANTS, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
@@ -2519,4 +2519,70 @@ export function parseReplyDirective(text: string): ReplyDirective | undefined {
 	if (!isReplyNonce(d.nonce)) return undefined;
 	if (typeof d.signature !== "string" || !/^[0-9a-f]{128}$/.test(d.signature)) return undefined;
 	return { targetRunId: d.targetRunId, fromRunId: d.fromRunId, fromPane: d.fromPane, text: d.text, nonce: d.nonce, signature: d.signature };
+}
+
+
+/** Run-local artifacts used to attribute and review worker changes. */
+export const WORKER_DIFF_ARTIFACT_PATHS = {
+  manifest: "worker-diff/manifest.json",
+  bundle: "worker-diff/bundle.diff",
+  journalDir: "worker-diff/journal",
+  snapshotsDir: "worker-diff/snapshots",
+  finalizerLock: "worker-diff/finalizer.lock",
+  reviewerTask: "reviewer-task.md",
+} as const;
+
+function workerDiffRunDir(runDirPath: string): string {
+  if (!isAbsolute(runDirPath) || resolve(runDirPath) !== runDirPath) {
+    throw new TypeError("worker diff runDirPath must be absolute and normalized");
+  }
+  return runDirPath;
+}
+
+function workerDiffComponent(value: string, pattern: RegExp, label: string): string {
+  if (!pattern.test(value)) throw new TypeError(`invalid worker diff ${label}`);
+  return value;
+}
+
+export function workerDiffManifestPath(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.manifest);
+}
+
+export function workerDiffBundlePath(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.bundle);
+}
+
+export function workerDiffJournalDir(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.journalDir);
+}
+
+export function workerDiffJournalSegmentPath(runDirPath: string, writerId: string): string {
+  const id = workerDiffComponent(writerId, /^[a-f0-9]{32,128}$/, "writerId");
+  return join(workerDiffJournalDir(runDirPath), `${id}.jsonl`);
+}
+
+export function workerDiffSnapshotsDir(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.snapshotsDir);
+}
+
+export function workerDiffSnapshotDir(runDirPath: string, snapshotId: string): string {
+  const id = workerDiffComponent(snapshotId, /^[a-z0-9][a-z0-9-]*$/, "snapshotId");
+  return join(workerDiffSnapshotsDir(runDirPath), id);
+}
+
+export function workerDiffSnapshotIndexPath(runDirPath: string, snapshotId: string): string {
+  return join(workerDiffSnapshotDir(runDirPath, snapshotId), "index.json");
+}
+
+export function workerDiffSnapshotObjectPath(runDirPath: string, snapshotId: string, sha256: string): string {
+  const hash = workerDiffComponent(sha256, /^[a-f0-9]{64}$/, "sha256");
+  return join(workerDiffSnapshotDir(runDirPath, snapshotId), "objects", hash);
+}
+
+export function workerDiffFinalizerLockPath(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.finalizerLock);
+}
+
+export function reviewerTaskPath(runDirPath: string): string {
+  return join(workerDiffRunDir(runDirPath), WORKER_DIFF_ARTIFACT_PATHS.reviewerTask);
 }

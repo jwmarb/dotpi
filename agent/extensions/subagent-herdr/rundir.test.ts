@@ -1620,3 +1620,33 @@ console.log("WORKER-OK " + worker);
   });
 
 });
+
+
+describe("worker diff artifacts", () => {
+  test("path helpers use exact validated joins", async () => {
+    const api = await import("./rundir.js") as any;
+    const dir = "/tmp/run";
+    const writer = "a".repeat(32);
+    const snapshot = "snap-1";
+    const sha = "b".repeat(64);
+    expect(api.workerDiffManifestPath(dir)).toBe(join(dir, "worker-diff/manifest.json"));
+    expect(api.workerDiffBundlePath(dir)).toBe(join(dir, "worker-diff/bundle.diff"));
+    expect(api.workerDiffJournalDir(dir)).toBe(join(dir, "worker-diff/journal"));
+    expect(api.workerDiffJournalSegmentPath(dir, writer)).toBe(join(dir, "worker-diff/journal", `${writer}.jsonl`));
+    expect(api.workerDiffSnapshotsDir(dir)).toBe(join(dir, "worker-diff/snapshots"));
+    expect(api.workerDiffSnapshotDir(dir, snapshot)).toBe(join(dir, "worker-diff/snapshots", snapshot));
+    expect(api.workerDiffSnapshotIndexPath(dir, snapshot)).toBe(join(dir, "worker-diff/snapshots", snapshot, "index.json"));
+    expect(api.workerDiffSnapshotObjectPath(dir, snapshot, sha)).toBe(join(dir, "worker-diff/snapshots", snapshot, "objects", sha));
+    expect(api.workerDiffFinalizerLockPath(dir)).toBe(join(dir, "worker-diff/finalizer.lock"));
+    expect(api.reviewerTaskPath(dir)).toBe(join(dir, "reviewer-task.md"));
+  });
+
+  test("path helpers reject relative roots and invalid components", async () => {
+    const api = await import("./rundir.js") as any;
+    const dir = "/tmp/run";
+    expect(() => api.workerDiffManifestPath("relative/run")).toThrow(TypeError);
+    expect(() => api.workerDiffJournalSegmentPath(dir, "bad")).toThrow(TypeError);
+    expect(() => api.workerDiffSnapshotDir(dir, "../bad")).toThrow(TypeError);
+    expect(() => api.workerDiffSnapshotObjectPath(dir, "snap-1", "xyz")).toThrow(TypeError);
+  });
+});
