@@ -29,16 +29,20 @@ import {
 } from "../lib/remote-config.js";
 import type { RemoteOps } from "../lib/remote-protocol.js";
 import {
-	createRemoteResourceErrorSnapshot,
-	isRemoteResourceMode,
+	createRemoteSnapshotLifecycle,
 	makeRemoteResourceSnapshotKey,
-	registerRemoteResourceProvider as registerRemoteResourceProviderInBridge,
 	type RemotePrepareCallbacks,
 	type RemoteResourceDiagnostic,
 	type RemoteResourcePrepareInput,
 	type RemoteResourceProvider,
 	type RemoteResourceSkill,
 	type RemoteResourceSnapshot,
+	type RemoteSnapshotLifecycle,
+	type RemoteSnapshotTarget,
+} from "../lib/remote-resource-lifecycle.js";
+import {
+	isRemoteResourceMode,
+	registerRemoteResourceLifecycle,
 } from "../lib/remote-resource-view.js";
 import { ensureReady, withRemoteDiscoveryAllowance } from "../lib/remote-tunnel.js";
 
@@ -559,84 +563,61 @@ export function resetRemoteResourceViewForTesting(): void {
 
 /** Create the provider for `config` and register it in the shared bridge store. */
 export function registerRemoteResourceViewProvider(config: RemoteConfig): RemoteResourceProvider {
-	const provider = createRemoteResourceProvider(config);
-	registerRemoteResourceProviderInBridge(provider);
+	const { provider, lifecycle } = createRemoteResourceProviderAndLifecycle(config);
+	registerRemoteResourceLifecycle(provider, lifecycle);
 	return provider;
 }
 
-export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteResourceViewDeps = {}): RemoteResourceProvider {
+export function createRemoteResourceProviderAndLifecycle(
+	config: RemoteConfig,
+	deps: RemoteResourceViewDeps = {},
+): { provider: RemoteResourceProvider; lifecycle: RemoteSnapshotLifecycle } {
 	const getOps = deps.ensureReady ?? ensureReady;
-	let current: RemoteResourceSnapshot | undefined;
-	let lastTarget: { host: string; cwd: string } | undefined;
-	let liveTarget: { host: string; cwd: string } | undefined;
-
-	const reset = (): void => {
-		current = undefined;
-		lastTarget = undefined;
-		liveTarget = undefined;
-	};
-	createdProviders.add({ reset });
-
-	const targetOf = (snapshot: RemoteResourceSnapshot | undefined): { host: string; cwd: string } | undefined => {
-		if (!snapshot) return undefined;
-		const parts = snapshot.key.split("\u0000");
-		if (parts.length === 3 && parts[0] === "remote" && parts[2] === snapshot.cwd) return { host: parts[1]!, cwd: snapshot.cwd };
-		return undefined;
-	};
-	/** Store an empty error snapshot from an explicit target only — never a stale `lastTarget`. */
-	const storeErrorSnapshot = (reason: string, target: { host: string; cwd: string } | undefined): RemoteResourceSnapshot => {
-		current = createRemoteResourceErrorSnapshot(target?.cwd ?? "", reason, target?.host ?? process.env.PI_REMOTE_ENV ?? undefined);
-		return current;
-	};
-	const provider: RemoteResourceProvider = {
-		async prepare(input: RemoteResourcePrepareInput): Promise<RemoteResourceSnapshot> {
+	const lifecycle = createRemoteSnapshotLifecycle({
+		isRemoteMode: isRemoteResourceMode,
+		remoteEnvHost: () => process.env.PI_REMOTE_ENV,
+		discover: async (input: RemoteResourcePrepareInput, onTargetResolved: (target: RemoteSnapshotTarget) => void) => {
 			const envHost = process.env.PI_REMOTE_ENV;
 			const hostName = input.target?.host ?? (envHost !== undefined && envHost !== "" && envHost !== "local" ? envHost : config.default);
-			// Only a fully resolved {host, cwd} may build the error snapshot;
-			// failures before resolution must not reuse a stale `lastTarget`.
-			let resolvedTarget: { host: string; cwd: string } | undefined;
-			try {
-				const host = config.hosts[hostName];
-				if (!host) throw new Error(`unknown host "${hostName}" — configured hosts: ${Object.keys(config.hosts).join(", ")} (default: ${config.default})`);
-				const ops = await getOps(hostName);
-				// Resolve and normalize the live cwd exactly once, then use it everywhere.
-				const liveCwd = norm(input.target?.cwd ?? (await ops.cwd()));
-				if (!path.posix.isAbsolute(liveCwd)) {
-					throw new Error(`remote host "${hostName}": live cwd is not an absolute path: ${JSON.stringify(liveCwd)}`);
-				}
-				resolvedTarget = { host: hostName, cwd: liveCwd };
-				lastTarget = resolvedTarget;
-				liveTarget = resolvedTarget;
-				return await withPendingRemoteTarget({ host: hostName, cwd: liveCwd }, () =>
-					withRemoteDiscoveryAllowance(
-						hostName,
-						{ exact: [liveCwd, joinPosix(liveCwd, ".pi/settings.json"), joinPosix(liveCwd, ".pi/skills")], skillRoots: [joinPosix(liveCwd, ".pi/skills")] },
-						async (allowExact) => discoverRemoteB(ops, allowExact, input, hostName, liveCwd),
-					),
-				);
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				return storeErrorSnapshot(message, resolvedTarget);
+			const host = config.hosts[hostName];
+			if (!host) throw new Error(`unknown host "${hostName}" — configured hosts: ${Object.keys(config.hosts).join(", ")} (default: ${config.default})`);
+			const ops = await getOps(hostName);
+			// Resolve and normalize the live cwd exactly once, then use it everywhere.
+			const liveCwd = norm(input.target?.cwd ?? (await ops.cwd()));
+			if (!path.posix.isAbsolute(liveCwd)) {
+				throw new Error(`remote host "${hostName}": live cwd is not an absolute path: ${JSON.stringify(liveCwd)}`);
 			}
+			onTargetResolved({ host: hostName, cwd: liveCwd });
+			return await withPendingRemoteTarget({ host: hostName, cwd: liveCwd }, () =>
+				withRemoteDiscoveryAllowance(
+					hostName,
+					{ exact: [liveCwd, joinPosix(liveCwd, ".pi/settings.json"), joinPosix(liveCwd, ".pi/skills")], skillRoots: [joinPosix(liveCwd, ".pi/skills")] },
+					async (allowExact) => discoverRemoteB(ops, allowExact, input, hostName, liveCwd),
+				),
+			);
+		},
+	});
+	createdProviders.add({ reset: lifecycle.reset });
+
+	const provider: RemoteResourceProvider = {
+		prepare(input: RemoteResourcePrepareInput): Promise<RemoteResourceSnapshot> {
+			return lifecycle.prepareRaw(input);
 		},
 
 		current(): RemoteResourceSnapshot | undefined {
-			return current;
+			return lifecycle.current();
 		},
 
 		commit(snapshot: RemoteResourceSnapshot): void {
-			current = snapshot;
-			const target = targetOf(snapshot);
-			if (target) lastTarget = target;
+			lifecycle.commit(snapshot);
 		},
 
 		invalidate(reason: string): void {
-			storeErrorSnapshot(reason, lastTarget ?? targetOf(current));
+			lifecycle.invalidate(reason);
 		},
 
 		skillContent(filePath: string): string | undefined {
-			if (!current || current.error) return undefined;
-			return current.skillContents.get(norm(filePath)) ?? current.skillContents.get(filePath);
+			return lifecycle.skillContent(filePath);
 		},
 
 		isRemoteRequested(): boolean {
@@ -644,33 +625,28 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 		},
 
 		currentCwd(): string | undefined {
-			if (liveTarget) {
-				const envHost = process.env.PI_REMOTE_ENV;
-				return !envHost || envHost === "local" || envHost === liveTarget.host ? liveTarget.cwd : undefined;
-			}
-			return undefined;
+			return lifecycle.currentCwd();
 		},
 
 		observeLiveCwd(host: string, cwd: string): void {
-			if (host && cwd) liveTarget = { host, cwd };
+			lifecycle.observeLiveCwd(host, cwd);
 		},
 
 		getLastTarget(): { host: string; cwd: string } | undefined {
-			return lastTarget ? { ...lastTarget } : undefined;
+			return lifecycle.getLastTarget();
 		},
 
 		setLastTarget(target: { host: string; cwd: string } | undefined): void {
-			lastTarget = target ? { ...target } : undefined;
+			lifecycle.setLastTarget(target);
 		},
 
 		getLiveTarget(): { host: string; cwd: string } | undefined {
-			return liveTarget ? { ...liveTarget } : undefined;
+			return lifecycle.getLiveTarget();
 		},
 
 		setLiveTarget(target: { host: string; cwd: string } | undefined): void {
-			liveTarget = target ? { ...target } : undefined;
+			lifecycle.setLiveTarget(target);
 		},
-
 
 		allowLocalResource(p: string): boolean {
 			if (!path.isAbsolute(p)) return false;
@@ -686,7 +662,11 @@ export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteR
 			registerConfigGlobalResourceRoot(config, root);
 		},
 	};
-	return provider;
+	return { provider, lifecycle };
+}
+
+export function createRemoteResourceProvider(config: RemoteConfig, deps: RemoteResourceViewDeps = {}): RemoteResourceProvider {
+	return createRemoteResourceProviderAndLifecycle(config, deps).provider;
 }
 
 function isLocalWithin(root: string, p: string): boolean {

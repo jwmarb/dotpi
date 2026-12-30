@@ -23,7 +23,7 @@ import {
 	type RemoteResourceDiagnostic,
 	type RemoteResourceSkill,
 } from "../lib/remote-resource-view.js";
-import { createRemoteResourceProvider, resetRemoteResourceViewForTesting } from "./resource-view.js";
+import { createRemoteResourceProvider, createRemoteResourceProviderAndLifecycle, resetRemoteResourceViewForTesting } from "./resource-view.js";
 import type { RemoteOps } from "../lib/remote-protocol.js";
 
 const OPTS = { localCwd: "/home/joe/pi", agentDir: "/home/joe/.pi/agent" };
@@ -995,4 +995,18 @@ describe("projectResourcesPresent", () => {
 		expect(snapshot.skillContents.has("/srv/a/proj/.pi/skills/broken/SKILL.md")).toBe(true);
 		expect(snapshot.projectResourcesPresent).toBe(true);
 	});
+});
+
+test("paired factory provider and lifecycle share one state instance", async () => {
+	const tree = new FakeTree().file("/srv/a/proj/.pi/skills/one/SKILL.md", skillContent("one", "One."));
+	const { provider, lifecycle } = createRemoteResourceProviderAndLifecycle(cfg(), {
+		ensureReady: async () => makeFakeOps(tree, "/home/u", "/srv/a/proj"),
+	});
+	const input = { reason: "startup" as const, ...makeCallbacks(), target: { host: "devbox", cwd: "/srv/a/proj" } };
+	const snapshot = await provider.prepare(input);
+	expect(lifecycle.current()).toBeUndefined();
+	provider.commit(snapshot);
+	expect(lifecycle.current()).toBe(snapshot);
+	lifecycle.invalidate("paired");
+	expect(provider.current()?.error).toBe("paired");
 });
