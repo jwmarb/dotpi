@@ -196,12 +196,7 @@ import {
   pendingSpawnsOf,
   readExitSidecarAt,
   readEnforcementPaused,
-  asyncWaitMatchesWatches,
-  activeRunHolds,
-  expiredRunHold,
-  findActiveReplyWait,
   processReplyKeyPair,
-  staleReplyWaitFor,
   readRunHold,
   readLiveWatchSnapshot,
   removeEnforcementPauseByPath,
@@ -216,7 +211,6 @@ import {
   runsDir,
   systemPromptPath,
   removeAllRunHolds,
-  wrapReplyForHold,
 } from "./rundir.js";
 import {
   closePane,
@@ -240,6 +234,7 @@ import {
   type RunLifecycle,
   type RunObservation,
 } from "./run-lifecycle.js";
+import { createRunHoldPolicy, type RunHoldPolicy } from "./run-hold-policy.js";
 import {
   createReleaseLedger,
   foreignRunningRecord,
@@ -293,6 +288,20 @@ const adoptedRunDirs = new Map<string, string>();
 const dirFor = (runId: string): string => adoptedRunDirs.get(runId) ?? runDir(agentDir(), runId);
 
 /**
+ * The one run-hold policy for this process: every hold decision — evidence,
+ * lifecycle, ledger, expiry, cleanup, plan-pointer, message and approve —
+ * goes through this binding over `rundir.ts`'s hold primitives.
+ */
+const holdPolicy: RunHoldPolicy = createRunHoldPolicy({
+  runDirOf: dirFor,
+  readHoldState: readRunHold,
+  readLiveWatches: (dir, runId) => readLiveWatchSnapshot(dir, runId),
+  removeAllHolds: removeAllRunHolds,
+  isOwned: (rec) => isOwnedBy(rec, process.env.HERDR_PANE_ID),
+  now: () => Date.now(),
+});
+
+/**
  * This process's ephemeral reply-signing keypair. The private key is held
  * only in RAM here and never serialised; children receive only this
  * process's public key, via `childReplyKeys` in `buildChildEnv`, so a
@@ -324,9 +333,9 @@ const evidence = createEvidenceReader({
   // caller resolved (adoption-aware), the same source as the lifecycle's effect.
   isEnforcementPaused: (dir) => readEnforcementPaused(dir).paused.length > 0,
   // The fifth input: a run with an active `run-hold.json` entry is waiting
-  // on its owner, so its clean waiting-turn answer is not completion. Read
-  // off disk through the caller-resolved dir, as the pause read above.
-  isHeld: (dir) => readRunHold(dir).holds.length > 0,
+  // on its owner, so its clean waiting-turn answer is not completion. The
+  // one `holdPolicy` binding (any entry counts, including one past its `timeoutAt`).
+  isHeld: (dir: string) => holdPolicy.hasAnyHold(dir),
   evidenceStamp,
   extractRunResult,
   // Through a thunk: the candidate scan is declared below with the writers that
@@ -631,26 +640,10 @@ const lifecycle: RunLifecycle = createRunLifecycle({
   // Read off disk through `dirFor` (adoption-aware), which is why it is an
   // effect — the lifecycle must not learn to read run dirs itself.
   isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
-  // The fifth input to the completion predicate: a run with an active
-  // `run-hold.json` entry is waiting on its owner, so a clean waiting-turn
-  // answer is not completion. Same predicate as the evidence reader's
-  // `isHeld` above (any entry counts, including one past its `timeoutAt`;
-  // expiry-driven cancellation is Task 4's wiring), read off disk through
-  // `dirFor` (adoption-aware).
-  isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
-  // Drop the hold marker after a terminal transition, but only for a run
-  // this process owns: clearing a foreign run's marker would settle its
-  // hold from a pane that is not its owner.
-  clearHold: (rec) => {
-    if (isOwnedBy(rec, process.env.HERDR_PANE_ID)) {
-      try {
-        removeAllRunHolds(dirFor(rec.runId));
-      } catch {
-        // Lock timeout or fs error: leave the marker in place for a later retry
-        // instead of throwing into the lifecycle transition that called us.
-      }
-    }
-  },
+  // The fifth input to the completion predicate and the terminal hold
+  // clear: the one `holdPolicy` binding (any entry counts, including one
+  // past its `timeoutAt`; expiry-driven cancellation is below).
+  holdPolicy,
 });
 
 // ---------------------------------------------------------------------------
@@ -1647,8 +1640,8 @@ export default function (pi: ExtensionAPI): void {
     hasExitSidecar: (rec) => readExitSidecarAt(dirFor(rec.runId), rec.runId) !== undefined,
     hasPendingSpawns: (rec) => pendingSpawnsOf(rec, allRunCandidates(), Date.now()).length > 0,
     isEnforcementPaused: (rec) => readEnforcementPaused(dirFor(rec.runId)).paused.length > 0,
-    isHeld: (rec) => readRunHold(dirFor(rec.runId)).holds.length > 0,
-    isPlanReviewHeld: (rec) => activeRunHolds(readRunHold(dirFor(rec.runId)), Date.now()).some((h) => h.kind === "plan-review"),
+    // The hold reads: the one `holdPolicy` binding.
+    holdPolicy,
     inferredFromClause: evidence.inferredFromClause,
     renderer: briefing,
   });
@@ -1779,7 +1772,7 @@ export default function (pi: ExtensionAPI): void {
    * key would be rejected by the child, so the hold is already dead. Only
    * owned, still-running records are touched; foreign held runs are left
    * to their owner, untouched. The key-rotation leg is scoped by
-   * {@link staleReplyWaitFor} to holds that actually target this process
+   * `holdPolicy.evaluateExpiry` to holds that actually target this process
    * (`targetPane`/`targetRunId` are this pane and run id), so a
    * grandchild's wait on an ancestor — stamped with the ancestor's key,
    * which this process will never match — is never cancelled here. And
@@ -1790,26 +1783,10 @@ export default function (pi: ExtensionAPI): void {
   const expireOwnedHolds = async (now: number): Promise<void> => {
     for (const rec of [...runs.values()]) {
       if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
-      const holdState = readRunHold(dirFor(rec.runId));
       const sender = { pane: ownerPane ?? "", runId: process.env.PI_SUBAGENT_RUN_ID ?? "" };
-      let stale: ReturnType<typeof staleReplyWaitFor> | undefined;
-      for (const target of ["orchestrator", "parent"] as const) {
-        stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now }, replyKeyPair.publicKey);
-        if (stale) break;
-      }
-      if (stale && activeRunHolds(holdState, now).filter((h) => h.kind === "reply-wait").length === 1) {
-        await lifecycle.cancel(rec, {
-          cause: "reply-key-rotated",
-          diagnostic: "reply wait key rotated: the parent restarted with a new reply-signing key and the hold's stamped target public key no longer matches; cancelled instead of waiting for the reply-wait timeout",
-        });
-        continue;
-      }
-      const expired = expiredRunHold(holdState, now);
-      if (!expired) continue;
-      const cause = expired.kind === "plan-review" ? "review-timeout" : expired.kind === "async-wait" ? "cancelled" : "reply-timeout";
-      const diagnostic =
-        expired.kind === "plan-review" ? "plan review timed out" : expired.kind === "async-wait" ? "async wait timed out" : "reply wait timed out";
-      await lifecycle.cancel(rec, { cause, diagnostic });
+      const decision = holdPolicy.evaluateExpiry(rec, sender, replyKeyPair.publicKey, now);
+      if (decision.kind !== "cancel") continue;
+      await lifecycle.cancel(rec, { cause: decision.cause, diagnostic: decision.diagnostic });
     }
   };
 
@@ -1820,16 +1797,13 @@ export default function (pi: ExtensionAPI): void {
   const cleanupOwnedHeldRuns = async (cause: "owner-shutdown" = "owner-shutdown"): Promise<void> => {
     for (const rec of [...runs.values()]) {
       if (!isOwnedBy(rec, ownerPane) || rec.status !== "running") continue;
-      if (readRunHold(dirFor(rec.runId)).holds.length === 0) continue;
+      if (!holdPolicy.isHeld(rec)) continue;
       await lifecycle.cancel(rec, { cause, diagnostic: "owner session shut down while held" });
       if (isOwnedBy(rec, ownerPane)) {
-        try {
-          removeAllRunHolds(dirFor(rec.runId));
-        } catch {
-          // Deferred: a lock timeout leaves the marker for the next cleanup pass
-          // rather than aborting the remaining owned runs.
-          continue;
-        }
+        // `clearOnTerminal` is owned-only and swallows clear failures, so a
+        // lock timeout leaves the marker for a later retry instead of
+        // aborting the remaining owned runs.
+        holdPolicy.clearOnTerminal(rec);
       }
     }
   };
@@ -1928,11 +1902,7 @@ export default function (pi: ExtensionAPI): void {
     const rec = adoptRunFromDisk(pointer.runId);
     if (!rec || rec.agent !== "planner") return { action: "handled" as const };
     const dir = dirFor(pointer.runId);
-    const now = Date.now();
-    const matching = readRunHold(dir).holds.filter(
-      (h) => h.kind === "plan-review" && h.ownerRunId === pointer.runId && h.nonce === pointer.nonce && h.createdAt === pointer.at && h.target === "orchestrator" && h.targetRunId === "" && (!rec.paneId || h.ownerPane === rec.paneId) && h.targetPane === process.env.HERDR_PANE_ID && now < h.timeoutAt,
-    );
-    if (matching.length !== 1) return { action: "handled" as const };
+    if (!holdPolicy.matchesPlanPointerHold(dir, pointer, rec.paneId, process.env.HERDR_PANE_ID)) return { action: "handled" as const };
     const report = readPlanPointerReport(dir, pointer);
     if (!report) return { action: "handled" as const };
     if (seenPlanPointers.size >= MAX_SEEN_PLAN_POINTERS) {
@@ -2292,13 +2262,12 @@ async function dispatchTasks(
           continue;
         }
         // Only a reply-wait this sender is actually waiting on is released,
-        // and only as a signed directive: `findActiveReplyWait` matches the
-        // hold's target, waiting run, sender pane/run id and TTL, and
-        // `wrapReplyForHold` signs with this process's private key. Any other
-        // message — plan-review feedback, no hold, a wait targeted at someone
-        // else — goes out byte-identical.
+        // and only as a signed directive: `holdPolicy.prepareReplyMessage`
+        // matches the hold's target, waiting run, sender pane/run id and TTL,
+        // and signs with this process's private key. Any other message —
+        // plan-review feedback, no hold, a wait targeted at someone else —
+        // goes out byte-identical.
         const sender = { pane: ownerPane ?? "", runId: process.env.PI_SUBAGENT_RUN_ID ?? "" };
-        const holdState = readRunHold(dirFor(rec.runId));
         // A matching reply-wait whose stamped `targetPublicKey` predates a
         // parent restart would be answered with a signature the child
         // rejects, so refuse before sending anything: `delivered: false`
@@ -2311,13 +2280,15 @@ async function dispatchTasks(
         // action instead. Legacy holds without a stamp keep the
         // behaviour below.
         const now = Date.now();
-        let stale: ReturnType<typeof staleReplyWaitFor> | undefined;
-        for (const target of ["orchestrator", "parent"] as const) {
-          stale = staleReplyWaitFor(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now }, replyKeyPair.publicKey);
-          if (stale) break;
-        }
-        if (stale) {
-          if (isOwnedBy(rec, ownerPane) && activeRunHolds(holdState, now).filter((h) => h.kind === "reply-wait").length === 1) {
+        const decision = holdPolicy.prepareReplyMessage(
+          rec,
+          sender,
+          { publicKey: replyKeyPair.publicKey, privateKey: replyKeyPair.privateKey },
+          text,
+          now,
+        );
+        if (decision.kind === "key-rotated") {
+          if (isOwnedBy(rec, ownerPane) && decision.soleLiveReplyWait) {
             let cancelled = false;
             try {
               const observation = await lifecycle.cancel(rec, {
@@ -2337,13 +2308,7 @@ async function dispatchTasks(
           details[rec.runId] = { delivered: false, status: rec.status, error: "key-rotated" };
           continue;
         }
-        let deliveryText = text;
-        for (const target of ["orchestrator", "parent"] as const) {
-          const hold = findActiveReplyWait(holdState, { target, targetRunId: rec.runId, fromPane: sender.pane, fromRunId: sender.runId, now: Date.now() });
-          if (!hold) continue;
-          deliveryText = wrapReplyForHold(replyKeyPair.privateKey, hold, rec.runId, text, sender) ?? text;
-          break;
-        }
+        const deliveryText = decision.kind === "signed" ? decision.text : text;
         const sent = await sendPrompt(paneId, deliveryText);
         lines.push(
           sent.ok
@@ -2503,20 +2468,8 @@ async function dispatchTasks(
           if (!isOwnedBy(candidate, ownerPane)) return "not owned by this pane";
           if (candidate.status !== "running") return `run is ${candidate.status}, not running`;
           if (!candidate.paneId) return "no pane recorded";
-          const active = activeRunHolds(readRunHold(dirFor(candidate.runId)), Date.now());
-          if (!active.some((h) => h.kind === "plan-review")) return "no active plan-review hold";
-          if (active.some((h) => h.kind === "reply-wait")) return "an active reply-wait is still waiting";
-          if (active.some((h) => h.kind === "async-wait")) {
-            // An async-wait hold blocks only while its stamped watchIds
-            // still match the run's durable live-watch snapshot. An
-            // unavailable snapshot is not an empty set: fail closed.
-            // A valid empty or mismatched snapshot is a stale hold, and
-            // approval proceeds to the pending-spawn guard below.
-            const live = readLiveWatchSnapshot(dirFor(candidate.runId), candidate.runId);
-            if (live === undefined || active.some((h) => h.kind === "async-wait" && asyncWaitMatchesWatches(h, live))) {
-              return "an active async-wait is still waiting";
-            }
-          }
+          const refusal = holdPolicy.approveHoldRefusal(candidate);
+          if (refusal) return refusal;
           invalidateRunScan();
           if (pendingSpawnsOf(candidate, allRunCandidates(), Date.now()).length > 0) return "pending spawns exist";
           return undefined;
