@@ -349,6 +349,18 @@ describe("renderReport", () => {
 		expect(rowIndex("model_error")).toBeLessThan(rowIndex("other"));
 	});
 
+	test("an unordered byCategory still renders in FAILURE_CATEGORY_ORDER", () => {
+		const { metrics, opportunities, diff } = fixture();
+		metrics.failures.totals = { rootToolCalls: 6, rootToolErrors: 6, childToolCalls: 0, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 };
+		metrics.failures.byCategory = { other: 4, timeout: 2 };
+		const html = renderReport(metrics, opportunities, diff);
+		const section = html.slice(html.indexOf("<h2>Failures &amp; errors</h2>"), html.indexOf("<h2>Opportunities</h2>"));
+		expect(section).toContain("<tr><td>timeout</td><td>2</td></tr>");
+		expect(section).toContain("<tr><td>other</td><td>4</td></tr>");
+		expect(section.indexOf("<tr><td>timeout</td>"))
+			.toBeLessThan(section.indexOf("<tr><td>other</td>"));
+	});
+
 	test("a nonzero-call, zero-error sample with no positive categories says No failure categories recorded.", () => {
 		const { metrics, opportunities, diff } = fixture();
 		metrics.failures.totals = { rootToolCalls: 4, rootToolErrors: 0, childToolCalls: 2, childToolErrors: 0, rootAssistantErrors: 0, childAssistantErrors: 0 };
