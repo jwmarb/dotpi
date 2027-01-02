@@ -8,9 +8,11 @@
  *
  * Run from the repo root: `bun test agent/extensions/subagent-herdr/rundir.test.ts`
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +50,7 @@ import {
   formatReplyKeys,
   activeStaleReplyWait,
   isReplyWaitKeyRotated,
+  isWorkerRunControlPath,
   PROCESS_REPLY_KEYPAIR_KEY,
   processReplyKeyPair,
   staleReplyWaitFor,
@@ -69,9 +72,14 @@ import {
   pendingSpawnsOf,
   readExitSidecarAt,
   readRunRecordFromDisk,
+  readLaunchingRecordFromDisk,
   runDirBasesOf,
   type RunRecord,
   withinLifetime,
+  writeRealFileAtomic,
+  writeRealFileExclusive,
+  writeRunArtifact,
+  appendRealFile,
 } from "./rundir.js";
 
 // symlinkSync is denied on Windows without Developer Mode: probe it once so the
@@ -481,7 +489,7 @@ describe.skipIf(!existsSync(REAL_RUNS))("isTerminalRecord against the recorded c
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
   test("the four nested records the terminal arm legitimately releases are all released", () => {
-    const names = readdirSync(REAL_RUNS).filter((n) => /^sub-[0-9a-f]{4}$/.test(n));
+    const names = readdirSync(REAL_RUNS).filter((n) => /^sub-(?:[0-9a-f]{4}|[0-9a-f]{8})$/.test(n));
     const recs: RunRecord[] = [];
     const sidecarAt = new Map<string, number | undefined>();
     for (const name of names) {
@@ -1648,5 +1656,103 @@ describe("worker diff artifacts", () => {
     expect(() => api.workerDiffJournalSegmentPath(dir, "bad")).toThrow(TypeError);
     expect(() => api.workerDiffSnapshotDir(dir, "../bad")).toThrow(TypeError);
     expect(() => api.workerDiffSnapshotObjectPath(dir, "snap-1", "xyz")).toThrow(TypeError);
+  });
+
+  test("retries a temporary-name collision without deleting the sentinel", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-temp-collision-"));
+    const target = join(dir, "artifact.json");
+    const collision = join(dir, `.artifact-${"00".repeat(15)}01.tmp`);
+    writeFileSync(collision, "keep");
+    const random = jest.spyOn(crypto, "randomUUID")
+      .mockReturnValueOnce("00000000-0000-0000-0000-000000000001")
+      .mockReturnValueOnce("00000000-0000-0000-0000-000000000002");
+    try {
+      writeRealFileAtomic(dir, target, "published");
+      expect(readFileSync(target, "utf8")).toBe("published");
+      expect(readFileSync(collision, "utf8")).toBe("keep");
+    } finally {
+      random.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not mask a cleanup error after exclusive publication", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-temp-cleanup-"));
+    const target = join(dir, "artifact.json");
+    const cleanup = jest.spyOn(fs, "rmSync").mockImplementation(() => {
+      throw new Error("cleanup failed");
+    });
+    try {
+      writeRealFileExclusive(dir, target, "published");
+      expect(readFileSync(target, "utf8")).toBe("published");
+    } finally {
+      cleanup.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("run record readers reject symlinked run directories and metadata files", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-symlink-record-"));
+    const real = join(base, "real");
+    const external = join(base, "external.json");
+    mkdirSync(real);
+    const rec = record({ runId: "sub-ab12" });
+    writeFileSync(join(real, "meta.json"), JSON.stringify(rec));
+    writeFileSync(external, JSON.stringify(rec));
+    const link = join(base, "sub-ab12");
+    symlinkSync(real, link);
+    expect(readRunRecordFromDisk(base, "sub-ab12")).toBeUndefined();
+    rmSync(link);
+    mkdirSync(link);
+    symlinkSync(external, join(link, "meta.json"));
+    expect(readRunRecordFromDisk(base, "sub-ab12")).toBeUndefined();
+    expect(readFileSync(external, "utf8")).toBe(JSON.stringify(rec));
+    rmSync(link, { recursive: true, force: true });
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  test("launch marker reader rejects a symlinked marker without changing its target", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-symlink-launch-"));
+    const runDir = join(base, "sub-ab12");
+    const external = join(base, "external.json");
+    mkdirSync(runDir);
+    const rec = record({ runId: "sub-ab12" });
+    writeFileSync(external, JSON.stringify(rec));
+    symlinkSync(external, launchingPath(runDir));
+    expect(readLaunchingRecordFromDisk(base, "sub-ab12")).toBeUndefined();
+    expect(readFileSync(external, "utf8")).toBe(JSON.stringify(rec));
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  test("artifact replacement and append do not overwrite a symlink target", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rundir-symlink-write-"));
+    const target = join(dir, "target");
+    const link = join(dir, "link");
+    writeFileSync(target, "safe");
+    symlinkSync(target, link);
+    expect(() => appendRealFile(dir, link, " appended")).toThrow();
+    expect(readFileSync(target, "utf8")).toBe("safe");
+    writeRunArtifact(dir, link, "replacement");
+    expect(lstatSync(link).isSymbolicLink()).toBe(false);
+    expect(readFileSync(link, "utf8")).toBe("replacement");
+    expect(readFileSync(target, "utf8")).toBe("safe");
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("worker run-control path scope", () => {
+  test("excludes custom control files but not workspace files or markerless look-alikes", () => {
+    const base = mkdtempSync(join(tmpdir(), "rundir-control-scope-"));
+    const custom = join(base, "custom-run");
+    mkdirSync(custom);
+    expect(isWorkerRunControlPath(custom, join(custom, "meta.json"))).toBe(true);
+    expect(isWorkerRunControlPath(custom, join(custom, "changed.txt"))).toBe(false);
+    const runsBase = join(base, "subagent-runs");
+    const lookalike = join(runsBase, "sub-dead");
+    mkdirSync(lookalike, { recursive: true });
+    expect(isWorkerRunControlPath(join(runsBase, "sub-ab12"), join(lookalike, "project.txt"))).toBe(false);
+    writeFileSync(join(lookalike, "meta.json"), "{}");
+    expect(isWorkerRunControlPath(join(runsBase, "sub-ab12"), join(lookalike, "project.txt"))).toBe(true);
+    rmSync(base, { recursive: true, force: true });
   });
 });

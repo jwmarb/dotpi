@@ -139,12 +139,12 @@ test("the suite pins the exact fixture set — 8 fixtures, every rule|scope acco
 	test("loadCandidateModule returns null on any load failure, the live module on the live tree", () => {
 		expect(loadCandidateModule(join(tmpdir(), "no-such-candidate"), "extensions/lib/run-identity.ts")).toBeNull();
 		const mod = loadCandidateModule<{ RUN_ID_PATTERN: RegExp }>(agentDir(), "extensions/lib/run-identity.ts");
-		expect(mod?.RUN_ID_PATTERN.test("sub-a3f1")).toBe(true);
+		expect(mod?.RUN_ID_PATTERN.test("sub-a3f1b2c3")).toBe(true);
 	});
 	test("C1: the gate runs the candidate out of process — the child's env is scrubbed of the parent's secrets", () => {
 		const candidateDir = stubCandidate(() => { /* the live tree, unpatched — the gate starts green */ });
 		// Overwrite one loaded module with a side effect: the marker file records the env the child saw.
-		writeFileSync(join(candidateDir, "extensions", "lib", "run-identity.ts"), 'const fs = require("node:fs");\nfs.writeFileSync(new URL("./marker-file.txt", import.meta.url), process.env.C1_SECRET ?? "none");\nexport const RUN_ID_PATTERN = /^sub-[0-9a-f]{4}$/;\n');
+		writeFileSync(join(candidateDir, "extensions", "lib", "run-identity.ts"), 'const fs = require("node:fs");\nfs.writeFileSync(new URL("./marker-file.txt", import.meta.url), process.env.C1_SECRET ?? "none");\nexport const RUN_ID_PATTERN = /^sub-[0-9a-f]{8}$/;\nexport const LEGACY_RUN_ID_PATTERN = /^sub-[0-9a-f]{4}$/;\nexport const COMPATIBLE_RUN_ID_PATTERN = /^sub-(?:[0-9a-f]{4}|[0-9a-f]{8})$/;\nexport const RUN_ID_SOURCE = "sub-[0-9a-f]{8}";\nexport const LEGACY_RUN_ID_SOURCE = "sub-[0-9a-f]{4}";\nexport const COMPATIBLE_RUN_ID_SOURCE = "sub-(?:[0-9a-f]{4}|[0-9a-f]{8})";\nexport const CARD_ID_PATTERN = /^k([1-9][0-9]*)$/;\n');
 		process.env.C1_SECRET = "s3cret";
 		const result = gate(HARNESS_FIXTURES, { candidateDir });
 		delete process.env.C1_SECRET;

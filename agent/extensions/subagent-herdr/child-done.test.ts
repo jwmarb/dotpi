@@ -10,7 +10,7 @@
  * tool phases, nested/parallel tool-call isolation, and the tick wiring.
  */
 import { describe, expect, mock, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -173,6 +173,12 @@ function makeRecordingEffects(overrides: Partial<ChildDoneEffects> = {}) {
     effects.finalizeWorkerDiff = () => {
       calls.push({ name: "finalizeWorkerDiff", args: [] });
       overrides.finalizeWorkerDiff();
+    };
+  }
+  if (overrides.invalidateWorkerDiffAfterSidecarFailure) {
+    effects.invalidateWorkerDiffAfterSidecarFailure = () => {
+      calls.push({ name: "invalidateWorkerDiffAfterSidecarFailure", args: [] });
+      overrides.invalidateWorkerDiffAfterSidecarFailure!();
     };
   }
 
@@ -5296,4 +5302,62 @@ describe("worker diff finalization", () => {
   });
 });
 
+});
+
+describe("worker diff sidecar failure recovery", () => {
+  test("complete invalidates the bundle after a failed sidecar without terminal effects", () => {
+    const { effects, calls } = makeRecordingEffects({
+      finalizeWorkerDiff: () => {},
+      writeExitSidecar: () => false,
+      invalidateWorkerDiffAfterSidecarFailure: () => {},
+    });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    let shutdown = false;
+    const outcome = handshake.complete("/tmp/s.jsonl", () => { shutdown = true; }, {
+      messages: [withText("<result>done</result>", "toolUse")],
+      systemPrompt: RESULT_PROMPT,
+    });
+    expect(outcome.kind).toBe("write-failed");
+    expect(calls.map((call) => call.name)).toEqual([
+      "finalizeWorkerDiff",
+      "writeExitSidecar",
+      "invalidateWorkerDiffAfterSidecarFailure",
+    ]);
+    expect(shutdown).toBe(false);
+    expect(calls.some((call) => call.name === "closePane")).toBe(false);
+  });
+
+  test("finishRun follows the same invalidation path after a failed sidecar", () => {
+    const { effects, calls } = makeRecordingEffects({
+      finalizeWorkerDiff: () => {},
+      writeExitSidecar: () => false,
+      invalidateWorkerDiffAfterSidecarFailure: () => {},
+    });
+    const handshake = createChildDoneHandshake(effects, { ...BASE_ENV });
+    handshake.onAgentEnd([withText("<result>done</result>")], "/tmp/s.jsonl", () => {}, RESULT_PROMPT);
+    expect(calls.map((call) => call.name)).toEqual([
+      "finalizeWorkerDiff",
+      "writeExitSidecar",
+      "invalidateWorkerDiffAfterSidecarFailure",
+    ]);
+  });
+});
+
+describe("child artifact symlink refusal", () => {
+  test("sidecar replacement and report append do not overwrite a symlink target", () => {
+    const dir = mkdtempSync(join(tmpdir(), "child-done-symlink-"));
+    const target = join(dir, "target");
+    const sidecar = join(dir, "sidecar");
+    const report = join(dir, "report");
+    writeFileSync(target, "safe");
+    symlinkSync(target, sidecar);
+    symlinkSync(target, report);
+    const effects = createNodeEffects(() => {}, {});
+    expect(effects.writeExitSidecar(sidecar, "new sidecar")).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe("safe");
+    expect(readFileSync(sidecar, "utf8")).toBe("new sidecar");
+    expect(() => effects.appendReport(report, "line")).toThrow();
+    expect(readFileSync(target, "utf8")).toBe("safe");
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

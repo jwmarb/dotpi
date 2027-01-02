@@ -29,9 +29,11 @@ import {
 } from "node:fs";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { createHash } from "node:crypto";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 // `loadExtensionInDir` repoints PI_CODING_AGENT_DIR at a fresh temp dir per
 // test and leaves it set; capture the pre-suite value now and restore it once
 // the file's tests are done, so sibling suites in the same process see their
@@ -85,7 +87,7 @@ import { workerDiffBundlePath, workerDiffManifestPath, workerDiffSnapshotIndexPa
 import { reviewerTaskPath } from "./rundir.js";
 import { openWorkerJournal } from "./worker-journal.js";
 import { finalizeWorkerDiff } from "./worker-diff.js";
-import { REVIEWER_SYSTEM_PROMPT_POINTER } from "./worker-review.js";
+import { REVIEWER_SYSTEM_PROMPT_POINTER, REVIEWER_UNTRUSTED_DATA_NOTICE } from "./worker-review.js";
 import { resetWatchesForTesting } from "../lib/on-halt-watches.js";
 import * as realSessionAsync from "../lib/session-async.js";
 import { probeSessionAsync, resetSessionAsyncForTesting } from "../lib/session-async.js";
@@ -421,7 +423,7 @@ function writeMetaAfterLoad(dir: string, meta: Record<string, unknown>): void {
   writeFileSync(join(runDir, "meta.json"), JSON.stringify(meta, null, 2));
 }
 function writeWorkerDiffFixture(runDir: string, runId: string, beforeText = "before\n", afterText = "after\n"): string {
-  const path = join(runDir, "changed.txt");
+  const path = join(dirname(runDir), "changed.txt");
   const before = Buffer.from(beforeText);
   const after = Buffer.from(afterText);
   const sha = (value: Buffer) => createHash("sha256").update(value).digest("hex");
@@ -3548,7 +3550,7 @@ describe("foreign running records answered from completion evidence (display-onl
       // process, so a planted `meta.json` is not an exotic attacker — and
       // `dirFor` joins the id into a path, so an ungated id would reach the
       // display arms' `readdirSync`/`statSync`/tail reads. The gate is
-      // `RUN_ID_PATTERN` plus the dir-name equality, mirroring
+      // `COMPATIBLE_RUN_ID_PATTERN` plus the dir-name equality, mirroring
       // `readRunRecordFromDisk`: a valid-shape id in a mismatched dir fails
       // the equality, a matching id in a non-run-id dir fails the pattern.
       const dir = mkdtempSync(join(tmpdir(), "herdr-wake-"));
@@ -3588,7 +3590,7 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
   // the factory is loaded is on disk but absent from this process's `runs`.
   // `adoptRunFromDisk` is what rescues it. These tests pin the *wiring*: that
   // the input hook adopts before enqueueing, that `subagent_tasks` adopts
-  // before answering, and that the `RUN_ID_PATTERN` gate keeps a model-supplied
+  // before answering, and that the `COMPATIBLE_RUN_ID_PATTERN` gate keeps a model-supplied
   // id off the filesystem. The pure reader (`readRunRecordFromDisk`) is pinned
   // in lib.test.ts.
 
@@ -4884,7 +4886,7 @@ describe("adopting a run this process never spawned (adoptRunFromDisk)", () => {
       factory(pi);
 
       // A model-supplied id outside the runs-dir shape must be refused by the
-      // RUN_ID_PATTERN gate before it reaches the filesystem: no read, no
+      // COMPATIBLE_RUN_ID_PATTERN gate before it reaches the filesystem: no read, no
       // adoption, the id comes back unknown.
       const status = (await getTool("subagent_tasks").execute(
         "t1",
@@ -5298,6 +5300,76 @@ describe("the launch window (registered, pane not yet attached)", () => {
     },
   );
 
+  test("spawn retries an eight-hex id collision without overwriting it", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+    const colliding = "sub-00000001";
+    const fresh = "sub-00000002";
+    const collisionDir = join(dir, "subagent-runs", colliding);
+    mkdirSync(collisionDir, { recursive: true });
+    writeFileSync(join(collisionDir, "sentinel"), "keep");
+    const values = [Buffer.from("00000001", "hex"), Buffer.from("00000002", "hex")];
+    let index = 0;
+    const random = jest.spyOn(crypto, "randomBytes").mockImplementation((() => values[index++]!) as typeof crypto.randomBytes);
+    const prompt = gate<{ ok: boolean; error: string | null }>();
+    const realPrompt = herdrState.promptAgent;
+    const savedRoot = process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+    const savedRun = process.env.PI_SUBAGENT_RUN_ID;
+    process.env.PI_SUBAGENT_ROOT_SESSION_ID = "collision-root";
+    delete process.env.PI_SUBAGENT_RUN_ID;
+    resetSessionAsyncForTesting();
+    const probeDir = runsDir(process.env.PI_CODING_AGENT_DIR!);
+    const probeNow = Date.now();
+    expect(probeSessionAsync("collision-root", { runsDir: probeDir, now: probeNow })).toEqual({ pending: false, count: 0 });
+    herdrState.promptAgent = () => prompt.promise;
+    try {
+      const { pending, runId } = await startSpawn(stub);
+      expect(runId).toBe(fresh);
+      expect(probeSessionAsync("collision-root", { runsDir: probeDir, now: probeNow })).toEqual({ pending: true, count: 1 });
+      expect(readFileSync(join(collisionDir, "sentinel"), "utf8")).toBe("keep");
+      prompt.open({ ok: true, error: null });
+      expect((await pending).details.ok).toBe(true);
+    } finally {
+      random.mockRestore();
+      herdrState.promptAgent = realPrompt;
+      if (savedRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_SESSION_ID;
+      else process.env.PI_SUBAGENT_ROOT_SESSION_ID = savedRoot;
+      if (savedRun === undefined) delete process.env.PI_SUBAGENT_RUN_ID;
+      else process.env.PI_SUBAGENT_RUN_ID = savedRun;
+      resetSessionAsyncForTesting();
+      stub.getShutdownHandler()();
+    }
+  });
+
+  test("spawn exhausts eight collision attempts without creating run state", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    const stub = stubPi();
+    factory(stub.pi);
+    const colliding = "sub-00000001";
+    const collisionDir = join(dir, "subagent-runs", colliding);
+    mkdirSync(collisionDir, { recursive: true });
+    writeFileSync(join(collisionDir, "sentinel"), "keep");
+    const random = jest.spyOn(crypto, "randomBytes").mockReturnValue(Buffer.from("00000001", "hex") as ReturnType<typeof crypto.randomBytes>);
+    try {
+      const out = (await stub.getTool("subagent").execute(
+        "t1",
+        { agent: "healthcheck", task: "a self-contained task" },
+        undefined,
+        () => {},
+        toolCtx,
+      )) as { content: Array<{ text: string }>; details: { ok: boolean } };
+      expect(out.details.ok).toBe(false);
+      expect(out.content[0]!.text).toContain("8 attempts");
+      expect(await listTasks(stub)).toEqual([]);
+      expect(readFileSync(join(collisionDir, "sentinel"), "utf8")).toBe("keep");
+      expect(random.mock.calls.length).toBe(8);
+    } finally {
+      random.mockRestore();
+      stub.getShutdownHandler()();
+    }
+  });
+
   test(
     "a system-prompt write failure is recorded as a launch failure, never health-checked",
     async () => {
@@ -5305,11 +5377,19 @@ describe("the launch window (registered, pane not yet attached)", () => {
       const stub = stubPi();
       createExtension(stub.pi);
 
-      // Pin the run id, and make its system-prompt path a directory so the
-      // write throws (EISDIR). No meta.json, so the registry ignores the dir.
-      const random = jest.spyOn(Math, "random").mockReturnValue(0.5);
-      const runId = "sub-7fff"; // floor(0.5 * 0xffff) = 0x7fff
-      mkdirSync(systemPromptPath(join(dir, "subagent-runs", runId)), { recursive: true });
+      // Pin the run id and inject the system-prompt write failure after the
+      // exclusive run-directory allocation has succeeded.
+      const random = jest.spyOn(crypto, "randomBytes").mockReturnValue(Buffer.from("7fff7fff", "hex"));
+      const runId = "sub-7fff7fff";
+      const realRenameSync = fs.renameSync;
+      const write = jest.spyOn(fs, "renameSync").mockImplementation(((from: unknown, to: unknown) => {
+        if (String(to).endsWith("system-prompt.md")) {
+          const error = new Error("EISDIR") as NodeJS.ErrnoException;
+          error.code = "EISDIR";
+          throw error;
+        }
+        return (realRenameSync as (...args: unknown[]) => unknown)(from, to);
+      }) as typeof fs.renameSync);
       let created = 0;
       const realCreate = herdrState.createChildPane;
       herdrState.createChildPane = async (...args) => {
@@ -5324,6 +5404,7 @@ describe("the launch window (registered, pane not yet attached)", () => {
           details: { ok: boolean };
         };
         random.mockRestore();
+        write.mockRestore();
         expect(out.details.ok).toBe(false);
         expect(out.content[0]!.text).toContain("Could not write the child's system prompt");
         expect(created).toBe(0);
@@ -7163,6 +7244,7 @@ describe("worker diff reviewer delivery (spawn)", () => {
       expect(prompts[0]).toContain("Review the worker change");
       expect(prompts[0]).toContain("worker-reviewer-task:");
       expect(prompts[0]).toContain("after");
+      expect(prompts[0]).toContain(REVIEWER_UNTRUSTED_DATA_NOTICE);
 
       const before = runDirs(dir);
       const bad = (await spawnThroughTool(stub, "t2", {
@@ -7253,6 +7335,7 @@ describe("worker diff reviewer delivery (spawn)", () => {
       const system = readFileSync(systemPromptPath(reviewerRunDir), "utf8");
       expect(system).toContain(task);
       expect(system).toContain("worker-reviewer-task:");
+      expect(system.split(REVIEWER_UNTRUSTED_DATA_NOTICE)).toHaveLength(2);
     } finally {
       herdrState.promptAgent = realPrompt;
       restoreEnv(saved);
@@ -7327,6 +7410,39 @@ describe("worker diff reviewer delivery (spawn)", () => {
     } finally {
       herdrState.promptAgent = realPrompt;
       restoreEnv(saved);
+      stub.getShutdownHandler()();
+    }
+  });
+});
+
+describe("worker baseline capture failure at spawn", () => {
+  test("persists an incomplete bundle when baseline capture cannot run", async () => {
+    const { factory, dir } = await freshExtensionWithDir([]);
+    writeFileSync(join(dir, "agents", "worker.md"), [
+      "---",
+      "name: worker",
+      "description: Test worker agent.",
+      "tools: read, bash, write, edit",
+      "model: test/model",
+      "---",
+      "",
+      "You perform delegated work.",
+      "",
+    ].join("\n"));
+    const stub = stubPi();
+    factory(stub.pi);
+    const cwdFile = join(dir, "cwd-file");
+    writeFileSync(cwdFile, "not a directory");
+    try {
+      const out = await spawnThroughTool(stub, "t1", { agent: "worker", task: "do work" }, { ...toolCtx, cwd: cwdFile });
+      expect(out.details.ok).toBe(true);
+      const runId = out.details.task as string;
+      const runDir = join(dir, "subagent-runs", runId);
+      finalizeWorkerDiff({ runDir, runId });
+      const manifest = JSON.parse(readFileSync(join(runDir, "worker-diff", "manifest.json"), "utf8"));
+      expect(manifest.status).toBe("incomplete");
+      expect(manifest.diagnostics.join("\n")).toContain("worker baseline capture failed");
+    } finally {
       stub.getShutdownHandler()();
     }
   });

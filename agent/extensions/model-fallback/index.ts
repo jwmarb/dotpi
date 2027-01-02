@@ -120,6 +120,7 @@ import {
 
 import { publishServedRouter } from "./served.js";
 import { readSettingsKey } from "../lib/settings.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /** Footer key for the hop notice. */
 const STATUS_KEY = "model-fallback";
@@ -228,31 +229,36 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
 	});
 }
 
-const REVIEWER_BUNDLE_MARKER = /worker-reviewer-task:sub-[0-9a-f]{4}(?![0-9a-f])/;
-
-function containsReviewerBundleMarker(value: unknown, seen = new WeakSet<object>()): boolean {
-	if (typeof value === "string") return REVIEWER_BUNDLE_MARKER.test(value);
-	if (typeof value !== "object" || value === null || seen.has(value)) return false;
-	seen.add(value);
-	if (Array.isArray(value)) return value.some((entry) => containsReviewerBundleMarker(entry, seen));
-	for (const key of Object.keys(value)) {
-		if (containsReviewerBundleMarker((value as Record<string, unknown>)[key], seen)) return true;
-	}
-	return false;
+function firstUserMessageText(messages: readonly unknown[]): string | undefined {
+	const first = messages.find(
+		(message) => message !== null && typeof message === "object" && (message as { role?: unknown }).role === "user",
+	);
+	if (!first || typeof first !== "object") return undefined;
+	const content = (first as { content?: unknown }).content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	return content
+		.map((part) =>
+			part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+				? (part as { text: string }).text
+				: "",
+		)
+		.join("");
 }
 
 function hasReviewerBundleMarker(messages: unknown): boolean {
 	if (!Array.isArray(messages)) return false;
+	if (process.env.PI_SUBAGENT_AGENT !== "reviewer") return false;
+	const runId = process.env.PI_SUBAGENT_RUN_ID;
+	if (typeof runId !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(runId)) return false;
+	const marker = new RegExp(`worker-reviewer-task:${runId}(?![A-Za-z0-9_-])`);
 	try {
-		if (REVIEWER_BUNDLE_MARKER.test(getCurrentSystemPrompt(messages as never))) return true;
+		if (marker.test(getCurrentSystemPrompt(messages as never))) return true;
 	} catch {
-		// A malformed system message must not hide an inline bundle marker.
+		// A malformed system message must not hide a first-user marker.
 	}
-	try {
-		return containsReviewerBundleMarker(messages);
-	} catch {
-		return false;
-	}
+	const firstUser = firstUserMessageText(messages);
+	return firstUser !== undefined && marker.test(firstUser);
 }
 
 export default function (pi: ExtensionAPI) {

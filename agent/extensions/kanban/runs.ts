@@ -15,20 +15,22 @@
  * reported `done`, because the sidecar is what the parent itself classifies by.
  */
 
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants as FS_CONSTANTS, fstatSync, openSync, readdirSync, readSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import {
 	hasExitSidecar,
+	assertRealDirectoryChain,
 	isRunRecord,
 	isSessionFileFor,
 	metaPath,
+	readRealFile,
 	runDir,
 	EVIDENCE_TAIL_BYTES,
 } from "../subagent-herdr/rundir.js";
 import { latestTodoCounts } from "../lib/todo.js";
 import { type RunInfo, type RunInfos, type RunTodoCounts } from "./lib.js";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 /**
  * The ladder of tail windows `readRunTodos` walks on a miss: the common case
@@ -146,6 +148,7 @@ export function memoDecision(memo: { off: number; stamp: string } | undefined, s
 }
 function readRunTodos(dir: string, runId: string): RunTodoCounts | undefined {
 	try {
+		assertRealDirectoryChain(dir, dirname(dir));
 		const names = readdirSync(dir).filter((n) => isSessionFileFor(n, runId));
 		if (names.length === 0) return undefined;
 		// A run dir can hold more than one session file (a resumed session):
@@ -165,9 +168,10 @@ function readRunTodos(dir: string, runId: string): RunTodoCounts | undefined {
 		// reports and the bytes the scan reads are the same file. A failed
 		// `open` (an unreadable mode) exits through the outer catch and caches
 		// nothing — the next poll re-proves.
-		const fd = openSync(file, "r");
+		const fd = openSync(file, FS_CONSTANTS.O_RDONLY | (FS_CONSTANTS.O_NOFOLLOW ?? 0));
 		try {
 			const st = fstatSync(fd);
+			if (!st.isFile()) return undefined;
 			const stamp = `${st.size}:${st.mtimeMs}`;
 			const hit = todoCache.get(file);
 			if (hit && hit.stamp === stamp) return hit.todos;
@@ -396,7 +400,7 @@ export function readLadder(fd: number, size: number, steps: readonly number[] = 
 /** One run's status, `unknown` when its record is absent or unreadable. Never throws. */
 export function readRunInfo(agentDir: string, runId: string): RunInfo {
 	// The id is joined into a path: anything but the minted shape is refused.
-	if (!RUN_ID_PATTERN.test(runId)) return { status: "unknown" };
+	if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) return { status: "unknown" };
 	const dir = runDir(agentDir, runId);
 	// A cache entry must not outlive the run it keys: terminal — meta-terminal,
 	// or `running` with an `.exit` sidecar (the most common transition, which
@@ -413,7 +417,7 @@ export function readRunInfo(agentDir: string, runId: string): RunInfo {
 	};
 	let record: unknown;
 	try {
-		record = JSON.parse(readFileSync(metaPath(dir), "utf-8"));
+		record = JSON.parse(readRealFile(metaPath(dir), dirname(dir)).toString("utf-8"));
 	} catch {
 		dropTodoCache();
 		return { status: "unknown" };

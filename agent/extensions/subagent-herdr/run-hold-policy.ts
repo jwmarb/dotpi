@@ -37,7 +37,7 @@ import {
 	type RunHoldTargetIdentity,
 	type RunRecord,
 } from "./rundir.js";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 export interface ReplySender {
 	pane: string;
@@ -326,7 +326,7 @@ export function childAsyncWaitIdentity(env: NodeJS.ProcessEnv): ChildAsyncWaitId
 	const ownerPane = env.HERDR_PANE_ID;
 	if (!ownerPane) return undefined;
 	const runId = env.PI_SUBAGENT_RUN_ID;
-	const stamped = runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
+	const stamped = runId && COMPATIBLE_RUN_ID_PATTERN.test(runId) ? runId : undefined;
 	return {
 		ownerPane,
 		...(stamped !== undefined ? { ownerRunId: stamped } : {}),

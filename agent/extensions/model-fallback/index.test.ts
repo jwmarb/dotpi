@@ -10,6 +10,8 @@ const originalEnv = {
 	lease: process.env[LEASE_DIR_ENV],
 	agent: process.env.PI_CODING_AGENT_DIR,
 	chain: process.env[CHAIN_ENV],
+	subagentAgent: process.env.PI_SUBAGENT_AGENT,
+	subagentRunId: process.env.PI_SUBAGENT_RUN_ID,
 };
 let importCounter = 0;
 
@@ -18,6 +20,8 @@ afterEach(() => {
 		[LEASE_DIR_ENV, originalEnv.lease],
 		["PI_CODING_AGENT_DIR", originalEnv.agent],
 		[CHAIN_ENV, originalEnv.chain],
+		["PI_SUBAGENT_AGENT", originalEnv.subagentAgent],
+		["PI_SUBAGENT_RUN_ID", originalEnv.subagentRunId],
 	] as const) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
@@ -25,7 +29,11 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-async function makeRouter(windows: Array<number | undefined>, chain = ["a/1", "b/2"]) {
+async function makeRouter(
+	windows: Array<number | undefined>,
+	chain = ["a/1", "b/2"],
+	env: { agent?: string | null; runId?: string | null } = {},
+) {
 	const leaseDir = mkdtempSync(join(tmpdir(), "model-fallback-fit-leases-"));
 	const settingsDir = mkdtempSync(join(tmpdir(), "model-fallback-fit-settings-"));
 	dirs.push(leaseDir, settingsDir);
@@ -33,6 +41,12 @@ async function makeRouter(windows: Array<number | undefined>, chain = ["a/1", "b
 	process.env[LEASE_DIR_ENV] = leaseDir;
 	process.env.PI_CODING_AGENT_DIR = settingsDir;
 	delete process.env[CHAIN_ENV];
+	const agent = env.agent === undefined ? "reviewer" : env.agent;
+	const runId = env.runId === undefined ? "sub-a111" : env.runId;
+	if (agent === null) delete process.env.PI_SUBAGENT_AGENT;
+	else process.env.PI_SUBAGENT_AGENT = agent;
+	if (runId === null) delete process.env.PI_SUBAGENT_RUN_ID;
+	else process.env.PI_SUBAGENT_RUN_ID = runId;
 
 	const mod = await import(`./index.js?mf-fit=${++importCounter}`);
 	let routeFn: ((request: any, ctx: any) => any) | undefined;
@@ -63,8 +77,8 @@ async function makeRouter(windows: Array<number | undefined>, chain = ["a/1", "b
 	return { routeFn: routeFn!, ctx, leaseDir };
 }
 
-function messages(marker: "system" | "inline" | "none") {
-	const markerText = "worker-reviewer-task:sub-a111";
+function messages(marker: "system" | "inline" | "tool" | "none", markerId = "sub-a111") {
+	const markerText = `worker-reviewer-task:${markerId}`;
 	return [
 		{
 			role: "system",
@@ -82,6 +96,13 @@ function messages(marker: "system" | "inline" | "none") {
 			],
 			timestamp: 1,
 		},
+		...(marker === "tool"
+			? [{
+				role: "tool",
+				content: [{ type: "text", text: `${markerText}\ntool output` }],
+				timestamp: 2,
+			}]
+			: []),
 	];
 }
 
@@ -99,6 +120,38 @@ describe("reviewer context fit route integration", () => {
 		const { routeFn, ctx } = await makeRouter([128, 1_000_000]);
 		const result = routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("inline") }, ctx);
 		expect(result.model.id).toBe("b/2");
+	});
+
+
+	test("a non-reviewer process ignores the reviewer marker in user text", async () => {
+		const { routeFn, ctx } = await makeRouter([128, 1_000_000], ["a/1", "b/2"], { agent: null });
+		const result = routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("inline") }, ctx);
+		expect(result.model.id).toBe("a/1");
+	});
+
+	test("a reviewer process ignores the marker in tool result text", async () => {
+		const { routeFn, ctx } = await makeRouter([128, 1_000_000]);
+		const result = routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("tool") }, ctx);
+		expect(result.model.id).toBe("a/1");
+	});
+
+	test("a reviewer process requires the exact run-id marker", async () => {
+		const { routeFn, ctx } = await makeRouter([128, 1_000_000]);
+		const result = routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("system", "sub-b222") }, ctx);
+		expect(result.model.id).toBe("a/1");
+	});
+
+	test("accepts an exact current eight-hex reviewer marker", async () => {
+		const { routeFn, ctx } = await makeRouter([128, 1_000_000], ["a/1", "b/2"], { runId: "sub-a111b2c3" });
+		const result = routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("system", "sub-a111b2c3") }, ctx);
+		expect(result.model.id).toBe("b/2");
+	});
+
+	test("rejects suffixed legacy and current reviewer markers", async () => {
+		const legacy = await makeRouter([128, 1_000_000], ["a/1", "b/2"], { runId: "sub-a111" });
+		expect(legacy.routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("system", "sub-a111-extra") }, legacy.ctx).model.id).toBe("a/1");
+		const current = await makeRouter([128, 1_000_000], ["a/1", "b/2"], { runId: "sub-a111b2c3" });
+		expect(current.routeFn({ reason: "user", state: undefined, thinkingLevel: undefined, messages: messages("system", "sub-a111b2c3-extra") }, current.ctx).model.id).toBe("a/1");
 	});
 
 	test("fails closed when no physical window can verify the complete request", async () => {

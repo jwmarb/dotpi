@@ -31,7 +31,7 @@
 
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { RemoteConfig } from "../lib/remote-config.js";
-import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { CARD_ID_PATTERN, COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { TUNNEL_STATE_NAMES, type TunnelStateName } from "../lib/tunnel-states.js";
 
 import type { RunStatus } from "../subagent-herdr/rundir.js";
@@ -71,7 +71,7 @@ export interface KanbanCard {
 	column: KanbanColumn;
 	/** Why it is blocked, what the review found, or how done was confirmed. */
 	note?: string;
-	/** Linked subagent run ids (`sub-a3f1`), deduplicated, in link order. */
+	/** Linked subagent run ids (`sub-a3f1b2c3`), deduplicated, in link order. */
 	runIds?: string[];
 }
 
@@ -193,7 +193,7 @@ function peelQuotes(raw: string, policy: PeelPolicy): string {
  * the first.
  *
  * For token fields, and for the two bare words that behave exactly like them (`op`,
- * and the `/kanban` verb): they have to match `CARD_ID_PATTERN` / `RUN_ID_PATTERN` /
+ * and the `/kanban` verb): they have to match `CARD_ID_PATTERN` / `COMPATIBLE_RUN_ID_PATTERN` /
  * a column literal / an op literal, so a legitimate quote inside one is impossible
  * and an aggressive peel cannot corrupt a value.
  * Free text goes to `unwrapFreeText` instead.
@@ -356,7 +356,7 @@ export function applyOp(prev: KanbanState, op: KanbanOp): KanbanState {
 		case "link": {
 			const card = findCard(state, op.id);
 			const runId = op.runId.trim();
-			if (!RUN_ID_PATTERN.test(runId)) throw new KanbanError(`${runId || "(empty)"} is not a run id (expected sub-xxxx).`);
+			if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) throw new KanbanError(`${runId || "(empty)"} is not a run id (expected sub-<4-or-8 hex>).`);
 			const runs = card.runIds ?? [];
 			if (runs.includes(runId)) throw new KanbanError(`${runId} is already linked to ${op.id}.`);
 			if (runs.length >= MAX_RUNS_PER_CARD) throw new KanbanError(`${op.id} already links ${MAX_RUNS_PER_CARD} runs; unlink one first.`);
@@ -436,7 +436,7 @@ export function parseSnapshot(value: unknown): KanbanState | undefined {
 			if (!Array.isArray(c.runIds) || c.runIds.length > MAX_RUNS_PER_CARD) return undefined;
 			const runs = new Set<string>();
 			for (const r of c.runIds) {
-				if (typeof r !== "string" || !RUN_ID_PATTERN.test(r) || runs.has(r)) return undefined;
+				if (typeof r !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(r) || runs.has(r)) return undefined;
 				runs.add(r);
 			}
 			if (runs.size > 0) card.runIds = [...runs];
@@ -1558,7 +1558,7 @@ export function opFromParams(p: {
 		case "link":
 		case "unlink": {
 			const runId = cleanText(unwrapQuotes(p.run_id ?? ""));
-			if (!runId) throw new KanbanError(`${p.op} needs \`run_id\` (the sub-xxxx id the subagent tool returned).`);
+			if (!runId) throw new KanbanError(`${p.op} needs \`run_id\` (the sub-<4-or-8 hex> id the subagent tool returned).`);
 			return { op: p.op, id: needId(), runId };
 		}
 		case "drop":

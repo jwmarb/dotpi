@@ -10,7 +10,7 @@
  *   `<agent> <runId>`), a native `pi` TUI in it (`herdr agent start
  *   --kind pi` with the agent's system prompt, tools, and model), and the
  *   task delivered as the child's first prompt (`herdr agent prompt`). The
- *   tool returns a task id (`sub-a3f1`), not a result.
+ *   tool returns a task id (`sub-a3f1b2c3`), not a result.
  * - `subagent_tasks` — `status` / `result` / `list` / `cancel` / `message` / `interrupt` for
  *   those tasks.
  *
@@ -119,7 +119,7 @@
  *
  * @module subagent-herdr
  */
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -177,7 +177,7 @@ import {
 } from "../lib/enforcements.js";
 import { projectRoots, type ResourceRoots, TrustRequiringSnapshot } from "../lib/project-layer.js";
 import { isRemoteResourceMode } from "../lib/remote-resource-view.js";
-import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { CARD_ID_PATTERN, COMPATIBLE_RUN_ID_PATTERN, RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { rootSessionIdForProcess, syncRootSessionForSessionStart } from "../lib/session-identity.js";
 import {
   beginSessionAsyncLaunch,
@@ -210,6 +210,8 @@ import {
   runDirBasesOf,
   runsDir,
   systemPromptPath,
+  writeRealFileAtomic,
+  writeRunArtifact,
   removeAllRunHolds,
 } from "./rundir.js";
 import {
@@ -251,10 +253,11 @@ import { createBriefing, formatResultHeader, startedAtOf } from "./briefing.js";
 import { createEvidenceReader, evidenceStamp } from "./run-evidence.js";
 import { createPromptReadiness, type PromptReadinessFactory } from "./prompt-readiness.js";
 import { createRootHerdrReporter, type RootReporterHost } from "./root-reporter.js";
+import { captureWorkerBaseline, writeWorkerBaselineError } from "./worker-capture.js";
 import { finalizeWorkerDiff } from "./worker-diff.js";
 import { reviewerTaskPath } from "./rundir.js";
 import type { AuthorizedWorkerBundle } from "./worker-artifacts.js";
-import { authorizeWorkerRunIds, planReviewerDelivery, renderReviewerTask } from "./worker-review.js";
+import { authorizeWorkerRunIds, planReviewerDelivery, renderReviewerTask, REVIEWER_UNTRUSTED_DATA_NOTICE } from "./worker-review.js";
 
 // The terminal result cache moved to the release ledger; re-exported so its
 // importers keep their path.
@@ -455,7 +458,7 @@ const invalidateRunScan = (): void => {
 
 function saveMeta(rec: RunRecord): void {
   try {
-    writeFileSync(metaPath(dirFor(rec.runId)), JSON.stringify(rec, null, 2));
+    writeRunArtifact(dirFor(rec.runId), metaPath(dirFor(rec.runId)), JSON.stringify(rec, null, 2));
   } catch {
     // Losing the meta file degrades a run to "unknown after restart"; the
     // session transcript on disk is unaffected, so this never blocks work.
@@ -477,7 +480,7 @@ function saveMeta(rec: RunRecord): void {
  */
 function writeLaunchMarker(rec: RunRecord, dir: string): void {
   try {
-    writeFileSync(launchingPath(dir), JSON.stringify(rec, null, 2));
+    writeRunArtifact(dir, launchingPath(dir), JSON.stringify(rec, null, 2));
   } catch {
     // See saveMeta: the in-memory registry still covers this process.
   }
@@ -977,6 +980,8 @@ export async function launchAttempt(
  * transcript and burned tokens; re-running it is a decision for the caller,
  * not a reflex here.
  */
+const MAX_RUN_ID_ATTEMPTS = 8;
+
 async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoots, fallbackSessionId?: string): Promise<SpawnOutcome> {
   // Allocate the run id and open the session-async launch overlay before
   // the first await and before any meta.json write, so a probe counts
@@ -987,7 +992,7 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   // the session-async launch overlay: an invalid or unauthorized workerRunIds
   // request spends no launch state at all.
   const callerRunId =
-    typeof process.env.PI_SUBAGENT_RUN_ID === "string" && RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
+    typeof process.env.PI_SUBAGENT_RUN_ID === "string" && COMPATIBLE_RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
       ? process.env.PI_SUBAGENT_RUN_ID
       : undefined;
   const workerAuthorization = authorizeWorkerRunIds({
@@ -999,9 +1004,9 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
   });
   if (!workerAuthorization.ok) return { ok: false, error: workerAuthorization.error };
   const reviewerBundles = workerAuthorization.mode === "bundles" ? workerAuthorization.bundles : undefined;
-  const runId = makeRunId();
+  let runId = makeRunId();
   const startedAt = Date.now();
-  const sessionAsyncLaunch = beginSessionAsyncLaunch({
+  let sessionAsyncLaunch = beginSessionAsyncLaunch({
     runId,
     rootSessionId,
     dir: dirFor(runId),
@@ -1067,6 +1072,38 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
     const trustRequired = baseCwdSafe !== undefined && hasTrustRequiringProjectResources(baseCwdSafe);
     const trackedProjectDir = roots.projectDir ?? (trustRequired ? join(baseCwdSafe!, ".pi") : undefined);
 
+    let dir: string | undefined;
+    mkdirSync(runsDir(agentDir()), { recursive: true });
+    for (let attempt = 0; attempt < MAX_RUN_ID_ATTEMPTS; attempt++) {
+      if (!RUN_ID_PATTERN.test(runId)) {
+        return { ok: false, error: `makeRunId returned an invalid current run id: ${runId}` };
+      }
+      const candidateDir = runDir(agentDir(), runId);
+      const known = runs.has(runId) || launchingRunIds.has(runId) || adoptedRunDirs.has(runId);
+      if (!known) {
+        try {
+          mkdirSync(candidateDir, { recursive: false });
+          dir = candidateDir;
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+      }
+      if (attempt + 1 >= MAX_RUN_ID_ATTEMPTS) {
+        return { ok: false, error: `Could not allocate a unique run id after ${MAX_RUN_ID_ATTEMPTS} attempts.` };
+      }
+      const previousLaunch = sessionAsyncLaunch;
+      runId = makeRunId();
+      sessionAsyncLaunch = beginSessionAsyncLaunch({
+        runId,
+        rootSessionId,
+        dir: runDir(agentDir(), runId),
+        startedAt,
+      });
+      endSessionAsyncLaunch(previousLaunch);
+    }
+    if (dir === undefined) return { ok: false, error: "Could not allocate a run directory." };
+
     const rec: RunRecord = {
       runId,
       agent: agent.name,
@@ -1093,7 +1130,7 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
       // ancestry chain (never model-supplied), and gated on the run-id pattern for
       // the same reason `loadRegistry` gates on it — the value comes from this
       // process's env, and an env a parent could not have set is not a parent.
-      ...(process.env.PI_SUBAGENT_RUN_ID && RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
+      ...(process.env.PI_SUBAGENT_RUN_ID && COMPATIBLE_RUN_ID_PATTERN.test(process.env.PI_SUBAGENT_RUN_ID)
         ? { parentRunId: process.env.PI_SUBAGENT_RUN_ID }
         : {}),
       // The card this run does, when the parent passed one (see SpawnParams).
@@ -1108,8 +1145,6 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
       // inherits it from the target's record.
       environment: admission.environment,
     };
-    const dir = dirFor(runId);
-    mkdirSync(dir, { recursive: true });
     // Register in-memory now, not only on disk: subagent_tasks resolves ids
     // from this map, and a fresh spawn must be statusable — and cancellable —
     // within the same process before its pane exists (the disk registry is what
@@ -1122,6 +1157,21 @@ async function spawnRun(params: SpawnParams, baseCwd: string, roots: ResourceRoo
     runs.set(rec.runId, rec);
     writeLaunchMarker(rec, dir);
     try {
+      if (rec.agent === "worker") {
+        try {
+          await captureWorkerBaseline({
+            runDir: dir,
+            runId,
+            task: admission.task,
+            cwd: admission.cwd,
+            environment: admission.environment,
+          });
+        } catch (error) {
+          // Persist the failure before meta.json exists; the worker still launches
+          // with an explicitly incomplete bundle.
+          await writeWorkerBaselineError({ runDir: dir, runId, cwd: admission.cwd, error });
+        }
+      }
       return await launchRegisteredRun(agent, rec, dir, admission.task, chain, launchAbort.signal, rootSessionId, reviewerBundles);
     } finally {
       launchingRunIds.delete(rec.runId);
@@ -1217,19 +1267,30 @@ async function launchRegisteredRun(
   if (cardId) promptBody = appendCardBrief(promptBody, cardId);
   let deliveryTask = task;
   let reviewerSystemPromptAppend: Buffer | undefined;
-  if (workerBundles && workerBundles.length > 0) {
-    const rendered = renderReviewerTask({ task, reviewerRunId: rec.runId, bundles: workerBundles });
-    const plan = planReviewerDelivery({ renderedTask: rendered });
-    deliveryTask = plan.task;
-    if (plan.mode === "system-prompt") reviewerSystemPromptAppend = plan.systemPromptAppend;
-  }
   if (superseded()) return abandon(undefined);
   try {
-    if (reviewerSystemPromptAppend) writeFileSync(reviewerTaskPath(dir), reviewerSystemPromptAppend);
-    writeFileSync(
+    if (workerBundles && workerBundles.length > 0) {
+      const rendered = renderReviewerTask({ task, reviewerRunId: rec.runId, bundles: workerBundles });
+      const renderedWithNotice = Buffer.concat([
+        Buffer.from(`${REVIEWER_UNTRUSTED_DATA_NOTICE}\n\n`, "utf8"),
+        rendered,
+      ]);
+      const plan = planReviewerDelivery({ renderedTask: renderedWithNotice });
+      deliveryTask = plan.task;
+      if (plan.mode === "system-prompt") reviewerSystemPromptAppend = plan.systemPromptAppend;
+    }
+    if (reviewerSystemPromptAppend) {
+      writeRealFileAtomic(dir, reviewerTaskPath(dir), reviewerSystemPromptAppend);
+    }
+    writeRunArtifact(
+      dir,
       promptPath,
       reviewerSystemPromptAppend
-        ? Buffer.concat([Buffer.from(promptBody, "utf8"), Buffer.from("\n\n", "utf8"), reviewerSystemPromptAppend])
+        ? Buffer.concat([
+            Buffer.from(promptBody, "utf8"),
+            Buffer.from("\n\n", "utf8"),
+            reviewerSystemPromptAppend,
+          ])
         : promptBody,
     );
   } catch {
@@ -1628,7 +1689,7 @@ export default function (pi: ExtensionAPI): void {
     description:
       "Inspect and steer delegated subagent tasks: status (are they still running), result (read a finished task's answer and its reports), list (all tasks), message (queue an instruction for a running subagent without aborting its current work), interrupt (stop a running subagent's current work with Escape, wait for the pane to report idle within a bounded wait, and replace it with a new prompt), cancel (kill a subagent's pane and stop it), approve (directly close an idle planner whose plan-review hold is active, without another planner turn). None of these wait for a subagent to finish: subagents wake you with a message when they report or finish. A subagent that stalls, or ends without a usable answer, is diagnosed automatically by a read-only health-check agent whose report you receive as a briefing.",
     promptSnippet:
-      "Check, re-read, message, list, interrupt, cancel, or approve delegated subagent tasks by their task ids (sub-xxxx).",
+      "Check, re-read, message, list, interrupt, cancel, or approve delegated subagent tasks by their task ids (sub-<4-or-8 hex>).",
     promptGuidelines: [
       "There is no blocking wait, by design. After delegating, end your turn — the subagent wakes you with a new message when it reports or finishes, and that message carries its answer.",
       "Use \"result\" to read a finished task's answer (and any mid-run reports), \"status\" for a quick is-it-still-running check, \"list\" to see everything, and \"cancel\" to stop a running task (kills its pane)",
@@ -1650,7 +1711,7 @@ export default function (pi: ExtensionAPI): void {
       ids: Type.Optional(
         Type.Array(Type.String(), {
           description:
-            "Task ids (sub-xxxx); required for status/result/cancel/message/interrupt/approve, ignored for list",
+            "Task ids (sub-<4-or-8 hex>); required for status/result/cancel/message/interrupt/approve, ignored for list",
         }),
       ),
       text: Type.Optional(
@@ -1947,7 +2008,7 @@ export default function (pi: ExtensionAPI): void {
     if (incoming.kind === "invalid-plan-pointer") return { action: "handled" as const };
     if (incoming.kind === "notice") {
       const notice = incoming.notice;
-      if (RUN_ID_PATTERN.test(notice.runId)) adoptRunFromDisk(notice.runId);
+      if (COMPATIBLE_RUN_ID_PATTERN.test(notice.runId)) adoptRunFromDisk(notice.runId);
       enqueueNotice(notice);
       return { action: "handled" as const };
     }
@@ -2257,7 +2318,7 @@ async function dispatchTasks(
 
   // A run lost to a parent restart may still exist on disk (run dir and
   // transcript); the ids here came from a notice, so they are worth a read.
-  for (const id of ids) if (RUN_ID_PATTERN.test(id)) adoptRunFromDisk(id);
+  for (const id of ids) if (COMPATIBLE_RUN_ID_PATTERN.test(id)) adoptRunFromDisk(id);
   const unknown = ids.filter((id) => !runs.has(id));
   const recs = ids.map((id) => runs.get(id)).filter((r): r is RunRecord => !!r);
   const unknownNote = unknown.length > 0 ? `Unknown task ids: ${unknown.join(", ")}.\n` : "";

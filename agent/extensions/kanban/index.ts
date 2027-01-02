@@ -200,7 +200,7 @@ const KanbanParams = Type.Object({
 		}),
 	),
 	title: Type.Optional(Type.String({ description: "For rename: the new title." })),
-	run_id: Type.Optional(Type.String({ description: "For link/unlink: the subagent run id (sub-xxxx) the subagent tool returned." })),
+	run_id: Type.Optional(Type.String({ description: "For link/unlink: the subagent run id (sub-<4-or-8 hex>) the subagent tool returned." })),
 });
 
 type KanbanParamsType = {

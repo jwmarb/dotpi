@@ -9,7 +9,8 @@
  *
  * @module subagent-herdr/lib
  */
-import { realpathSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { constants as FS_CONSTANTS, realpathSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -37,6 +38,7 @@ import {
 import { CARD_ID_PATTERN } from "../lib/run-identity.js";
 import {
   ANCESTRY_ENV,
+  assertRealDirectoryChain,
   type ChildReport,
   type RunRecord,
   exitPath,
@@ -47,6 +49,7 @@ import {
   qualifiesAsAnswer,
   qualifiesAsSalvage,
   reportsPath,
+  readRealFile,
   systemPromptPath,
   visibleTextOf,
   type AncestorEntry,
@@ -81,12 +84,11 @@ export const TODO_TOOL_NAME = "todo";
 export const ASK_TOOL_NAME = "subagent_ask";
 
 /**
- * A run id in the `sub-a3f1` shape that the orchestrator prompt advertises.
- * Four hex chars: plenty for a handful of concurrent runs, short enough to
- * read aloud.
+ * A run id in the `sub-a3f1b2c3` shape that the orchestrator prompt advertises.
+ * Current ids are eight hex; legacy four-hex ids remain readable.
  */
 export function makeRunId(): string {
-  return `sub-${Math.floor(Math.random() * 0xffff).toString(16).padStart(4, "0")}`;
+  return `sub-${randomBytes(4).toString("hex")}`;
 }
 
 /** Inputs for planning one child launch (see `buildChildArgv`). */
@@ -302,7 +304,7 @@ export { pickSessionName, readRunRecordFromDisk } from "./rundir.js";
 export async function readReports(runDir: string): Promise<ChildReport[]> {
   let content: string;
   try {
-    content = await readFile(reportsPath(runDir), "utf-8");
+    content = readRealFile(reportsPath(runDir), dirname(runDir)).toString("utf-8");
   } catch {
     return [];
   }
@@ -867,7 +869,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
     const content =
       tailBytes !== undefined
         ? await readSessionTail(sessionFile, tailBytes)
-        : await readFile(sessionFile, "utf-8");
+        : readRealFile(sessionFile, dirname(dirname(sessionFile))).toString("utf-8");
     entries = content.split("\n");
   } catch {
     return { found: false, answered: false, text: "" };
@@ -914,7 +916,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
   // run unanswered.
   let systemPrompt: string | undefined;
   try {
-    systemPrompt = await readFile(systemPromptPath(runDir), "utf-8");
+    systemPrompt = readRealFile(systemPromptPath(runDir), dirname(runDir)).toString("utf-8");
   } catch {
     systemPrompt = undefined;
   }
@@ -1111,6 +1113,7 @@ export async function extractRunResult(runDir: string, runId: string, tailBytes?
 async function findSessionFile(runDir: string, runId: string): Promise<string | undefined> {
   let dirEntries: string[];
   try {
+    assertRealDirectoryChain(runDir, dirname(runDir));
     dirEntries = await readdir(runDir);
   } catch {
     return undefined;
@@ -1140,9 +1143,12 @@ async function findSessionFile(runDir: string, runId: string): Promise<string | 
  * cutting mid-line) is skipped by the JSON.parse loop, like a torn final line.
  */
 async function readSessionTail(file: string, bytes: number): Promise<string> {
-  const handle = await open(file, "r");
+  assertRealDirectoryChain(dirname(file), dirname(dirname(file)));
+  const handle = await open(file, FS_CONSTANTS.O_RDONLY | (FS_CONSTANTS.O_NOFOLLOW ?? 0));
   try {
-    const { size } = await handle.stat();
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error(`not a regular transcript: ${file}`);
+    const { size } = stat;
     const len = Math.min(bytes, size);
     const buf = Buffer.alloc(len);
     const { bytesRead } = await handle.read(buf, 0, len, size - len);
@@ -1502,9 +1508,9 @@ export function admitSpawn(
  * which the spawn path used to surface as "did not become interactive" — a
  * failure that looks like a broken model and is not.
  *
- * The 32-character ceiling is why {@link herdrAgentName} appends `-sub-xxxx`
- * (9 chars) to the *agent* name rather than embedding anything longer: the
- * longest definition name here is `librarian` (18 with the suffix), so the
+ * The 32-character ceiling is why {@link herdrAgentName} appends `-sub-xxxxxxxx`
+ * (13 chars) to the *agent* name rather than embedding anything longer: the
+ * longest definition name here is `librarian` (22 with the suffix), so the
  * budget is not tight, but a future long name must stay inside this rule.
  */
 const HERDR_AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -1527,9 +1533,9 @@ const HERDR_AGENT_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
  *
  * @param agentName - The agent definition's `name` (e.g. `librarian`).
  * @param runId - The run id (e.g. `sub-9622`). {@link makeRunId} draws from
- *        ~65k values without a registry check, so uniqueness is overwhelmingly
- *        likely rather than guaranteed; a collision now surfaces as a clear
- *        `agent_name_taken` instead of the fake fleet outage above.
+ *        2^32 values with exclusive allocation retry, so uniqueness is
+ *        likely rather than guaranteed; collisions retry with a fresh id and
+ *        exhaustion is explicit instead of the fake fleet outage above.
  */
 export function herdrAgentName(agentName: string, runId: string): string {
   return `${agentName}-${runId}`;

@@ -64,7 +64,7 @@ import {
   type ParentRef,
   type RunRecord,
 } from "./rundir.js";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { completionSignal, type RunLifecycle, type RunObservation } from "./run-lifecycle.js";
 import type { ParentRunHoldPolicy } from "./run-hold-policy.js";
 
@@ -302,7 +302,7 @@ export const SPAWNS_BLOCK_MAX_LINES = 20;
  * **It prints identifiers, never content.** Every field of a candidate came out
  * of a world-writable directory, so a planted `meta.json` is the threat model,
  * and this text lands in another model's context. The run id prints only when it
- * matches `RUN_ID_PATTERN`, the agent only through {@link printableAgent}, the
+ * matches `COMPATIBLE_RUN_ID_PATTERN`, the agent only through {@link printableAgent}, the
  * status only when {@link isRunStatus} accepts it — and `task` is never read at
  * all, because a task string is exactly where an injection would be written.
  *
@@ -366,7 +366,7 @@ export function renderSpawnsBlock(
   if (children.length === 0) return undefined;
 
   const lines = children.slice(0, SPAWNS_BLOCK_MAX_LINES).map(({ rec: c, dir }) => {
-    const id = typeof c.runId === "string" && RUN_ID_PATTERN.test(c.runId) ? c.runId : "?";
+    const id = typeof c.runId === "string" && COMPATIBLE_RUN_ID_PATTERN.test(c.runId) ? c.runId : "?";
     const status = isRunStatus(c.status) ? c.status : "unknown";
     const sidecar = id !== "?" && hasSidecar(dir, id);
     const finished = sidecar || status === "done";

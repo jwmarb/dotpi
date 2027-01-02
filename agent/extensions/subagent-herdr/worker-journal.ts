@@ -1,8 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, writeSync } from "node:fs";
+import { TextDecoder } from "node:util";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 import {
+  assertRealDirectoryChain,
+  ensureRealDirectoryChain,
+  readRealFile,
   workerDiffJournalDir,
   workerDiffJournalSegmentPath,
   workerDiffSnapshotDir,
@@ -29,14 +33,25 @@ function hash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value ?? {})).digest("hex");
 }
 
+const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+
 function validRecord(value: unknown): value is WorkerJournalRecord {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Partial<WorkerJournalRecord>;
-  return record.v === 1 &&
-    typeof record.runId === "string" && RUN_ID_PATTERN.test(record.runId) &&
+  if (!(
+    record.v === 1 &&
+    typeof record.runId === "string" && COMPATIBLE_RUN_ID_PATTERN.test(record.runId) &&
     typeof record.writerId === "string" && /^[a-f0-9]{32,128}$/.test(record.writerId) &&
     Number.isInteger(record.seq) && (record.seq ?? 0) > 0 &&
-    typeof record.kind === "string" && KINDS.has(record.kind);
+    typeof record.kind === "string" && KINDS.has(record.kind)
+  )) return false;
+  if (record.kind.startsWith("tool_") && (typeof record.callId !== "string" || record.callId.length === 0 || CONTROL_PATTERN.test(record.callId))) return false;
+  if (typeof record.snapshotId === "string" && CONTROL_PATTERN.test(record.snapshotId)) return false;
+  if (typeof record.inputHash === "string" && CONTROL_PATTERN.test(record.inputHash)) return false;
+  if ((record.kind === "tool_before" || record.kind === "tool_after") && typeof record.snapshotId !== "string") return false;
+  if (record.kind === "tool_end" && !["executed", "not_executed", "abandoned", "orphan_crashed"].includes(record.status ?? "")) return false;
+  if (record.kind === "takeover" && record.causedBy !== undefined && (typeof record.causedBy !== "string" || !/^[a-f0-9]{32,128}$/.test(record.causedBy))) return false;
+  return true;
 }
 
 class JournalWriter implements WorkerJournalWriter {
@@ -47,13 +62,21 @@ class JournalWriter implements WorkerJournalWriter {
   private sequence = 0;
   private closed = false;
 
-  constructor(runDir: string, runId: string, writerId: string, hadSegments: boolean) {
+  constructor(runDir: string, runId: string, writerId: string, priorWriters: readonly string[]) {
     this.runDir = runDir;
     this.runId = runId;
     this.writerId = writerId;
-    mkdirSync(workerDiffJournalDir(runDir), { recursive: true });
-    this.fd = openSync(workerDiffJournalSegmentPath(runDir, writerId), "wx");
-    if (hadSegments) this.append("takeover", {});
+    const journalDir = workerDiffJournalDir(runDir);
+    ensureRealDirectoryChain(journalDir, runDir);
+    const segmentPath = workerDiffJournalSegmentPath(runDir, writerId);
+    this.fd = openSync(segmentPath, "wx");
+    try {
+      for (const priorWriter of priorWriters) this.append("takeover", { causedBy: priorWriter });
+    } catch (error) {
+      try { closeSync(this.fd); } catch { /* best effort */ }
+      try { rmSync(segmentPath, { force: true }); } catch { /* best effort */ }
+      throw error;
+    }
   }
 
   private append(kind: WorkerJournalRecord["kind"], fields: Partial<WorkerJournalRecord>): void {
@@ -115,10 +138,55 @@ class JournalWriter implements WorkerJournalWriter {
 
   close(): void {
     if (this.closed) return;
-    this.boundary("writer_end");
-    this.closed = true;
-    closeSync(this.fd);
+    try {
+      this.boundary("writer_end");
+    } finally {
+      this.closed = true;
+      closeSync(this.fd);
+    }
   }
+}
+
+export interface WorkerJournalCallGroup {
+  key: string;
+  callId: string;
+  writerId: string;
+  start?: WorkerJournalRecord;
+  records: WorkerJournalRecord[];
+}
+
+/** Group tool records by writer and call instance, never by callId alone. */
+export function groupWorkerJournalCalls(records: readonly WorkerJournalRecord[]): WorkerJournalCallGroup[] {
+  const groups: WorkerJournalCallGroup[] = [];
+  const open = new Map<string, WorkerJournalCallGroup>();
+  for (const record of records) {
+    if (record.kind === "turn_boundary" || record.kind === "writer_end") {
+      for (const [key, group] of [...open]) {
+        if (group.writerId === record.writerId) open.delete(key);
+      }
+      continue;
+    }
+    if (record.kind === "takeover" || !record.callId) continue;
+    const openKey = `${record.writerId}\u0000${record.callId}`;
+    if (record.kind === "tool_start") {
+      if (open.has(openKey)) throw new Error(`duplicate tool_start for ${record.writerId}/${record.callId}`);
+      const group: WorkerJournalCallGroup = {
+        key: `${openKey}\u0000${record.seq}`,
+        callId: record.callId,
+        writerId: record.writerId,
+        start: record,
+        records: [record],
+      };
+      groups.push(group);
+      open.set(openKey, group);
+      continue;
+    }
+    const group = open.get(openKey);
+    if (!group) throw new Error(`tool record without an open tool_start for ${record.writerId}/${record.callId}`);
+    group.records.push(record);
+    if (record.kind === "tool_end") open.delete(openKey);
+  }
+  return groups;
 }
 
 function emptySnapshot(): WorkerJournalSnapshot {
@@ -135,103 +203,159 @@ function emptySnapshot(): WorkerJournalSnapshot {
   };
 }
 
-/** Read all writer segments without trusting directory order or timestamps. */
-export function readWorkerJournal(runDir: string): WorkerJournalSnapshot {
+function orderCausalRecords(records: readonly WorkerJournalRecord[]): WorkerJournalRecord[] {
+  const byWriter = new Map<string, WorkerJournalRecord[]>();
+  for (const record of records) {
+    const group = byWriter.get(record.writerId) ?? [];
+    group.push(record);
+    byWriter.set(record.writerId, group);
+  }
+  const edges = new Map<string, Set<string>>();
+  for (const record of records) {
+    if (record.kind !== "takeover" || typeof record.causedBy !== "string" || !byWriter.has(record.causedBy)) continue;
+    const prior = edges.get(record.causedBy) ?? new Set<string>();
+    prior.add(record.writerId);
+    edges.set(record.causedBy, prior);
+  }
+  const indegree = new Map<string, number>();
+  for (const writerId of byWriter.keys()) indegree.set(writerId, 0);
+  for (const [prior, successors] of edges) {
+    for (const successor of successors) indegree.set(successor, (indegree.get(successor) ?? 0) + 1);
+  }
+  const ready = [...byWriter.keys()].filter((writerId) => indegree.get(writerId) === 0).sort();
+  const ordered: string[] = [];
+  while (ready.length > 0) {
+    const writerId = ready.shift()!;
+    ordered.push(writerId);
+    for (const successor of edges.get(writerId) ?? []) {
+      const next = (indegree.get(successor) ?? 0) - 1;
+      indegree.set(successor, next);
+      if (next === 0) {
+        ready.push(successor);
+        ready.sort();
+      }
+    }
+  }
+  if (ordered.length !== byWriter.size) throw new Error("worker journal takeover graph contains a cycle");
+  const merged: WorkerJournalRecord[] = [];
+  for (const writerId of ordered) {
+    const group = byWriter.get(writerId)!;
+    group.sort((a, b) => a.seq - b.seq);
+    for (let index = 0; index < group.length; index++) {
+      if (group[index]!.seq !== index + 1) throw new Error(`worker journal sequence gap for ${writerId}`);
+    }
+    const ended = group.find((record) => record.kind === "writer_end");
+    if (ended && group.some((record) => record.seq > ended.seq)) {
+      throw new Error(`worker journal has records after writer_end for ${writerId}`);
+    }
+    merged.push(...group);
+  }
+  return merged;
+}
+
+function readJournalInternal(runDir: string, expectedRunId?: string): WorkerJournalSnapshot {
   const journalDir = workerDiffJournalDir(runDir);
-  if (!existsSync(journalDir)) return emptySnapshot();
+  let journalStat;
+  try {
+    journalStat = lstatSync(journalDir);
+  } catch {
+    return emptySnapshot();
+  }
+  if (journalStat.isSymbolicLink() || !journalStat.isDirectory()) {
+    throw new Error(`worker journal path is not a real directory: ${journalDir}`);
+  }
+  assertRealDirectoryChain(journalDir, runDir);
   const records: WorkerJournalRecord[] = [];
   const tornTails: WorkerJournalSnapshot["tornTails"] = [];
   let malformedRecords = 0;
+  let journalRunId: string | undefined;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   for (const name of readdirSync(journalDir).filter((name) => name.endsWith(".jsonl")).sort()) {
     const writerId = name.slice(0, -".jsonl".length);
-    const bytes = readFileSync(join(journalDir, name));
-    const text = bytes.toString("utf8");
-    const lines = text.split("\n");
-    if (text.length > 0 && !text.endsWith("\n")) {
-      tornTails.push({ writerId, bytes: Buffer.byteLength(lines.at(-1) ?? "", "utf8") });
-      lines.pop();
+    const segmentPath = join(journalDir, name);
+    const segmentStat = lstatSync(segmentPath);
+    if (segmentStat.isSymbolicLink() || !segmentStat.isFile()) {
+      throw new Error(`worker journal segment is not a regular file: ${segmentPath}`);
     }
-    for (const line of lines) {
+    const bytes = readRealFile(segmentPath, runDir);
+    const lastNewline = bytes.lastIndexOf(0x0a);
+    const complete = lastNewline >= 0 ? bytes.subarray(0, lastNewline + 1) : Buffer.alloc(0);
+    const tail = lastNewline >= 0 ? bytes.subarray(lastNewline + 1) : bytes;
+    if (tail.length > 0) tornTails.push({ writerId, bytes: tail.length });
+    let lineStart = 0;
+    for (let index = 0; index < complete.length; index++) {
+      if (complete[index] !== 0x0a) continue;
+      const line = complete.subarray(lineStart, index);
+      lineStart = index + 1;
       if (line.length === 0) continue;
       try {
-        const parsed: unknown = JSON.parse(line);
-        if (validRecord(parsed)) records.push(parsed);
-        else malformedRecords++;
-      } catch {
-        malformedRecords++;
+        const parsed: unknown = JSON.parse(decoder.decode(line));
+        if (!validRecord(parsed)) {
+          malformedRecords++;
+          continue;
+        }
+        if (parsed.writerId !== writerId) throw new Error(`worker journal segment writer mismatch: ${segmentPath}`);
+        if (expectedRunId !== undefined && parsed.runId !== expectedRunId) {
+          throw new Error(`worker journal run mismatch for ${runDir}`);
+        }
+        if (journalRunId !== undefined && parsed.runId !== journalRunId) {
+          throw new Error(`worker journal contains mixed run ids for ${runDir}`);
+        }
+        journalRunId = parsed.runId;
+        records.push(parsed);
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          malformedRecords++;
+        } else {
+          throw error;
+        }
       }
     }
   }
 
-  const calls = new Map<string, WorkerJournalRecord[]>();
-  const boundaries: WorkerJournalRecord[] = [];
-  for (const record of records) {
-    if (record.callId && record.kind.startsWith("tool_")) {
-      const key = record.callId;
-      const group = calls.get(key) ?? [];
-      group.push(record);
-      calls.set(key, group);
-    } else {
-      boundaries.push(record);
-    }
-  }
-
-  const orderedCalls = [...calls.entries()].sort(([, left], [, right]) => {
-    const a = left.find((record) => record.kind === "tool_start") ?? left[0]!;
-    const b = right.find((record) => record.kind === "tool_start") ?? right[0]!;
-    const aOrder = a.sourceOrdinal ?? a.seq;
-    const bOrder = b.sourceOrdinal ?? b.seq;
-    return aOrder - bOrder || a.writerId.localeCompare(b.writerId) || (a.callId ?? "").localeCompare(b.callId ?? "");
-  });
-  const merged: WorkerJournalRecord[] = [];
-  for (const [, group] of orderedCalls) {
-    group.sort((a, b) => a.seq - b.seq || a.writerId.localeCompare(b.writerId));
-    merged.push(...group);
-  }
-  boundaries.sort((a, b) => a.writerId.localeCompare(b.writerId) || a.seq - b.seq);
-  merged.push(...boundaries);
-
+  const causalRecords = orderCausalRecords(records);
   const writers = new Map<string, { writerId: string; state: "open" | "ended" | "crashed"; lastSeq: number }>();
-  for (const record of records) {
+  for (const record of causalRecords) {
     const current = writers.get(record.writerId) ?? { writerId: record.writerId, state: "open" as const, lastSeq: 0 };
     current.lastSeq = Math.max(current.lastSeq, record.seq);
     if (record.kind === "writer_end") current.state = "ended";
     writers.set(record.writerId, current);
   }
-  const takeovers = records.filter((record) => record.kind === "takeover");
-  for (const takeover of takeovers) {
-    const previous = [...writers.values()].find((writer) => writer.writerId !== takeover.writerId && writer.lastSeq <= takeover.seq && writer.state !== "ended");
-    if (previous) previous.state = "crashed";
+  for (const takeover of causalRecords.filter((record) => record.kind === "takeover")) {
+    if (typeof takeover.causedBy !== "string") continue;
+    const prior = writers.get(takeover.causedBy);
+    if (prior && prior.state !== "ended") prior.state = "crashed";
   }
 
+  const groups = groupWorkerJournalCalls(causalRecords);
   const openCalls: WorkerJournalSnapshot["openCalls"] = [];
-  for (const [callId, group] of calls) {
-    const start = group.find((record) => record.kind === "tool_start");
-    const end = group.find((record) => record.kind === "tool_end");
-    if (end) continue;
-    const writerId = start?.writerId ?? group[0]!.writerId;
-    const seq = start?.seq ?? group[0]!.seq;
-    const tookOver = takeovers.some((takeover) => takeover.writerId !== writerId);
-    if (tookOver) {
-      merged.push({
+  const synthesized = new Map<WorkerJournalRecord, WorkerJournalRecord>();
+  for (const group of groups) {
+    if (group.records.some((record) => record.kind === "tool_end")) continue;
+    const first = group.records[0]!;
+    if (writers.get(group.writerId)?.state === "crashed") {
+      const last = group.records[group.records.length - 1]!;
+      const orphan: WorkerJournalRecord = {
         v: 1,
-        runId: start?.runId ?? group[0]!.runId,
-        writerId,
-        seq: seq + 1,
+        runId: first.runId,
+        writerId: group.writerId,
+        seq: Math.max(...group.records.map((record) => record.seq)) + 1,
         kind: "tool_end",
-        callId,
+        callId: group.callId,
         status: "orphan_crashed",
-      });
+      };
+      group.records.push(orphan);
+      synthesized.set(last, orphan);
     } else {
-      openCalls.push({ callId, writerId, seq });
+      openCalls.push({ callId: group.callId, writerId: group.writerId, seq: group.start?.seq ?? first.seq });
     }
   }
-  merged.sort((a, b) => {
-    const aCall = a.callId ?? "";
-    const bCall = b.callId ?? "";
-    if (aCall !== bCall) return aCall.localeCompare(bCall);
-    return a.seq - b.seq || a.writerId.localeCompare(b.writerId);
-  });
+  const merged: WorkerJournalRecord[] = [];
+  for (const record of causalRecords) {
+    merged.push(record);
+    const orphan = synthesized.get(record);
+    if (orphan) merged.push(orphan);
+  }
   const writerRows = [...writers.values()].sort((a, b) => a.writerId.localeCompare(b.writerId));
   tornTails.sort((a, b) => a.writerId.localeCompare(b.writerId));
   const fingerprint = createHash("sha256").update(JSON.stringify({
@@ -243,12 +367,26 @@ export function readWorkerJournal(runDir: string): WorkerJournalSnapshot {
   return { records: merged, openCalls, writers: writerRows, tornTails, malformedRecords, fingerprint };
 }
 
+/** Read all writer segments without trusting directory order or timestamps. */
+export function readWorkerJournal(runDir: string): WorkerJournalSnapshot {
+  return readJournalInternal(runDir);
+}
+
+/** Read a journal and require every record to belong to the expected run. */
+export function readWorkerJournalForRun(runDir: string, runId: string): WorkerJournalSnapshot {
+  if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) throw new TypeError("invalid worker run id");
+  return readJournalInternal(runDir, runId);
+}
+
 export function openWorkerJournal(input: { runDir: string; runId: string; writerId?: string }): WorkerJournalWriter {
-  if (!RUN_ID_PATTERN.test(input.runId)) throw new TypeError("invalid worker run id");
+  if (!COMPATIBLE_RUN_ID_PATTERN.test(input.runId)) throw new TypeError("invalid worker run id");
   const journalDir = workerDiffJournalDir(input.runDir);
-  const hadSegments = existsSync(journalDir) && readdirSync(journalDir).some((name) => name.endsWith(".jsonl"));
+  if (existsSync(journalDir)) assertRealDirectoryChain(journalDir, input.runDir);
+  const priorWriters = existsSync(journalDir)
+    ? readdirSync(journalDir).filter((name) => name.endsWith(".jsonl")).map((name) => name.slice(0, -".jsonl".length)).sort()
+    : [];
   const writerId = input.writerId ?? randomBytes(16).toString("hex");
   // Validate the id before creating the segment.
   workerDiffJournalSegmentPath(input.runDir, writerId);
-  return new JournalWriter(input.runDir, input.runId, writerId, hadSegments);
+  return new JournalWriter(input.runDir, input.runId, writerId, priorWriters);
 }

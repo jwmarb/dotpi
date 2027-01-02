@@ -1,4 +1,6 @@
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { createHash } from "node:crypto";
+
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 
 export interface WorkerToolStartEvent {
   toolCallId: string;
@@ -61,6 +63,10 @@ export interface WorkerJournalWriter {
   close(): void;
 }
 
+export interface WorkerDiffCaptureHandle extends WorkerJournalWriter {
+  reopen(): void;
+}
+
 export interface WorkerDiffManifest {
   version: 1;
   runId: string;
@@ -111,7 +117,7 @@ export interface WorkerDiffHookAPI {
     event: "tool_execution_end",
     handler: (event: WorkerToolEndEvent) => void,
   ): void;
-  on(event: "agent_end" | "session_shutdown", handler: () => void): void;
+  on(event: "agent_end" | "session_shutdown", handler: () => void | Promise<void>): void;
 }
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
@@ -126,9 +132,11 @@ export function renderWorkerDiffEnvelope(input: {
   sha256: string;
   metadata?: Record<string, unknown>;
 }): Buffer {
-  if (!RUN_ID_PATTERN.test(input.runId)) throw new TypeError("invalid worker run id");
+  if (!COMPATIBLE_RUN_ID_PATTERN.test(input.runId)) throw new TypeError("invalid worker run id");
   if (!SHA256_PATTERN.test(input.sha256)) throw new TypeError("invalid worker diff sha256");
   if (!Buffer.isBuffer(input.diff)) throw new TypeError("worker diff must be a Buffer");
+  const actualSha256 = createHash("sha256").update(input.diff).digest("hex");
+  if (actualSha256 !== input.sha256) throw new TypeError("worker diff sha256 does not match diff bytes");
 
   let metadataBytes: Buffer;
   try {
@@ -145,6 +153,6 @@ export function renderWorkerDiffEnvelope(input: {
     const beginBytes = Buffer.from(begin, "utf8");
     const endBytes = Buffer.from(end, "utf8");
     if (payload.includes(beginBytes) || payload.includes(endBytes)) continue;
-    return Buffer.concat([beginBytes, Buffer.from("\n", "utf8"), payload, Buffer.from("\n", "utf8"), endBytes, Buffer.from("\n", "utf8")]);
+    return Buffer.concat([beginBytes, Buffer.from("\n", "utf8"), payload, Buffer.from("\n", "utf8"), endBytes]);
   }
 }

@@ -1,17 +1,16 @@
 /**
- * The run record's identity grammar — the contract the single mint in
- * `run-identity.ts` owes its consumers.
- *
- * These tables moved here from `subagent-herdr/lib.test.ts`, where they pinned
- * two copies of the grammar against each other. With one declaration there is
- * nothing to drift, so each table is the contract itself — what the spawn seam,
- * the runs-dir reader and the board rely on — asserted against the one mint.
+ * The run record's identity grammar — current minting and legacy compatibility.
  *
  * Run: `bun test agent/extensions/lib/run-identity.test.ts`
  */
 import { describe, expect, test } from "bun:test";
 
-import { CARD_ID_PATTERN, RUN_ID_PATTERN } from "./run-identity.js";
+import {
+  CARD_ID_PATTERN,
+  COMPATIBLE_RUN_ID_PATTERN,
+  LEGACY_RUN_ID_PATTERN,
+  RUN_ID_PATTERN,
+} from "./run-identity.js";
 
 describe("CARD_ID_PATTERN", () => {
   test("accepts the card ids the board mints", () => {
@@ -24,13 +23,40 @@ describe("CARD_ID_PATTERN", () => {
 });
 
 describe("RUN_ID_PATTERN", () => {
-  test("accepts the run ids herdr mints", () => {
-    for (const id of ["sub-a3f1", "sub-0000"]) expect(RUN_ID_PATTERN.test(id)).toBe(true);
+  test("accepts only the current eight-hex run ids", () => {
+    for (const id of ["sub-a3f1b2c3", "sub-00000000"]) expect(RUN_ID_PATTERN.test(id)).toBe(true);
+    for (const id of ["sub-a3f1", "sub-0000"]) expect(RUN_ID_PATTERN.test(id)).toBe(false);
   });
 
-  // The last two rejects are the path-guard clause: the id is joined into a
-  // path before any read, so a traversal-shaped or over-long id must fail.
-  test("rejects everything that is not a run id, including the path-guard cases", () => {
-    for (const id of ["sub-1", "sub-g3f1", "SUB-A3F1", "sub-a3f11", "", "../x"]) expect(RUN_ID_PATTERN.test(id)).toBe(false);
+  test("rejects malformed lengths, uppercase, and path-shaped values", () => {
+    for (const id of [
+      "sub-1",
+      "sub-a3f1b",
+      "sub-a3f1b2c",
+      "sub-a3f1b2c3d",
+      "sub-g3f1b2c3",
+      "SUB-A3F1B2C3",
+      "",
+      "../x",
+    ]) expect(RUN_ID_PATTERN.test(id)).toBe(false);
+  });
+});
+
+describe("legacy and compatible run ids", () => {
+  test("keeps four-hex legacy ids readable without making them current", () => {
+    for (const id of ["sub-a3f1", "sub-0000"]) {
+      expect(LEGACY_RUN_ID_PATTERN.test(id)).toBe(true);
+      expect(COMPATIBLE_RUN_ID_PATTERN.test(id)).toBe(true);
+      expect(RUN_ID_PATTERN.test(id)).toBe(false);
+    }
+  });
+
+  test("accepts both generations only through the compatible predicate", () => {
+    for (const id of ["sub-a3f1", "sub-a3f1b2c3"]) {
+      expect(COMPATIBLE_RUN_ID_PATTERN.test(id)).toBe(true);
+    }
+    for (const id of ["sub-a3f1b", "sub-a3f1b2c3d", "sub-A3F1", "../x"]) {
+      expect(COMPATIBLE_RUN_ID_PATTERN.test(id)).toBe(false);
+    }
   });
 });

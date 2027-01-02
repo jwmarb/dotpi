@@ -86,7 +86,7 @@
  * @module subagent-herdr/child-done
  */
 import { execFile, spawn } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 
 import {
   ANCESTRY_ENV,
@@ -135,9 +135,10 @@ import {
   type RunHoldTargetIdentity,
 } from "./rundir.js";
 import { publishLiveWatchSnapshot } from "./live-watches.js";
+import { appendRealFile, readRealFile, writeRunArtifact } from "./rundir.js";
 import { registerWorkerDiffHooks } from "./worker-capture.js";
-import { finalizeWorkerDiff } from "./worker-diff.js";
-import type { WorkerDiffHookAPI, WorkerJournalWriter, WorkerToolEndEvent, WorkerToolStartEvent } from "./worker-artifacts.js";
+import { finalizeWorkerDiff, invalidateWorkerDiff } from "./worker-diff.js";
+import type { WorkerDiffCaptureHandle, WorkerDiffHookAPI, WorkerToolEndEvent, WorkerToolStartEvent } from "./worker-artifacts.js";
 import {
   childAsyncWaitIdentity,
   hasActiveChildReplyWait,
@@ -147,7 +148,7 @@ import {
   syncChildAsyncWaitHold,
 } from "./run-hold-policy.js";
 import { agentDir, ENV_AGENT_DIR } from "../lib/layout.js";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { registerEnforcementReportHook } from "../lib/enforcements.js";
 import { pendingUntaggedWatchIds, pendingWatchIdsForSession } from "../lib/on-halt-watches.js";
 import { rootSessionIdForProcess } from "../lib/session-identity.js";
@@ -279,6 +280,8 @@ export interface ChildDoneEffects {
    * Optional and best-effort: a capture failure must never block completion.
    */
   finalizeWorkerDiff?: () => void;
+  /** Invalidate a completed bundle and reopen its journal after a failed sidecar. */
+  invalidateWorkerDiffAfterSidecarFailure?: () => void;
 }
 
 /** Outcome of the `complete` operation. */
@@ -1094,7 +1097,7 @@ function buildHold(
   if (!ownerPane) return undefined;
   const input: Omit<RunHold, "timeoutAt"> = { kind, createdAt: now, ownerPane, target, targetPane };
   const runId = env.PI_SUBAGENT_RUN_ID;
-  if (runId && RUN_ID_PATTERN.test(runId)) input.ownerRunId = runId;
+  if (runId && COMPATIBLE_RUN_ID_PATTERN.test(runId)) input.ownerRunId = runId;
   if (targetRunId !== undefined) input.targetRunId = targetRunId;
   if (kind === "plan-review") input.nonce = makeReplyNonce();
   if (kind === "reply-wait") {
@@ -1134,7 +1137,7 @@ function replySenderAuthorized(
 ): boolean {
   const ownerPane = env.HERDR_PANE_ID;
   const runId = env.PI_SUBAGENT_RUN_ID;
-  if (!ownerPane || !runId || !RUN_ID_PATTERN.test(runId)) return false;
+  if (!ownerPane || !runId || !COMPATIBLE_RUN_ID_PATTERN.test(runId)) return false;
   if (hold.ownerPane !== ownerPane || hold.ownerRunId !== runId) return false;
   // A NaN clock fails closed, as in `activeRunHolds`/`expiredRunHold`: `NaN >= timeoutAt` is false, so without this a broken clock would pass the TTL leg.
   if (Number.isNaN(now)) return false;
@@ -1306,7 +1309,7 @@ export function createChildDoneHandshake(
   /** The owner run id `buildHold` stamps for this run, exactly (absence included). */
   function stampedOwnerRunId(): string | undefined {
     const runId = env.PI_SUBAGENT_RUN_ID;
-    return runId && RUN_ID_PATTERN.test(runId) ? runId : undefined;
+    return runId && COMPATIBLE_RUN_ID_PATTERN.test(runId) ? runId : undefined;
   }
 
   /** Whether an in-time plan-review hold with the complete exact identity exists. Read errors prove no duplicate. */
@@ -1461,7 +1464,7 @@ export function createChildDoneHandshake(
     } catch {
       // fall through: delivery still happens, without a pointer
     }
-    if (appended && typeof env.PI_SUBAGENT_RUN_ID === "string" && RUN_ID_PATTERN.test(env.PI_SUBAGENT_RUN_ID) && hold.nonce) {
+    if (appended && typeof env.PI_SUBAGENT_RUN_ID === "string" && COMPATIBLE_RUN_ID_PATTERN.test(env.PI_SUBAGENT_RUN_ID) && hold.nonce) {
       const pointer: PlanPointer = { runId: env.PI_SUBAGENT_RUN_ID, nonce: hold.nonce, at: submittedAt, hash: planBodyHash(plan) };
       if (formatPlanPointer(pointer) !== undefined) {
         route.planReview = true;
@@ -1476,7 +1479,7 @@ export function createChildDoneHandshake(
     const directive = parseReplyDirective(text);
     if (!directive) return { handled: false };
     const runId = env.PI_SUBAGENT_RUN_ID;
-    if (!runId || !RUN_ID_PATTERN.test(runId) || directive.targetRunId !== runId) return { handled: false };
+    if (!runId || !COMPATIBLE_RUN_ID_PATTERN.test(runId) || directive.targetRunId !== runId) return { handled: false };
     const runDir = env.PI_SUBAGENT_RUN_DIR;
     if (!runDir) return { handled: false };
     // A hand-written marker can carry several reply-wait entries, so do not
@@ -1644,7 +1647,10 @@ export function createChildDoneHandshake(
     // not the same as having written it.
     if (written) signalled = true;
 
-    if (!written) return { kind: "write-failed", sessionFile };
+    if (!written) {
+      effects.invalidateWorkerDiffAfterSidecarFailure?.();
+      return { kind: "write-failed", sessionFile };
+    }
 
     const route = noticeRoute(env, "done", "");
     if (route) {
@@ -1949,6 +1955,7 @@ export function createChildDoneHandshake(
       exitPath(sessionFile),
       formatExitSidecar(),
     );
+    if (!signalled) effects.invalidateWorkerDiffAfterSidecarFailure?.();
     if (signalled) {
       const route = noticeRoute(env, "done", "");
       if (route) {
@@ -2303,7 +2310,7 @@ export function pendingSpawnsOfEnv(
   const runId = env.PI_SUBAGENT_RUN_ID;
   // Nothing on disk can have been stamped with an id this process does not have,
   // and an id that is not an id is an env someone else set.
-  if (!runId || !RUN_ID_PATTERN.test(runId)) return [];
+  if (!runId || !COMPATIBLE_RUN_ID_PATTERN.test(runId)) return [];
   const parent: ParentRef = { runId, paneId: env.HERDR_PANE_ID };
   return pendingSpawnsOf(parent, listRunCandidates(bases), now).map((r) => ({
     runId: r.runId,
@@ -2318,7 +2325,7 @@ export function createNodeEffects(
   return {
     writeExitSidecar(path, content) {
       try {
-        writeFileSync(path, content);
+        writeRunArtifact(dirname(path), path, content);
         return true;
       } catch {
         return false;
@@ -2326,7 +2333,7 @@ export function createNodeEffects(
     },
 
     appendReport(path, line) {
-      appendFileSync(path, line);
+      appendRealFile(dirname(path), path, line);
     },
 
     sendNotice(route) {
@@ -2548,7 +2555,7 @@ export default function (pi: ExtensionAPI) {
       }
     },
   };
-  let workerDiffWriter: WorkerJournalWriter | undefined;
+  let workerDiffWriter: WorkerDiffCaptureHandle | undefined;
   try {
     workerDiffWriter = registerWorkerDiffHooks(workerDiffApi, process.env);
   } catch {
@@ -2564,10 +2571,33 @@ export default function (pi: ExtensionAPI) {
     const runId = process.env.PI_SUBAGENT_RUN_ID;
     if (workerDiffWriter && runDir && runId) {
       try {
-        finalizeWorkerDiff({ runDir, runId });
+        finalizeWorkerDiff({
+          runDir,
+          runId,
+          runDirBases: basename(dirname(runDir)) === "subagent-runs" ? runDirBasesOf(dirname(runDir)) : [],
+        });
       } catch {
         // Capture failure must never block completion.
       }
+    }
+  };
+  effects.invalidateWorkerDiffAfterSidecarFailure = () => {
+    const runDir = process.env.PI_SUBAGENT_RUN_DIR;
+    const runId = process.env.PI_SUBAGENT_RUN_ID;
+    if (process.env.PI_SUBAGENT_AGENT !== "worker" || !runDir || !runId || !workerDiffWriter) return;
+    try {
+      workerDiffWriter.reopen();
+    } catch {
+      // Keep the closed handle so a later completion can retry reopening.
+    }
+    try {
+      invalidateWorkerDiff({
+        runDir,
+        runId,
+        diagnostic: "sidecar write failed after worker diff finalization; manifest invalidated",
+      });
+    } catch {
+      // Completion retry remains the source of truth for a later sidecar write.
     }
   };
 
@@ -2590,7 +2620,7 @@ export default function (pi: ExtensionAPI) {
     const runDir = process.env.PI_SUBAGENT_RUN_DIR;
     if (!runDir) return undefined;
     try {
-      return readFileSync(systemPromptPath(runDir), "utf-8");
+      return readRealFile(systemPromptPath(runDir), runDir).toString("utf-8");
     } catch {
       return undefined;
     }

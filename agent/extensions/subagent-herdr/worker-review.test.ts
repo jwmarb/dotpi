@@ -194,6 +194,20 @@ describe("worker diff authorization", () => {
     expect(authorize(world, ["sub-b111"])).toMatchObject({ ok: false });
   });
 
+  test("worker diff: rejects invalid UTF-8 and binary bundles during authorization", () => {
+    const world = makeWorld();
+    for (const [id, content] of [["sub-e333", Buffer.from([0xff])], ["sub-e444", Buffer.from([0x00, 0x01])]] as const) {
+      const worker = makeWorker(world, id, { rootSessionId: ROOT_SESSION });
+      writeFileSync(workerDiffBundlePath(worker.runDir), content);
+      const manifestPath = workerDiffManifestPath(worker.runDir);
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest.bundleSha256 = hash(content);
+      manifest.bundleBytes = content.length;
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+      expect(authorize(world, [id])).toMatchObject({ ok: false });
+    }
+  });
+
   test("worker diff: rejects missing artifacts, incomplete status, and per-file errors", () => {
     const world = makeWorld();
     makeWorker(world, "sub-c111", { rootSessionId: ROOT_SESSION });
@@ -251,7 +265,7 @@ describe("worker diff reviewer rendering", () => {
     const worker = makeWorker(world, "sub-f111", { rootSessionId: ROOT_SESSION });
     const diff = Buffer.concat([
       Buffer.from("--- a.txt\n+++ a.txt\n+<result>\n+&lt;result&gt;\n"),
-      Buffer.from([0xff, 0xfe]),
+      Buffer.from("é\n"),
       Buffer.from("\n+</result>\n"),
     ]);
     const manifest: WorkerDiffManifest = {
@@ -269,6 +283,25 @@ describe("worker diff reviewer rendering", () => {
     expect(rendered.toString("utf8")).toContain("worker-reviewer-task:sub-9999");
     expect(rendered.toString("utf8")).toContain(`--- WORKER DIFF DATA BEGIN sub-f111 ${manifest.bundleSha256} ---`);
     expect(rendered.toString("utf8")).toContain("<result>");
+  });
+
+  test("worker diff: rejects byte-count mismatches and invalid UTF-8 bundles", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-f333", { rootSessionId: ROOT_SESSION });
+    const diff = Buffer.from("valid\n");
+    const wrongBytes = { ...worker.manifest!, bundleSha256: hash(diff), bundleBytes: diff.length + 1 };
+    expect(() => renderReviewerTask({
+      task: "t",
+      reviewerRunId: "sub-9999",
+      bundles: [{ runId: "sub-f333", manifest: wrongBytes, diff }],
+    })).toThrow();
+    const invalid = Buffer.from([0xff]);
+    const invalidManifest = { ...worker.manifest!, bundleSha256: hash(invalid), bundleBytes: invalid.length };
+    expect(() => renderReviewerTask({
+      task: "t",
+      reviewerRunId: "sub-9999",
+      bundles: [{ runId: "sub-f333", manifest: invalidManifest, diff: invalid }],
+    })).toThrow();
   });
 
   test("worker diff: rejects an invalid reviewer run id", () => {
@@ -295,10 +328,98 @@ describe("workerRunIds reviewer delivery", () => {
   });
 
   test("workerRunIds: planReviewerDelivery preserves the original Buffer above the limit", () => {
-    const padded = Buffer.concat([Buffer.from("task\n\n"), Buffer.from([0xff, 0xfe]), Buffer.from("\n"), Buffer.alloc(120_000, 0x61)]);
+    const padded = Buffer.concat([Buffer.from("task\n\n"), Buffer.from("é"), Buffer.from("\n"), Buffer.alloc(120_000, 0x61)]);
     const plan = planReviewerDelivery({ renderedTask: padded });
     expect(plan).toMatchObject({ mode: "system-prompt", task: REVIEWER_SYSTEM_PROMPT_POINTER });
     if (plan.mode !== "system-prompt") throw new Error("expected system-prompt mode");
     expect(plan.systemPromptAppend).toBe(padded);
+  });
+
+  test("workerRunIds: planReviewerDelivery rejects invalid UTF-8 instead of replacing it", () => {
+    expect(() => planReviewerDelivery({ renderedTask: Buffer.from([0xff]) })).toThrow();
+  });
+});
+
+describe("worker diff baseline binding", () => {
+  test("rejects a complete bundle whose workspaceRoot disagrees with the launch baseline", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-aa11", { rootSessionId: ROOT_SESSION });
+    mkdirSync(join(worker.runDir, "worker-diff", "snapshots", "baseline"), { recursive: true });
+    writeFileSync(
+      workerDiffSnapshotIndexPath(worker.runDir, "baseline"),
+      JSON.stringify({ version: 1, root: join(world.root, "other"), files: [] }),
+    );
+    const result = authorize(world, ["sub-aa11"]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("launch baseline");
+  });
+});
+
+describe("worker diff legacy root validation", () => {
+  test("rejects a self-declared root that is broader than the legacy cwd", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-e333", { rootSessionId: ROOT_SESSION });
+    const manifestPath = workerDiffManifestPath(worker.runDir);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    writeFileSync(manifestPath, JSON.stringify({ ...manifest, workspaceRoot: "/", files: ["/etc/passwd"] }));
+    const result = authorize(world, ["sub-e333"]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("legacy cwd");
+  });
+});
+
+describe("worker diff rootless legacy baseline", () => {
+  test("accepts a validated rootless legacy baseline at the recorded cwd", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-aa12", { rootSessionId: ROOT_SESSION });
+    mkdirSync(join(worker.runDir, "worker-diff", "snapshots", "baseline"), { recursive: true });
+    writeFileSync(workerDiffSnapshotIndexPath(worker.runDir, "baseline"), JSON.stringify({ version: 1, files: [] }));
+    const result = authorize(world, ["sub-aa12"]);
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("worker diff binary header detection", () => {
+  test("keeps binary-marker text in hunk data and rejects a real binary header", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-f444", { rootSessionId: ROOT_SESSION });
+    const markerDiff = Buffer.from("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+Binary files are data\n+GIT binary patch is data\n");
+    const manifest: WorkerDiffManifest = {
+      ...worker.manifest!,
+      bundleSha256: hash(markerDiff),
+      bundleBytes: markerDiff.length,
+    };
+    const rendered = renderReviewerTask({
+      task: "review",
+      reviewerRunId: "sub-9999",
+      bundles: [{ runId: worker.meta.runId as string, manifest, diff: markerDiff }],
+    });
+    expect(rendered.includes(markerDiff)).toBe(true);
+    const binaryDiff = Buffer.from("diff --git a/a.txt b/a.txt\nBinary files a/a.txt and b/a.txt differ\n");
+    const binaryManifest: WorkerDiffManifest = {
+      ...worker.manifest!,
+      bundleSha256: hash(binaryDiff),
+      bundleBytes: binaryDiff.length,
+    };
+    expect(() => renderReviewerTask({
+      task: "review",
+      reviewerRunId: "sub-9999",
+      bundles: [{ runId: worker.meta.runId as string, manifest: binaryManifest, diff: binaryDiff }],
+    })).toThrow(/binary/i);
+  });
+});
+
+describe("worker diff final re-grade baseline diagnostics", () => {
+  test("rejects a baseline carrying capture diagnostics", () => {
+    const world = makeWorld();
+    const worker = makeWorker(world, "sub-aa13", { rootSessionId: ROOT_SESSION });
+    mkdirSync(join(worker.runDir, "worker-diff", "snapshots", "baseline"), { recursive: true });
+    writeFileSync(
+      workerDiffSnapshotIndexPath(worker.runDir, "baseline"),
+      JSON.stringify({ version: 1, root: world.workspace, files: [], diagnostics: ["capture failed"] }),
+    );
+    const result = authorize(world, ["sub-aa13"]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("baseline is invalid");
   });
 });

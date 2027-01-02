@@ -114,10 +114,10 @@ export const SLEEP_CORPUS: readonly string[] = [
 /** The recorded decisions: block the sleeps (bare, wrapped, chained, the PowerShell verb), allow the mention and the quoted string. */
 export const SLEEP_BASELINE: readonly boolean[] = [true, true, false, false, true, true];
 
-/** The run-id corpus: eight strings under `RUN_ID_PATTERN` — accepted shapes, then the rejects that must stay out of a path join. */
-export const RUN_ID_CORPUS: readonly string[] = ["sub-a3f1", "sub-1234", "sub-AAAA", "sub-123", "sub-12g4", "su-b3f1", "sub-a3f1x", ""];
+/** The current eight-hex run-id corpus, followed by path-shaped rejects. */
+export const RUN_ID_CORPUS: readonly string[] = ["sub-a3f1b2c3", "sub-12345678", "sub-AAAA", "sub-123", "sub-12g4", "su-b3f1", "sub-a3f1x", ""];
 
-/** The recorded decisions: the four-hex shape and only it. */
+/** The recorded decisions: the current eight-hex shape and only it. */
 export const RUN_ID_BASELINE: readonly boolean[] = [true, true, false, false, false, false, false, false];
 
 /** The candidate's analytics module as far as the wake fixtures read it. */

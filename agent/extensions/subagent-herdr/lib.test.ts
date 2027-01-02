@@ -119,8 +119,8 @@ const CAN_SYMLINK = (() => {
 // ---------------------------------------------------------------------------
 
 describe("makeRunId", () => {
-  test("matches the advertised sub-<4hex> shape", () => {
-    expect(makeRunId()).toMatch(/^sub-[0-9a-f]{4}$/);
+  test("matches the advertised sub-<8hex> shape", () => {
+    expect(makeRunId()).toMatch(/^sub-[0-9a-f]{8}$/);
   });
 
   test("produces distinct ids", () => {

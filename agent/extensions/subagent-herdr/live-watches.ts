@@ -19,7 +19,7 @@
 
 import { agentDir } from "../lib/layout.js";
 import { pendingUntaggedWatchIds, pendingWatchIdsForSession, releaseWatch, trackWatch } from "../lib/on-halt-watches.js";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { COMPATIBLE_RUN_ID_PATTERN } from "../lib/run-identity.js";
 import { rootSessionIdForProcess } from "../lib/session-identity.js";
 import { runDir, writeLiveWatchSnapshot } from "./rundir.js";
 
@@ -45,7 +45,7 @@ function ownedPendingWatchIds(env: NodeJS.ProcessEnv): readonly string[] {
  */
 export function publishLiveWatchSnapshot(env: NodeJS.ProcessEnv, watches?: readonly string[], agentDirPath?: string): boolean {
   const runId = env.PI_SUBAGENT_RUN_ID;
-  if (!runId || !RUN_ID_PATTERN.test(runId)) return true;
+  if (!runId || !COMPATIBLE_RUN_ID_PATTERN.test(runId)) return true;
   // The launch env's run dir is authoritative when present (the child
   // already reads it directly for holds); derive from the agent dir
   // only for processes that know their run id but not their run dir.

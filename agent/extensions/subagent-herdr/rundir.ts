@@ -5,13 +5,13 @@
  * holding everything two processes need to agree on:
  *
  * ```
- * subagent-runs/sub-a3f1/
+ * subagent-runs/sub-a3f1b2c3/
  *   meta.json                     the parent's registry record
  *   system-prompt.md              the child's composed system prompt
  *   reports.jsonl                 child → orchestrator messages, appended
  *   run-hold.json                 this run's active holds (see below)
  *   live-watches.json             this run's live on_halt watch ids (durable)
- *   <timestamp>_sub-a3f1.jsonl.exit   the completion sidecar
+ *   <timestamp>_sub-a3f1b2c3.jsonl.exit   the completion sidecar
  * ```
  *
  * ## Why this is its own module
@@ -46,10 +46,10 @@
  * @module subagent-herdr/rundir
  */
 
-import { createHash, createPublicKey, generateKeyPairSync, KeyObject, randomBytes, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
-import { closeSync, constants as FS_CONSTANTS, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { RUN_ID_PATTERN } from "../lib/run-identity.js";
+import { createHash, createPublicKey, generateKeyPairSync, KeyObject, randomBytes, randomUUID, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
+import { appendFileSync, closeSync, constants as FS_CONSTANTS, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { COMPATIBLE_RUN_ID_PATTERN, COMPATIBLE_RUN_ID_SOURCE } from "../lib/run-identity.js";
 
 /**
  * Directory holding every run's session, sidecar and metadata (gitignored).
@@ -74,7 +74,7 @@ export function runsDir(agentDir: string): string {
  * record copied between machines).
  *
  * @param agentDir - pi's agent directory.
- * @param runId - The run id, e.g. `sub-a3f1`.
+ * @param runId - The run id, e.g. `sub-a3f1b2c3`.
  */
 export function runDir(agentDir: string, runId: string): string {
 	return join(runsDir(agentDir), runId);
@@ -150,8 +150,17 @@ export function isSessionFileFor(fileName: string, runId: string): boolean {
  */
 export function hasExitSidecar(runDirPath: string, runId: string): boolean {
 	try {
+		assertRealDirectoryChain(runDirPath, dirname(runDirPath));
 		const names = readdirSync(runDirPath);
-		return names.some((n) => isSessionFileFor(n, runId) && names.includes(exitPath(n)));
+		return names.some((n) => {
+			if (!isSessionFileFor(n, runId) || !names.includes(exitPath(n))) return false;
+			try {
+				const stat = lstatSync(join(runDirPath, exitPath(n)));
+				return stat.isFile() && !stat.isSymbolicLink();
+			} catch {
+				return false;
+			}
+		});
 	} catch {
 		return false;
 	}
@@ -200,12 +209,13 @@ export function pickSessionName(names: readonly string[], runId: string): string
  */
 export function readExitSidecarAt(runDirPath: string, runId: string): number | undefined {
 	try {
+		assertRealDirectoryChain(runDirPath, dirname(runDirPath));
 		const names = readdirSync(runDirPath);
 		const name = pickSessionName(names, runId);
 		if (name === undefined) return undefined;
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(readFileSync(join(runDirPath, exitPath(name)), "utf-8"));
+			parsed = JSON.parse(readRealFile(join(runDirPath, exitPath(name)), dirname(runDirPath)).toString("utf-8"));
 		} catch {
 			return undefined;
 		}
@@ -594,7 +604,7 @@ export function withinLifetime(rec: RunRecord, parentStart: number | undefined):
  *
  * The one reader of that file, shared by the parent's registry, its adoption
  * paths and {@link listRunCandidates}. It lives here because its trust rule *is*
- * part of the layout contract: the id must match `RUN_ID_PATTERN` **before** any
+ * part of the layout contract: the id must match `COMPATIBLE_RUN_ID_PATTERN` **before** any
  * path is built (so a model-supplied `../x` cannot reach the filesystem through
  * this API, guard in the reader rather than at the call sites), and the record's
  * own `runId` must equal the caller's — the layout assumes that identity, and a
@@ -609,13 +619,15 @@ export function withinLifetime(rec: RunRecord, parentStart: number | undefined):
  * the read is one small file.
  *
  * @param runsDir - The runs directory (the `subagent-runs` dir).
- * @param runId - The run id; must match `RUN_ID_PATTERN`.
+ * @param runId - The run id; must match `COMPATIBLE_RUN_ID_PATTERN`.
  */
 export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord | undefined {
-	if (!RUN_ID_PATTERN.test(runId)) return undefined;
+	if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) return undefined;
+	const runDir = join(runsDir, runId);
+	if (!isRealDirectory(runDir)) return undefined;
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(metaPath(join(runsDir, runId)), "utf-8"));
+		parsed = JSON.parse(readRealFile(metaPath(runDir), runsDir).toString("utf-8"));
 	} catch {
 		return undefined;
 	}
@@ -633,13 +645,15 @@ export function readRunRecordFromDisk(runsDir: string, runId: string): RunRecord
  * represented by its `meta.json`, never by a stale marker.
  *
  * @param runsDir - The runs directory (the `subagent-runs` dir).
- * @param runId - The run id; must match `RUN_ID_PATTERN`.
+ * @param runId - The run id; must match `COMPATIBLE_RUN_ID_PATTERN`.
  */
 export function readLaunchingRecordFromDisk(runsDir: string, runId: string): RunRecord | undefined {
-	if (!RUN_ID_PATTERN.test(runId)) return undefined;
+	if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) return undefined;
+	const runDir = join(runsDir, runId);
+	if (!isRealDirectory(runDir)) return undefined;
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(launchingPath(join(runsDir, runId)), "utf-8"));
+		parsed = JSON.parse(readRealFile(launchingPath(runDir), runsDir).toString("utf-8"));
 	} catch {
 		return undefined;
 	}
@@ -660,6 +674,186 @@ export function readLaunchingRecordFromDisk(runsDir: string, runId: string): Run
  * the listing and this call — is "no", this module's standing answer for a
  * directory it cannot read.
  */
+function realChainComponents(base: string, directory: string): string[] {
+	const rel = relative(base, directory);
+	if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+		throw new Error(`artifact path escapes its run base: ${directory}`);
+	}
+	return rel.split(sep);
+}
+
+/** Require every component of a directory chain below base to be a real directory. */
+export function assertRealDirectoryChain(directory: string, base: string): void {
+	const baseStat = lstatSync(base);
+	if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+		throw new Error(`artifact base is not a real directory: ${base}`);
+	}
+	let current = base;
+	for (const component of realChainComponents(base, directory)) {
+		current = join(current, component);
+		const stat = lstatSync(current);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			throw new Error(`artifact ancestor is not a real directory: ${current}`);
+		}
+	}
+}
+
+/** Create missing chain components without following a symlinked ancestor. */
+export function ensureRealDirectoryChain(directory: string, base: string): void {
+	const baseStat = lstatSync(base);
+	if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+		throw new Error(`artifact base is not a real directory: ${base}`);
+	}
+	let current = base;
+	for (const component of realChainComponents(base, directory)) {
+		current = join(current, component);
+		try {
+			const stat = lstatSync(current);
+			if (stat.isSymbolicLink() || !stat.isDirectory()) {
+				throw new Error(`artifact ancestor is not a real directory: ${current}`);
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			mkdirSync(current);
+		}
+		const stat = lstatSync(current);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			throw new Error(`artifact ancestor is not a real directory: ${current}`);
+		}
+	}
+}
+
+function openRealFile(path: string, base: string, flags: number): number {
+	assertRealDirectoryChain(dirname(path), base);
+	const noFollow = FS_CONSTANTS.O_NOFOLLOW;
+	if (noFollow === undefined) {
+		// Deferred Windows compatibility path: retain the old lstat/read behavior.
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`artifact is not a regular file: ${path}`);
+		return openSync(path, flags | (FS_CONSTANTS.O_NONBLOCK ?? 0));
+	}
+	const fd = openSync(path, flags | noFollow | (FS_CONSTANTS.O_NONBLOCK ?? 0));
+	try {
+		if (!fstatSync(fd).isFile()) throw new Error(`artifact is not a regular file: ${path}`);
+		return fd;
+	} catch (error) {
+		try { closeSync(fd); } catch { /* best effort */ }
+		throw error;
+	}
+}
+
+/** Open a regular file without following its final symlink and validate ancestors. */
+export function assertRealFile(path: string, base: string): void {
+	const fd = openRealFile(path, base, FS_CONSTANTS.O_RDONLY);
+	closeSync(fd);
+}
+
+/** Read a regular file without following its final symlink. */
+export function readRealFile(path: string, base: string): Buffer {
+	const fd = openRealFile(path, base, FS_CONSTANTS.O_RDONLY);
+	try {
+		return readFileSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Atomically publish an artifact without following a destination symlink. */
+export function writeRunArtifact(base: string, path: string, data: Buffer | string): void {
+	writeRealFileAtomic(base, path, data);
+}
+
+/** Append to a regular artifact without following its final symlink. */
+export function appendRealFile(base: string, path: string, data: Buffer | string): void {
+	assertRealDirectoryChain(dirname(path), base);
+	const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+	const noFollow = FS_CONSTANTS.O_NOFOLLOW;
+	if (noFollow === undefined) {
+		appendFileSync(path, bytes);
+		return;
+	}
+	const fd = openSync(path, FS_CONSTANTS.O_WRONLY | FS_CONSTANTS.O_CREAT | FS_CONSTANTS.O_APPEND | noFollow | (FS_CONSTANTS.O_NONBLOCK ?? 0), 0o666);
+	try {
+		if (!fstatSync(fd).isFile()) throw new Error(`artifact is not a regular file: ${path}`);
+		let offset = 0;
+		while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset, null);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function writeTemporary(path: string, base: string, data: Buffer | string): string {
+	ensureRealDirectoryChain(dirname(path), base);
+	let temporary: string | undefined;
+	let fd: number | undefined;
+	let created = false;
+	try {
+		for (let attempt = 0; attempt < 8; attempt++) {
+			temporary = join(dirname(path), `.artifact-${randomUUID().replaceAll("-", "")}.tmp`);
+			try {
+				fd = openSync(temporary, "wx");
+				created = true;
+				break;
+			} catch (error) {
+				fd = undefined;
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+		if (!created || temporary === undefined) throw new Error(`could not allocate a temporary artifact for ${path}`);
+		const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+		let offset = 0;
+		while (offset < bytes.length) offset += writeSync(fd!, bytes, offset, bytes.length - offset, null);
+		fsyncSync(fd!);
+		closeSync(fd!);
+		fd = undefined;
+		return temporary;
+	} catch (error) {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch { /* best effort */ }
+		}
+		if (created && temporary !== undefined) {
+			try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
+		}
+		throw error;
+	}
+}
+
+/** Publish a complete file by same-directory atomic rename. */
+export function writeRealFileAtomic(base: string, path: string, data: Buffer | string): void {
+	const temporary = writeTemporary(path, base, data);
+	try {
+		assertRealDirectoryChain(dirname(path), base);
+		renameSync(temporary, path);
+	} catch (error) {
+		try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
+		throw error;
+	}
+}
+
+/** Publish a complete file only if the destination does not already exist. */
+export function writeRealFileExclusive(base: string, path: string, data: Buffer | string): void {
+	const temporary = writeTemporary(path, base, data);
+	try {
+		assertRealDirectoryChain(dirname(path), base);
+		linkSync(temporary, path);
+	} finally {
+		try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
+	}
+}
+
+/** Remove one artifact entry without following a symlinked parent chain. */
+export function removeRealFile(path: string, base: string): void {
+	assertRealDirectoryChain(dirname(path), base);
+	try {
+		const stat = lstatSync(path);
+		if (stat.isDirectory() && !stat.isSymbolicLink()) throw new Error(`artifact is a directory: ${path}`);
+		unlinkSync(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+}
+
 export function isRealDirectory(path: string): boolean {
 	try {
 		return lstatSync(path).isDirectory();
@@ -675,7 +869,7 @@ export function isRealDirectory(path: string): boolean {
  * enumerate directories and then read only the records it has not
  * already classified — reading every `meta.json` on every probe would
  * defeat the cache that exists to avoid it. The trust rule is the same
- * as the candidate scan's: the name must match {@link RUN_ID_PATTERN}
+ * as the candidate scan's: the name must match {@link COMPATIBLE_RUN_ID_PATTERN}
  * and the entry must be a directory in its own right
  * ({@link isRealDirectory}), so a planted symlink is refused here too.
  * Deduped by run id with the first base winning (by directory
@@ -700,7 +894,7 @@ export function listRunCandidateDirs(
 			throw err;
 		}
 		for (const name of names) {
-			if (!RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
+			if (!COMPATIBLE_RUN_ID_PATTERN.test(name) || seen.has(name)) continue;
 			// The name is a run id; the entry still has to be a run *directory*.
 			if (!isRealDirectory(join(base, name))) continue;
 			seen.add(name);
@@ -806,7 +1000,7 @@ export function runDirBasesOf(ownRunsDir: string, otherRunsDir: string = ownRuns
  * outside the id shape prints as `"?"`: the text still says how many runs are
  * pending and which ids they are, which is all it exists to say. A run *id* needs
  * no such guard — {@link listRunCandidates} only returns names that already match
- * `RUN_ID_PATTERN`.
+ * `COMPATIBLE_RUN_ID_PATTERN`.
  */
 export function printableAgent(agent: unknown): string {
 	return typeof agent === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(agent) ? agent : "?";
@@ -1012,12 +1206,13 @@ export function rerouteMarker(r: NoticeReroute): string {
 /**
  * The shape {@link formatNotice} produces.
  *
- * Deliberately strict on both ids (`sub-` + four hex, and herdr's agent-name
+ * Deliberately strict on current eight-hex and legacy four-hex ids, plus herdr's agent-name
  * rule): the parent *swallows* every input that matches, so a loose pattern
  * would silently eat a human's message that happened to start with a bracket.
  */
-const NOTICE_RE =
-	/^\[subagent (sub-[0-9a-f]{4}) \(([a-z][a-z0-9_-]{0,31})\) (report|done|stalled)\][ \t]?([\s\S]*)$/;
+const NOTICE_RE = new RegExp(
+	String.raw`^\[subagent (${COMPATIBLE_RUN_ID_SOURCE}) \(([a-z][a-z0-9_-]{0,31})\) (report|done|stalled)\][ \t]?([\s\S]*)$`,
+);
 
 /**
  * The reroute marker {@link formatNotice} prepends to the body.
@@ -1027,8 +1222,9 @@ const NOTICE_RE =
  * the anti-pattern this split exists to avoid (a marker in a human's message
  * must not make the input hook swallow the input).
  */
-const REROUTE_RE =
-	/^\[rerouted: addressed to parent ([a-z][a-z0-9_-]{0,31}) (sub-[0-9a-f]{4}), which has finished; delivered to ancestor (orchestrator|[a-z][a-z0-9_-]{0,31} sub-[0-9a-f]{4})\][ \t]?([\s\S]*)$/;
+const REROUTE_RE = new RegExp(
+	String.raw`^\[rerouted: addressed to parent ([a-z][a-z0-9_-]{0,31}) (${COMPATIBLE_RUN_ID_SOURCE}), which has finished; delivered to ancestor (orchestrator|[a-z][a-z0-9_-]{0,31} ${COMPATIBLE_RUN_ID_SOURCE})\][ \t]?([\s\S]*)$`,
+);
 
 /**
  * Prefix of the inert hex-encoded envelope a root-hop `pane run` fallback
@@ -1105,7 +1301,7 @@ function parsePlanPointerValue(value: unknown): PlanPointer | undefined {
 	if (keys.length < 4 || keys.length > 5) return undefined;
 	for (const k of keys) if (k !== "runId" && k !== "nonce" && k !== "at" && k !== "hash" && k !== "reroute") return undefined;
 	const v = value as Record<string, unknown>;
-	if (typeof v.runId !== "string" || !RUN_ID_PATTERN.test(v.runId)) return undefined;
+	if (typeof v.runId !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(v.runId)) return undefined;
 	if (!isReplyNonce(v.nonce)) return undefined;
 	if (typeof v.at !== "number" || !Number.isSafeInteger(v.at) || v.at <= 0) return undefined;
 	if (typeof v.hash !== "string" || !/^[0-9a-f]{64}$/.test(v.hash)) return undefined;
@@ -1116,7 +1312,7 @@ function parsePlanPointerValue(value: unknown): PlanPointer | undefined {
 		if (rk.length !== 3 || !rk.includes("parentAgent") || !rk.includes("parentRunId") || !rk.includes("deliveredTo")) return undefined;
 		const rr = r as Record<string, unknown>;
 		if (typeof rr.parentAgent !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(rr.parentAgent)) return undefined;
-		if (typeof rr.parentRunId !== "string" || !RUN_ID_PATTERN.test(rr.parentRunId)) return undefined;
+		if (typeof rr.parentRunId !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(rr.parentRunId)) return undefined;
 		if (rr.deliveredTo !== "orchestrator") return undefined;
 		return { runId: v.runId, nonce: v.nonce, at: v.at, hash: v.hash, reroute: { parentAgent: rr.parentAgent, parentRunId: rr.parentRunId, deliveredTo: "orchestrator" } };
 	}
@@ -1277,7 +1473,7 @@ export function parseAncestry(raw: string | undefined): AncestorEntry[] {
 		const a = agent ?? "";
 		if (r === "" && a === "") {
 			out.push({ pane, runId: "", agent: "" });
-		} else if (RUN_ID_PATTERN.test(r) && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) {
+		} else if (COMPATIBLE_RUN_ID_PATTERN.test(r) && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) {
 			out.push({ pane, runId: r, agent: a });
 		}
 	}
@@ -1323,7 +1519,7 @@ export function parseReplyKeys(raw: string | undefined): ReplyKeyEntry[] {
 		if (!isReplyPublicKey(k)) continue;
 		if (r === "" && a === "") {
 			out.push({ pane, runId: "", agent: "", publicKey: k });
-		} else if (RUN_ID_PATTERN.test(r) && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) {
+		} else if (COMPATIBLE_RUN_ID_PATTERN.test(r) && /^[a-z][a-z0-9_-]{0,31}$/.test(a)) {
 			out.push({ pane, runId: r, agent: a, publicKey: k });
 		}
 	}
@@ -1624,7 +1820,7 @@ function isPausedEntry(value: unknown): value is EnforcementPausedEntry {
 export function readEnforcementPaused(runDirPath: string): EnforcementPausedState {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(enforcementPausedPath(runDirPath), "utf-8"));
+		parsed = JSON.parse(readRealFile(enforcementPausedPath(runDirPath), dirname(runDirPath)).toString("utf-8"));
 	} catch {
 		return { paused: [] };
 	}
@@ -1676,12 +1872,12 @@ export function writeEnforcementPaused(
 ): void {
 	const path = enforcementPausedPath(runDirPath);
 	if (state.paused.length === 0) {
-		rmSync(path, { force: true });
+		removeRealFile(path, dirname(runDirPath));
 		return;
 	}
 	const tmp = nextPauseTempPath(path);
 	try {
-		writeFileSync(tmp, JSON.stringify(state, null, 2));
+		writeRunArtifact(dirname(tmp), tmp, JSON.stringify(state, null, 2));
 		try {
 			renameSync(tmp, path);
 		} catch (err) {
@@ -1690,7 +1886,7 @@ export function writeEnforcementPaused(
 			// non-EPERM failure is not retried and propagates unchanged.
 			if (!isEperm(err)) throw err;
 			try {
-				rmSync(path, { force: true });
+				removeRealFile(path, dirname(runDirPath));
 			} catch {
 				// Best-effort; the retry below reports the real failure.
 			}
@@ -1698,7 +1894,7 @@ export function writeEnforcementPaused(
 		}
 	} catch (err) {
 		try {
-			rmSync(tmp, { force: true });
+			removeRealFile(tmp, dirname(tmp));
 		} catch {
 			// Best-effort cleanup; preserve the original failure.
 		}
@@ -1819,7 +2015,7 @@ export function makeRunHold(input: Omit<RunHold, "timeoutAt">): RunHold {
 
 /** Is `v` a non-empty run id, or the empty id a run-less root carries? */
 function isRunIdOrEmpty(v: unknown): boolean {
-	return typeof v === "string" && (v === "" || RUN_ID_PATTERN.test(v));
+	return typeof v === "string" && (v === "" || COMPATIBLE_RUN_ID_PATTERN.test(v));
 }
 
 /**
@@ -1875,7 +2071,7 @@ function normalizeRunHold(value: unknown): RunHold | undefined {
 export function readRunHold(runDirPath: string): RunHoldState {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(runHoldPath(runDirPath), "utf-8"));
+		parsed = JSON.parse(readRealFile(runHoldPath(runDirPath), dirname(runDirPath)).toString("utf-8"));
 	} catch {
 		return { holds: [] };
 	}
@@ -1944,7 +2140,7 @@ function staleLockInfo(lockPath: string, now: number): RunHoldLockInfo | undefin
 		return undefined;
 	}
 	try {
-		return parseRunHoldLock(readFileSync(lockPath, "utf-8"));
+		return parseRunHoldLock(readRealFile(lockPath, dirname(lockPath)).toString("utf-8"));
 	} catch {
 		return undefined;
 	}
@@ -2030,7 +2226,7 @@ function releaseRunHoldLock(lockPath: string, token: string): void {
 	// Only unlink when the file on disk still carries our token: a stale lock
 	// evicted and re-acquired by a peer must not be removed from under it.
 	try {
-		if (parseRunHoldLock(readFileSync(lockPath, "utf-8"))?.token !== token) return;
+		if (parseRunHoldLock(readRealFile(lockPath, dirname(lockPath)).toString("utf-8"))?.token !== token) return;
 	} catch {
 		return;
 	}
@@ -2073,7 +2269,7 @@ function writeRunHoldUnlocked(runDirPath: string, state: RunHoldState): void {
 	}
 	const tmp = nextHoldTempPath(path);
 	try {
-		writeFileSync(tmp, JSON.stringify({ holds }, null, 2));
+		writeRunArtifact(dirname(tmp), tmp, JSON.stringify({ holds }, null, 2));
 		try {
 			renameSync(tmp, path);
 		} catch (err) {
@@ -2298,7 +2494,7 @@ function validLiveWatchIds(value: unknown): string[] | undefined {
 function parseLiveWatchSnapshot(parsed: unknown, runId: string): string[] | undefined {
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
 	const v = parsed as Record<string, unknown>;
-	if (v.version !== 1 || typeof v.runId !== "string" || !RUN_ID_PATTERN.test(v.runId) || v.runId !== runId) return undefined;
+	if (v.version !== 1 || typeof v.runId !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(v.runId) || v.runId !== runId) return undefined;
 	return validLiveWatchIds(v.watchIds);
 }
 
@@ -2310,7 +2506,7 @@ function parseLiveWatchSnapshot(parsed: unknown, runId: string): string[] | unde
 export function readLiveWatchSnapshot(runDirPath: string, runId: string): string[] | undefined {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(liveWatchSnapshotPath(runDirPath), "utf-8"));
+		parsed = JSON.parse(readRealFile(liveWatchSnapshotPath(runDirPath), dirname(runDirPath)).toString("utf-8"));
 	} catch {
 		return undefined;
 	}
@@ -2333,24 +2529,24 @@ function nextLiveWatchTempPath(path: string): string {
  * JSON document.
  */
 export function writeLiveWatchSnapshot(runDirPath: string, runId: string, watchIds: readonly string[]): boolean {
-	if (!RUN_ID_PATTERN.test(runId)) return false;
+	if (!COMPATIBLE_RUN_ID_PATTERN.test(runId)) return false;
 	const ids = validLiveWatchIds(watchIds);
 	if (ids === undefined) return false;
 	const path = liveWatchSnapshotPath(runDirPath);
 	try {
-		rmSync(path, { force: true });
+		removeRealFile(path, dirname(runDirPath));
 	} catch {
 		return false;
 	}
 	const tmp = nextLiveWatchTempPath(path);
 	try {
-		writeFileSync(tmp, JSON.stringify({ version: 1, runId, watchIds: ids }));
+		writeRunArtifact(dirname(tmp), tmp, JSON.stringify({ version: 1, runId, watchIds: ids }));
 		try {
 			renameSync(tmp, path);
 		} catch (err) {
 			if (!isEperm(err)) throw err;
 			try {
-				rmSync(path, { force: true });
+				removeRealFile(path, dirname(runDirPath));
 			} catch {
 				// Best-effort; the retry below reports the real failure.
 			}
@@ -2359,7 +2555,7 @@ export function writeLiveWatchSnapshot(runDirPath: string, runId: string, watchI
 		return true;
 	} catch {
 		try {
-			rmSync(tmp, { force: true });
+			removeRealFile(tmp, dirname(tmp));
 		} catch {
 			// Best-effort cleanup; preserve the failure result.
 		}
@@ -2369,14 +2565,14 @@ export function writeLiveWatchSnapshot(runDirPath: string, runId: string, watchI
 
 /** Remove the live-watch snapshot, if present. */
 export function removeLiveWatchSnapshot(runDirPath: string): void {
-	rmSync(liveWatchSnapshotPath(runDirPath), { force: true });
+	removeRealFile(liveWatchSnapshotPath(runDirPath), dirname(runDirPath));
 }
 
 /** Remove every hold, deleting the marker and the live-watch snapshot. */
 export function removeAllRunHolds(runDirPath: string): void {
 	withRunHoldLock(runDirPath, () => {
-		rmSync(runHoldPath(runDirPath), { force: true });
-		rmSync(liveWatchSnapshotPath(runDirPath), { force: true });
+		removeRealFile(runHoldPath(runDirPath), dirname(runDirPath));
+		removeRealFile(liveWatchSnapshotPath(runDirPath), dirname(runDirPath));
 	});
 }
 
@@ -2512,7 +2708,7 @@ export function parseReplyDirective(text: string): ReplyDirective | undefined {
 		if (!keys.includes(k)) return undefined;
 	}
 	const d = parsed as Record<string, unknown>;
-	if (typeof d.targetRunId !== "string" || !RUN_ID_PATTERN.test(d.targetRunId)) return undefined;
+	if (typeof d.targetRunId !== "string" || !COMPATIBLE_RUN_ID_PATTERN.test(d.targetRunId)) return undefined;
 	if (typeof d.fromRunId !== "string" || !isRunIdOrEmpty(d.fromRunId)) return undefined;
 	if (typeof d.fromPane !== "string" || d.fromPane.length === 0) return undefined;
 	if (typeof d.text !== "string") return undefined;
@@ -2521,6 +2717,54 @@ export function parseReplyDirective(text: string): ReplyDirective | undefined {
 	return { targetRunId: d.targetRunId, fromRunId: d.fromRunId, fromPane: d.fromPane, text: d.text, nonce: d.nonce, signature: d.signature };
 }
 
+
+const RUN_CONTROL_FILE_NAMES = new Set([
+  "meta.json",
+  "launching.json",
+  "system-prompt.md",
+  "reviewer-task.md",
+  "reports.jsonl",
+  "run-hold.json",
+  "run-hold.json.lock",
+  "enforcement-paused.json",
+  "live-watches.json",
+]);
+
+function hasRunMarker(directory: string): boolean {
+  try {
+    const stat = lstatSync(directory);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  for (const name of ["meta.json", "launching.json"]) {
+    try {
+      lstatSync(join(directory, name));
+      return true;
+    } catch {
+      // Try the other launch marker.
+    }
+  }
+  return false;
+}
+
+export function isWorkerRunControlPath(runDirPath: string, path: string): boolean {
+  const control = join(runDirPath, "worker-diff");
+  if (path === control || path.startsWith(`${control}${sep}`)) return true;
+  const runsBase = dirname(runDirPath);
+  const inRunsBase = basename(runsBase) === "subagent-runs";
+  if (inRunsBase && (path === runDirPath || path.startsWith(`${runDirPath}${sep}`))) return true;
+  const currentRelative = relative(runDirPath, path);
+  if (currentRelative && currentRelative !== ".." && !currentRelative.startsWith(`..${sep}`) && !isAbsolute(currentRelative)) {
+    const parts = currentRelative.split(sep);
+    if (parts.length === 1 && (RUN_CONTROL_FILE_NAMES.has(parts[0] ?? "") || (parts[0] ?? "").endsWith(".exit"))) return true;
+  }
+  if (!inRunsBase) return false;
+  const rel = relative(runsBase, path);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  const first = rel.split(sep)[0] ?? "";
+  return COMPATIBLE_RUN_ID_PATTERN.test(first) && hasRunMarker(join(runsBase, first));
+}
 
 /** Run-local artifacts used to attribute and review worker changes. */
 export const WORKER_DIFF_ARTIFACT_PATHS = {
